@@ -3,6 +3,7 @@ Package {
     ffi: Ffi { symbols: ["GetStdHandle", "PeekNamedPipe", "prctl", "waitpid"] }
     deps: [
         Dep { name: "pi.core" }
+        Dep { name: "pi.http" }
         Dep { name: "walk", source: .Blood, allow_ffi: true, caps: [.Fs, .Env] }
         Dep { name: "fuzzy", source: .Blood }
     ]

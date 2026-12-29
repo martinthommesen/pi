@@ -1,0 +1,6 @@
+Package {
+    name: "pi.http"
+    deps: [
+        Dep { name: "pi.core" }
+    ]
+}

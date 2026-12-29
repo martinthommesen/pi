@@ -1,0 +1,137 @@
+// Each HTTP session has an independent queue. A client that stops granting credit
+// stops this transfer's pipe reader without delaying the other requests.
+namespace pi.env
+
+priv linear struct HttpJob {
+    id: u32,
+    transfer: pi.http.Transfer,
+    credit: u64 = 1048576,
+    body: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv fn HttpJob.close(move j: HttpJob) needs { std.sys.Process, std.sys.Fs } {
+    let HttpJob { transfer, .. } = move j
+    transfer.close()
+}
+
+priv fn close_http(move transfers: Vec<HttpJob>) needs { std.sys.Process, std.sys.Fs } {
+    Vec.drain_with<HttpJob>(move transfers) { move job => job.close() }
+}
+
+priv fn malformed() -> pi.core.Error { pi.core.Error { code: "EINVAL", message: "Invalid HTTP request" } }
+
+priv fn request_for(move f: Frame) -> pi.http.Request fails { pi.core.Error } {
+    let headers = Vec.new<pi.http.Header>()
+    let pairs = pi.field(f.json, "headers")
+    if !(pairs is .List(_)) { fail malformed() }
+    for pair in pi.items(pairs) {
+        let fields = pi.items(pair)
+        if fields.len != 2 { fail malformed() }
+        let .Some(name) = fields[0].as_str() else { fail malformed() }
+        let .Some(value) = fields[1].as_str() else { fail malformed() }
+        headers.push(pi.http.Header { name, value })
+    }
+    let timeout = if pi.has(f.json, "timeoutMs") { pi.count(f.json, "timeoutMs") } else { 30000u64 }
+    pi.http.Request {
+        method: pi.text(f.json, "method"), url: pi.text(f.json, "url"), headers,
+        body: f.payload, timeout_ms: timeout,
+    }
+}
+
+priv fn http_message(
+    mut jobs: Vec<HttpJob>, mut queue: Vec<Frame>, move f: Frame,
+) -> Option<Frame> needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Env } fails { std.sys.IoError } {
+    let id = f.id
+    if f.kind == CANCEL {
+        for i in 0..jobs.len_linear() {
+            if jobs[i].id == id {
+                if move jobs.try_remove(i) is .Some(job) { job.close() }
+                return .Some(problem(id, "aborted", "Request aborted"))
+            }
+        }
+        for i in 0..queue.len() {
+            if queue[i].id == id {
+                let _ = queue.try_remove(i)
+                return .Some(problem(id, "aborted", "Request aborted"))
+            }
+        }
+        return .None
+    }
+    let op = pi.text(f.json, "op")
+    match op {
+        "hello" => .Some(reply(id, pi.extend(hello()?, [("features", pi.strings(["http"]))])))
+        "http" => {
+            if queue.len() >= 256 { return .Some(problem(id, "EMFILE", "Too many requests")) }
+            queue.push(move f)
+            .None
+        }
+        "httpCredit" => {
+            let target = pi.count(f.json, "target")
+            let amount = pi.count(f.json, "bytes")
+            if amount == 0 || amount > 16777216 { return .Some(problem(id, "EINVAL", "Invalid byte credit")) }
+            for i in 0..jobs.len_linear() {
+                if jobs[i].id.to_u64() != target { continue }
+                jobs[i].credit = pi.min(jobs[i].credit + amount, 16777216)
+                return .Some(empty(id))
+            }
+            .Some(bad_handle(id))
+        }
+        _ => .Some(problem(id, "EINVAL", "Unknown HTTP operation"))
+    }
+}
+
+priv fn HttpJob.pump(mut j: HttpJob, mut frames: Vec<Frame>) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { pi.core.Error }
+{
+    if j.credit == 0 { return false }
+    if j.body.is_empty() {
+        let chunk = j.transfer.poll()?
+        if chunk.done { frames.push(empty(j.id)); return true }
+        if chunk.head is .Some(head) {
+            let json = pi.obj([
+                ("kind", .Str("head")), ("status", pi.number(head.status)),
+                ("headers", pi.http.headers_json(head.headers)),
+            ])
+            frames.push(Frame { kind: EVENT, id: j.id, json })
+        }
+        j.body.push_bytes(chunk.data.view_of())
+    }
+    let n = pi.min(pi.min(j.body.len(), j.credit), 262144)
+    if n != 0 {
+        let payload = std.slice.to_vec<u8>(j.body.view_range(0, n))
+        frames.push(Frame { kind: EVENT, id: j.id, json: pi.obj([("kind", .Str("body"))]), payload })
+        j.credit -= n
+        j.body.consume(n)
+    }
+    false
+}
+
+priv fn run_http(mut jobs: Vec<HttpJob>, mut queue: Vec<Frame>) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError }
+{
+    while jobs.len_linear() < 64 && !queue.is_empty() {
+        let .Some(f) = queue.try_remove(0) else { break }
+        let id = f.id
+        let result = try { pi.http.start(request_for(move f)?)? } catch { e => {
+            send(problem(id, e.code, e.message))?
+            continue
+        } }
+        jobs.push_linear(HttpJob { id, transfer: move result })
+    }
+    let busy = false
+    let i = jobs.len_linear()
+    while i > 0 {
+        i -= 1
+        let frames = Vec.new<Frame>()
+        let done = match try jobs[i].pump(mut frames) {
+            .Ok(end) => end
+            .Err(e) => { frames.push(problem(jobs[i].id, e.code, e.message)); true }
+        }
+        if done {
+            if move jobs.try_remove(i) is .Some(job) { job.close() }
+        }
+        if !frames.is_empty() { busy = true }
+        for frame in frames { send(frame)? }
+    }
+    busy
+}

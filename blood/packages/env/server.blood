@@ -97,7 +97,17 @@ priv fn file_system(
             std.sys.Fs.sync_dir_os(dir)?
         }
         "truncate" | "fsync" => {
-            let fd = std.sys.Fs.open(path, .WriteOnly)?
+            let fd = match try std.sys.Fs.open(path, .WriteOnly) {
+                .Ok(handle) => move handle
+                .Err(e) => {
+                    // Node opens directories on Windows. The subsequent truncate
+                    // fails with ERROR_INVALID_PARAMETER, while fsync checks the kind.
+                    if std.os.target() is .Windows && op == "truncate" && e.kind == .IsDir {
+                        fail std.sys.io(.Invalid, path)
+                    }
+                    fail e
+                }
+            }
             let result = if op == "fsync" { try std.sys.Fs.sync(fd, .Stable) }
                          else { try std.sys.Fs.truncate(fd, pi.count(f.json, "size")) }
             std.sys.Fs.close_quiet(move fd)
@@ -125,7 +135,7 @@ priv fn dispatch(mut h: Handles, f: Frame) -> Frame needs { std.os.Libc, std.sys
 }
 
 priv fn listen(
-    mut h: Handles, mut jobs: Vec<Job>, signals: std.sys.SignalWatcher,
+    mut h: Handles, mut jobs: Vec<Job>, mut transfers: Vec<HttpJob>, signals: std.sys.SignalWatcher, http: bool,
 ) needs { std.sys.Signals, std.sys.Process, std.os.Libc, Pipe, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, pi.core.Error } {
     let input = Decoder {}
     let chunk = std.bytes.Bytes.new()
@@ -133,9 +143,10 @@ priv fn listen(
     let ping = last_input
     let lists = Vec.new<PendingList>()
     let watches = Vec.new<Watch>()
+    let pending = Vec.new<Frame>()
     loop {
         if std.sys.Signals.try_recv(signals)?.is_some() { break }
-        if jobs.is_empty_linear() && std.os.target() is .Linux {
+        if jobs.is_empty_linear() && transfers.is_empty_linear() && std.os.target() is .Linux {
             // Some containers have no init to reap orphaned grandchildren.
             let status: i32 = 0
             while Pipe.reap(-1, mut status, 1) > 0 {}
@@ -146,7 +157,7 @@ priv fn listen(
             send(Frame { kind: PING, id: 0, json: pi.obj([]) })?
             ping = now
         }
-        let active = run_jobs(mut jobs)?
+        let active = if http { run_http(mut transfers, mut pending)? } else { run_jobs(mut jobs)? }
         run_lists(mut lists)?
         run_watches(mut watches)?
         if !lists.is_empty() { active = true }
@@ -154,7 +165,7 @@ priv fn listen(
             h.indexes[i].cursor.advance()
             if !h.indexes[i].cursor.done { active = true }
         }
-        let wait = if active { 0u32 } else if !jobs.is_empty_linear() { 2u32 }
+        let wait = if active { 0u32 } else if !jobs.is_empty_linear() || !transfers.is_empty_linear() { 2u32 }
                    else if std.os.target() is .Windows { 5u32 } else if !watches.is_empty() { 20u32 } else { 1000u32 }
         if !input_ready(wait) { continue }
         chunk.clear()
@@ -164,6 +175,10 @@ priv fn listen(
         while input.next()? is .Some(f) {
             if f.kind == PING { continue }
             if f.kind != REQUEST && f.kind != CANCEL { fail pi.core.Error { message: "Unexpected frame type" } }
+            if http {
+                if http_message(mut transfers, mut pending, move f)? is .Some(response) { send(response)? }
+                continue
+            }
             let op = pi.text(f.json, "op")
             if op == "watch" || f.kind == CANCEL {
                 if watch_message(mut watches, f) is .Some(response) { send(response)?; continue }
@@ -208,7 +223,7 @@ priv fn listen(
     }
 }
 
-pub fn serve(token: str) -> u8 needs { std.sys.Signals, std.sys.Process, std.os.Libc, Pipe, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+pub fn serve(token: str, http: bool = false) -> u8 needs { std.sys.Signals, std.sys.Process, std.os.Libc, Pipe, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     if token.is_empty() || token.contains("\n") || token.contains("\r") {
         std.sys.Stdio.eprintln("Invalid sync token")
         return 2
@@ -221,9 +236,10 @@ pub fn serve(token: str) -> u8 needs { std.sys.Signals, std.sys.Process, std.os.
     let signals = std.sys.Signals.open(watched)?
     let h = Handles {}
     let jobs = Vec.new<Job>()
+    let transfers = Vec.new<HttpJob>()
     let code = try {
         std.sys.Stdio.write_out("PI-ENV $token\n")?
-        listen(mut h, mut jobs, signals)?
+        listen(mut h, mut jobs, mut transfers, signals, http)?
         0u8
     } catch {
         pi.core.Error { message, .. } => { std.sys.Stdio.eprintln("pi-env: $message"); 1u8 }
@@ -231,6 +247,7 @@ pub fn serve(token: str) -> u8 needs { std.sys.Signals, std.sys.Process, std.os.
     }
     shutdown(move h)
     reap(move jobs)
+    close_http(move transfers)
     signals.close()?
     code
 }

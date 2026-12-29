@@ -6,7 +6,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 VITEST = ROOT / "node_modules" / "vitest" / "dist" / "cli.js"
 ENV_TESTS = [
-    "conformance", "differential", "remote-abort", "remote", "file-search", "process",
+    "conformance", "differential", "remote-abort", "remote", "file-search", "process", "http",
 ]
 
 

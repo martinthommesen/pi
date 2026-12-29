@@ -1,0 +1,117 @@
+// Parse event streams on byte boundaries. A split UTF-8 scalar, a CRLF split over two
+// reads and a multi-line data field all wait for their own boundary before dispatch.
+namespace pi.http
+
+@derive(Eq, Show)
+pub struct Event { name: str, data: str, id: str = "" }
+
+pub struct Events {
+    priv line: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv data: str = "",
+    priv name: str = "",
+    priv first: bool = true,
+    priv cr: bool = false,
+    last_id: str = "",
+    retry_ms: Option<u64> = .None,
+    limit: u64 = 16777216,
+}
+
+priv fn dispatch(mut s: Events, mut out: Vec<Event>) {
+    if !s.data.is_empty() {
+        let name = if s.name.is_empty() { "message" } else { s.name.clone() }
+        out.push(Event { name, data: s.data[0..s.data.len - 1].clone(), id: s.last_id.clone() })
+        s.data = ""
+    }
+    s.name = ""
+}
+
+priv fn consume_line(mut s: Events, mut out: Vec<Event>) {
+    let text = std.text.from_utf8_lossy(s.line.view_of())
+    s.line.clear()
+    if s.first && text.starts_with("\u{feff}") { text = text[3..text.len].clone() }
+    s.first = false
+    if text.is_empty() { dispatch(mut s, mut out); return }
+    if text.starts_with(":") { return }
+    let field = text.clone()
+    let value = ""
+    if (try std.text.split_once(text, ":")) is .Ok(p) {
+        field = p.before.clone()
+        value = p.after.clone()
+        if value.starts_with(" ") { value = value[1..value.len].clone() }
+    }
+    match field {
+        "event" => s.name = value
+        "data" => { s.data.push(value); s.data.push("\n") }
+        "id" => { if !value.contains("\x00") { s.last_id = value } }
+        "retry" => {
+            let retry: Option<u64> = try std.num.parse_u64(value)
+            if retry.is_some() { s.retry_ms = retry }
+        }
+        _ => {}
+    }
+}
+
+pub fn Events.feed(mut s: Events, bytes: [u8], end: bool = false) -> Vec<Event> fails { pi.core.Error } {
+    let out = Vec.new<Event>()
+    let start: u64 = 0
+    for i in 0..bytes.len {
+        let c = bytes[i]
+        if s.cr {
+            s.cr = false
+            if c == 10 { start = i + 1; continue }
+        }
+        if c == 10 || c == 13 {
+            s.line.push_bytes(bytes[start..i])
+            if s.line.len() + s.data.len > s.limit { fail network("EFBIG", "Event too large") }
+            consume_line(mut s, mut out)
+            s.cr = c == 13
+            start = i + 1
+        }
+    }
+    s.line.push_bytes(bytes[start..bytes.len])
+    if s.line.len() + s.data.len > s.limit { fail network("EFBIG", "Event too large") }
+    // Providers sometimes end the last event at EOF without a trailing blank line.
+    if end {
+        if !s.line.is_empty() { consume_line(mut s, mut out) }
+        dispatch(mut s, mut out)
+    }
+    out
+}
+
+test "event streams preserve multi-line data, UTF-8, id and retry across arbitrary reads" {
+    let input = "\u{feff}: hi\r\nretry: 1500\r\nid: 17\revent: item\ndata: 你好\ndata:  there\r\n\r\ndata:[DONE]"
+    let stream = Events {}
+    let events = Vec.new<Event>()
+    for i in 0..input.len {
+        let one: Vec<u8> = [input.byte(i)]
+        for event in move stream.feed(one.view_of(), i + 1 == input.len)? { events.push(move event) }
+    }
+    assert events.len() == 2
+    assert events[0] == Event { name: "item", data: "你好\n there", id: "17" }
+    assert events[1] == Event { name: "message", data: "[DONE]", id: "17" }
+    assert stream.retry_ms == .Some(1500)
+    let small = Events { limit: 10 }
+    assert (try small.feed("data: too big")).is_err()
+}
+
+test "HTTP transport validates headers, preserves duplicates, ignores informational responses" {
+    let r = Request { url: "https://example.test/", method: "PUT", body: [1, 2, 3] }
+    r.set("Content-Length", "3")
+    assert validate(r)?.scheme == "https"
+    r.set("content-length", "2")
+    assert (try validate(r)).is_err()
+    r.set("Content-Length", "3")
+    r.set("x-test", "abc\r\nX-Fake: true")
+    assert (try validate(r)).is_err()
+    assert (try validate(Request { url: "file:///tmp/foo" })).is_err()
+    assert (try validate(Request { url: "https://user:pass@example.test/" })).is_err()
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 201 OK\r\nSet-Cookie: a\r\n")
+    assert decode_head(mut buf)?.is_none()
+    buf.push_str("Set-Cookie: b\r\n\r\nbody")
+    let .Some(head) = decode_head(mut buf)? else { assert false; return }
+    assert head.status == 201
+    assert head.headers.len() == 2
+    assert find_header(head.headers, "SET-COOKIE") == "a"
+    assert std.text.from_utf8_lossy(buf.view_of()) == "body"
+}

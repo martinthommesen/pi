@@ -2,7 +2,9 @@ namespace pi.envd
 
 pub fn main() -> u8 needs { std.sys.Signals, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     let args = std.os.args()
-    if args.len() == 3 && args[0] == "serve" && args[1] == "--token" { return provide { std.os.Libc, pi.env.Pipe } { pi.env.serve(args[2])? } }
+    if args.len() == 3 && (args[0] == "serve" || args[0] == "http") && args[1] == "--token" {
+        return provide { std.os.Libc, pi.env.Pipe } { pi.env.serve(args[2], args[0] == "http")? }
+    }
     if args.len() == 1 && args[0] == "--version" {
         std.sys.Stdio.write_out("${pi.core.VERSION}\n")?
         return 0
@@ -26,6 +28,6 @@ pub fn main() -> u8 needs { std.sys.Signals, std.sys.Process, std.sys.Stdio, std
         }
         return 0
     }
-    std.sys.Stdio.eprintln("Usage: pi-env serve --token HEX\n       pi-env paths [--state DIR] [--json]")
+    std.sys.Stdio.eprintln("Usage: pi-env (serve|http) --token HEX\n       pi-env paths [--state DIR] [--json]")
     1
 }

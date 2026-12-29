@@ -1,0 +1,177 @@
+// A transfer owns its child and any temporary upload until close. Polling never waits for
+// a whole message, so the RPC reader and the pi-env reactor can both cancel a long response.
+namespace pi.http
+
+pub struct Head { status: u64, headers: Vec<Header> }
+pub struct Chunk { head: Option<Head> = .None, data: Vec<u8> = [], done: bool = false }
+pub struct Response { head: Head, data: Vec<u8> }
+
+pub fn Response.text(r: Response) -> str { std.text.from_utf8_lossy(r.data.view_of()) }
+pub fn Response.json(r: Response) -> std.json.Value fails { pi.core.Error } {
+    let .Ok(v) = try std.json.Value.parse_bytes(r.data.view_of()) else {
+        fail pi.core.Error { code: "EPROTO", message: "Expected a JSON response (HTTP ${r.head.status})" }
+    }
+    v
+}
+
+pub linear struct Transfer {
+    priv proc: std.sys.IoChild,
+    priv upload: str,
+    priv deadline: u64,
+    priv idle: u64,
+    priv buffer: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv received_head: bool = false,
+    priv done: bool = false,
+}
+
+priv fn network(code: str, message: str) -> pi.core.Error {
+    pi.core.Error { code: code.clone(), message: message.clone() }
+}
+
+// Never echo curl diagnostics or the destination. Both can contain tokens.
+priv fn transport_error(status: std.sys.Exit) -> pi.core.Error {
+    let .Code { code } = status else { return network("ECONNRESET", "HTTP process stopped") }
+    match code {
+        3 => invalid("Invalid URL")
+        5 | 6 => network("ENOTFOUND", "Could not resolve the server name")
+        7 => network("ECONNREFUSED", "Connection refused")
+        18 | 52 | 55 | 56 => network("ECONNRESET", "Connection closed before the response finished")
+        28 => network("ETIMEDOUT", "HTTP request timed out")
+        60 => network("UNABLE_TO_VERIFY_LEAF_SIGNATURE", "Could not verify the TLS certificate")
+        _ => network("EPROTO", "HTTP transport failed (curl $code)")
+    }
+}
+
+pub fn start(req: Request) -> Transfer
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    let url = validate(req)?
+    let .Some(exe) = std.sys.which("curl", .BinaryOnly) else { fail network("ENOENT", "Install curl to use HTTP") }
+    let deadline = std.sys.Clock.now() + req.timeout_ms * 1000000
+    let file = body_file(req.body)?
+    let config = configuration(req, url, file)
+    let cmd = std.sys.argv_command([
+        exe, "-q", "--silent", "--no-buffer", "--globoff", "--http1.1", "--include",
+        "--suppress-connect-headers", "--proto", "=http,https", "--config", "-",
+    ])
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+    }
+    let .Ok(child) = try std.sys.spawn_io(cmd, opts) else {
+        cleanup(file)
+        fail network("EIO", "Cannot start curl")
+    }
+    if (try child.write_all(config)).is_err() {
+        child.abort()
+        cleanup(file)
+        fail network("EPIPE", "Cannot send HTTP request")
+    }
+    child.close_stdin()
+    Transfer { proc: move child, upload: file, deadline, idle: pi.min(req.idle_ms, 31536000000) * 1000000 }
+}
+
+pub fn Transfer.close(move t: Transfer) needs { std.sys.Process, std.sys.Fs } {
+    let Transfer { proc, done, upload, .. } = move t
+    if done {
+        cleanup(upload)
+        // The exit status was observed by poll before closing these handles.
+        if (try proc.close_exit()).is_err() { return }
+    } else {
+        proc.abort()
+        cleanup(upload)
+    }
+}
+
+priv fn parse_head(data: str) -> Head fails { pi.core.Error } {
+    let lines = data.split("\n")
+    let invalid_head = network("EPROTO", "Invalid HTTP response")
+    if lines.is_empty() || !lines[0].starts_with("HTTP/") { fail invalid_head }
+    let parts = lines[0].trim().split(" ")
+    if parts.len() < 2 || parts[1].len != 3 { fail invalid_head }
+    let status = std.num.parse_u64(parts[1]) ?? 0
+    if status < 100 || status > 999 { fail invalid_head }
+    let headers = Vec.new<Header>()
+    for i in 1..lines.len() {
+        if lines[i].trim().is_empty() { continue }
+        let .Ok(pair) = try std.text.split_once(lines[i], ":") else { fail invalid_head }
+        if !token(pair.before) { fail invalid_head }
+        headers.push(Header { name: pair.before.clone(), value: pair.after.trim().clone() })
+    }
+    Head { status, headers }
+}
+
+priv fn decode_head(mut buf: std.bytes.Bytes) -> Option<Head> fails { pi.core.Error } {
+    loop {
+        let end = std.bytes.find(buf.view_of(), 0, buf.len(), "\r\n\r\n")
+        let size: u64 = 4
+        if end == buf.len() { end = std.bytes.find(buf.view_of(), 0, buf.len(), "\n\n"); size = 2 }
+        if end > 65536 { fail network("EPROTO", "Response header exceeds 64 KiB") }
+        if end == buf.len() { return .None }
+        let head = parse_head(std.text.from_utf8_lossy(buf.view_range(0, end)))?
+        buf.consume(end + size)
+        if head.status == 101 || head.status >= 200 { return .Some(head) }
+    }
+}
+
+pub fn Transfer.poll(mut t: Transfer, wait_ns: u64 = 0) -> Chunk
+    needs { std.sys.Fs, std.sys.Clock } fails { pi.core.Error }
+{
+    if t.done { return Chunk { done: true } }
+    let now = std.sys.Clock.now()
+    let wait = wait_ns
+    if t.deadline > 0 {
+        if now >= t.deadline { fail network("ETIMEDOUT", "HTTP request timed out") }
+        wait = pi.min(wait, t.deadline - now)
+    }
+    let read = try t.proc.read_stdout_within(mut t.buffer, wait)
+    let eof = false
+    match read {
+        .Ok(n) => eof = n == 0
+        .Err(e) => {
+            if e.kind == .TimedOut || e.kind == .WouldBlock { return Chunk {} }
+            if e.kind != .BrokenPipe { fail network("EIO", e.kind.message()) }
+            eof = true
+        }
+    }
+    if eof {
+        let .Ok(state) = try t.proc.wait_within(wait) else { fail network("EIO", "Cannot wait for HTTP response") }
+        let .Some(status) = state else { return Chunk {} }
+        t.done = true
+        if !(status is .Code { code: 0 }) { fail transport_error(status) }
+        if !t.received_head { fail network("ECONNRESET", "Missing HTTP response") }
+        return Chunk { done: true }
+    }
+    let chunk = Chunk {}
+    if !t.received_head {
+        let .Some(head) = decode_head(mut t.buffer)? else { return chunk }
+        t.received_head = true
+        chunk.head = .Some(head)
+        cleanup(t.upload)
+        t.upload = ""
+    }
+    t.deadline = if t.idle == 0 { 0 } else { std.sys.Clock.now() + t.idle }
+    chunk.data = std.mem.replace(mut t.buffer, std.bytes.Bytes.new()).into_vec()
+    chunk
+}
+
+priv fn collect(mut t: Transfer, limit: u64) -> Response needs { std.sys.Fs, std.sys.Clock } fails { pi.core.Error } {
+    let body = std.bytes.Bytes.new()
+    let head = Head { status: 0, headers: [] }
+    loop {
+        let part = t.poll(250000000)?
+        if part.head is .Some(h) { head = h.clone() }
+        if part.done { break }
+        if body.len() + part.data.len() > limit { fail network("EFBIG", "HTTP response exceeds $limit bytes") }
+        body.push_bytes(part.data.view_of())
+    }
+    Response { head, data: body.into_vec() }
+}
+
+pub fn fetch(req: Request, limit: u64 = 16777216) -> Response
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    let t = start(req)?
+    let result = try collect(mut t, limit)
+    t.close()
+    match result { .Ok(resp) => resp, .Err(e) => fail e }
+}

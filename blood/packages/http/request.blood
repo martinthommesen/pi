@@ -1,0 +1,144 @@
+// The OS curl executable supplies proxy handling and certificate verification.
+// URLs, authorization headers and request bodies travel over stdin, never in process arguments.
+namespace pi.http
+
+pub struct Header { name: str, value: str }
+pub struct Request {
+    url: str,
+    method: str = "GET",
+    headers: Vec<Header> = [],
+    body: Vec<u8> = [],
+    timeout_ms: u64 = 30000,
+    idle_ms: u64 = 0,
+    decompress: bool = false,
+}
+
+pub fn Request.set(mut req: Request, name: str, value: str) {
+    req.headers.retain(|h: Header| -> bool { !std.text.eq_ignore_ascii_case(h.name, name) })
+    req.headers.push(Header { name: name.clone(), value: value.clone() })
+}
+
+pub fn Request.json(mut req: Request, value: std.json.Value) {
+    req.body = std.slice.to_vec<u8>(value.encode())
+    req.set("Content-Type", "application/json")
+}
+
+pub fn Request.apply(mut req: Request, fields: std.json.Value) {
+    for key in pi.keys(fields) {
+        if pi.field(fields, key).as_str() is .Some(value) { req.set(key, value) }
+        else if pi.field(fields, key).is_null() {
+            req.headers.retain(|h: Header| -> bool { !std.text.eq_ignore_ascii_case(h.name, key) })
+        }
+    }
+}
+
+pub fn headers_json(headers: Vec<Header>) -> std.json.Value {
+    let pairs = Vec.new<std.json.Value>()
+    for h in headers { pairs.push(pi.array([.Str(h.name.clone()), .Str(h.value.clone())])) }
+    pi.array(move pairs)
+}
+
+pub fn find_header(headers: Vec<Header>, name: str) -> str {
+    for h in headers { if std.text.eq_ignore_ascii_case(h.name, name) { return h.value.clone() } }
+    ""
+}
+
+priv fn invalid(message: str) -> pi.core.Error { pi.core.Error { code: "EINVAL", message: message.clone() } }
+
+priv fn token(word: str) -> bool {
+    let punctuation = "!#$$%&'*+-.^_`|~"
+    if word.is_empty() { return false }
+    for i in 0..word.len {
+        let c = word.byte(i)
+        if std.text.is_ascii_alpha(c) || (c >= 48 && c <= 57) { continue }
+        if c >= 128 || !punctuation.contains(word[i..i + 1].clone()) { return false }
+    }
+    true
+}
+
+priv fn clean(s: str) -> bool {
+    !s.contains("\r") && !s.contains("\n") && !s.contains("\x00")
+}
+
+pub fn validate(req: Request) -> std.url.Url fails { pi.core.Error } {
+    if !token(req.method) || req.timeout_ms == 0 || req.timeout_ms > 31536000000 || !clean(req.url) {
+        fail invalid("Invalid request method, URL or timeout")
+    }
+    let .Ok(url) = try std.url.parse(req.url) else { fail invalid("Invalid request URL") }
+    if (url.scheme != "http" && url.scheme != "https") || !url.userinfo.is_empty() || url.host.is_empty() {
+        fail invalid("Expected HTTP or HTTPS URL without user information")
+    }
+    let length = false
+    for h in req.headers {
+        if !token(h.name) || !clean(h.value) { fail invalid("Invalid HTTP header") }
+        let key = std.text.ascii_lower_str(h.name)
+        if key == "transfer-encoding" { fail invalid("Request body must have a known length") }
+        if key == "content-length" {
+            if length || h.value.trim() != "${req.body.len()}" { fail invalid("Content-Length does not match body") }
+            length = true
+        }
+    }
+    url
+}
+
+priv fn option(mut config: str, key: str, value: str) {
+    config.push("$key = \"")
+    let at: u64 = 0
+    let start: u64 = 0
+    while at < value.len {
+        let c = value.byte(at)
+        if c == 34 || c == 92 || c == 10 || c == 13 || c == 9 {
+            config.push(value[start..at])
+            config.push(match c { 34 => "\\\"", 92 => "\\\\", 10 => "\\n", 13 => "\\r", _ => "\\t" })
+            start = at + 1
+        }
+        at += 1
+    }
+    config.push(value[start..value.len])
+    config.push("\"\n")
+}
+
+priv fn configuration(req: Request, url: std.url.Url, file: str) -> str {
+    let config = ""
+    option(mut config, "url", url.text)
+    option(mut config, "request", req.method)
+    if req.method == "HEAD" { config.push("head\n") }
+    if req.decompress { config.push("compressed\n") }
+    if url.host == "localhost" || url.host == "[::1]" || url.host.starts_with("127.") {
+        option(mut config, "noproxy", "*")
+    }
+    for h in req.headers {
+        let value = if h.value.is_empty() { "${h.name};" } else { "${h.name}: ${h.value}" }
+        option(mut config, "header", value)
+    }
+    for key in ["Accept", "User-Agent", "Expect", "Content-Type"] {
+        if find_header(req.headers, key).is_empty() { option(mut config, "header", "$key:") }
+    }
+    if !file.is_empty() {
+        option(mut config, "data-binary", "@$file")
+    } else if !req.body.is_empty() || req.method == "POST" || req.method == "PUT" || req.method == "PATCH" {
+        option(mut config, "data-raw", std.text.from_utf8_lossy(req.body.view_of()))
+    }
+    config
+}
+
+// curl config lines are bounded and cannot contain arbitrary binary data. Such payloads use
+// a private, exclusively created file. It is removed as soon as the response starts or on abort.
+priv fn body_file(body: Vec<u8>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { pi.core.Error } {
+    if body.len() < 4194304 && (try std.text.from_utf8_slice(body.view_of())) is .Ok(text) && !text.contains("\x00") { return "" }
+    let path = std.path.join_in(std.path.host_flavor(), std.sys.temp_dir(), "pi-request-${pi.uuid()?}")
+    let .Ok(fd) = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600) else {
+        fail pi.core.Error { message: "Cannot open temporary HTTP body", code: "EIO" }
+    }
+    let result = try std.sys.Fs.write_all(fd, body.view_of())
+    let closed = try std.sys.Fs.close(move fd)
+    if result.is_err() || closed.is_err() {
+        cleanup(path)
+        fail pi.core.Error { message: "Cannot write temporary HTTP body", code: "EIO" }
+    }
+    path
+}
+
+priv fn cleanup(path: str) needs { std.sys.Fs } {
+    if !path.is_empty() && (try std.sys.Fs.remove(path)).is_err() { return }
+}
