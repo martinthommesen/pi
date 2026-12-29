@@ -1,0 +1,132 @@
+// Rank path queries against a live walk and return UTF-16 offsets for editor highlighting.
+namespace pi.env
+
+pub struct Hit { index: u64, score: i64, marks: Vec<u64> = [] }
+
+priv fn marks(path: str, offsets: Set<u64>, prefix: u64) -> Vec<u64> {
+    let result = Vec.new<u64>()
+    let i: u64 = 0
+    let units: u64 = 0
+    while i < path.len {
+        let count = if std.text.scalar_at(path, i) > 65535 { 2u64 } else { 1u64 }
+        if i < prefix || offsets.contains(i) {
+            result.push(units)
+            if count == 2 { result.push(units + 1) }
+        }
+        i += std.text.scalar_len(path.byte(i))
+        units += count
+    }
+    result
+}
+
+priv fn dir_prefix(entries: Vec<Entry>, query: str) -> str {
+    let prefix = ""
+    let segments = std.text.split(query, "/")
+    let i: u64 = 0
+    while i + 1 < segments.len() {
+        let path = "$prefix${segments[i]}"
+        let candidate = ""
+        for item in entries {
+            if item.kind != .Dir { continue }
+            if item.path == path { candidate = path.clone(); break }
+            if candidate.is_empty() && std.text.eq_ignore_ascii_case(item.path, path) { candidate = item.path.clone() }
+        }
+        if candidate.is_empty() { break }
+        prefix = "$candidate/"
+        i += 1
+    }
+    prefix
+}
+
+priv fn segment_match(needle: str, name: str) -> bool {
+    if needle.is_empty() || needle.len > name.len { return false }
+    if needle.len < name.len && name.byte(needle.len) != 46 { return false }
+    name.is_char_boundary(needle.len) && std.text.eq_ignore_ascii_case(needle, name[0..needle.len].clone())
+}
+
+pub fn search_entries(entries: Vec<Entry>, query: str, limit: u64) -> Vec<Hit> {
+    if limit == 0 { return [] }
+    let prefix = dir_prefix(entries, query)
+    let text = query[prefix.len..query.len].clone()
+    let plain = !text.contains("/") && !text.contains(" ")
+    let names = Vec.new<str>()
+    let indices = Vec.new<u64>()
+    for i in 0..entries.len() {
+        let path = entries[i].path
+        if !path.starts_with(prefix) { continue }
+        let rel = path[prefix.len..path.len].clone()
+        if text.is_empty() && rel.contains("/") { continue }
+        names.push(rel)
+        indices.push(i)
+    }
+    let matcher = fuzzy.Matcher.new(.Insensitive)
+    let results = Vec.new<Hit>()
+    let terms = fuzzy.parse_terms(text, .Fuzzy)
+    let ranked = matcher.rank_lines(text, names.view_of(), 0, .Fuzzy)
+    for item in ranked {
+        let idx = indices[item.index]
+        let rel = names[item.index]
+        let dir = entries[idx].kind == .Dir
+        let split = (std.text.rfind(rel, "/") ?? rel.len)
+        let from = if split == rel.len { 0u64 } else { split + 1 }
+        let leaf = rel[from..rel.len].clone()
+        let score = item.score
+        if text.is_empty() {
+            score = if dir { 1000i64 } else { 0i64 }
+            if leaf.starts_with(".") { score -= 2000 }
+        } else {
+            if from > 0 && !terms.is_empty() {
+                let parent = rel[0..from - 1].clone()
+                let candidates: Vec<str> = [parent]
+                if !matcher.rank_lines(text, candidates.view_of(), 1, .Fuzzy).is_empty() {
+                    let own: Vec<str> = [leaf.clone()]
+                    if matcher.rank_lines(text, own.view_of(), 1, .Fuzzy).is_empty() { continue }
+                }
+            }
+            if plain && segment_match(text, leaf) {
+                score += 1000000
+                if dir && leaf.len == text.len { score += 200000 }
+            } else if matcher.score_only(text, leaf).is_some() { score += 10000 }
+            if rel.starts_with(".") || rel.contains("/.") { score -= 500 }
+            score -= from.to_i64()
+        }
+        results.push(Hit { index: idx, score })
+    }
+    results.sort_by(|a: Hit, b: Hit| -> std.Ordering {
+        if a.score == b.score { return a.index.cmp(b.index) }
+        b.score.cmp(a.score)
+    })
+    if results.len() > limit { results.truncate(limit) }
+    for i in 0..results.len() {
+        let path = entries[results[i].index].path
+        let positions = Set.new<u64>()
+        let rel = path[prefix.len..path.len].clone()
+        let split = try std.text.rfind(rel, "/")
+        let base = if split is .Ok(p) { p + 1 } else { 0u64 }
+        let leaf = rel[base..rel.len].clone()
+        for term in terms {
+            if term.negate { continue }
+            if matcher.match_indices(term.text, leaf) is .Some(hit) {
+                for pos in hit.positions { positions.insert(prefix.len + base + pos) }
+            } else if matcher.match_indices(term.text, rel) is .Some(hit) {
+                for pos in hit.positions { positions.insert(prefix.len + pos) }
+            }
+        }
+        results[i].marks = marks(path, positions, prefix.len)
+    }
+    results
+}
+
+pub fn Walker.query(w: Walker, query: str, limit: u64 = 20) -> std.json.Value {
+    let matches = Vec.new<std.json.Value>()
+    for hit in search_entries(w.listing.entries, query, pi.min(limit, 200)) {
+        let item = w.listing.entries[hit.index]
+        let indices = Vec.new<std.json.Value>()
+        for mark in hit.marks { indices.push(pi.number(mark)) }
+        matches.push(pi.obj([("path", .Str(item.path.clone())), ("dir", .Bool(item.kind == .Dir)), ("marks", pi.array(move indices))]))
+    }
+    pi.obj([
+        ("matches", pi.array(move matches)), ("scanned", pi.number(w.listing.entries.len())),
+        ("complete", .Bool(w.done)), ("truncated", .Bool(w.listing.truncated)),
+    ])
+}

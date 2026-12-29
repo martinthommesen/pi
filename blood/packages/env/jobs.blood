@@ -1,0 +1,69 @@
+namespace pi.env
+
+priv fn reap(move jobs: Vec<Job>) needs { std.sys.Process } {
+    Vec.drain_with<Job>(move jobs) { move job => job.kill() }
+}
+
+priv fn task_message(
+    mut jobs: Vec<Job>, frame: Frame, op: str,
+) -> Option<Frame> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if frame.kind == CANCEL {
+        for i in 0..jobs.len_linear() {
+            if jobs[i].id != frame.id { continue }
+            if move jobs.try_remove(i) is .Some(j) {
+                let response = j.cancel(pi.text(frame.json, "mode") == "kill")
+                j.kill()
+                return .Some(response)
+            }
+        }
+        return .None
+    }
+    if op == "processWrite" || op == "processCloseStdin" {
+        let target = pi.count(frame.json, "target")
+        for i in 0..jobs.len_linear() {
+            if jobs[i].id.to_u64() != target || !jobs[i].interactive { continue }
+            if op == "processCloseStdin" { jobs[i].end_input() }
+            else if !jobs[i].write(frame.payload.view_of()) { return .Some(problem(frame.id, "EBADF", "Process input is closed")) }
+            return .Some(empty(frame.id))
+        }
+        return .Some(bad_handle(frame.id))
+    }
+    if jobs.len_linear() >= 256 { return .Some(problem(frame.id, "EMFILE", "Too many processes")) }
+    if op == "process" && pi.items(pi.field(frame.json, "argv")).is_empty() {
+        return .Some(problem(frame.id, "EINVAL", "Empty process argv"))
+    }
+    match try start_job(frame.id, frame.json) {
+        .Err(e) => .Some(problem(frame.id, e.code, e.message))
+        .Ok(j) => {
+            let response: Option<Frame> = if j.interactive {
+                .Some(Frame { id: j.id, kind: EVENT, json: pi.obj([("kind", .Str("started")), ("pid", pi.number(j.proc.pid().to_u64()))]) })
+            } else { .None }
+            jobs.push_linear(move j)
+            response
+        }
+    }
+}
+
+priv fn run_jobs(mut jobs: Vec<Job>) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError }
+{
+    let busy = false
+    let i = jobs.len_linear()
+    while i > 0 {
+        i -= 1
+        let batch = Vec.new<Frame>()
+        let done = match try jobs[i].pump(mut batch) {
+            .Ok(value) => value
+            .Err(e) => { batch.push(problem(jobs[i].id, "unknown", e.message)); true }
+        }
+        if !batch.is_empty() { busy = true }
+        if done {
+            let success = batch[batch.len() - 1].kind == RESULT
+            if move jobs.try_remove(i) is .Some(job) {
+                if success { job.finish()? } else { job.kill() }
+            }
+        }
+        for frame in batch { send(frame)? }
+    }
+    busy
+}

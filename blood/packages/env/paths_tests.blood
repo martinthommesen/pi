@@ -1,0 +1,36 @@
+namespace pi.env
+
+test "all Pi Roam and pi-env platform paths match the shared source fixture" {
+    provide { std.sys.Host } {
+        let fixture = std.json.Value.parse_bytes(std.sys.Fs.read("../packages/env/docs/platform-paths.json")?)?
+        let cases = pi.items(fixture.get("cases")?)
+        assert cases.len() == 7
+        for tc in cases {
+            let p = paths_on(pi.text(tc, "platform"), tc.get("env")?, pi.text(tc, "home"), pi.text(tc, "pi"))
+            let expect = tc.get("expect")?
+            let dirs = expect.get("pi")?
+            assert p.pis == pi.text(expect, "pis")
+            assert p.server.config == pi.text(dirs, "config")
+            assert p.server.data == pi.text(dirs, "data")
+            assert p.server.state == pi.text(dirs, "state")
+            assert p.server.cache == pi.text(dirs, "cache")
+            assert pi.strings(p.plugins) == dirs.get("plugins")?
+            assert p.tools == pi.text(expect, "tools")
+            assert p.uploads == pi.text(expect, "uploads")
+            assert p.state == pi.text(expect.get("env")?, "state")
+            assert p.data == pi.text(expect.get("env")?, "data")
+        }
+    }
+}
+
+test "resolve POSIX, Windows, home, relative drive, and file URLs" {
+    assert resolve_on(.Posix, "/var/work", "/home/pi", "../a")? == "/var/a"
+    assert resolve_on(.Posix, "/var/work", "/home/pi", "~/f")? == "/home/pi/f"
+    assert resolve_on(.Posix, "/var/work", "/home/pi", "file:///data/a%20b?x=y")? == "/data/a b"
+    assert (try resolve_on(.Posix, "/", "/", "file://other/file")).is_err()
+    assert (try resolve_on(.Posix, "/", "/", "file:///path%2Fto")).is_err()
+    assert resolve_on(.Windows, "C:\\work", "C:\\Users\\pi", "file:///D:/a%20b")? == "D:\\a b"
+    assert resolve_on(.Windows, "C:\\work", "C:\\Users\\pi", "D:note", pi.obj([("D:", .Str("D:\\src"))]))? == "D:\\src\\note"
+    assert resolve_on(.Windows, "C:\\work", "C:\\Users\\pi", "C:note")? == "C:\\work\\note"
+    assert spaces("a b c　d") == "a b c d"
+}

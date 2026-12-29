@@ -1,0 +1,113 @@
+// Shared platform layout for the daemon, remote clients and Pi Roam.
+namespace pi.env
+
+pub struct Folders {
+    config: str,
+    data: str,
+    state: str,
+    cache: str,
+}
+
+pub struct Paths {
+    family: Folders,
+    pis: str,
+    server: Folders,
+    plugins: Vec<str>,
+    data: str,
+    state: str,
+    tools: str,
+    uploads: str,
+}
+
+pub fn platform() -> str {
+    match std.os.target() {
+        .MacOs => "darwin"
+        .Windows => "win32"
+        _ => "linux"
+    }
+}
+
+pub fn variable(name: str, fallback: str = "") -> str needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(s) && !s.is_empty() { return s }
+    fallback.clone()
+}
+
+pub fn home() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows { return variable("USERPROFILE", variable("HOME", ".")) }
+    variable("HOME", ".")
+}
+
+pub fn join(base: str, child: str) -> str {
+    let flavor = std.path.host_flavor()
+    std.path.normalize_in(flavor, std.path.join_in(flavor, base, child))
+}
+
+pub fn name(path: str) -> str { std.path.file_name_in(std.path.host_flavor(), path) ?? "" }
+pub fn parent(path: str) -> str { std.path.parent_in(std.path.host_flavor(), path) ?? "." }
+
+priv fn below(win: bool, base: str, child: str) -> str {
+    let flavor: std.path.PathFlavor = if win { .Windows } else { .Posix }
+    std.path.normalize_in(flavor, std.path.join_in(flavor, base, child))
+}
+
+priv fn xdg(env: std.json.Value, key: str, fallback: str) -> str {
+    let path = pi.text(env, key)
+    if std.path.is_abs_in(.Posix, path) { return below(false, path, "pi") }
+    below(false, fallback, "pi")
+}
+
+pub fn folders_on(os: str, env: std.json.Value, user: str) -> Folders {
+    if os == "win32" || os == "windows" {
+        let path = pi.text(env, "LOCALAPPDATA")
+        let base = if std.path.is_abs_in(.Windows, path) { path.clone() } else { below(true, user, "AppData/Local") }
+        let local = below(true, base, "Pi")
+        return Folders {
+            config: below(true, user, ".config/pi"), data: local.clone(),
+            state: below(true, local, "logs"), cache: below(true, local, "cache"),
+        }
+    }
+    if os == "darwin" || os == "macos" {
+        return Folders {
+            config: below(false, user, ".config/pi"), data: below(false, user, "Library/Application Support/Pi"),
+            state: below(false, user, "Library/Logs/Pi"), cache: below(false, user, "Library/Caches/Pi"),
+        }
+    }
+    Folders {
+        config: xdg(env, "XDG_CONFIG_HOME", "$user/.config"),
+        data: xdg(env, "XDG_DATA_HOME", "$user/.local/share"),
+        state: xdg(env, "XDG_STATE_HOME", "$user/.local/state"),
+        cache: xdg(env, "XDG_CACHE_HOME", "$user/.cache"),
+    }
+}
+
+pub fn paths_on(os: str, env: std.json.Value, user: str, server: str = "default") -> Paths {
+    let win = os == "windows" || os == "win32"
+    let family = folders_on(os, env, user)
+    // A login shell, ssh command and service manager must find the same machine enrollment.
+    let daemon = if win { family.clone() } else { folders_on(os, .Null, user) }
+    let pis = below(win, family.data, "pis")
+    let config = below(win, family.config, "server/$server")
+    let plugins: Vec<str> = [below(win, config, "plugins"), below(win, family.config, "plugins")]
+    let dirs = Folders {
+        config, data: below(win, pis, server),
+        state: below(win, family.state, "pis/$server"), cache: below(win, family.cache, "pis/$server"),
+    }
+    Paths {
+        family, pis, plugins, server: dirs, data: below(win, daemon.data, "env"), state: below(win, daemon.state, "env"),
+        tools: below(win, daemon.data, "tools"), uploads: below(win, daemon.data, "uploads"),
+    }
+}
+
+pub fn paths(server: str = "default") -> Paths needs { std.sys.Env } {
+    let vars = Vec.new<(str, std.json.Value)>()
+    for key in ["LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"] {
+        vars.push((key.clone(), .Str(variable(key))))
+    }
+    paths_on(platform(), pi.obj(move vars), home(), server)
+}
+
+pub fn Paths.daemon(p: Paths, state: str = "") -> std.json.Value {
+    let data = if state.is_empty() { p.data.clone() } else { state.clone() }
+    let logs = if state.is_empty() { p.state.clone() } else { state.clone() }
+    pi.obj([("data", .Str(data)), ("state", .Str(logs)), ("tools", .Str(p.tools.clone()))])
+}

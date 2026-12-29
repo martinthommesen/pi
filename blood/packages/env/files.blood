@@ -1,0 +1,79 @@
+// Common file operations. Keep descriptors open until the last write and its error have been observed.
+namespace pi.env
+
+pub fn mkdirs(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.sys.Fs.make_dir_all(path)) is .Err(e) {
+        // A non-directory ancestor and a conflicting final component have different error codes.
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Err(st) && st.kind == .NotDir {
+            fail std.sys.io(.NotDir, path)
+        }
+        fail e
+    }
+}
+
+pub fn ensure_parent(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = parent(path)
+    if !dir.is_empty() && dir != "." { mkdirs(dir)? }
+}
+
+pub fn write_file(
+    path: str, bytes: [u8], how: std.sys.OpenHow = .Truncate, parents: bool = true, mode: u32 = 0o666,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if parents { ensure_parent(path)? }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, mode)?
+    let result = try std.sys.Fs.write_all(fd, bytes)
+    let closed = try std.sys.Fs.close(move fd)
+    if result is .Err(e) { fail e }
+    if closed is .Err(e) { fail e }
+}
+
+/// Store a private file under a fresh name before making it visible to other readers.
+pub fn save_private(path: str, text: str) needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error } {
+    let tmp = "$path.${pi.uuid()?}.tmp"
+    if (try write_file(tmp, text, .CreateNew, true, 0o600)) is .Err(e) { fail io_error(e) }
+    if (try std.sys.Fs.rename(tmp, path)) is .Err(e) {
+        if (try std.sys.Fs.remove(tmp)) is .Err(cleanup) {
+            fail pi.core.Error { message: "${io_error(e).message}. Temporary file cleanup failed: ${io_error(cleanup).message}" }
+        }
+        fail io_error(e)
+    }
+}
+
+pub fn read_text(path: str, limit: u64 = 67108864) -> str needs { std.sys.Fs } fails { pi.core.Error } {
+    let bytes = try std.sys.Fs.read_regular_bounded(path, limit)
+    match bytes {
+        .Err(e) => fail io_error(e)
+        .Ok(b) => std.text.from_utf8_lossy(b.view_of())
+    }
+}
+
+pub fn read_json(path: str, fallback: std.json.Value = .Null) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error } {
+    let result = try std.sys.Fs.read_regular_bounded(path, 33554432)
+    match result {
+        .Err(e) => {
+            if e.kind == .NotFound { return fallback.clone() }
+            fail io_error(e)
+        }
+        .Ok(b) => {
+            let .Ok(value) = try std.json.Value.parse_bytes(b.view_of()) else {
+                fail pi.core.Error { message: "Invalid JSON in $path" }
+            }
+            value
+        }
+    }
+}
+
+pub fn kind_name(kind: std.sys.FileKind) -> str {
+    match kind { .Dir => "directory", .File => "file", .Symlink => "symlink", .Other => "other" }
+}
+
+pub fn file_info(path: str, stat: std.sys.Stat) -> std.json.Value {
+    let sec = stat.modified.ns / 1000000000
+    let rem = stat.modified.ns % 1000000000
+    if rem < 0 { rem += 1000000000; sec -= 1 }
+    pi.obj([
+        ("name", .Str(name(path))), ("kind", .Str(kind_name(stat.kind))), ("size", pi.number(stat.len)),
+        ("mtimeSec", std.json.Value.from_i64(sec)), ("mtimeNsec", std.json.Value.from_i64(rem)),
+        ("dev", pi.number(stat.dev)), ("ino", pi.number(stat.inode)),
+    ])
+}

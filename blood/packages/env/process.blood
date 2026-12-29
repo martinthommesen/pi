@@ -1,0 +1,189 @@
+// Poll both output pipes and the input queue so a slow reader cannot block unrelated jobs.
+namespace pi.env
+
+priv struct Stream {
+    pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+    eof: bool = false,
+    first: bool = true,
+}
+
+pub linear struct Job {
+    id: u32,
+    proc: std.sys.IoChild,
+    interactive: bool,
+    started: u64,
+    timeout: u64,
+    priv out: Stream = Stream {},
+    priv err: Stream = Stream {},
+    priv window: Option<Window>,
+    priv spill: Option<Spill>,
+    priv input: std.bytes.Bytes = std.bytes.Bytes.new(),
+    closed: bool = false,
+    priv want_close: bool = false,
+    priv status: Option<u64> = .None,
+    priv exited: u64 = 0,
+    priv last_data: u64 = 0,
+}
+
+pub fn start_job(id: u32, spec: std.json.Value) -> Job
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { pi.core.Error }
+{
+    let interactive = pi.text(spec, "op") == "process"
+    let cmd = command(spec)?
+    let timeout = cmd.timeout_ns
+    // The reactor owns the deadline. Reading buffered output remains possible after the leader exits.
+    cmd.timeout_ns = 0
+    let started = std.sys.Clock.now()
+    let child = open_process(cmd, if interactive { .Pipe } else { .Null })?
+    Job {
+        id, proc: move child, interactive, started, timeout, closed: !interactive,
+        window: window(spec, started), spill: spill(spec),
+    }
+}
+
+pub fn Job.kill(move j: Job) needs { std.sys.Process } {
+    let Job { proc, .. } = move j
+    proc.abort()
+}
+
+pub fn Job.finish(move j: Job) needs { std.sys.Process } fails { std.sys.IoError } {
+    let Job { proc, interactive, out, err, .. } = move j
+    if interactive || !out.eof || !err.eof { proc.abort() }
+    else { let _ = proc.close_exit()? }
+}
+
+pub fn Job.spill_path(j: Job) -> str {
+    if j.spill is .Some(s) { return s.path.clone() }
+    ""
+}
+
+pub fn Job.write(mut j: Job, data: [u8]) -> bool {
+    if j.closed || j.want_close || j.input.len() + data.len > MAX_FRAME * 4 { return false }
+    j.input.push_bytes(data)
+    true
+}
+
+pub fn Job.end_input(mut j: Job) { j.want_close = true }
+
+priv fn write_pending(mut j: Job) needs { std.sys.Process } {
+    if j.closed { return }
+    if j.input.len() != 0 {
+        let wrote = try j.proc.write_some(j.input.view_of())
+        match wrote {
+            .Ok(n) => j.input.consume(n)
+            .Err(e) => {
+                if e.kind != .WouldBlock && e.kind != .TimedOut {
+                    j.input.clear()
+                    j.want_close = true
+                }
+            }
+        }
+    }
+    if j.want_close && j.input.len() == 0 {
+        j.proc.close_stdin()
+        j.closed = true
+    }
+}
+
+priv fn read_pipe(
+    mut proc: std.sys.IoChild, mut stream: Stream, stderr: bool, raw: bool, mut file: Option<Spill>,
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { pi.core.Error } {
+    if stream.eof { return [] }
+    let start = stream.pending.len()
+    let read = if stderr { try proc.read_stderr_within(mut stream.pending, 0) }
+               else { try proc.read_stdout_within(mut stream.pending, 0) }
+    match read {
+        .Err(e) => {
+            if e.kind == .TimedOut || e.kind == .WouldBlock { return [] }
+            if e.kind == .BrokenPipe { stream.eof = true }
+            else { fail io_error(e) }
+        }
+        .Ok(n) => { stream.eof = n == 0 }
+    }
+    let size = stream.pending.len()
+    if size == 0 { return [] }
+    let saved = std.mem.replace<Option<Spill>>(mut file, .None)
+    if move saved is .Some(s) {
+        if size > start { spill_add(mut s, stream.pending.view_range(start, size))? }
+        file = .Some(move s)
+    }
+    if raw { return std.mem.replace(mut stream.pending, std.bytes.Bytes.new()).into_vec() }
+    let end = if stream.eof { size } else { complete_prefix(stream.pending.view_of()) }
+    if end == 0 { return [] }
+    let skip = if stream.first && std.bytes.starts_with(stream.pending.view_of(), "\u{feff}") { 3u64 } else { 0u64 }
+    stream.first = false
+    let decoded = std.text.from_utf8_lossy(stream.pending.view_range(skip, end))
+    stream.pending.consume(end)
+    std.slice.to_vec<u8>(decoded)
+}
+
+priv fn collect(
+    mut j: Job, now: u64, stream: str, move data: Vec<u8>, mut batch: Vec<Frame>,
+) {
+    if data.is_empty() { return }
+    j.last_data = now
+    let saved = std.mem.replace<Option<Window>>(mut j.window, .None)
+    if move saved is .Some(w) {
+        if !w.stream.is_empty() && w.stream != stream { window_flush(mut w, j.id, now, true, mut batch) }
+        window_add(mut w, stream, data.view_of())
+        j.window = .Some(move w)
+    } else {
+        batch.push(Frame { kind: EVENT, id: j.id, json: output_header(stream), payload: data })
+    }
+}
+
+priv fn finished(j: Job, move result: Frame) -> Frame {
+    if result.kind == ERROR && j.status is .Some(code) {
+        result.json = pi.extend(result.json.clone(), [
+            ("exitCode", pi.number(code)), ("exitedAfterMs", pi.number((j.exited - j.started) / 1000000)),
+        ])
+    }
+    let path = j.spill_path()
+    if !path.is_empty() { result.json = pi.extend(result.json.clone(), [("spillPath", .Str(path))]) }
+    result
+}
+
+pub fn Job.cancel(j: Job, kill_only: bool = false) -> Frame {
+    if kill_only {
+        let code = if std.os.target() is .Windows { 1u64 } else { 137u64 }
+        return finished(j, reply(j.id, pi.obj([("exitCode", pi.number(code))])))
+    }
+    finished(j, problem(j.id, "aborted", "Command aborted"))
+}
+
+/// Collect available output without waiting. A result or error is the last frame for this job.
+pub fn Job.pump(mut j: Job, mut batch: Vec<Frame>) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } fails { pi.core.Error }
+{
+    let now = std.sys.Clock.now()
+    write_pending(mut j)
+    for _ in 0..16 {
+        let out = read_pipe(mut j.proc, mut j.out, false, j.interactive, mut j.spill)?
+        let err = read_pipe(mut j.proc, mut j.err, true, j.interactive, mut j.spill)?
+        if out.is_empty() && err.is_empty() { break }
+        collect(mut j, now, "stdout", move out, mut batch)
+        collect(mut j, now, "stderr", move err, mut batch)
+    }
+    if j.status.is_none() {
+        let state = try j.proc.try_wait()
+        if state is .Ok(.Some(status)) {
+            j.status = .Some(exit_code(status))
+            j.exited = now
+            j.last_data = now
+        }
+        if state is .Err(e) { fail io_error(e) }
+    }
+    let done = j.status.is_some() && ((j.out.eof && j.err.eof) || now - j.last_data >= 100000000)
+    let timeout = j.timeout > 0 && now - j.started >= j.timeout && !done
+    let saved = std.mem.replace<Option<Window>>(mut j.window, .None)
+    if move saved is .Some(w) {
+        window_flush(mut w, j.id, now, done || timeout, mut batch)
+        j.window = .Some(move w)
+    }
+    if done {
+        batch.push(finished(j, reply(j.id, pi.obj([("exitCode", pi.number(j.status ?? 1))]))))
+    } else if timeout {
+        batch.push(finished(j, problem(j.id, "timeout", "Command timed out")))
+    }
+    done || timeout
+}

@@ -1,0 +1,130 @@
+// Poll snapshots by absolute path, including a watched file's symlink target. Children never follow links.
+namespace pi.env
+
+@derive(Eq, Copy)
+priv struct Stamp {
+    kind: std.sys.FileKind,
+    size: u64,
+    inode: u64,
+    modified: i64,
+    changed: i64,
+}
+
+pub struct Watch {
+    id: u32,
+    priv targets: std.json.Value,
+    priv entries: Map<str, Stamp> = Map.new<str, Stamp>(),
+    priv interval: u64,
+    priv next: u64,
+    priv limit: u64,
+}
+
+priv fn snapshot(targets: std.json.Value, limit: u64) -> Map<str, Stamp> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = Map.new<str, Stamp>()
+    let visited: u64 = 0
+    for target in pi.items(targets) {
+        let root = pi.text(target, "path")
+        if root.is_empty() { fail std.sys.io(.Invalid, root) }
+        let recursive = pi.flag(target, "recursive")
+        let exclude = pi.field(target, "exclude")
+        let hidden = pi.flag(exclude, "hidden")
+        let names = pi.string_list(pi.field(exclude, "names"))
+        let pending: Vec<str> = [root.clone()]
+        while pending.try_pop() is .Some(path) {
+            let result = if path == root { try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) }
+                         else { try std.sys.Fs.lstat(path) }
+            let stat = match result {
+                .Err(e) => {
+                    if e.kind == .NotFound || e.kind == .NotDir { continue }
+                    fail e
+                }
+                .Ok(value) => value
+            }
+            let dir = stat.kind == .Dir
+            entries.insert(path.clone(), Stamp {
+                kind: stat.kind, inode: stat.inode, size: if dir { 0u64 } else { stat.len },
+                modified: if dir { 0i64 } else { stat.modified.ns }, changed: if dir { 0i64 } else { stat.changed.ns },
+            })
+            if !dir || (path != root && !recursive) { continue }
+            visited += 1
+            if visited > limit { fail std.sys.io(.Invalid, path) }
+            let children = match try std.sys.Fs.list(path) {
+                .Err(e) => {
+                    if e.kind == .NotFound || e.kind == .NotDir { continue }
+                    fail e
+                }
+                .Ok(list) => list
+            }
+            for child in children {
+                if names.contains(child.name) || (hidden && (child.hidden || child.name.starts_with("."))) { continue }
+                pending.push(join(path, child.name))
+            }
+        }
+    }
+    entries
+}
+
+pub fn watch(id: u32, opts: std.json.Value) -> Watch needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let targets = pi.field(opts, "targets")
+    let limit = pi.count(opts, "maxDirectories", 65536)
+    let interval = pi.min(pi.max(pi.count(opts, "pollIntervalMs", 2000), 10), 3600000) * 1000000
+    let entries = snapshot(targets, limit)?
+    Watch { id, targets, entries, interval, next: std.sys.Clock.now() + interval, limit }
+}
+
+pub fn Watch.changes(mut w: Watch) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let changes = Vec.new<str>()
+    let now = std.sys.Clock.now()
+    if now < w.next { return changes }
+    w.next = now + w.interval
+    let current = snapshot(w.targets, w.limit)?
+    for path in w.entries.keys_view() {
+        if current.get_view(path).is_none() { changes.push(path.clone()) }
+    }
+    for path in current.keys_view() {
+        if current.get_cloned(path) != w.entries.get_cloned(path) { changes.push(path.clone()) }
+    }
+    w.entries = current
+    changes.sort()
+    changes
+}
+
+priv fn watch_message(mut watches: Vec<Watch>, f: Frame) -> Option<Frame> needs { std.sys.Fs, std.sys.Clock } {
+    if f.kind == CANCEL {
+        for i in 0..watches.len() {
+            if watches[i].id != f.id { continue }
+            let _ = watches.try_remove(i)
+            return .Some(empty(f.id))
+        }
+        return .None
+    }
+    match try watch(f.id, f.json) {
+        .Err(e) => .Some(problem(f.id, io_code(e.kind), e.kind.message(), e.path))
+        .Ok(w) => {
+            watches.push(w)
+            .Some(Frame { kind: EVENT, id: f.id, json: pi.obj([("kind", .Str("ready")), ("mode", .Str("polling"))]) })
+        }
+    }
+}
+
+priv fn run_watches(mut watches: Vec<Watch>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let i = watches.len()
+    while i > 0 {
+        i -= 1
+        let id = watches[i].id
+        match try watches[i].changes() {
+            .Err(e) => {
+                let _ = watches.try_remove(i)
+                let json = pi.obj([("kind", .Str("error")), ("code", .Str(io_code(e.kind))), ("message", .Str(e.kind.message()))])
+                send(Frame { kind: EVENT, id, json })?
+            }
+            .Ok(paths) => {
+                if paths.is_empty() { continue }
+                let json = if paths.len() > 4096 {
+                    pi.obj([("kind", .Str("change")), ("overflow", .Bool(true)), ("mode", .Str("polling"))])
+                } else { pi.obj([("kind", .Str("change")), ("paths", pi.strings(paths))]) }
+                send(Frame { kind: EVENT, id, json })?
+            }
+        }
+    }
+}

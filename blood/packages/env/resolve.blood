@@ -1,0 +1,88 @@
+namespace pi.env
+
+/// Decode a file URL without turning encoded path separators into other files.
+priv fn from_url(path: str, win: bool) -> str fails { pi.core.Error } {
+    let bad = pi.core.Error { message: "Invalid file URL: $path" }
+    let rest = path[7..path.len]
+    let .Ok(slash) = try std.text.find(rest, "/") else { fail bad }
+    let host = rest[0..slash].clone()
+    let local = host.is_empty() || std.text.ascii_lower_str(host) == "localhost"
+    if !local && !win { fail bad }
+    let end = rest.len
+    for sep in ["?", "#"] {
+        if (try std.text.find(rest, sep)) is .Ok(i) && i < end { end = i }
+    }
+    if slash >= end { fail bad }
+    let raw = rest[slash..end].clone()
+    let folded = std.text.ascii_lower_str(raw)
+    if folded.contains("%2f") || (win && folded.contains("%5c")) { fail bad }
+    let result = ""
+    if (try std.enc.push_percent_decode(mut result, raw)).is_err() || result.contains("\x00") { fail bad }
+    if win {
+        if !local { return "//$host$result" }
+        if result.len < 3 || result.byte(2) != 58 { fail bad }
+        return result[1..result.len].clone()
+    }
+    result
+}
+
+pub fn resolve_on(
+    flavor: std.path.PathFlavor, cwd: str, user: str, path: str, drives: std.json.Value = .Null,
+) -> str fails { pi.core.Error } {
+    if path.contains("\x00") { fail pi.core.Error { message: "Path contains a NUL byte" } }
+    let win = flavor == .Windows
+    let base = cwd.clone()
+    let child = path.clone()
+    if path.starts_with("file://") {
+        child = from_url(path, win)?
+    } else if path == "~" {
+        child = user.clone()
+    } else if path.starts_with("~/") || (win && path.starts_with("~\\")) {
+        child = std.path.join_in(flavor, user, path[2..path.len].clone())
+    } else if win && path.len >= 2 && path.byte(1) == 58 && !std.path.is_abs_in(flavor, path) {
+        let drive = std.text.ascii_upper_str(path[0..2].clone())
+        if cwd.len < 2 || std.text.ascii_upper_str(cwd[0..2].clone()) != drive {
+            base = pi.text(drives, drive, "$drive\\")
+        }
+        child = path[2..path.len].clone()
+    }
+    std.path.normalize_in(flavor, std.path.join_in(flavor, base, child))
+}
+
+pub fn resolve(cwd: str, path: str) -> str needs { std.sys.Env } fails { pi.core.Error } {
+    resolve_on(std.path.host_flavor(), cwd, home(), path)?
+}
+
+pub fn spaces(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len {
+        let c = std.text.scalar_at(s, i)
+        if c == 160 || (c >= 8192 && c <= 8202) || c == 8239 || c == 8287 || c == 12288 {
+            out.push(" ")
+        } else { std.text.push_scalar(mut out, c) }
+        i += std.text.scalar_len(s.byte(i))
+    }
+    out
+}
+
+/// Existing files always win over alternate spellings of spaces or apostrophes.
+pub fn read_path(cwd: str, input: str) -> str needs { std.sys.Fs, std.sys.Env } fails { pi.core.Error } {
+    let exact = resolve(cwd, input)?
+    if (try std.sys.Fs.stat(exact)) is .Err(e) && e.kind == .NotFound {
+        let spelling = if input.starts_with("file://") { from_url(input, std.os.target() is .Windows)? } else { input.clone() }
+        for base in [spelling.clone(), spaces(spelling)] {
+            let shot = base.clone()
+            for suffix in ["AM", "PM", "am", "pm"] {
+                shot = std.text.replace(shot, " $suffix.", " $suffix.")
+            }
+            for variant in [base.clone(), shot, std.text.replace(base, "'", "’")] {
+                let path = resolve(cwd, variant)?
+                if path == exact { continue }
+                if (try std.sys.Fs.stat(path)) is .Err(err) && err.kind == .NotFound { continue }
+                return path
+            }
+        }
+    }
+    exact
+}

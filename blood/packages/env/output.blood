@@ -1,0 +1,93 @@
+// Bounded command output. A skipped prefix is reported with the exact byte and line counts.
+namespace pi.env
+
+priv struct Window {
+    max_bytes: u64,
+    max_lines: u64,
+    interval: u64,
+    rate: u64,
+    next: u64,
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    skipped: u64 = 0,
+    lines: u64 = 0,
+    newline: bool = false,
+    stream: str = "",
+}
+
+priv fn window(spec: std.json.Value, now: u64) -> Option<Window> {
+    let value = pi.field(spec, "window")
+    if !value.is_object() { return .None }
+    let interval = pi.min(pi.count(value, "minIntervalMs"), 60000) * 1000000
+    .Some(Window {
+        max_bytes: pi.min(pi.count(value, "maxBytes", 524288), 4194304),
+        max_lines: pi.count(value, "maxLines", 2000), interval, next: now + interval,
+        rate: pi.max(pi.count(value, "bytesPerSecond", 1048576), 1),
+    })
+}
+
+priv fn window_add(mut w: Window, stream: str, chunk: [u8]) {
+    if w.stream.is_empty() { w.stream = stream.clone() }
+    w.bytes.push_bytes(chunk)
+    let len = w.bytes.len()
+    if len <= 2 * w.max_bytes + 1 { return }
+    // The first delivered chunk after a skip must cover more than a complete window.
+    let cut = len - w.max_bytes - 1
+    while cut > 0 && (w.bytes.byte(cut) & 192) == 128 { cut -= 1 }
+    if cut == 0 { return }
+    for b in w.bytes.view_range(0, cut) { if b == 10 { w.lines += 1 } }
+    w.skipped += cut
+    w.newline = w.bytes.byte(cut - 1) == 10
+    w.bytes.consume(cut)
+}
+
+priv fn window_flush(mut w: Window, id: u32, now: u64, final: bool, mut batch: Vec<Frame>) {
+    if w.bytes.len() == 0 || (!final && now < w.next) { return }
+    let json = output_header(w.stream)
+    if w.skipped > 0 {
+        let skipped = pi.obj([("bytes", pi.number(w.skipped)), ("newlines", pi.number(w.lines)), ("endsWithNewline", .Bool(w.newline))])
+        json = pi.extend(move json, [("skipped", skipped)])
+    }
+    w.next = now + pi.max(w.interval, w.bytes.len() * 1000000000 / w.rate)
+    let bytes = std.mem.replace(mut w.bytes, std.bytes.Bytes.new())
+    batch.push(Frame { kind: EVENT, id, json, payload: bytes.into_vec() })
+    w.stream = ""
+    w.skipped = 0
+    w.lines = 0
+}
+
+priv fn output_header(stream: str) -> std.json.Value {
+    pi.obj([("kind", .Str("output")), ("stream", .Str(stream.clone()))])
+}
+
+priv struct Spill {
+    after_bytes: u64,
+    after_lines: u64,
+    lines: u64 = 0,
+    head: std.bytes.Bytes = std.bytes.Bytes.new(),
+    path: str = "",
+}
+
+priv fn spill(spec: std.json.Value) -> Option<Spill> {
+    let opts = pi.field(spec, "spill")
+    if !opts.is_object() { return .None }
+    .Some(Spill {
+        after_bytes: pi.min(pi.count(opts, "afterBytes", 16777216), 67108864),
+        after_lines: pi.count(opts, "afterLines", 1000000),
+    })
+}
+
+priv fn spill_add(mut s: Spill, bytes: [u8]) needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { pi.core.Error } {
+    if !s.path.is_empty() {
+        if (try write_file(s.path, bytes, .Append, false, 0o600)) is .Err(e) { fail io_error(e) }
+        return
+    }
+    s.head.push_bytes(bytes)
+    for byte in bytes { if byte == 10 { s.lines += 1 } }
+    if s.head.len() <= s.after_bytes && s.lines <= s.after_lines { return }
+    let dir = join(std.sys.temp_dir(), "tmp-${pi.uuid()?}")
+    if (try std.sys.Fs.create_dir_mode(dir, 0o700)) is .Err(e) { fail io_error(e) }
+    let file = join(dir, "pi-output-${pi.uuid()?}.log")
+    if (try write_file(file, s.head.view_of(), .CreateNew, false, 0o600)) is .Err(e) { fail io_error(e) }
+    s.path = file
+    s.head = std.bytes.Bytes.new()
+}

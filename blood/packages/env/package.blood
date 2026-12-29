@@ -1,0 +1,9 @@
+Package {
+    name: "pi.env"
+    ffi: Ffi { symbols: ["GetStdHandle", "PeekNamedPipe", "prctl", "waitpid"] }
+    deps: [
+        Dep { name: "pi.core" }
+        Dep { name: "walk", source: .Blood, allow_ffi: true, caps: [.Fs, .Env] }
+        Dep { name: "fuzzy", source: .Blood }
+    ]
+}

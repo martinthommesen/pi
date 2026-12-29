@@ -3,4 +3,4 @@ namespace pi.core
 pub const VERSION: str = "1.12.0"
 
 @derive(Show, Eq)
-pub struct Error { message: str }
+pub struct Error { message: str, code: str = "" }

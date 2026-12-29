@@ -1,5 +1,8 @@
 namespace pi
 
+pub fn min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+pub fn max(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
 pub fn decimal(n: f64) -> std.json.Value { std.json.Value.from_f64(n) }
 
 pub fn real(value: std.json.Value, key: str, fallback: f64 = 0.0) -> f64 {

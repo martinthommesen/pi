@@ -1,0 +1,92 @@
+// Bounded, cancellable, ordered tree listings. The same cursor serves listFiles and file search.
+namespace pi.env
+
+pub struct Entry { path: str, kind: std.sys.FileKind }
+pub struct Listing { entries: Vec<Entry> = [], truncated: bool = false, size: u64 = 0 }
+
+pub struct Walker {
+    priv tree: walk.Walk,
+    priv limit: u64,
+    priv budget: u64,
+    priv start: u64,
+    priv timeout: u64,
+    listing: Listing = Listing {},
+    done: bool = false,
+}
+
+pub fn walker(path: str, opts: std.json.Value, search: bool = false) -> Walker
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError }
+{
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    if st.kind != .Dir { fail std.sys.io(.NotDir, path) }
+    let roots: Vec<str> = [path.clone()]
+    let config = walk.Options.from_strs(roots.view_of())
+    config.hidden = pi.flag(opts, "hidden", true)
+    config.no_ignore = !pi.flag(opts, "gitignore", true)
+    config.ignore.no_ignore_dot = true
+    if !config.no_ignore { config.global_ignore = walk.resolve_global_ignore_env() }
+    config.excludes.push(walk.Glob.parse(".git"))
+    for leaf in pi.string_list(pi.field(opts, "exclude")) {
+        config.excludes.push(walk.Glob.parse(leaf))
+    }
+    if pi.field(opts, "maxDepth").as_u64() is .Some(depth) { config.max_depth = .Some(depth) }
+    let limit = pi.count(opts, "maxEntries", if search { 500000u64 } else { 50000u64 })
+    let budget = if search { 268435456u64 } else { pi.min(pi.count(opts, "maxBytes", 4194304), MAX_FRAME - 65536) }
+    let timeout = if search { 0u64 } else { pi.min(pi.count(opts, "timeoutMs", 10000), 86400000) * 1000000 }
+    Walker { tree: walk.Walk.new(move config), limit, budget, start: std.sys.Clock.now(), timeout }
+}
+
+pub fn Walker.advance(mut w: Walker, steps: u64 = 512) needs { std.sys.Fs, std.sys.Clock } {
+    if w.done { return }
+    for _ in 0..steps {
+        if w.timeout > 0 && std.sys.Clock.now() - w.start >= w.timeout {
+            w.listing.truncated = true
+            w.done = true
+            break
+        }
+        let .Some(item) = w.tree.next() else { w.done = true; break }
+        if item.kind == .Other { continue }
+        let path = item.rel.to_str_lossy()
+        if std.os.target() is .Windows { path = path.replace("\\", "/") }
+        let size = path.len + 2
+        if w.listing.entries.len() >= w.limit || w.listing.size + size > w.budget {
+            w.listing.truncated = true
+            w.done = true
+            break
+        }
+        w.listing.entries.push(Entry { path, kind: item.kind })
+        w.listing.size += size
+    }
+}
+
+pub fn list_files(path: str, opts: std.json.Value = .Null) -> Listing
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError }
+{
+    let w = walker(path, opts)?
+    while !w.done { w.advance() }
+    w.listing
+}
+
+pub fn Listing.frame(listing: Listing, id: u32) -> Frame {
+    let bytes = std.bytes.Bytes.with_capacity(listing.size)
+    for entry in listing.entries {
+        let kind: u8 = match entry.kind { .File => 102, .Dir => 100, .Symlink => 108, _ => continue }
+        bytes.push_byte(kind)
+        bytes.push_str(entry.path)
+        bytes.push_byte(0)
+    }
+    reply(id, pi.obj([("count", pi.number(listing.entries.len())), ("truncated", .Bool(listing.truncated))]), bytes.into_vec())
+}
+
+priv struct PendingList { id: u32, cursor: Walker }
+
+priv fn run_lists(mut pending: Vec<PendingList>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let i = pending.len()
+    while i > 0 {
+        i -= 1
+        pending[i].cursor.advance()
+        if pending[i].cursor.done && pending.try_remove(i) is .Some(item) {
+            send(item.cursor.listing.frame(item.id))?
+        }
+    }
+}

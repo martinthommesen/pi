@@ -1,0 +1,229 @@
+// pi-env serve. Each connection owns the handles issued in that session.
+namespace pi.env
+
+priv fn hello() -> std.json.Value needs { std.os.Libc, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let os = match std.os.target() { .MacOs => "macos", .Windows => "windows", _ => "linux" }
+    let arch = if std.os.host_arch() is .Some(.Aarch64) { "aarch64" } else { "x86_64" }
+    let sep = if os == "windows" { "\\" } else { "/" }
+    let value = pi.obj([
+        ("protocol", pi.number(1)), ("version", .Str(pi.core.VERSION)), ("os", .Str(os.clone())),
+        ("arch", .Str(arch)), ("home", .Str(home())), ("separator", .Str(sep)), ("tmpdir", .Str(std.sys.temp_dir())),
+        ("cwd", .Str(std.sys.Fs.resolve(".")?)), ("driveCwds", pi.obj([])), ("pid", pi.number(std.os.current_pid().to_u64())),
+        ("features", pi.strings(["fsyncdir", "stagedWrite", "process", "listFiles", "search"])),
+    ])
+    if os == "windows" && std.sys.Env.var("LOCALAPPDATA") is .Some(data) {
+        value = pi.extend(move value, [("dataHome", .Str(data))])
+    }
+    let exe = try std.os.self_path()
+    if exe is .Ok(path) { value = pi.extend(move value, [("exe", .Str(path))]) }
+    value
+}
+
+priv fn file_system(
+    mut h: Handles, f: Frame, op: str, path: str,
+) -> Frame needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Random } fails { std.sys.IoError } {
+    let id = f.id
+    let key = pi.count(f.json, "handle")
+    if h.table.len() >= MAX_HANDLES && (op == "open" || op == "opendir" || (op == "write" && (pi.flag(f.json, "keep") || pi.flag(f.json, "stage")))) {
+        return problem(id, "EMFILE", "Too many open handles")
+    }
+    match op {
+        "hello" => return reply(id, hello()?)
+        "pread" | "fstat" | "scanLines" | "writeChunk" => return file_op(mut h, key, f, op)?
+        "stageChunk" | "commit" => return stage_op(mut h, key, f, op)?
+        "readdir" => return read_directory(mut h, key, f)
+        "close" => {
+            if !close_handle(mut h, key) { return bad_handle(id) }
+            return empty(id)
+        }
+        _ => {}
+    }
+    if path.is_empty() || path.contains("\x00") { return problem(id, "EINVAL", "Expected a path") }
+    match op {
+        "open" => return open_file(mut h, f, path)?
+        "write" => return write_start(mut h, f, path)?
+        "lstat" => return reply(id, file_info(path, std.sys.Fs.lstat(path)?))
+        "realpath" => {
+            let _ = std.sys.Fs.lstat(path)?
+            let resolved = std.sys.Fs.resolve(path)?
+            let _ = std.sys.Fs.lstat(resolved)?
+            return reply(id, pi.obj([("path", .Str(resolved))]))
+        }
+        "opendir" => {
+            // Directory pages preserve OS enumeration order. listDir sorts at the client.
+            let entries = try {
+                std.os.list_dir(path)?
+            } catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+            let dir = Directory { path: path.clone(), entries }
+            let handle = register(mut h, .Dir(move dir))
+            return reply(id, pi.obj([("handle", pi.number(handle))]))
+        }
+        "mkdir" => {
+            if pi.flag(f.json, "recursive") { mkdirs(path)? }
+            else { std.sys.Fs.create_dir(path)? }
+        }
+        "mkdtemp" => {
+            let .Ok(uid) = try pi.uuid() else { return problem(id, "EIO", "No random source") }
+            let dir = "$path${uid[0..6]}"
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+            return reply(id, pi.obj([("path", .Str(dir))]))
+        }
+        "rename" => {
+            let to = pi.text(f.json, "to")
+            if to.is_empty() || to.contains("\x00") { return problem(id, "EINVAL", "Expected a destination") }
+            std.sys.Fs.rename(path, to)?
+        }
+        "rm" => {
+            let stat = try std.sys.Fs.lstat(path)
+            if stat is .Err(e) {
+                if e.kind == .NotFound && pi.flag(f.json, "force") { return empty(id) }
+                fail e.clone()
+            }
+            if stat is .Ok(st) && st.kind == .Dir {
+                if !pi.flag(f.json, "recursive") { return problem(id, "ERR_FS_EISDIR", "Path is a directory", path) }
+                std.sys.Fs.remove_tree(path)?
+            } else { std.sys.Fs.remove(path)? }
+        }
+        "fsyncdir" => {
+            let dir = std.path.OsPath.from_str(path)
+            if std.sys.Fs.stat_follow_os(dir)?.kind != .Dir { return problem(id, "ENOTDIR", "Not a directory", path) }
+            std.sys.Fs.sync_dir_os(dir)?
+        }
+        "truncate" | "fsync" => {
+            let fd = std.sys.Fs.open(path, .WriteOnly)?
+            let result = if op == "fsync" { try std.sys.Fs.sync(fd, .Stable) }
+                         else { try std.sys.Fs.truncate(fd, pi.count(f.json, "size")) }
+            std.sys.Fs.close_quiet(move fd)
+            if result is .Err(e) { fail e }
+        }
+        _ => return problem(id, "EINVAL", "Unknown operation $op")
+    }
+    empty(id)
+}
+
+priv fn dispatch(mut h: Handles, f: Frame) -> Frame needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let op = pi.text(f.json, "op")
+    let path = pi.text(f.json, "path")
+    match try file_system(mut h, f, op, path) {
+        .Ok(result) => result
+        .Err(e) => {
+            let code = io_code(e.kind)
+            let reason = std.text.ascii_lower_str(e.kind.message())
+            let message = if path.is_empty() { "$code: $reason, $op" } else { "$code: $reason, $op '$path'" }
+            let error = problem(f.id, code, message, path)
+            error.json = pi.extend(error.json.clone(), [("syscall", .Str(op))])
+            error
+        }
+    }
+}
+
+priv fn listen(
+    mut h: Handles, mut jobs: Vec<Job>, signals: std.sys.SignalWatcher,
+) needs { std.sys.Signals, std.sys.Process, std.os.Libc, Pipe, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, pi.core.Error } {
+    let input = Decoder {}
+    let chunk = std.bytes.Bytes.new()
+    let last_input = std.sys.Clock.now()
+    let ping = last_input
+    let lists = Vec.new<PendingList>()
+    let watches = Vec.new<Watch>()
+    loop {
+        if std.sys.Signals.try_recv(signals)?.is_some() { break }
+        if jobs.is_empty_linear() && std.os.target() is .Linux {
+            // Some containers have no init to reap orphaned grandchildren.
+            let status: i32 = 0
+            while Pipe.reap(-1, mut status, 1) > 0 {}
+        }
+        let now = std.sys.Clock.now()
+        if now - last_input >= 30000000000 { fail pi.core.Error { message: "Connection timed out" } }
+        if now - ping >= 5000000000 {
+            send(Frame { kind: PING, id: 0, json: pi.obj([]) })?
+            ping = now
+        }
+        let active = run_jobs(mut jobs)?
+        run_lists(mut lists)?
+        run_watches(mut watches)?
+        if !lists.is_empty() { active = true }
+        for i in 0..h.indexes.len() {
+            h.indexes[i].cursor.advance()
+            if !h.indexes[i].cursor.done { active = true }
+        }
+        let wait = if active { 0u32 } else if !jobs.is_empty_linear() { 2u32 }
+                   else if std.os.target() is .Windows { 5u32 } else if !watches.is_empty() { 20u32 } else { 1000u32 }
+        if !input_ready(wait) { continue }
+        chunk.clear()
+        if std.sys.Stdio.read_in(mut chunk)? == 0 { break }
+        last_input = std.sys.Clock.now()
+        input.feed(chunk.view_of())
+        while input.next()? is .Some(f) {
+            if f.kind == PING { continue }
+            if f.kind != REQUEST && f.kind != CANCEL { fail pi.core.Error { message: "Unexpected frame type" } }
+            let op = pi.text(f.json, "op")
+            if op == "watch" || f.kind == CANCEL {
+                if watch_message(mut watches, f) is .Some(response) { send(response)?; continue }
+            }
+            if f.kind == CANCEL {
+                for i in 0..lists.len() {
+                    if lists[i].id == f.id {
+                        let _ = lists.try_remove(i)
+                        send(problem(f.id, "aborted", "Listing aborted"))?
+                        break
+                    }
+                }
+            }
+            if op == "listFiles" || op == "searchOpen" {
+                if h.table.len() >= MAX_HANDLES { send(problem(f.id, "EMFILE", "Too many handles"))?; continue }
+                let path = pi.text(f.json, "path")
+                match try walker(path, f.json, op == "searchOpen") {
+                    .Err(e) => send(problem(f.id, io_code(e.kind), e.kind.message(), path))?
+                    .Ok(cursor) => {
+                        if op == "listFiles" { lists.push(PendingList { id: f.id, cursor }) }
+                        else {
+                            let key = register(mut h, .Search)
+                            h.indexes.push(Index { key, cursor })
+                            send(reply(f.id, pi.obj([("handle", pi.number(key))])))?
+                        }
+                    }
+                }
+            } else if op == "searchQuery" {
+                let key = pi.count(f.json, "handle")
+                let answer = bad_handle(f.id)
+                for index in h.indexes {
+                    if index.key != key { continue }
+                    let result = index.cursor.query(pi.text(f.json, "query"), pi.count(f.json, "limit", 20))
+                    answer = reply(f.id, move result)
+                    break
+                }
+                send(answer)?
+            } else if f.kind == CANCEL || op == "exec" || op == "process" || op == "processWrite" || op == "processCloseStdin" {
+                if task_message(mut jobs, f, op) is .Some(answer) { send(answer)? }
+            } else { send(dispatch(mut h, f))? }
+        }
+    }
+}
+
+pub fn serve(token: str) -> u8 needs { std.sys.Signals, std.sys.Process, std.os.Libc, Pipe, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    if token.is_empty() || token.contains("\n") || token.contains("\r") {
+        std.sys.Stdio.eprintln("Invalid sync token")
+        return 2
+    }
+    if std.os.target() is .Linux {
+        // PR_SET_CHILD_SUBREAPER. Only the standalone daemon adopts orphans.
+        let _ = Pipe.subreaper(36, 1, 0, 0, 0)
+    }
+    let watched: Vec<std.sys.Signal> = if std.os.target() is .Windows { [.Int] } else { [.Int, .Term, .Hup] }
+    let signals = std.sys.Signals.open(watched)?
+    let h = Handles {}
+    let jobs = Vec.new<Job>()
+    let code = try {
+        std.sys.Stdio.write_out("PI-ENV $token\n")?
+        listen(mut h, mut jobs, signals)?
+        0u8
+    } catch {
+        pi.core.Error { message, .. } => { std.sys.Stdio.eprintln("pi-env: $message"); 1u8 }
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("pi-env: $path: ${kind.message()}"); 1u8 }
+    }
+    shutdown(move h)
+    reap(move jobs)
+    signals.close()?
+    code
+}

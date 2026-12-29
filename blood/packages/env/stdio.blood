@@ -1,0 +1,29 @@
+// Check stdin between jobs without blocking the daemon's output, timeouts or heartbeat.
+namespace pi.env
+
+pub shareable extern service Pipe {
+    fn subreaper(option: i32, enabled: u64, arg3: u64, arg4: u64, arg5: u64) -> i32 = "prctl"
+    fn reap(pid: i32, mut status: i32, options: i32) -> i32 = "waitpid"
+    fn handle(id: i32) -> u64 = "GetStdHandle"
+    fn peek(h: u64, buf: u64, n: u32, read: u64, mut available: u32, left: u64) -> i32 = "PeekNamedPipe"
+}
+
+/// A closed pipe counts as ready. The next read then observes EOF.
+pub fn input_ready(wait_ms: u32) -> bool needs { std.sys.Clock, std.os.Libc, Pipe } {
+    if std.os.target() is .Windows {
+        let handle = Pipe.handle(-10)
+        let available: u32 = 0
+        let rc = Pipe.peek(handle, 0, 0, 0, mut available, 0)
+        if rc == 0 || available > 0 { return true }
+        if wait_ms != 0 { std.sys.Clock.sleep(std.time.Duration { ns: wait_ms.to_i64() * 1000000 }) }
+        return false
+    }
+    let p = std.os.poll_batch(0, std.os.POLLIN)
+    let rc = std.os.Libc.poll(mut p, std.ffi.CNfds.from_u64(1), wait_ms.to_i32()) ?? 0
+    rc > 0
+}
+
+pub fn send(f: Frame) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let .Ok(bytes) = try f.encode() else { fail std.sys.io(.Invalid, "pi-env frame") }
+    std.sys.Stdio.write_out(bytes.view_of())?
+}

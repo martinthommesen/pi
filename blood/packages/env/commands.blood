@@ -1,0 +1,101 @@
+// Process construction is shared by the local command tools and the framed daemon.
+namespace pi.env
+
+pub fn exit_code(status: std.sys.Exit) -> u64 {
+    match status {
+        .Code { code } => code.to_u64()
+        .Signal { number } => 128 + number.to_u64()
+        .Unknown => 1
+    }
+}
+
+pub fn environment(overrides: std.json.Value, inherit: bool = true) -> Option<Vec<str>> needs { std.sys.Env } {
+    if inherit && pi.keys(overrides).is_empty() { return .None }
+    let vars = Vec.new<str>()
+    let keys = Set.new<str>()
+    for key in pi.keys(overrides) {
+        if key.contains("=") || key.contains("\x00") { continue }
+        keys.insert(if std.os.target() is .Windows { std.text.ascii_upper_str(key) } else { key.clone() })
+        let .Some(value) = pi.field(overrides, key).as_str() else { continue }
+        if !value.contains("\x00") { vars.push("$key=$value") }
+    }
+    if inherit {
+        for entry in std.sys.Env.vars_bytes() {
+            let key = std.text.from_utf8_lossy(entry.key.view_of())
+            let folded = if std.os.target() is .Windows { std.text.ascii_upper_str(key) } else { key.clone() }
+            if !keys.contains(folded) {
+                vars.push("$key=${std.text.from_utf8_lossy(entry.value.view_of())}")
+            }
+        }
+    }
+    .Some(move vars)
+}
+
+pub fn shell(configured: str = "") -> str needs { std.sys.Env, std.sys.Fs } fails { pi.core.Error } {
+    if !configured.is_empty() {
+        if (std.sys.Fs.exists(configured) ?? false) { return configured.clone() }
+        fail pi.core.Error { code: "shell_unavailable", message: "Shell does not exist: $configured" }
+    }
+    if std.os.target() is .Windows {
+        for root in [variable("ProgramFiles", "C:\\Program Files"), variable("ProgramW6432"), variable("LOCALAPPDATA")] {
+            if root.is_empty() { continue }
+            for suffix in ["Git/bin/bash.exe", "Programs/Git/bin/bash.exe"] {
+                let bash = join(root, suffix)
+                if std.sys.Fs.exists(bash) ?? false { return bash }
+            }
+        }
+    } else if std.sys.Fs.exists("/bin/bash") ?? false { return "/bin/bash" }
+    if std.sys.which("bash", .BinaryOnly) is .Some(bash) { return bash }
+    if std.sys.which("sh", .BinaryOnly) is .Some(sh) { return sh }
+    fail pi.core.Error { code: "shell_unavailable", message: "No shell available. Install bash or configure shellPath." }
+}
+
+pub fn command(spec: std.json.Value) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } fails { pi.core.Error } {
+    let args = pi.string_list(pi.field(spec, "argv"))
+    let vars = pi.field(spec, "env")
+    if pi.field(spec, "command").as_str() is .Some(script) {
+        let exe = shell(pi.text(spec, "shellPath"))?
+        if script.contains("\x00") { fail pi.core.Error { code: "spawn_error", message: "NUL in command" } }
+        if std.os.target() is .Windows && std.text.ascii_lower_str(name(exe)) == "bash.exe" {
+            vars = pi.extend(move vars, [("PI_BASH_COMMAND", .Str(script.clone()))])
+            args = [exe, "-c", r#"eval "$PI_BASH_COMMAND""#]
+        } else { args = [exe, "-c", script] }
+    }
+    if args.is_empty() || args[0].is_empty() { fail pi.core.Error { code: "spawn_error", message: "Expected an executable" } }
+    for arg in args {
+        if arg.contains("\x00") { fail pi.core.Error { code: "spawn_error", message: "NUL in argument" } }
+    }
+    let cmd = std.sys.argv_command(args)
+    if !cmd.program.contains("/") && !cmd.program.contains("\\") {
+        if std.sys.which(cmd.program, .BinaryOnly) is .Some(full) { cmd.program = full }
+        else { fail pi.core.Error { code: "spawn_error", message: "Program not found: ${cmd.program}" } }
+    }
+    if std.os.target() is .Windows {
+        let lower = std.text.ascii_lower_str(cmd.program)
+        if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+            fail pi.core.Error { code: "spawn_error", message: "Run batch files with cmd.exe" }
+        }
+    }
+    cmd.cwd = pi.text(spec, "cwd")
+    if !cmd.cwd.is_empty() {
+        let .Ok(st) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cmd.cwd)) else {
+            fail pi.core.Error { code: "spawn_error", message: "Cannot open working directory ${cmd.cwd}" }
+        }
+        if st.kind != .Dir { fail pi.core.Error { code: "spawn_error", message: "Not a directory: ${cmd.cwd}" } }
+    }
+    cmd.env = environment(vars, pi.flag(spec, "inheritEnv", true))
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = pi.min(pi.count(spec, "timeoutMs"), 31536000000) * 1000000
+    cmd
+}
+
+pub fn open_process(cmd: std.sys.Command, input: std.sys.StdinMode = .Pipe) -> std.sys.IoChild needs { std.sys.Process } fails { pi.core.Error } {
+    let opts = std.sys.SpawnOptions {
+        stdin: input, stdout: cmd.stdout.clone(), stderr: cmd.stderr.clone(), own_group: true, reset_sigpipe: true,
+    }
+    match try std.sys.spawn_io(cmd, opts) {
+        .Ok(child) => move child
+        .Err(e) => fail pi.core.Error { code: "spawn_error", message: "Cannot start ${cmd.program}: ${e.kind.message()}" }
+    }
+}

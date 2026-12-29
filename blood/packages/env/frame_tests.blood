@@ -1,0 +1,38 @@
+namespace pi.env
+
+test "pi-env frame round trip with a binary payload at every split offset" {
+    let f = Frame { kind: REQUEST, id: 12345678, json: pi.obj([("path", .Str("文件"))]), payload: [0, 255, 10, 23] }
+    let bytes = f.encode()?
+    let decoder = Decoder {}
+    for i in 0..bytes.len() {
+        decoder.feed(bytes.view_range(0, i))
+        assert decoder.next()?.is_none()
+        decoder.feed(bytes.view_range(i, bytes.len()))
+        decoder.feed(bytes.view_of())
+        for _ in 0..2 {
+            let .Some(g) = decoder.next()? else { assert false; return }
+            assert f.kind == g.kind
+            assert f.id == g.id
+            assert f.json == g.json
+            assert f.payload == g.payload
+        }
+    }
+}
+
+test "bad envelope stops decoding while a bad header leaves the next frame intact" {
+    let bad = Decoder {}
+    let data: Vec<u8> = [0, 0, 0, 8]
+    bad.feed(data.view_of())
+    assert (try bad.next()).is_err()
+    let decoder = Decoder {}
+    let bytes = reply(1, pi.obj([])).encode()?
+    decoder.feed(bytes.view_of())
+    bytes.set(13, 0)
+    decoder.feed(bytes.view_of())
+    decoder.feed(reply(3, pi.obj([])).encode()?.view_of())
+    assert decoder.next()?.is_some()
+    let .Some(frame) = decoder.next()? else { assert false; return }
+    assert frame.json.is_null()
+    let .Some(last) = decoder.next()? else { assert false; return }
+    assert last.id == 3
+}
