@@ -1,0 +1,243 @@
+// Evaluation tracks which members succeeded so unevaluated* crosses composition and ref boundaries.
+namespace pi.schema
+
+@derive(Show, Eq, std.Json)
+pub struct Violation { path: str, keyword: str, message: str }
+
+priv struct Eval {
+    errors: Vec<Violation> = [],
+    stack: Vec<(u64, u64)> = [],
+    visits: u64 = 0,
+    exhausted: bool = false,
+    stop_early: bool = false,
+}
+
+/// Report each failing keyword at its JSON Pointer.
+pub fn Validator.errors(v: Validator, input: std.json.Value) -> Vec<Violation> {
+    let state = Eval {}
+    let _ = evaluate(v, 0, input, "", mut state)
+    if state.exhausted { issue(mut state, "", "schema", "evaluation limit exceeded") }
+    state.errors
+}
+
+pub fn Validator.check(v: Validator, input: std.json.Value) -> bool {
+    let state = Eval { stop_early: true }
+    let _ = evaluate(v, 0, input, "", mut state)
+    !state.exhausted && state.errors.is_empty()
+}
+
+priv fn issue(mut state: Eval, path: str, keyword: str, message: str) {
+    state.errors.push(Violation { path: path.clone(), keyword: keyword.clone(), message: message.clone() })
+}
+
+priv fn evaluate(
+    v: Validator, idx: u64, input: std.json.Value, path: str, mut state: Eval,
+) -> Vec<bool> {
+    // Untrusted tool schemas can contain cycles, including a ref directly back to itself.
+    if state.stack.len() >= 256 || state.visits >= 1_000_000 {
+        state.exhausted = true
+        return []
+    }
+    if state.stack.contains((idx, path.len())) { return [] }
+    state.visits += 1
+    state.stack.push((idx, path.len()))
+    let marks = visit(v, v.nodes[idx], input, path, mut state)
+    state.stack.truncate(state.stack.len() - 1)
+    move marks
+}
+
+priv fn mark(mut marks: Vec<bool>, index: u64, size: u64) {
+    if marks.is_empty() { marks = Vec.filled(size, false) }
+    marks[index] = true
+}
+
+priv fn include(mut marks: Vec<bool>, move other: Vec<bool>) {
+    if marks.is_empty() { marks = move other; return }
+    for i in 0..other.len() { if other[i] { marks[i] = true } }
+}
+
+priv fn probe(
+    v: Validator, idx: u64, input: std.json.Value, path: str, mut state: Eval,
+) -> Option<Vec<bool>> {
+    let before = state.errors.len()
+    let marks = evaluate(v, idx, input, path, mut state)
+    if before == state.errors.len() { return .Some(move marks) }
+    state.errors.truncate(before)
+    .None
+}
+
+priv fn visit(
+    v: Validator, node: Node, input: std.json.Value, path: str, mut state: Eval,
+) -> Vec<bool> {
+    let marks = Vec.new<bool>()
+    let before = state.errors.len()
+    for reference in node.refs {
+        let .Some(target) = reference.target else {
+            issue(mut state, path, "$$ref", "unresolved reference")
+            return []
+        }
+        let dest = target
+        if !reference.anchor.is_empty() {
+            for frame in state.stack {
+                let base = v.nodes[frame.0].base.clone()
+                if v.dynamic.lookup("$base#${reference.anchor}") is .Some(dynamic) {
+                    dest = dynamic
+                    break
+                }
+            }
+        }
+        include(mut marks, evaluate(v, dest, input, path, mut state))
+        if node.draft == .Draft7 { return move marks }
+    }
+    scalar(v, node.draft, node.rules, input, path, mut state)
+    if state.stop_early && state.errors.len() > before { return move marks }
+    if node.single.lookup("not") is .Some(child) {
+        if probe(v, child, input, path, mut state).is_some() { issue(mut state, path, "not", "unexpected match") }
+    }
+    if node.single.lookup("if") is .Some(condition) {
+        let hit = probe(v, condition, input, path, mut state)
+        let branch = if hit.is_some() { "then" } else { "else" }
+        if hit is .Some(seen) { include(mut marks, move seen) }
+        if node.single.lookup(branch) is .Some(chosen) {
+            include(mut marks, evaluate(v, chosen, input, path, mut state))
+        }
+    }
+    if node.groups.get_view("allOf") is .Some(group) {
+        for child in group {
+            include(mut marks, evaluate(v, child, input, path, mut state))
+            if state.stop_early && state.errors.len() > before { return move marks }
+        }
+    }
+    for op in ["anyOf", "oneOf"] {
+        let .Some(group) = node.groups.get_view(op) else { continue }
+        let hits: u64 = 0
+        for child in group {
+            if probe(v, child, input, path, mut state) is .Some(seen) {
+                include(mut marks, move seen)
+                hits += 1
+            }
+        }
+        if hits == 0 || (op == "oneOf" && hits != 1) {
+            issue(mut state, path, op, if op == "anyOf" { "expected a match" } else { "expected exactly one match" })
+        }
+    }
+    if input.is_object() { check_object(v, node, input, path, mut marks, mut state) }
+    if input.is_array() { check_array(v, node, input, path, mut marks, mut state) }
+    move marks
+}
+
+priv fn required(keys: std.json.Value, input: std.json.Value, path: str, keyword: str, mut state: Eval) {
+    for k in pi.items(keys) {
+        if k.as_str() is .Some(key) && input.get_view(key).is_none() {
+            issue(mut state, pointer(path, key), keyword, "missing")
+        }
+    }
+}
+
+priv fn check_object(
+    v: Validator, node: Node, input: std.json.Value, path: str, mut marks: Vec<bool>, mut state: Eval,
+) {
+    if v.validation {
+        bounds(node.rules, path, input.len(), "minProperties", "maxProperties", mut state)
+        if node.rules.get_view("required") is .Some(fields) { required(fields, input, path, "required", mut state) }
+    }
+    for deps in ["dependencies", "dependentRequired"] {
+        if deps == "dependentRequired" && node.draft == .Draft7 { continue }
+        if v.validation && node.rules.get_view(deps) is .Some(table) {
+            for key in pi.keys(table) {
+                if input.get_view(key).is_some() && table.get_view(key) is .Some(fields) {
+                    required(fields, input, path, deps, mut state)
+                }
+            }
+        }
+    }
+    for group in ["dependencies", "dependentSchemas"] {
+        if group == "dependentSchemas" && node.draft == .Draft7 { continue }
+        if node.named.get_view(group) is .Some(table) {
+            for key in table.keys_view() {
+                if input.get_view(key).is_some() && table.lookup(key) is .Some(child) {
+                    include(mut marks, evaluate(v, child, input, path, mut state))
+                }
+            }
+        }
+    }
+    let .Object { keys, values } = input else { return }
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        let child_path = pointer(path, key)
+        if node.single.lookup("propertyNames") is .Some(child) {
+            let _ = evaluate(v, child, .Str(key.clone()), child_path, mut state)
+        }
+        let matched = false
+        if node.named.get_view("properties") is .Some(table) && table.lookup(key) is .Some(child) {
+            let _ = evaluate(v, child, values.get(i), child_path, mut state)
+            matched = true
+        }
+        if node.named.get_view("patternProperties") is .Some(table) {
+            for pat in table.keys_view() {
+                if v.patterns.get_view(pat) is .Some(re) && regex.is_match(re, key) && table.lookup(pat) is .Some(child) {
+                    let _ = evaluate(v, child, values.get(i), child_path, mut state)
+                    matched = true
+                }
+            }
+        }
+        if !matched && node.single.lookup("additionalProperties") is .Some(child) {
+            if v.nodes[child].rules.as_bool() == .Some(false) {
+                issue(mut state, child_path, "additionalProperties", "unknown field")
+            } else { let _ = evaluate(v, child, values.get(i), child_path, mut state) }
+            matched = true
+        }
+        if !matched && node.draft == .Draft2020 && (marks.is_empty() || !marks[i]) {
+            if node.single.lookup("unevaluatedProperties") is .Some(child) {
+                let _ = evaluate(v, child, values.get(i), child_path, mut state)
+                matched = true
+            }
+        }
+        if matched { mark(mut marks, i, keys.len()) }
+    }
+}
+
+priv fn check_array(
+    v: Validator, node: Node, input: std.json.Value, path: str, mut marks: Vec<bool>, mut state: Eval,
+) {
+    let xs = pi.items(input)
+    if v.validation { bounds(node.rules, path, xs.len(), "minItems", "maxItems", mut state) }
+    let prefix = if node.draft == .Draft2020 { "prefixItems" } else { "items" }
+    let tail = if node.draft == .Draft7 && node.groups.contains("items") { "additionalItems" } else { "items" }
+    let hits: u64 = 0
+    let unique = v.validation && pi.flag(node.rules, "uniqueItems")
+    for i in 0..xs.len() {
+        let child_path = "$path/$i"
+        if unique {
+            for j in 0..i {
+                if equal(xs[i], xs[j]) {
+                    issue(mut state, child_path, "uniqueItems", "duplicates item $j")
+                    unique = false
+                    break
+                }
+            }
+        }
+        if node.groups.get_view(prefix) is .Some(group) && i < group.len() {
+            let _ = evaluate(v, group[i], xs[i], child_path, mut state)
+            mark(mut marks, i, xs.len())
+        } else if node.single.lookup(tail) is .Some(child) {
+            let _ = evaluate(v, child, xs[i], child_path, mut state)
+            mark(mut marks, i, xs.len())
+        }
+        if node.single.lookup("contains") is .Some(child) && probe(v, child, xs[i], child_path, mut state).is_some() {
+            hits += 1
+            mark(mut marks, i, xs.len())
+        }
+        if node.draft == .Draft2020 && (marks.is_empty() || !marks[i]) {
+            if node.single.lookup("unevaluatedItems") is .Some(child) {
+                let _ = evaluate(v, child, xs[i], child_path, mut state)
+                mark(mut marks, i, xs.len())
+            }
+        }
+    }
+    if node.single.contains("contains") {
+        let low = if node.draft == .Draft7 || !v.validation { 1u64 } else { limit(node.rules, "minContains", 1) }
+        let high = if node.draft == .Draft7 || !v.validation { std.u64.MAX } else { limit(node.rules, "maxContains", std.u64.MAX) }
+        if hits < low || hits > high { issue(mut state, path, "contains", "unexpected match count $hits") }
+    }
+}

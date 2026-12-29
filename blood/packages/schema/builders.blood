@@ -1,0 +1,66 @@
+// The builders produce ordinary JSON Schema, also suitable for provider tool declarations.
+namespace pi.schema
+
+pub struct Field {
+    name: str,
+    schema: std.json.Value,
+    optional: bool = false,
+}
+
+pub fn field(name: str, move schema: std.json.Value) -> Field {
+    Field { name: name.clone(), schema }
+}
+
+pub fn opt(name: str, move schema: std.json.Value) -> Field {
+    Field { name: name.clone(), schema, optional: true }
+}
+
+pub fn obj(move fields: Vec<Field>, open: bool = false) -> std.json.Value {
+    let required = Vec.new<std.json.Value>()
+    let props = Vec.new<(str, std.json.Value)>()
+    for f in move fields {
+        if !f.optional { required.push(.Str(f.name.clone())) }
+        props.push((f.name, f.schema))
+    }
+    pi.obj([
+        ("type", .Str("object")),
+        ("properties", pi.obj(move props)),
+        ("required", pi.array(move required)),
+        ("additionalProperties", .Bool(open)),
+    ])
+}
+
+pub fn typed(kind: str, description: str = "") -> std.json.Value {
+    if description.is_empty() { return pi.obj([("type", .Str(kind.clone()))]) }
+    pi.obj([("type", .Str(kind.clone())), ("description", .Str(description.clone()))])
+}
+
+pub fn string(description: str = "") -> std.json.Value { typed("string", description) }
+pub fn integer(description: str = "") -> std.json.Value { typed("integer", description) }
+pub fn num(description: str = "") -> std.json.Value { typed("number", description) }
+pub fn boolean(description: str = "") -> std.json.Value { typed("boolean", description) }
+pub fn nul() -> std.json.Value { typed("null") }
+pub fn lit(move value: std.json.Value) -> std.json.Value { pi.obj([("const", value)]) }
+pub fn one_of(move values: Vec<std.json.Value>) -> std.json.Value { pi.obj([("enum", pi.array(move values))]) }
+
+pub fn map(move value: std.json.Value) -> std.json.Value {
+    pi.obj([("type", .Str("object")), ("additionalProperties", value)])
+}
+
+pub fn arr(move item: std.json.Value) -> std.json.Value {
+    pi.obj([("type", .Str("array")), ("items", item)])
+}
+
+pub fn tuple(move prefix: Vec<std.json.Value>) -> std.json.Value {
+    let n = prefix.len()
+    pi.obj([
+        ("type", .Str("array")), ("prefixItems", pi.array(move prefix)),
+        ("minItems", pi.number(n)), ("items", .Bool(false)),
+    ])
+}
+
+pub fn union(move alternatives: Vec<std.json.Value>) -> std.json.Value {
+    pi.obj([("anyOf", pi.array(move alternatives))])
+}
+
+pub fn nullable(move item: std.json.Value) -> std.json.Value { union([item, nul()]) }

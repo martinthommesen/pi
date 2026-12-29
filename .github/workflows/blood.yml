@@ -89,8 +89,9 @@ jobs:
           & "$env:ProgramFiles\LLVM\bin\clang.exe" --version
 
       - run: blood --version
+      - run: blood pkg fetch
       - run: blood --frozen check
       - run: blood --frozen lint
-      - run: blood --frozen test --all-reaching
+      - run: blood --frozen test --all-reaching --timeout 120
       - name: Build native executables and exercise them
         run: python3 scripts/check.py

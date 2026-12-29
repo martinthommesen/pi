@@ -1,0 +1,206 @@
+// Compile references to node indexes. No network lookups or generated code.
+namespace pi.schema
+
+@derive(Copy, Eq)
+pub enum Draft { Draft7, Draft2019, Draft2020 }
+
+pub struct Options {
+    draft: Draft = .Draft2020,
+    formats: bool = false,
+    documents: Map<str, std.json.Value> = Map.new(),
+    reject_unresolved: bool = false,
+}
+
+pub struct Validator {
+    priv nodes: Vec<Node> = [],
+    priv locations: Map<str, u64> = Map.new(),
+    priv dynamic: Map<str, u64> = Map.new(),
+    priv patterns: Map<str, regex.Matcher> = Map.new(),
+    priv formats: bool = false,
+    priv validation: bool = true,
+}
+
+priv struct Node {
+    base: str,
+    draft: Draft,
+    rules: std.json.Value,
+    single: Map<str, u64> = Map.new(),
+    named: Map<str, Map<str, u64>> = Map.new(),
+    groups: Map<str, Vec<u64>> = Map.new(),
+    refs: Vec<Reference> = [],
+}
+
+priv struct Reference {
+    uri: str,
+    target: Option<u64> = .None,
+    anchor: str = "",
+}
+
+/// Compile a draft 7 or 2020-12 schema, resolving against the documents supplied by the caller.
+pub fn compile(schema: std.json.Value, options: Options = Options {}) -> Validator fails { pi.core.Error } {
+    let v = Validator { formats: options.formats }
+    if options.draft == .Draft2020 && options.documents.get_view(pi.text(schema, "$$schema")) is .Some(meta) {
+        if meta.get_view("$$vocabulary") is .Some(vocab) {
+            let root = "https://json-schema.org/draft/2020-12/vocab"
+            v.validation = vocab.get_view("$root/validation").is_some()
+            v.formats = v.formats || vocab.get_view("$root/format-assertion").is_some()
+        }
+    }
+    let _ = register(mut v, schema, options.draft, "https://pi.invalid/", ["https://pi.invalid/#"])?
+    let i: u64 = 0
+    while i < v.nodes.len() {
+        for j in 0..v.nodes[i].refs.len() {
+            let uri = v.nodes[i].refs[j].uri.clone()
+            let document = fragment_base(uri)
+            if !v.locations.contains(uri) && !v.locations.contains("$document#") {
+                if options.documents.get_view(document) is .Some(other) {
+                    let draft = v.nodes[i].draft
+                    let _ = register(mut v, other, draft, document, ["$document#"])?
+                }
+            }
+            if !v.locations.contains(uri) && uri.starts_with("$document#/") {
+                if v.locations.lookup("$document#") is .Some(root) {
+                    let draft = v.nodes[root].draft
+                    let path = uri[document.len() + 2..]
+                    if resolve_pointer(v.nodes[root].rules, path) is .Some(found) {
+                        let _ = register(mut v, found, draft, document, [uri.clone()])?
+                    }
+                }
+            }
+            let target = v.locations.lookup(uri)
+            if target.is_none() && !options.reject_unresolved {
+                fail pi.core.Error { message: "Unresolved schema reference $uri" }
+            }
+            v.nodes[i].refs[j].target = target
+            if !v.dynamic.contains(uri) { v.nodes[i].refs[j].anchor = "" }
+        }
+        i += 1
+    }
+    move v
+}
+
+// A pointer can name a schema in an extension keyword. Compile these only if reached.
+priv fn resolve_pointer(root: std.json.Value, path: str) -> Option<std.json.Value> {
+    let current = root.clone()
+    for token in path.split("/") {
+        let key = token.replace("~1", "/").replace("~0", "~")
+        if current.is_array() {
+            let index: Option<u64> = try std.num.parse_u64(key)
+            let .Some(n) = index else { return .None }
+            current = current.at(n) ?? .Null
+        } else { current = current.get(key) ?? .Null }
+    }
+    if current.is_object() || current.is_bool() { .Some(move current) } else { .None }
+}
+
+priv fn register(
+    mut v: Validator, schema: std.json.Value, inherited: Draft, parent: str, move paths: Vec<str>,
+) -> u64 fails { pi.core.Error } {
+    let draft = match pi.text(schema, "$$schema") {
+        "http://json-schema.org/draft-07/schema#" | "http://json-schema.org/draft-07/schema" => Draft.Draft7
+        "https://json-schema.org/draft/2019-09/schema" => Draft.Draft2019
+        "https://json-schema.org/draft/2020-12/schema" => Draft.Draft2020
+        _ => inherited
+    }
+    let idx = v.nodes.len()
+    let base = parent.clone()
+    let id = pi.text(schema, "$$id")
+    if !id.is_empty() && !(draft == .Draft7 && schema.get_view("$$ref").is_some()) {
+        let absolute = resolve(parent, id)
+        base = fragment_base(absolute)
+        if !paths.contains(absolute) { paths.push(absolute) }
+    }
+    for path in paths { v.locations.insert(path.clone(), idx) }
+    if draft == .Draft2020 {
+        for key in ["$$anchor", "$$dynamicAnchor"] {
+            let name = pi.text(schema, key)
+            if !name.is_empty() {
+                v.locations.insert("$base#$name", idx)
+                if key == "$$dynamicAnchor" { v.dynamic.insert("$base#$name", idx) }
+            }
+        }
+    }
+    v.nodes.push(Node { draft, base: base.clone(), rules: schema.clone() })
+    for key in pi.keys(schema) {
+        let .Some(value) = schema.get_view(key) else { continue }
+        if key == "$$ref" || (key == "$$dynamicRef" && draft == .Draft2020) {
+            if value.as_str() is .Some(reference) {
+                let uri = resolve(base, reference)
+                let anchor = if key == "$$dynamicRef" { (uri.split("#"))[1].clone() } else { "" }
+                v.nodes[idx].refs.push(Reference { uri, anchor })
+            }
+            continue
+        }
+        if key == "pattern" {
+            if value.as_str() is .Some(pat) { pattern(mut v, pat)? }
+            continue
+        }
+        let prefix = "/$key"
+        match key {
+            "properties" | "patternProperties" | "$$defs" | "definitions" | "dependentSchemas" | "dependencies" => {
+                let entries = Map.new<str, u64>()
+                for k in pi.keys(value) {
+                    let .Some(sub) = value.get_view(k) else { continue }
+                    if sub.is_array() { continue }
+                    if key == "patternProperties" { pattern(mut v, k)? }
+                    let name = pointer(prefix, k)
+                    let child = register(mut v, sub, draft, base, under(paths, name))?
+                    entries.insert(k.clone(), child)
+                }
+                v.nodes[idx].named.insert(key.clone(), move entries)
+            }
+            "items" | "prefixItems" | "allOf" | "oneOf" | "anyOf" if value.is_array() => {
+                let group = Vec.new<u64>()
+                for item in pi.items(value) {
+                    let child = register(mut v, item, draft, base, under(paths, "$prefix/${group.len()}"))?
+                    group.push(child)
+                }
+                v.nodes[idx].groups.insert(key.clone(), move group)
+            }
+            "not" | "if" | "then" | "else" | "contains" | "items" | "additionalItems" |
+            "additionalProperties" | "propertyNames" | "unevaluatedItems" | "unevaluatedProperties" => {
+                let child = register(mut v, value, draft, base, under(paths, prefix))?
+                v.nodes[idx].single.insert(key.clone(), child)
+            }
+            _ => {}
+        }
+    }
+    idx
+}
+
+priv fn pattern(mut v: Validator, pat: str) fails { pi.core.Error } {
+    if v.patterns.contains(pat) { return }
+    let re = regex.Matcher.compile(ecma_pattern(pat), budget: .Runtime) catch {
+        _ => { fail pi.core.Error { message: "Invalid schema pattern $pat" } }
+    }
+    v.patterns.insert(pat.clone(), move re)
+}
+
+priv fn under(paths: Vec<str>, suffix: str) -> Vec<str> {
+    let result = Vec.new<str>()
+    for path in paths { result.push("$path$suffix") }
+    move result
+}
+
+priv fn pointer(parent: str, name: str) -> str {
+    let escaped = name.replace("~", "~0").replace("/", "~1")
+    "$parent/$escaped"
+}
+
+priv fn fragment_base(uri: str) -> str {
+    if (try std.text.split_once(uri, "#")) is .Ok(pair) { return pair.before }
+    uri.clone()
+}
+
+priv fn resolve(base: str, reference: str) -> str {
+    let path = fragment_base(reference)
+    let absolute = if path.is_empty() { base.clone() } else {
+        let parsed = try std.url.resolve(base, path)
+        if parsed is .Ok(u) { u.href() } else { path.clone() }
+    }
+    let fragment = ""
+    if (try std.text.split_once(reference, "#")) is .Ok(pair) {
+        if (try std.url.decode_segment(pair.after, mut fragment)).is_err() { fragment = pair.after }
+    }
+    "$absolute#$fragment"
+}

@@ -1,0 +1,58 @@
+namespace pi.schema
+
+test "tools can keep strict validation separate from input coercion" {
+    let schema = obj([
+        field("file", string("Path to open")),
+        field("offset", pi.extend(integer(), [("minimum", pi.number(1))])),
+        opt("readOnly", boolean()),
+        opt("labels", arr(string())),
+        opt("mode", one_of([.Str("text"), .Str("binary")])),
+    ])
+    let check = compile(schema)?
+    let input = std.json.Value.parse(r#"{"file":"a","offset":"3.5","readOnly":"TRUE","labels":"doc","mode":null}"#)?
+    assert !check.check(input)
+    let .Ok(value) = check.parse(input) else { assert false; return }
+    assert check.check(value)
+    assert pi.count(value, "offset") == 3
+    assert pi.flag(value, "readOnly")
+    assert pi.items(value.get("labels")?).len() == 1
+    assert value.get_view("mode").is_none()
+    assert input.get("mode")?.is_null()
+    assert pi.text(input, "offset") == "3.5"
+}
+
+test "a missing key and an unknown key have distinct, escaped JSON Pointers" {
+    let check = compile(obj([field("a/b", string())]))?
+    let errors = check.errors(pi.obj([("~", .Null)]))
+    assert errors.len() == 2
+    assert errors[0].path == "/a~1b"
+    assert errors[1].path == "/~0"
+    assert errors[1].keyword == "additionalProperties"
+}
+
+test "recursive schemas coerce children and preserve null in a nullable field" {
+    let shape = std.json.Value.parse(r##"{"type":"object","properties":{"n":{"type":"number"},"next":{"anyOf":[{"$ref":"#"},{"type":"null"}]}}}"##)?
+    let check = compile(shape)?
+    let input = std.json.Value.parse(r#"{"n":"1","next":{"n":"2","next":null}}"#)?
+    let result = check.coerce(input)
+    assert check.check(result)
+    assert pi.count(result.get("next")?, "n") == 2
+    assert result.get("next")?.get("next")?.is_null()
+}
+
+test "unresolved references reject only the position where they occur if requested" {
+    let shape = std.json.Value.parse(r#"{"properties":{"key":{"$ref":"absent"}}}"#)?
+    assert (try compile(shape)).is_err()
+    let check = compile(shape, reject_unresolved: true)?
+    assert check.check(pi.obj([]))
+    assert !check.check(pi.obj([("key", .Bool(true))]))
+}
+
+test "tuples, maps, unions and literal matching" {
+    let shape = tuple([nullable(map(num())), union([lit(.Str("done")), integer()])])
+    let check = compile(shape)?
+    assert check.check(std.json.Value.parse(r#"[{"key":1.5},"done"]"#)?)
+    assert check.check(std.json.Value.parse("[null, 12]")?)
+    assert !check.check(std.json.Value.parse("[null, false]")?)
+    assert !check.check(std.json.Value.parse("[null]")?)
+}

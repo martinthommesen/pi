@@ -1,0 +1,57 @@
+// JSON Schema uses ECMAScript character classes. Blood's default shorthands are Unicode-aware.
+namespace pi.schema
+
+priv fn ecma_pattern(source: str) -> str {
+    let output = ""
+    let at: u64 = 0
+    let within = false
+    while at < source.len() {
+        let ch = std.text.decode_char(source, at)
+        at += ch.len
+        if ch.c != '\\' || at == source.len() {
+            if ch.c == '[' { within = true }
+            if ch.c == ']' { within = false }
+            std.text.push_char(mut output, ch.c)
+            continue
+        }
+        let escape = std.text.decode_char(source, at)
+        at += escape.len
+        if escape.c == 'c' && at < source.len() && std.text.is_ascii_alpha(source.byte(at)) {
+            let code: u8 = source.byte(at) & 31
+            output.push("\\x${std.enc.hex_str([code])}")
+            at += 1
+            continue
+        }
+        let replacement = match escape.c {
+            'd' | 'D' => "0-9"
+            'w' | 'W' => "a-zA-Z0-9_"
+            's' | 'S' => r"\t-\r \x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}\x{feff}"
+            _ => ""
+        }
+        if replacement.is_empty() {
+            output.push("\\")
+            std.text.push_char(mut output, escape.c)
+        } else {
+            let negative = escape.c == 'D' || escape.c == 'W' || escape.c == 'S'
+            if within && !negative { output.push(replacement) }
+            else if negative { output.push("[^$replacement]") }
+            else { output.push("[$replacement]") }
+        }
+    }
+    move output
+}
+
+priv fn valid_regex(s: str) -> bool {
+    if s.contains(r"\a") || s.contains("(?P") || s.contains("(?#") { return false }
+    let .Ok(flags) = try regex.Matcher.compile(r"\(\?[a-zA-Z-]+\)", budget: .Runtime) else { return false }
+    if regex.is_match(flags, s) { return false }
+    // Lookbehind width and empty classes have different restrictions in the two engines.
+    let pattern = ecma_pattern(s).replace("(?<=", "(?=").replace("(?<!", "(?!")
+        .replace("[^]", ".").replace("[]", "(?!)")
+    (try regex.compile_pcre(pattern)).is_ok()
+}
+
+priv fn matches(pattern: str, s: str) -> bool {
+    let .Ok(re) = try regex.Matcher.compile(pattern, budget: .Runtime) else { return false }
+    regex.is_match(re, s)
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "pi.schema"
+    deps: [
+        Dep { name: "pi.core" }
+        Dep { name: "regex", source: .Blood }
+    ]
+}

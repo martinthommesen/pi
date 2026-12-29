@@ -1,0 +1,169 @@
+// Format assertions are opt-in. Unknown formats are annotations.
+namespace pi.schema
+
+pub fn valid_format(name: str, s: str) -> bool {
+    match name {
+        "date" => (try std.time.parse_date(s)).is_ok()
+        "date-time" => s.len() > 11 && (s.byte(10) == 'T' || s.byte(10) == 't') &&
+            (try std.time.parse_date(s[..10])).is_ok() && valid_time(s[11..])
+        "time" => valid_time(s)
+        "ipv4" => (try std.sys.Ipv4Addr.parse(s)).is_ok()
+        "ipv6" => (try std.sys.Ipv6Addr.parse(s)).is_ok()
+        "uuid" => (try std.Uuid.parse(s)).is_ok()
+        "regex" => valid_regex(s)
+        "email" | "idn-email" => email(s, name == "idn-email")
+        "hostname" | "idn-hostname" => hostname(s, name == "idn-hostname")
+        "url" => (try std.url.parse(s)).is_ok()
+        "uri-template" => uri_template(s)
+        "uri" | "iri" | "uri-reference" | "iri-reference" => {
+            if !name.starts_with("iri") && !std.text.is_ascii(s) { return false }
+            valid_uri(s, name.ends_with("-reference"))
+        }
+        "json-pointer" => pointer_ok(s)
+        "json-pointer-uri-fragment" => {
+            if !s.starts_with("#") { return false }
+            let decoded = ""
+            (try std.url.decode_segment(s[1..], mut decoded)).is_ok() && pointer_ok(decoded)
+        }
+        "relative-json-pointer" => {
+            let i: u64 = 0
+            while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
+            i > 0 && (i == 1 || s.byte(0) != '0') && (s[i..] == "#" || pointer_ok(s[i..]))
+        }
+        "duration" => {
+            let pattern = r"^P([0-9]+W|([0-9]+Y([0-9]+M([0-9]+D)?)?|[0-9]+M([0-9]+D)?|[0-9]+D)?(T([0-9]+H([0-9]+M([0-9]+S)?)?|[0-9]+M([0-9]+S)?|[0-9]+S))?)$"
+            let .Ok(re) = try regex.Matcher.compile(pattern, budget: .Runtime) else { return false }
+            s.len() > 1 && regex.is_match(re, s)
+        }
+        _ => true
+    }
+}
+
+priv fn pointer_ok(s: str) -> bool {
+    s.is_empty() || (s.starts_with("/") && !s.replace("~0", "").replace("~1", "").contains("~"))
+}
+
+priv fn valid_time(s: str) -> bool {
+    if !matches(r"^[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?([Zz]|[-+][0-9]{2}:[0-9]{2})$", s) {
+        return false
+    }
+    let hour = std.num.parse_i64(s[..2]) ?? 24
+    let minute = std.num.parse_i64(s[3..5]) ?? 60
+    let second = std.num.parse_i64(s[6..8]) ?? 61
+    if hour > 23 || minute > 59 || second > 60 { return false }
+    let offset: i64 = 0
+    if !s.ends_with("Z") && !s.ends_with("z") {
+        let i = s.len() - 6
+        let h = std.num.parse_i64(s[i + 1..i + 3]) ?? 24
+        let m = std.num.parse_i64(s[i + 4..]) ?? 60
+        if h > 23 || m > 59 { return false }
+        offset = h * 60 + m
+        if s.byte(i) == '-' { offset = -offset }
+    }
+    second < 60 || (hour * 60 + minute + 1440 - offset) % 1440 == 1439
+}
+
+priv fn email(s: str, idn: bool) -> bool {
+    let .Ok(parts) = try std.text.rsplit_once(s, "@") else { return false }
+    if parts.before.is_empty() || parts.before.len() > 64 || (!idn && !std.text.is_ascii(s)) { return false }
+    if parts.before.starts_with("\"") {
+        if !matches(r#"^"([^"\\]|\\[\x20-\x7e])*"$"#, parts.before) { return false }
+    } else {
+        if parts.before.starts_with(".") || parts.before.ends_with(".") || parts.before.contains("..") { return false }
+        if matches(r#"[\x00-\x20\x7f"(),:;<>@\[\\\]]"#, parts.before) { return false }
+    }
+    if parts.after.starts_with("[") && parts.after.ends_with("]") {
+        let literal = parts.after[1..parts.after.len() - 1].clone()
+        if std.text.ascii_lower_str(literal).starts_with("ipv6:") {
+            return (try std.sys.Ipv6Addr.parse(literal[5..])).is_ok()
+        }
+        return (try std.sys.Ipv4Addr.parse(literal)).is_ok()
+    }
+    hostname(parts.after, idn)
+}
+
+priv fn hostname(raw: str, idn: bool) -> bool {
+    if !idn && !std.text.is_ascii(raw) { return false }
+    let s = std.url.domain_to_unicode_with(raw, use_std3_ascii_rules: true) ?? ""
+    if s.is_empty() || s.ends_with(".") { return false }
+    let bidi = matches(r"[\x{0590}-\x{06ef}\x{0700}-\x{08ff}]", s)
+    for label in s.split(".") {
+        if label.is_empty() || (bidi && !matches(r"^\p{L}", label)) { return false }
+        if std.text.is_ascii(label) { continue }
+        if matches(r"[\x{0640}\x{07fa}\x{302e}\x{302f}\x{3031}-\x{3035}\x{303b}]", label) { return false }
+        if !matches(r"^[-\p{L}\p{M}\p{Nd}·͵׳״・\x{200c}\x{200d}۽۾་〇]+$", label) { return false }
+        if label.contains("・") && !matches(r"[\p{Hiragana}\p{Katakana}\p{Han}]", label) { return false }
+        let rtl = matches(r"[\x{0590}-\x{06ef}\x{0700}-\x{08ff}]", label)
+        if rtl {
+            if matches(r"[\p{Latin}\p{Greek}\p{Cyrillic}]", label) { return false }
+            if matches(r"[\x{0660}-\x{0669}]", label) && matches(r"[0-9\x{06f0}-\x{06f9}]", label) { return false }
+        }
+        let prev: u32 = 0
+        let pos: u64 = 0
+        while pos < label.len() {
+            let d = std.text.decode_char(label, pos)
+            let c: u32 = d.c
+            pos += d.len
+            let next: u32 = if pos == label.len() { 0 } else { std.text.decode_char(label, pos).c }
+            if c == 0xb7 && (prev != 'l' || next != 'l') { return false }
+            if c == 0x375 && !(next >= 0x370 && next <= 0x3ff) { return false }
+            if (c == 0x5f3 || c == 0x5f4) && !(prev >= 0x590 && prev <= 0x5ff) { return false }
+            if c == 0x200c && prev < 128 { return false }
+            if c == 0x200d && !is_virama(prev) { return false }
+            prev = c
+        }
+    }
+    true
+}
+
+priv fn is_virama(c: u32) -> bool {
+    match c {
+        0x094d | 0x09cd | 0x0a4d | 0x0acd | 0x0b4d | 0x0bcd | 0x0c4d | 0x0ccd |
+        0x0d3b | 0x0d3c | 0x0d4d | 0x0dca | 0x1b44 | 0x1baa | 0x1bab | 0xa9c0 |
+        0x11046 | 0x1107f | 0x110b9 | 0x11133 | 0x11134 | 0x111c0 | 0x11235 |
+        0x112ea | 0x1134d | 0x11442 | 0x114c2 | 0x115bf | 0x1163f | 0x116b6 |
+        0x11839 | 0x1193d | 0x119e0 | 0x11a34 | 0x11a47 | 0x11a99 | 0x11c3f => true
+        _ => false
+    }
+}
+
+priv fn uri_template(s: str) -> bool {
+    let atom = r"([a-zA-Z0-9_]|%[0-9a-fA-F]{2})+"
+    let varspec = "$atom(\\.$atom)*(:[1-9][0-9]{0,3}|\\*)?"
+    let literal = r#"([^\x00-\x20"<>%\\^\x60{|}\x7f]|%[0-9a-fA-F]{2})"#
+    matches("^($literal|\\{[+#./;?&=,!@|]?$varspec(,$varspec)*\\})*$$", s)
+}
+
+// A URI may contain a numeric reg-name that WHATWG would try to parse as IPv4.
+priv fn valid_uri(s: str, relative: bool) -> bool {
+    if matches(r#"[\x00-\x20"<>\\^\x60{|}\x7f]"#, s) || std.text.count(s, "#") > 1 { return false }
+    if s.contains("%") && (try std.enc.percent_decode_bytes(s)).is_err() { return false }
+    let at: u64 = 0
+    let colon = s.find(":") ?? s.len()
+    if colon < s.len() && colon < (s.find("/") ?? s.len()) && colon < (s.find("?") ?? s.len()) &&
+        colon < (s.find("#") ?? s.len()) {
+        if !matches(r"^[A-Za-z][-A-Za-z0-9+.]*$", s[..colon]) { return false }
+        at = colon + 1
+    } else if !relative { return false }
+    if s[at..].starts_with("//") {
+        at += 2
+        let start = at
+        while at < s.len() && s.byte(at) != '/' && s.byte(at) != '?' && s.byte(at) != '#' { at += 1 }
+        let authority = s[start..at]
+        let hostport = authority.clone()
+        if (try std.text.split_once(authority, "@")) is .Ok(pair) {
+            if pair.after.contains("@") || pair.before.contains("[") || pair.before.contains("]") { return false }
+            hostport = pair.after
+        }
+        if hostport.starts_with("[") {
+            let .Ok(bracket) = try hostport.find("]") else { return false }
+            let addr = hostport[1..bracket]
+            if (try std.sys.Ipv6Addr.parse(addr)).is_err() && !matches(r"^[vV][0-9a-fA-F]+\..+$", addr) { return false }
+            if !matches(r"^(:[0-9]*)?$", hostport[bracket + 1..]) { return false }
+        } else {
+            if hostport.contains("[") || hostport.contains("]") { return false }
+            if (try std.text.split_once(hostport, ":")) is .Ok(parts) && !matches(r"^[0-9]*$", parts.after) { return false }
+        }
+    }
+    !s[at..].contains("[") && !s[at..].contains("]")
+}

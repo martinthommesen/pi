@@ -1,0 +1,138 @@
+// Object order and the spelling of a number do not participate in schema equality.
+namespace pi.schema
+
+pub fn equal(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.kind() != b.kind() { return false }
+    if a.is_number() {
+        if a.as_u64() is .Some(x) && b.as_u64() is .Some(y) { return x == y }
+        if a.as_i64() is .Some(x) && b.as_i64() is .Some(y) { return x == y }
+        if a.as_f64() is .Some(x) && b.as_f64() is .Some(y) { return x == y }
+    }
+    if a.is_object() {
+        if a.len() != b.len() { return false }
+        for key in pi.keys(a) {
+            let .Some(x) = a.get_view(key) else { return false }
+            let .Some(y) = b.get_view(key) else { return false }
+            if !equal(x, y) { return false }
+        }
+        return true
+    }
+    if a.is_array() {
+        let left = pi.items(a)
+        let right = pi.items(b)
+        if left.len() != right.len() { return false }
+        for i in 0..left.len() { if !equal(left[i], right[i]) { return false } }
+        return true
+    }
+    a == b
+}
+
+priv fn accepts(kind: str, x: std.json.Value) -> bool {
+    match kind {
+        "null" => x.is_null()
+        "object" => x.is_object()
+        "array" => x.is_array()
+        "string" => x.is_str()
+        "boolean" => x.is_bool()
+        "number" => x.is_number()
+        "integer" => x.as_f64() is .Some(n) && n.trunc() == n
+        _ => false
+    }
+}
+
+priv fn member(choices: std.json.Value, x: std.json.Value) -> bool {
+    for candidate in pi.items(choices) { if equal(x, candidate) { return true } }
+    false
+}
+
+priv fn typed_match(kinds: std.json.Value, x: std.json.Value) -> bool {
+    if kinds.as_str() is .Some(s) { return accepts(s, x) }
+    for kind in pi.items(kinds) {
+        if kind.as_str() is .Some(s) && accepts(s, x) { return true }
+    }
+    false
+}
+
+priv fn scalar(v: Validator, draft: Draft, rules: std.json.Value, x: std.json.Value, path: str, mut state: Eval) {
+    if rules.as_bool() == .Some(false) { issue(mut state, path, "false", "not allowed"); return }
+    if v.formats && x.as_str_view() is .Some(s) {
+        let name = pi.text(rules, "format")
+        if !valid_format(name, s) { issue(mut state, path, "format", "expected $name") }
+    }
+    if !v.validation { return }
+    if rules.get_view("type") is .Some(t) && !typed_match(t, x) {
+        let want = t.as_str() ?? t.encode()
+        issue(mut state, path, "type", "expected $want")
+        return
+    }
+    if rules.get_view("const") is .Some(c) && !equal(c, x) { issue(mut state, path, "const", "expected ${c.encode()}") }
+    if rules.get_view("enum") is .Some(choices) && !member(choices, x) {
+        issue(mut state, path, "enum", "expected one of ${choices.encode()}")
+    }
+    if x.as_str_view() is .Some(s) {
+        bounds(rules, path, std.text.char_count(s), "minLength", "maxLength", mut state)
+        if rules.get_view("pattern") is .Some(pattern) && pattern.as_str_view() is .Some(pat) &&
+            v.patterns.get_view(pat) is .Some(re) && !regex.is_match(re, s) {
+            issue(mut state, path, "pattern", "does not match pattern")
+        }
+        if draft == .Draft7 {
+            let json = pi.text(rules, "contentMediaType") == "application/json"
+            if pi.text(rules, "contentEncoding") == "base64" {
+                let .Ok(bytes) = try std.enc.base64_decode_vec(s, .Standard) else {
+                    issue(mut state, path, "contentEncoding", "invalid base64")
+                    return
+                }
+                if json && (try std.json.Value.parse_bytes(bytes)).is_err() {
+                    issue(mut state, path, "contentMediaType", "invalid JSON")
+                }
+            } else if json && (try std.json.Value.parse(s)).is_err() {
+                issue(mut state, path, "contentMediaType", "invalid JSON")
+            }
+        }
+    }
+    if x.as_f64() is .Some(number) {
+        for keyword in ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"] {
+            let .Some(arg) = rules.get_view(keyword) else { continue }
+            let .Some(n) = arg.as_f64() else { continue }
+            let reason = match keyword {
+                "minimum" if number < n => ">= "
+                "maximum" if number > n => "<= "
+                "exclusiveMinimum" if number <= n => "> "
+                "exclusiveMaximum" if number >= n => "< "
+                "multipleOf" if n > 0.0 && !multiple(number, n) => "multiple of "
+                _ => ""
+            }
+            if !reason.is_empty() { issue(mut state, path, keyword, "expected $reason${arg.encode()}") }
+        }
+    }
+}
+
+priv fn multiple(number: f64, divisor: f64) -> bool {
+    let quotient = number / divisor
+    if !quotient.is_finite() {
+        let reciprocal = 1.0 / divisor
+        return reciprocal.is_finite() && reciprocal.trunc() == reciprocal && number.trunc() == number
+    }
+    let nearest = quotient.round()
+    if nearest == 0.0 { return number == 0.0 }
+    (quotient - nearest).abs() <= 2.220446049250313e-16 * quotient.abs()
+}
+
+priv fn bounds(
+    rules: std.json.Value, path: str, len: u64, lower: str, upper: str, mut state: Eval,
+) {
+    let low = limit(rules, lower, 0)
+    let high = limit(rules, upper, std.u64.MAX)
+    if len < low { issue(mut state, path, lower, "expected >= $low") }
+    if len > high { issue(mut state, path, upper, "expected <= $high") }
+}
+
+// JSON Schema accepts whole decimal bounds such as 2.0.
+priv fn limit(rules: std.json.Value, key: str, fallback: u64) -> u64 {
+    let .Some(val) = rules.get_view(key) else { return fallback }
+    if val.as_u64() is .Some(n) { return n }
+    if val.as_f64() is .Some(n) && n >= 0.0 && n < std.u64.MAX.to_f64() && n.trunc() == n {
+        return n.to_u64()
+    }
+    fallback
+}
