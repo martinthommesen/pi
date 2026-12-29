@@ -6,6 +6,8 @@ pub shareable extern service Pipe {
     fn reap(pid: i32, mut status: i32, options: i32) -> i32 = "waitpid"
     fn handle(id: i32) -> u64 = "GetStdHandle"
     fn peek(h: u64, buf: u64, n: u32, read: u64, mut available: u32, left: u64) -> i32 = "PeekNamedPipe"
+    fn rename(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW"
+    fn last_error() -> u32 = "GetLastError"
 }
 
 /// A closed pipe counts as ready. The next read then observes EOF.

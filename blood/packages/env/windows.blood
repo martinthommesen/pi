@@ -1,0 +1,30 @@
+namespace pi.env
+
+// Use the same rename primitive as libuv. In particular, moving a directory onto a file,
+// over a directory or into itself has different results from POSIX rename emulation.
+priv fn win_rename(id: u32, path: str, to: str) -> Frame needs { Pipe } {
+    let .Ok(src) = try std.path.OsPath.from_str(path).to_win32_wide() else { return problem(id, "EINVAL", "Invalid source path") }
+    let .Ok(dst) = try std.path.OsPath.from_str(to).to_win32_wide() else { return problem(id, "EINVAL", "Invalid destination path") }
+    let ok = Pipe.rename(src.view_of(), dst.view_of(), 1)
+    let error = Pipe.last_error()
+    if ok != 0 { return empty(id) }
+    let code = match error {
+        1 => "EISDIR"
+        2 | 3 | 15 | 123 | 161 | 267 | 4392 => "ENOENT"
+        5 | 1314 => "EPERM"
+        17 => "EXDEV"
+        19 => "EROFS"
+        32 | 33 => "EBUSY"
+        39 | 82 | 112 => "ENOSPC"
+        80 | 183 => "EEXIST"
+        13 | 87 | 122 | 131 | 1464 => "EINVAL"
+        145 => "ENOTEMPTY"
+        206 => "ENAMETOOLONG"
+        740 | 1920 => "EACCES"
+        1921 => "ELOOP"
+        _ => "EIO"
+    }
+    let out = problem(id, code, "$code: rename '$path' -> '$to' (Windows error $error)", path)
+    out.json = pi.extend(out.json.clone(), [("syscall", .Str("rename")), ("dest", .Str(to.clone()))])
+    out
+}

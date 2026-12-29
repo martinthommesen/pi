@@ -1,6 +1,6 @@
 Package {
     name: "pi.env"
-    ffi: Ffi { symbols: ["GetStdHandle", "PeekNamedPipe", "prctl", "waitpid"] }
+    ffi: Ffi { symbols: ["GetStdHandle", "PeekNamedPipe", "MoveFileExW", "GetLastError", "prctl", "waitpid"] }
     deps: [
         Dep { name: "pi.core" }
         Dep { name: "pi.http" }

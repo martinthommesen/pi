@@ -21,7 +21,7 @@ priv fn hello() -> std.json.Value needs { std.os.Libc, std.sys.Fs, std.sys.Env }
 
 priv fn file_system(
     mut h: Handles, f: Frame, op: str, path: str,
-) -> Frame needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Random } fails { std.sys.IoError } {
+) -> Frame needs { std.os.Libc, Pipe, std.sys.Fs, std.sys.Env, std.sys.Random } fails { std.sys.IoError } {
     let id = f.id
     let key = pi.count(f.json, "handle")
     if h.table.len() >= MAX_HANDLES && (op == "open" || op == "opendir" || (op == "write" && (pi.flag(f.json, "keep") || pi.flag(f.json, "stage")))) {
@@ -71,14 +71,8 @@ priv fn file_system(
         "rename" => {
             let to = pi.text(f.json, "to")
             if to.is_empty() || to.contains("\x00") { return problem(id, "EINVAL", "Expected a destination") }
-            if (try std.sys.Fs.rename(path, to)) is .Err(e) {
-                // Blood normalizes directory replacement errors to POSIX. Node's
-                // MoveFileExW reports ERROR_ACCESS_DENIED for these conflicts.
-                if std.os.target() is .Windows && (e.kind == .IsDir || e.kind == .NotDir || e.kind == .NotEmpty) {
-                    fail std.sys.io(.NotPermitted, to)
-                }
-                fail e
-            }
+            if std.os.target() is .Windows { return win_rename(id, path, to) }
+            std.sys.Fs.rename(path, to)?
         }
         "rm" => {
             let stat = try std.sys.Fs.lstat(path)
@@ -118,7 +112,7 @@ priv fn file_system(
     empty(id)
 }
 
-priv fn dispatch(mut h: Handles, f: Frame) -> Frame needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Random } {
+priv fn dispatch(mut h: Handles, f: Frame) -> Frame needs { std.os.Libc, Pipe, std.sys.Fs, std.sys.Env, std.sys.Random } {
     let op = pi.text(f.json, "op")
     let path = pi.text(f.json, "path")
     match try file_system(mut h, f, op, path) {
