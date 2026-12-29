@@ -63,6 +63,9 @@ pub fn Session.append(mut s: Session, kind: str, move fields: Vec<(str, std.json
         ("type", .Str(kind.clone())), ("id", .Str(id.clone())), ("parentId", parent),
         ("timestamp", .Str(pi.iso_time(pi.now()))),
     ]), move fields)
+    if kind == "compaction" && pi.text(entry, "firstKeptEntryId").is_empty() {
+        entry = pi.extend(move entry, [("firstKeptEntryId", .Str(id.clone()))])
+    }
     if kind == "session_info" { s.name = pi.text(entry, "name") }
     s.leaf = id
     s.entries.push(entry)
@@ -166,16 +169,58 @@ pub fn session(a: Args, cwd: str, dir: str, settings: std.json.Value) -> Session
 
 pub struct Replay {
     messages: Vec<std.json.Value> = [],
+    ids: Vec<str> = [],
+    checkpoint: std.json.Value = .Null,
     provider: str = "",
     model: str = "",
     thinking: str = "",
     store: std.json.Value = .Null,
 }
 
+priv fn projected_message(entry: std.json.Value, stamp: u64) -> std.json.Value {
+    match pi.text(entry, "type") {
+        "message" => pi.field(entry, "message")
+        "custom_message" => pi.extend(pi.without(entry, ["type", "id", "parentId"]), [
+            ("role", .Str("custom")), ("timestamp", pi.number(stamp)),
+        ])
+        "branch_summary" => pi.obj([
+            ("role", .Str("branchSummary")), ("summary", pi.field(entry, "summary")),
+            ("fromId", pi.field(entry, "fromId")), ("timestamp", pi.number(stamp)),
+        ])
+        "compaction" => pi.obj([
+            ("role", .Str("compactionSummary")), ("summary", pi.field(entry, "summary")),
+            ("tokensBefore", pi.field(entry, "tokensBefore")), ("timestamp", pi.number(stamp)),
+        ])
+        _ => .Null
+    }
+}
+
+priv fn project(mut replay: Replay, entry: std.json.Value, edits: Map<str, std.json.Value>) {
+    let id = pi.text(entry, "id")
+    let time = std.time.parse_rfc3339(pi.text(entry, "timestamp")) ?? std.time.Timestamp { ns: 0 }
+    let msg = projected_message(entry, if time.ns <= 0 { 0 } else { time.ns.to_u64() / 1000000 })
+    if msg.is_null() { return }
+    if (try edits.get(id)) is .Ok(edit) {
+        if edit.is_null() { return }
+        let role = pi.text(msg, "role")
+        if role == "user" || role == "assistant" || role == "toolResult" || role == "custom" {
+            let content = pi.field(edit, "content")
+            if (role == "assistant" || role == "toolResult") && content.as_str() is .Some(text) {
+                content = pi.array([pi.ai.text_block(text)])
+            }
+            msg = pi.extend(move msg, [("content", content)])
+        }
+    }
+    replay.ids.push(id)
+    replay.messages.push(msg)
+}
+
 pub fn Session.replay(s: Session) -> Replay {
     let state = Replay {}
-    let ids = Vec.new<str>()
-    for entry in s.branch() {
+    let path = s.branch()
+    let latest = path.len()
+    for i in 0..path.len() {
+        let entry = path[i]
         match pi.text(entry, "type") {
             "model_change" => { state.provider = pi.text(entry, "provider"); state.model = pi.text(entry, "modelId") }
             "thinking_level_change" => state.thinking = pi.text(entry, "thinkingLevel")
@@ -185,27 +230,43 @@ pub fn Session.replay(s: Session) -> Replay {
                     state.provider = pi.text(msg, "provider", state.provider)
                     state.model = pi.text(msg, "model", state.model)
                 }
-                ids.push(pi.text(entry, "id"))
-                state.messages.push(msg)
             }
             "custom" => if pi.text(entry, "customType") == "codemode-store" {
                 let data = pi.field(entry, "data")
                 state.store = pi.merge(pi.without(state.store, pi.string_list(pi.field(data, "delete"))), pi.field(data, "set"))
             }
-            "custom_message" => state.messages.push(pi.extend(pi.without(entry, ["type", "id", "parentId"]), [("role", .Str("custom"))]))
-            "compaction" => {
-                let keep = pi.text(entry, "firstKeptEntryId")
-                let messages: Vec<std.json.Value> = [pi.ai.user(.Str("Summary of earlier conversation:\n${pi.text(entry, "summary")}"), 0)]
-                let found = false
-                for i in 0..ids.len() {
-                    if ids[i] == keep { found = true }
-                    if found && i < state.messages.len() { messages.push(state.messages[i].clone()) }
-                }
-                state.messages = messages
-                ids = []
-            }
+            "compaction" => latest = i
             _ => ()
         }
+    }
+    // Locate the kept boundary in the raw path. It may point at metadata or
+    // fall before an older checkpoint. Only the latest checkpoint contributes.
+    let first = 0u64
+    if latest < path.len() {
+        state.checkpoint = path[latest].clone()
+        let keep = pi.text(path[latest], "firstKeptEntryId")
+        first = latest + 1
+        for i in 0..latest { if pi.text(path[i], "id") == keep { first = i; break } }
+    }
+    let edits = Map.new<str, std.json.Value>()
+    for i in first..path.len() {
+        let entry = path[i]
+        if pi.text(entry, "type") == "context_edit" {
+            edits.insert(pi.text(entry, "targetId"), pi.field(entry, "replacement"))
+        }
+    }
+    if latest < path.len() {
+        if path[latest].get_view("systemMessage") is .Some(system) && system.is_object() {
+            state.ids.push(pi.text(path[latest], "id"))
+            state.messages.push(system.to_owned())
+        }
+        project(mut state, path[latest], edits)
+    }
+    for i in first..path.len() {
+        let entry = path[i]
+        if pi.text(entry, "type") == "compaction" { continue }
+        if i < latest && latest < path.len() && pi.text(pi.field(entry, "message"), "role") == "system" { continue }
+        project(mut state, entry, edits)
     }
     state
 }

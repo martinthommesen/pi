@@ -67,6 +67,13 @@ priv fn dispatch(
 {
     let kind = pi.text(cmd, "type")
     if kind == "extension_ui_response" { return }
+    if kind == "compact" {
+        if (try engine.compact(mut rt, pi.text(cmd, "customInstructions"), cmd)) is .Err(e) {
+            json_line(response(cmd, .Null, e.message))?
+        }
+        rpc_events(mut rpc, mut rt, mut engine)?
+        return
+    }
     if kind == "abort_bash" {
         if rpc.shell.busy() {
             rpc.shell.abort()
@@ -129,12 +136,12 @@ priv fn serve_rpc(
             rpc_events(mut rpc, mut rt, mut engine)?
             return 130
         }
-        let busy = !rt.agent.idle() || rpc.shell.busy()
+        let busy = rt.busy() || rpc.shell.busy()
         if !rpc.eof && pi.env.input_ready(if busy { 0u32 } else { 50u32 }) {
             commands(mut rpc, mut rt, mut engine, catalog, auth, a)?
         }
         if rpc.shell.busy() { run_shell(mut rpc, mut rt)? }
-        if !rt.agent.idle() {
+        if rt.busy() {
             engine.poll(mut rt, auth, 5000000)
             rpc_events(mut rpc, mut rt, mut engine)?
         } else if rpc.shell.busy() { std.sys.Clock.sleep(std.time.Duration { ns: 3000000 }) }

@@ -176,7 +176,7 @@ pub fn accept(mut engine: Engine, mut rt: Runtime, cmd: std.json.Value) -> std.j
         if behavior != "steer" && behavior != "follow_up" && behavior != "followUp" {
             fail invalid("Agent is already processing a prompt. Specify streamingBehavior to queue the new message.")
         }
-        rt.agent.enqueue(move message, behavior == "steer")
+        rt.agent.enqueue(expand_message(rt.config, move message), behavior == "steer")
     }
     pi.obj([("disposition", .Str(disposition))])
 }

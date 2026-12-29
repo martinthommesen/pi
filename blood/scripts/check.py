@@ -6,8 +6,10 @@ import subprocess
 import tempfile
 
 from catalog import install
+import compaction_test
 import conversations
 import psychoscript
+import resources_test
 import rpc_test
 import search_tools
 import transport_test
@@ -57,6 +59,8 @@ def main():
             raise RuntimeError(f"unexpected pi-env paths {paths!r}")
     conversations.main()
     rpc_test.main()
+    resources_test.main()
+    compaction_test.main()
     transport_test.main()
 
 

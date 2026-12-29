@@ -1,0 +1,115 @@
+// Summary runs use the same cancellable client and retry policy as assistant turns.
+namespace pi.coding
+
+pub fn Engine.compact(mut e: Engine, mut rt: Runtime, focus: str = "", cmd: std.json.Value = .Null)
+    needs { std.sys.Clock } fails { pi.core.Error }
+{
+    if rt.busy() { fail invalid("Wait for this turn to finish before compacting") }
+    let summary = prepare(rt, "manual", focus)?
+    summary.command = cmd.clone()
+    begin_summary(mut e, mut rt, move summary)
+}
+
+priv fn begin_summary(mut e: Engine, mut rt: Runtime, move work: Compaction) {
+    rt.agent.events.push(pi.agent.event("compaction_start", [("reason", .Str(work.reason.clone()))]))
+    rt.compacting = true
+    e.summaries.push(work)
+}
+
+priv fn end_summary(mut rt: Runtime, work: Compaction, result: std.json.Value, error: str, aborted: bool = false) {
+    let retry = work.reason == "overflow" && !result.is_null()
+    let event = pi.agent.event("compaction_end", [
+        ("reason", .Str(work.reason.clone())), ("aborted", .Bool(aborted)), ("willRetry", .Bool(retry)),
+    ])
+    if !result.is_null() { event = pi.extend(move event, [("result", result.clone())]) }
+    if !aborted && !error.is_empty() { event = pi.extend(move event, [("errorMessage", .Str(error.clone()))]) }
+    rt.agent.events.push(move event)
+    if !work.command.is_null() { rt.agent.events.push(response(work.command, result, error)) }
+    rt.compacting = false
+}
+
+priv fn save_summary(mut rt: Runtime, work: Compaction, text: str) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    let usage = work.usage.json(work.agent.model)
+    let summary = if work.partial.is_empty() { text.clone() } else { "${work.partial}\n\n---\n\n**Turn context**\n\n$text" }
+    let next = rt.session.clone()
+    next.append("compaction", [
+        ("firstKeptEntryId", .Str(work.first.clone())), ("summary", .Str(summary)),
+        ("tokensBefore", pi.number(work.before)), ("usage", usage), ("details", work.details.clone()),
+    ])?
+    let messages = next.replay().messages
+    let estimate = 0u64
+    for msg in messages { estimate += footprint(msg) }
+    let entry = next.entries[next.entries.len() - 1]
+    let result = pi.extend(pi.without(entry, ["id", "type", "timestamp", "parentId"]), [("estimatedTokensAfter", pi.number(estimate))])
+    next.flush()?
+    rt.agent.context.messages = messages
+    rt.session = next
+    result
+}
+
+priv fn summary_updates(mut rt: Runtime, mut work: Compaction) {
+    for ev in move work.agent.take_events() {
+        let kind = pi.text(ev, "type")
+        if kind == "auto_retry_start" {
+            let fields = pi.without(ev, ["type"])
+            rt.agent.events.push(pi.extend(move fields, [("type", .Str("summarization_retry_scheduled"))]))
+            work.retrying = true
+        } else if kind == "agent_start" && work.retrying {
+            rt.agent.events.push(pi.agent.event("summarization_retry_attempt_start", [
+                ("source", .Str("compaction")), ("reason", .Str(work.reason.clone())),
+            ]))
+        } else if kind == "auto_retry_end" {
+            rt.agent.events.push(pi.agent.event("summarization_retry_finished"))
+            work.retrying = false
+        }
+    }
+}
+
+priv fn summary_text(mut work: Compaction) -> str fails { pi.core.Error } {
+    let assistant = work.agent.last
+    let reason = pi.text(assistant, "stopReason")
+    if reason == "error" || reason == "aborted" { fail invalid(pi.text(assistant, "errorMessage", "Summarization failed")) }
+    if reason == "length" { fail invalid("Summary exceeded the model's output limit") }
+    let text = pi.ai.message_text(assistant)
+    if text.trim().is_empty() { fail invalid("Model returned an empty summary") }
+    let u = pi.ai.usage_from(pi.field(assistant, "usage"))
+    work.usage.input += u.input
+    work.usage.output += u.output
+    work.usage.cache_read += u.cache_read
+    work.usage.cache_write += u.cache_write
+    text
+}
+
+priv fn poll_summary(mut e: Engine, mut rt: Runtime, auth: pi.ai.Credentials, wait: u64)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random }
+{
+    let .Some(work) = e.summaries.try_remove(0) else { rt.compacting = false; return }
+    e.client.poll(mut work.agent, auth, wait)
+    summary_updates(mut rt, mut work)
+    if !work.agent.idle() && work.agent.phase != .Tools { e.summaries.push(work); return }
+    let result = try {
+        let text = summary_text(mut work)?
+        if !work.next.is_empty() {
+            work.agent.context.messages.clear()
+            let prompt = std.mem.replace(mut work.next, "")
+            work.agent.prompt([pi.ai.user(.Str(prompt), pi.now())])?
+            work.partial = text
+            e.summaries.push(work)
+            return
+        }
+        save_summary(mut rt, work, text)?
+    }
+    let retry = work.reason == "overflow" && result.is_ok()
+    match result {
+        .Err(err) => end_summary(mut rt, work, .Null, err.message)
+        .Ok(data) => end_summary(mut rt, work, data, "")
+    }
+    if !work.pending.is_null() || retry {
+        let prompts: Vec<std.json.Value> = if retry { [] } else { [work.pending.clone()] }
+        if (try rt.agent.prompt(move prompts)) is .Err(err) {
+            rt.agent.events.push(pi.agent.event("error", [("errorMessage", .Str(err.message))]))
+        }
+    }
+}

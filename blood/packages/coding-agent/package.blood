@@ -11,5 +11,6 @@ Package {
         Dep { name: "pi.codemode", allow_ffi: true, caps: [.Env, .Fs] }
         Dep { name: "md", source: .Blood }
         Dep { name: "html", source: .Blood }
+        Dep { name: "yaml", source: .Blood }
     ]
 }

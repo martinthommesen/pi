@@ -6,6 +6,8 @@ pub struct Config {
     cwd: str,
     trusted: bool,
     values: std.json.Value,
+    resources: Vec<Resource> = [],
+    diagnostics: Vec<str> = [],
 }
 
 pub fn ancestors(path: str) -> Vec<str> {
@@ -43,14 +45,19 @@ priv fn merge_settings(base: std.json.Value, overrides: std.json.Value) -> std.j
     result
 }
 
-pub fn config(a: Args, dir: str, cwd: str) -> Config needs { std.sys.Fs, std.os.Libc } fails { pi.core.Error } {
-    let values = pi.env.read_json(pi.env.join(dir, "settings.json"))?
+pub fn config(a: Args, dir: str, cwd: str) -> Config needs { std.sys.Fs, std.os.Libc, std.sys.Env } fails { pi.core.Error } {
+    let global = pi.env.read_json(pi.env.join(dir, "settings.json"))?
+    let values = global.clone()
     let local = pi.env.read_json(pi.env.join(cwd, ".pi/settings.json"))?
     let trust = trusted(a, dir, cwd)?
     if trust { values = merge_settings(values, local) }
     else if pi.has(local, "sessionDir") { values = pi.extend(move values, [("sessionDir", pi.field(local, "sessionDir"))]) }
     let bin = if (try std.os.self_path()) is .Ok(path) { pi.env.parent(path) } else { "" }
-    Config { dir: dir.clone(), bin_dir: bin, cwd: cwd.clone(), trusted: trust, values }
+    let cfg = Config { dir: dir.clone(), bin_dir: bin, cwd: cwd.clone(), trusted: trust, values }
+    let found = resources(a, cfg, global, local)?
+    cfg.resources = found.resources
+    cfg.diagnostics = found.diagnostics
+    cfg
 }
 
 priv fn maybe_file(path: str, fallback: str = "") -> str needs { std.sys.Fs } fails { pi.core.Error } {
@@ -99,6 +106,7 @@ pub fn system_prompt(a: Args, cfg: Config, tools: Vec<std.json.Value>) -> str ne
             }
         }
     }
+    if !tools.is_empty() { prompt.push(skill_prompt(cfg)) }
     prompt.push("\n\nCurrent working directory: ${cfg.cwd}")
     prompt
 }

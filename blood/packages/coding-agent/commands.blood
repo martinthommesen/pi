@@ -77,7 +77,7 @@ pub fn handle(cmd: std.json.Value, mut rt: Runtime, mut engine: Engine, catalog:
             else { rt.agent.max_retries = if on { pi.count(pi.field(rt.config.values, "retry"), "maxRetries", 3) } else { 0u64 } }
         }
         "export_html" => return pi.obj([("path", .Str(export_html(rt.session, pi.text(cmd, "outputPath"))?))])
-        "get_commands" => return pi.obj([("commands", pi.array([]))])
+        "get_commands" => return pi.obj([("commands", pi.array(rt.config.commands()))])
         _ => fail invalid("Unknown command: $kind")
     }
     .Null

@@ -1,9 +1,13 @@
 """Drive the native daemon through Pi's existing client and Durable's conformance suite."""
+from contextlib import closing
+import json
 import os
 import subprocess
 from pathlib import Path
 
 from conversations import answer, calls, project, results
+from compaction_test import checkpoint
+from rpc_test import Client
 
 ROOT = Path(__file__).resolve().parents[2]
 VITEST = ROOT / "node_modules" / "vitest" / "dist" / "cli.js"
@@ -18,11 +22,17 @@ def sessions():
         p.send(calls(("codemode", {"code": "store('status', 'saved')"})), answer("ok"))
         p.cli(*args, "--name", "From Blood", "one")
         file, = (p.agent / "sessions").glob("*/*.jsonl")
+        compact, expected = checkpoint(p)
+        reference = p.root / "reference.json"
+        reference.write_text(json.dumps(expected), encoding="utf-8")
         subprocess.run(
             ["node", VITEST, "--run", "test/session.test.ts"],
             cwd=ROOT / "blood",
-            env={**os.environ, "PI_BLOOD_SESSION": str(file), "PI_OFFLINE": "1"}, timeout=120, check=True,
+            env={**os.environ, "PI_BLOOD_SESSION": str(file), "PI_OFFLINE": "1",
+                 "PI_COMPACT_SESSION": str(compact), "PI_REFERENCE": str(reference)}, timeout=120, check=True,
         )
+        with closing(Client(p)) as c:
+            assert c.call("get_messages")["messages"] == json.loads(reference.read_text(encoding="utf-8"))
         p.send(calls(("codemode", {"code": "return [load('status'),load('version')]"})), answer("ok"))
         output = results(p.events(*args, "two"))
         assert any(m.get("content") == "Added by reference" for m in p.request()["messages"])

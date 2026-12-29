@@ -77,6 +77,7 @@ priv fn run(a: Args) -> u8
         return 0
     }
     let rt = runtime(a, dir, cwd, catalog, auth)?
+    for diagnostic in rt.config.diagnostics { std.sys.Stdio.eprintln("pi: ${pi.visible(diagnostic)}") }
     let watched: Vec<std.sys.Signal> = if std.os.target() is .Windows { [.Int] } else { [.Int, .Term, .Hup] }
     let signals = std.sys.Signals.open(watched)?
     let engine = Engine.new()

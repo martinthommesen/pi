@@ -6,6 +6,8 @@ pub linear struct Engine {
     priv client: pi.agent.Client,
     priv runner: pi.tools.Runner,
     priv scripts: Vec<pi.codemode.Run> = [],
+    priv summaries: Vec<Compaction> = [],
+    priv recovered: bool = false,
     priv settled: bool = true,
 }
 
@@ -19,13 +21,30 @@ pub fn Engine.close(move e: Engine) needs { std.sys.Net, std.sys.Process } {
 }
 
 pub fn Engine.abort(mut e: Engine, mut rt: Runtime) needs { std.sys.Net, std.sys.Process, std.sys.Clock } {
+    if e.summaries.try_remove(0) is .Some(summary) {
+        e.client.abort(mut summary.agent)
+        end_summary(mut rt, summary, .Null, "Compaction aborted", true)
+        rt.agent.aborted = true
+        rt.agent.abort_turn(pi.now())
+        return
+    }
     if move e.scripts.try_remove(0) is .Some(script) { let _ = script.close() }
     e.runner.abort()
     e.client.abort(mut rt.agent)
 }
 
-pub fn Engine.prompt(mut e: Engine, mut rt: Runtime, move msg: std.json.Value) fails { pi.core.Error } {
-    rt.agent.prompt([msg])?
+pub fn Engine.prompt(mut e: Engine, mut rt: Runtime, move msg: std.json.Value) needs { std.sys.Clock } fails { pi.core.Error } {
+    if rt.busy() { fail invalid("Agent is already processing a prompt") }
+    let expanded = expand_message(rt.config, move msg)
+    e.recovered = false
+    if should_compact(rt) && (try prepare(rt, "threshold", "")) is .Ok(summary) {
+        summary.pending = expanded
+        rt.agent.aborted = false
+        begin_summary(mut e, mut rt, move summary)
+        e.settled = false
+        return
+    }
+    rt.agent.prompt([expanded])?
     e.settled = false
 }
 
@@ -55,6 +74,10 @@ priv fn finish_script(mut rt: Runtime, state: pi.codemode.State)
 pub fn Engine.poll(mut e: Engine, mut rt: Runtime, auth: pi.ai.Credentials, wait_ns: u64 = 0)
     needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random }
 {
+    if rt.compacting {
+        poll_summary(mut e, mut rt, auth, wait_ns)
+        return
+    }
     if !e.scripts.is_empty_linear() {
         if e.scripts[0].poll(wait_ns) {
             if move e.scripts.try_remove(0) is .Some(script) {
@@ -92,7 +115,26 @@ pub fn Engine.events(mut e: Engine, mut rt: Runtime) -> Vec<std.json.Value>
             dirty = true
         }
     }
-    if rt.agent.idle() && !e.settled {
+    if !rt.compacting && !e.settled && rt.auto_compact && !rt.agent.aborted {
+        if rt.agent.idle() && !e.recovered && overflow(rt.agent.last) {
+            let target = rt.session.leaf.clone()
+            rt.session.append("context_edit", [("targetId", .Str(target)), ("replacement", .Null)])?
+            rt.agent.context.messages = rt.session.replay().messages
+            e.recovered = true
+            if (try prepare(rt, "overflow", "")) is .Ok(summary) {
+                begin_summary(mut e, mut rt, move summary)
+                for event in move rt.agent.take_events() { events.push(event) }
+            }
+        } else if rt.agent.phase == .Request && rt.agent.turns > 1 && should_compact(rt) {
+            let after_turn = false
+            for event in events { if pi.text(event, "type") == "turn_end" { after_turn = true } }
+            if after_turn && (try prepare(rt, "threshold", "")) is .Ok(summary) {
+                begin_summary(mut e, mut rt, move summary)
+                for event in move rt.agent.take_events() { events.push(event) }
+            }
+        }
+    }
+    if !rt.busy() && !e.settled {
         events.push(pi.agent.event("agent_settled", [("aborted", .Bool(rt.agent.aborted))]))
         e.settled = true
         dirty = true

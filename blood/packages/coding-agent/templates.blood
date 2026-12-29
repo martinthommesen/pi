@@ -1,0 +1,107 @@
+// A prompt template is a single pass over the original text. Inserted values
+// are literal data even if they contain another dollar substitution.
+namespace pi.coding
+
+pub fn command_args(text: str) -> Vec<str> {
+    let args = Vec.new<str>()
+    let pos = 0u64
+    while pos < text.len {
+        if text.byte(pos) <= 32 { pos += 1; continue }
+        let quote = text.byte(pos)
+        let value = ""
+        if quote == 34 || quote == 39 {
+            let i = pos + 1
+            let start = i
+            let closed = false
+            while i < text.len {
+                let c = text.byte(i)
+                if c == 92 && i + 1 < text.len && text.byte(i + 1) == quote {
+                    value.push(text[start..i])
+                    value.push(text[i + 1..i + 2])
+                    i += 2
+                    start = i
+                    continue
+                }
+                if c == quote {
+                    value.push(text[start..i])
+                    pos = i + 1
+                    closed = true
+                    break
+                }
+                i += 1
+            }
+            if !closed { value = "" }
+        }
+        let start = pos
+        while pos < text.len && text.byte(pos) > 32 { pos += 1 }
+        value.push(text[start..pos])
+        args.push(value)
+    }
+    args
+}
+
+priv fn argument(args: Vec<str>, key: str) -> Option<str> {
+    if key == "@" || key == "ARGUMENTS" { return .Some(std.text.join(args, " ")) }
+    if key.is_empty() { return .None }
+    for i in 0..key.len { if !std.text.is_ascii_digit(key.byte(i)) { return .None } }
+    let n = std.num.parse_u64(key) ?? 0
+    if n == 0 || n > args.len() { return .Some("") }
+    .Some(args[n - 1].clone())
+}
+
+priv fn braced(args: Vec<str>, inside: str) -> Option<str> {
+    if (try std.text.split_once(inside, ":-")) is .Ok(pair) {
+        let .Some(item) = argument(args, pair.before) else { return .None }
+        return .Some(if item.is_empty() { pair.after.clone() } else { item })
+    }
+    if !inside.starts_with("@:") { return .None }
+    let fields = inside.split(":")
+    if fields.len() > 3 { return .None }
+    let start: Option<u64> = try std.num.parse_u64(fields[1])
+    let .Some(index) = start else { return .None }
+    let from = pi.min(pi.max(1, index) - 1, args.len())
+    let count = args.len() - from
+    if fields.len() == 3 {
+        let width: Option<u64> = try std.num.parse_u64(fields[2])
+        let .Some(n) = width else { return .None }
+        count = pi.min(n, count)
+    }
+    let selected = Vec.new<str>()
+    for i in from..from + count { selected.push(args[i].clone()) }
+    .Some(std.text.join(selected, " "))
+}
+
+pub fn substitute(content: str, args: Vec<str>) -> str {
+    let output = ""
+    let at = 0u64
+    while at < content.len {
+        let dollar = std.bytes.find_byte(content, at, content.len, 36)
+        output.push(content[at..dollar])
+        if dollar == content.len { break }
+        at = dollar + 1
+        let end = at
+        if at < content.len && content.byte(at) == 123 {
+            let close = std.bytes.find_byte(content, at + 1, content.len, 125)
+            if close < content.len && braced(args, content[at + 1..close]) is .Some(text) {
+                output.push(text)
+                at = close + 1
+                continue
+            }
+        } else if at < content.len && content.byte(at) == 64 { end += 1 }
+        else if content[at..content.len].starts_with("ARGUMENTS") { end += 9 }
+        else { while end < content.len && std.text.is_ascii_digit(content.byte(end)) { end += 1 } }
+        if end > at && argument(args, content[at..end]) is .Some(text) { output.push(text); at = end }
+        else { output.push("$$") }
+    }
+    output
+}
+
+test "template parsing preserves empty and unmatched quotes, escaped quotes and apostrophes" {
+    let args = command_args(r#"one "" doesn't "say \"hi\"" 'missing quote"#)
+    assert args.len() == 6
+    assert args[1] == "" && args[2] == "doesn't" && args[3] == "say \"hi\""
+    assert args[4] == "'missing" && args[5] == "quote"
+    assert substitute(r#"a=$1 b=${2:-default} c=${@:3:2} end=$8"#, args) == "a=one b=default c=doesn't say \"hi\" end="
+    assert substitute(r#"${1:-$2} $ARGUMENTS $@ ${@:0} $BASH"#, [r#"$1"#, "x"]) == r#"$1 $1 x $1 x $1 x $BASH"#
+    assert substitute(r#"${@:-default} ${ARGUMENTS:-$1}"#, []) == r#"default $1"#
+}

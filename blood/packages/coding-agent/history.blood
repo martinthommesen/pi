@@ -27,40 +27,50 @@ pub fn stats(rt: Runtime) -> std.json.Value {
     let results: u64 = 0
     let totals = pi.ai.Usage {}
     let cost: f64 = 0.0
-    let messages = rt.agent.context.messages
-    for msg in messages {
-        match pi.text(msg, "role") {
-            "user" => users += 1
-            "assistant" => {
-                assistants += 1
-                calls += pi.ai.tool_calls(msg).len()
-                let data = pi.field(msg, "usage")
-                let u = pi.ai.usage_from(data)
-                totals.input += u.input
-                totals.output += u.output
-                totals.cache_read += u.cache_read
-                totals.cache_write += u.cache_write
-                cost += pi.real(pi.field(data, "cost"), "total")
+    let count = 0u64
+    for entry in rt.session.entries {
+        let kind = pi.text(entry, "type")
+        let data = pi.field(entry, "usage")
+        if kind == "message" {
+            let msg = pi.field(entry, "message")
+            count += 1
+            match pi.text(msg, "role") {
+                "user" => users += 1
+                "assistant" => { assistants += 1; calls += pi.ai.tool_calls(msg).len() }
+                "toolResult" => results += 1
+                _ => ()
             }
-            "toolResult" => results += 1
-            _ => ()
-        }
+            data = pi.field(msg, "usage")
+        } else if kind != "usage" && kind != "branch_summary" && kind != "compaction" { continue }
+        if !data.is_object() { continue }
+        let u = pi.ai.usage_from(data)
+        totals.input += u.input
+        totals.output += u.output
+        totals.cache_read += u.cache_read
+        totals.cache_write += u.cache_write
+        cost += pi.real(pi.field(data, "cost"), "total")
     }
     let tokens = pi.obj([
         ("input", pi.number(totals.input)), ("output", pi.number(totals.output)),
         ("cacheRead", pi.number(totals.cache_read)), ("cacheWrite", pi.number(totals.cache_write)), ("total", pi.number(totals.tokens())),
     ])
     let window = rt.agent.model.context_window
-    let used = estimate(messages)
+    let used = estimate(rt.agent.context.messages)
     let context = pi.obj([
         ("tokens", pi.number(used)), ("contextWindow", pi.number(window)),
         ("percent", pi.decimal(used.to_f64() * 100.0 / pi.max(1, window).to_f64())),
     ])
     let data = pi.obj([
         ("sessionId", .Str(rt.session.id())), ("userMessages", pi.number(users)), ("assistantMessages", pi.number(assistants)),
-        ("toolCalls", pi.number(calls)), ("toolResults", pi.number(results)), ("totalMessages", pi.number(messages.len())),
-        ("tokens", tokens), ("cost", pi.decimal(cost)), ("contextUsage", context),
+        ("toolCalls", pi.number(calls)), ("toolResults", pi.number(results)), ("totalMessages", pi.number(count)),
+        ("tokens", tokens), ("cost", pi.decimal(cost)),
     ])
+    if !rt.agent.model.id.is_empty() && window != 0 {
+        if !rt.session.fresh_usage() {
+            context = pi.extend(move context, [("tokens", .Null), ("percent", .Null)])
+        }
+        data = pi.extend(move data, [("contextUsage", context)])
+    }
     if !rt.session.file.is_empty() { data = pi.extend(move data, [("sessionFile", .Str(rt.session.file.clone()))]) }
     data
 }

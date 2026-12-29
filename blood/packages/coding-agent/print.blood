@@ -62,7 +62,7 @@ priv fn one_shot(
         let content: std.json.Value = if i == 0 { initial_content(a, rt.tools, piped)? } else { .Str(a.word(i)) }
         engine.prompt(mut rt, pi.ai.user(move content, pi.now()))?
         print_events(mut engine, mut rt, json)?
-        while !rt.agent.idle() {
+        while rt.busy() {
             if std.sys.Signals.try_recv(signals)?.is_some() { engine.abort(mut rt) }
             else { engine.poll(mut rt, auth, 10000000) }
             print_events(mut engine, mut rt, json)?
