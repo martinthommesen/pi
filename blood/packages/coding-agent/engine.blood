@@ -11,14 +11,14 @@ pub linear struct Engine {
 
 pub fn Engine.new() -> Engine { Engine { client: pi.agent.Client.new(), runner: pi.tools.Runner.new() } }
 
-pub fn Engine.close(move e: Engine) needs { std.sys.Net, std.sys.Fs, std.sys.Process } {
+pub fn Engine.close(move e: Engine) needs { std.sys.Net, std.sys.Process } {
     let Engine { client, runner, scripts, .. } = move e
     client.close()
     runner.close()
     Vec.drain_with<pi.codemode.Run>(move scripts) { move script => let _ = script.close() }
 }
 
-pub fn Engine.abort(mut e: Engine, mut rt: Runtime) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn Engine.abort(mut e: Engine, mut rt: Runtime) needs { std.sys.Net, std.sys.Process, std.sys.Clock } {
     if move e.scripts.try_remove(0) is .Some(script) { let _ = script.close() }
     e.runner.abort()
     e.client.abort(mut rt.agent)

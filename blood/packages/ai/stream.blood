@@ -22,7 +22,7 @@ pub linear struct Stream {
 }
 
 pub fn stream(model: Model, access: Access, context: Context, options: Options, updates: bool = true) -> Stream
-    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+    needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock } fails { pi.core.Error }
 {
     let req = chat_request(model, access, context, options)?
     let started = std.sys.Clock.now()
@@ -105,7 +105,7 @@ pub fn Decoder.accept(mut d: Decoder, mut a: Assistant, chunk: pi.http.Chunk) fa
 pub fn Stream.status(s: Stream) -> u64 { s.decoder.status }
 pub fn Stream.retry_ms(s: Stream) -> u64 { s.decoder.retry_ms }
 
-pub fn Stream.poll(mut s: Stream, wait_ns: u64 = 0) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+pub fn Stream.poll(mut s: Stream, wait_ns: u64 = 0) -> bool needs { std.sys.Net, std.sys.Clock } {
     if s.assistant.complete { return true }
     let ended = try {
         let chunk = s.transport.poll(wait_ns)?
@@ -126,14 +126,14 @@ pub fn Stream.cancel(mut s: Stream, reason: str = "Request was aborted") needs {
     s.assistant.stop(reason, (std.sys.Clock.now() - s.started) / 1000000, true)
 }
 
-pub fn Stream.close(move s: Stream) -> Assistant needs { std.sys.Net, std.sys.Fs, std.sys.Process } {
+pub fn Stream.close(move s: Stream) -> Assistant needs { std.sys.Net, std.sys.Process } {
     let Stream { transport, assistant, .. } = move s
     transport.close()
     assistant
 }
 
 pub fn complete(model: Model, access: Access, context: Context, options: Options = Options {}) -> std.json.Value
-    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+    needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock } fails { pi.core.Error }
 {
     let s = stream(model, access, context, options, false)?
     while !s.poll(100000000) {}

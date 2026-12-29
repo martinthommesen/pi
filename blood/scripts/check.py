@@ -10,6 +10,7 @@ import conversations
 import psychoscript
 import rpc_test
 import search_tools
+import transport_test
 
 ROOT = Path(__file__).resolve().parent.parent
 BIN = ROOT / "bin"
@@ -27,6 +28,7 @@ def main():
     catalog = json.loads(install().read_bytes())
     search_tools.install()
     psychoscript.build()
+    build("pi.transport.main", "pi-fetch")
     pi = build("pi.coding.main", "pi")
     daemon = build("pi.envd.main", "pi-env")
     with tempfile.TemporaryDirectory() as folder:
@@ -55,6 +57,7 @@ def main():
             raise RuntimeError(f"unexpected pi-env paths {paths!r}")
     conversations.main()
     rpc_test.main()
+    transport_test.main()
 
 
 if __name__ == "__main__":

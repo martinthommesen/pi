@@ -1,0 +1,84 @@
+// A separate Blood process isolates blocking resolver and TLS calls from the
+// caller's reactor. It receives a one-line dial plan followed by the raw request.
+namespace pi.http
+
+priv fn plan(req: Request, url: std.url.Url, proxy: Proxy) -> str {
+    let use_proxy = !proxy.host.is_empty()
+    let secure = url.scheme == "https"
+    let host = if use_proxy { proxy.host.clone() } else { url.host.clone() }
+    let port = url.port ?? (if secure { 443u16 } else { 80u16 })
+    let tunnel = ""
+    if secure && use_proxy {
+        let target = "${url.host}:$port"
+        tunnel = "CONNECT $target HTTP/1.1\r\nHost: $target\r\n${proxy.authorization}\r\n"
+    }
+    let dial = pi.obj([
+        ("host", .Str(host)), ("port", pi.number(if use_proxy { proxy.port.to_u64() } else { port.to_u64() })),
+        ("timeoutMs", pi.number(req.timeout_ms)), ("tls", .Str(if secure { bare(url.host) } else { "" })),
+        ("connect", .Str(tunnel)),
+    ])
+    "${dial.encode()}\n"
+}
+
+priv fn worker(req: Request, url: std.url.Url, proxy: Proxy, wire: std.bytes.Bytes) -> std.sys.IoChild
+    needs { std.sys.Process } fails { pi.core.Error }
+{
+    let .Ok(path) = try std.sys.Process.self_path() else { fail network("ENOENT", "Cannot locate Pi installation") }
+    let flavor = std.path.host_flavor()
+    let name = if std.os.target() is .Windows { "pi-fetch.exe" } else { "pi-fetch" }
+    let exe = std.path.join_in(flavor, std.path.parent_in(flavor, path) ?? ".", name)
+    let command = std.sys.argv_command([exe])
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let config = plan(req, url, proxy)
+    if config.len > 131072 || config.len + wire.len() > 268435456 { fail network("EFBIG", "HTTP request too large") }
+    let .Ok(child) = try std.sys.spawn_io(command, options) else { fail network("EIO", "Cannot start pi-fetch") }
+    if (try child.write_all(config)).is_err() || (try child.write_all(wire.view_of())).is_err() {
+        child.abort()
+        fail network("EPIPE", "Cannot send HTTP request")
+    }
+    child.close_stdin()
+    move child
+}
+
+// Do not surface diagnostics from the worker. They may contain credentials or proxy values.
+priv fn transport_error(status: std.sys.Exit) -> pi.core.Error {
+    let .Code { code } = status else { return network("ECONNRESET", "HTTP worker stopped") }
+    match code {
+        3 => invalid("Invalid HTTP request")
+        6 => network("ENOTFOUND", "Could not resolve the server name")
+        7 => network("ECONNREFUSED", "Connection refused")
+        22 => network("EPROTO", "HTTP proxy refused CONNECT")
+        28 => network("ETIMEDOUT", "HTTP request timed out")
+        35 => network("EPROTO", "TLS handshake failed")
+        56 => network("ECONNRESET", "Connection closed before the response finished")
+        60 => network("UNABLE_TO_VERIFY_LEAF_SIGNATURE", "Could not verify the TLS certificate")
+        _ => network("EPROTO", "HTTP transport failed")
+    }
+}
+
+priv fn worker_read(mut proc: std.sys.IoChild, mut buf: std.bytes.Bytes, wait: u64) -> Option<u64> fails { pi.core.Error } {
+    match try proc.read_stdout_within(mut buf, wait) {
+        .Ok(n) => { if n != 0 { return .Some(n) } }
+        .Err(e) => {
+            if e.kind == .TimedOut || e.kind == .WouldBlock { return .None }
+            if e.kind != .BrokenPipe { fail network("EIO", "Cannot read HTTP response") }
+        }
+    }
+    let .Ok(state) = try proc.wait_within(wait) else { fail network("EIO", "Cannot wait for HTTP response") }
+    let .Some(status) = state else { return .None }
+    if !(status is .Code { code: 0 }) { fail transport_error(status) }
+    .Some(0)
+}
+
+test "proxy credentials only reach the tunnel, no fragments or proxy headers in a TLS request" {
+    let req = Request { url: "https://service.test:9443/path?q=1#never" }
+    let url = validate(req)?
+    let proxy = parse_proxy("http://user:pass@proxy", "https_proxy")?
+    let dial = std.json.Value.parse(plan(req, url, proxy))?
+    assert pi.text(dial, "connect").starts_with("CONNECT service.test:9443 HTTP/1.1")
+    assert pi.text(dial, "connect").contains("Proxy-Authorization: Basic")
+    let bytes = encode_request(req, url, proxy)
+    let wire = std.text.from_utf8_lossy(bytes.view_of())
+    assert wire.starts_with("GET /path?q=1 HTTP/1.1\r\n")
+    assert !wire.contains("Proxy-Authorization") && !wire.contains("never")
+}

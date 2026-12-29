@@ -1,5 +1,4 @@
-// A transfer owns its child and any temporary upload until close. Polling never waits for
-// a whole message, so the RPC reader and the pi-env reactor can both cancel a long response.
+// Incremental response decoding shared by the direct and worker transports.
 namespace pi.http
 
 pub struct Head { status: u64, headers: Vec<Header> }
@@ -14,71 +13,8 @@ pub fn Response.json(r: Response) -> std.json.Value fails { pi.core.Error } {
     v
 }
 
-priv linear struct Curl {
-    priv proc: std.sys.IoChild,
-    priv upload: str,
-    priv deadline: u64,
-    priv idle: u64,
-    priv buffer: std.bytes.Bytes = std.bytes.Bytes.new(),
-    priv received_head: bool = false,
-    priv done: bool = false,
-}
-
 priv fn network(code: str, message: str) -> pi.core.Error {
     pi.core.Error { code: code.clone(), message: message.clone() }
-}
-
-// Never echo curl diagnostics or the destination. Both can contain tokens.
-priv fn transport_error(status: std.sys.Exit) -> pi.core.Error {
-    let .Code { code } = status else { return network("ECONNRESET", "HTTP process stopped") }
-    match code {
-        3 => invalid("Invalid URL")
-        5 | 6 => network("ENOTFOUND", "Could not resolve the server name")
-        7 => network("ECONNREFUSED", "Connection refused")
-        18 | 52 | 55 | 56 => network("ECONNRESET", "Connection closed before the response finished")
-        28 => network("ETIMEDOUT", "HTTP request timed out")
-        60 => network("UNABLE_TO_VERIFY_LEAF_SIGNATURE", "Could not verify the TLS certificate")
-        _ => network("EPROTO", "HTTP transport failed (curl $code)")
-    }
-}
-
-priv fn curl(req: Request, url: std.url.Url) -> Curl
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
-{
-    let .Some(exe) = std.sys.which("curl", .BinaryOnly) else { fail network("ENOENT", "Install curl to use HTTP") }
-    let deadline = std.sys.Clock.now() + req.timeout_ms * 1000000
-    let file = body_file(req.body)?
-    let config = configuration(req, url, file)
-    let cmd = std.sys.argv_command([
-        exe, "-q", "--silent", "--no-buffer", "--globoff", "--http1.1", "--include",
-        "--suppress-connect-headers", "--proto", "=http,https", "--config", "-",
-    ])
-    let opts = std.sys.SpawnOptions {
-        stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
-    }
-    let .Ok(child) = try std.sys.spawn_io(cmd, opts) else {
-        cleanup(file)
-        fail network("EIO", "Cannot start curl")
-    }
-    if (try child.write_all(config)).is_err() {
-        child.abort()
-        cleanup(file)
-        fail network("EPIPE", "Cannot send HTTP request")
-    }
-    child.close_stdin()
-    Curl { proc: move child, upload: file, deadline, idle: pi.min(req.idle_ms, 31536000000) * 1000000 }
-}
-
-priv fn curl_close(move t: Curl) needs { std.sys.Process, std.sys.Fs } {
-    let Curl { proc, done, upload, .. } = move t
-    if done {
-        cleanup(upload)
-        // The exit status was observed by poll before closing these handles.
-        if (try proc.close_exit()).is_err() { return }
-    } else {
-        proc.abort()
-        cleanup(upload)
-    }
 }
 
 priv fn parse_head(data: str) -> Head fails { pi.core.Error } {
@@ -93,7 +29,7 @@ priv fn parse_head(data: str) -> Head fails { pi.core.Error } {
     for i in 1..lines.len() {
         if lines[i].trim().is_empty() { continue }
         let .Ok(pair) = try std.text.split_once(lines[i], ":") else { fail invalid_head }
-        if !token(pair.before) { fail invalid_head }
+        if headers.len() >= 256 || !token(pair.before) { fail invalid_head }
         headers.push(Header { name: pair.before.clone(), value: pair.after.trim().clone() })
     }
     Head { status, headers }
@@ -112,48 +48,7 @@ priv fn decode_head(mut buf: std.bytes.Bytes) -> Option<Head> fails { pi.core.Er
     }
 }
 
-priv fn curl_poll(mut t: Curl, wait_ns: u64) -> Chunk
-    needs { std.sys.Fs, std.sys.Clock } fails { pi.core.Error }
-{
-    if t.done { return Chunk { done: true } }
-    let now = std.sys.Clock.now()
-    let wait = wait_ns
-    if t.deadline > 0 {
-        if now >= t.deadline { fail network("ETIMEDOUT", "HTTP request timed out") }
-        wait = pi.min(wait, t.deadline - now)
-    }
-    let read = try t.proc.read_stdout_within(mut t.buffer, wait)
-    let eof = false
-    match read {
-        .Ok(n) => eof = n == 0
-        .Err(e) => {
-            if e.kind == .TimedOut || e.kind == .WouldBlock { return Chunk {} }
-            if e.kind != .BrokenPipe { fail network("EIO", e.kind.message()) }
-            eof = true
-        }
-    }
-    if eof {
-        let .Ok(state) = try t.proc.wait_within(wait) else { fail network("EIO", "Cannot wait for HTTP response") }
-        let .Some(status) = state else { return Chunk {} }
-        t.done = true
-        if !(status is .Code { code: 0 }) { fail transport_error(status) }
-        if !t.received_head { fail network("ECONNRESET", "Missing HTTP response") }
-        return Chunk { done: true }
-    }
-    let chunk = Chunk {}
-    if !t.received_head {
-        let .Some(head) = decode_head(mut t.buffer)? else { return chunk }
-        t.received_head = true
-        chunk.head = .Some(head)
-        cleanup(t.upload)
-        t.upload = ""
-    }
-    t.deadline = if t.idle == 0 { 0 } else { std.sys.Clock.now() + t.idle }
-    chunk.data = std.mem.replace(mut t.buffer, std.bytes.Bytes.new()).into_vec()
-    chunk
-}
-
-priv fn collect(mut t: Transfer, limit: u64) -> Response needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { pi.core.Error } {
+priv fn collect(mut t: Transfer, limit: u64) -> Response needs { std.sys.Net, std.sys.Clock } fails { pi.core.Error } {
     let body = std.bytes.Bytes.new()
     let head = Head { status: 0, headers: [] }
     loop {
@@ -167,7 +62,7 @@ priv fn collect(mut t: Transfer, limit: u64) -> Response needs { std.sys.Net, st
 }
 
 pub fn fetch(req: Request, limit: u64 = 16777216) -> Response
-    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+    needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock } fails { pi.core.Error }
 {
     let t = start(req)?
     // Close the transport on both a complete response and a parser or size error.

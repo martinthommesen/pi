@@ -4,7 +4,7 @@ This directory builds Pi from Blood source. The original checkout alongside it p
 
 ## Build and verify
 
-Use Blood 0.0.26 with Clang, Python 3 and curl. On Windows, start in an x64 Visual Studio Developer Shell with LLVM installed. The [Blood workflow](../.github/workflows/blood.yml) records the exact compiler archives and toolchain setup for the three supported runners.
+Use Blood 0.0.26 with Clang, Python 3 and curl for build downloads. The TLS test creates a disposable local certificate with OpenSSL. On Windows, start in an x64 Visual Studio Developer Shell with LLVM installed. The [Blood workflow](../.github/workflows/blood.yml) records the exact compiler archives and toolchain setup for the three supported runners.
 
 From this directory, run the following commands.
 
@@ -16,7 +16,7 @@ blood --frozen test --all-reaching --timeout 120
 python3 scripts/check.py
 ```
 
-The last step builds release executables in `bin/` and runs offline conversations against a loopback HTTP server. Downloads during the build are pinned by digest. Keep `pi`, `pi-models.json`, `pi-psychoscript`, `bgrep`, and `bfd` together. The environment daemon is `pi-env`. The GitHub workflow also installs the existing monorepo's locked Node dependencies and runs `python3 scripts/compat.py` to check the native binaries against the reference client's expectations.
+The last step builds release executables in `bin/` and runs offline conversations against a loopback HTTP server. Downloads during the build are pinned by digest. Keep `pi`, `pi-models.json`, `pi-fetch`, `pi-psychoscript`, `bgrep`, and `bfd` together. The environment daemon is `pi-env` and also uses its sibling `pi-fetch`. The GitHub workflow also installs the existing monorepo's locked Node dependencies and runs `python3 scripts/compat.py` to check the native binaries against the reference client's expectations.
 
 ## Use
 
@@ -38,6 +38,9 @@ Use a configured provider or a local service described by `models.json`. The def
 - `pi.coding` handles print and JSONL output, attachments, project configuration, and version 3 session files. RPC reads one JSON command per line. Try `{"id":"example","type":"get_state"}`. Responses carry the command ID alongside streamed agent events. The client can interrupt a model or shell, manage queued messages, select models, navigate sessions and export transcripts.
 - `pi.tools` uses Blood's image and diff packages. Anomaly's [bgrep and bfd](https://github.com/anomalyco/blood/tree/dev/apps) perform searches. Their pinned release versions and platform digests are in `scripts/search_tools.py`.
 - `pi.codemode` runs guest JavaScript in the [Blood implementation of PsychoScript](https://github.com/anomalyco/psychoscript/tree/aebf7d674d4c1467d543d125d1b00e3827797ac8/blood). The separate worker has no OS modules installed. The parent validates nested tool calls against the selected tools. Successful scripts can save JSON values in the session. Script failure discards pending store changes. Previously completed tool actions still take effect.
-- `pi.env`, `pi.http`, `pi.schema`, and `pi.telemetry` provide the environment protocol, streaming transport, schema validation and telemetry. Remote HTTP currently uses curl, with a direct native loopback transport.
+- `pi.env`, `pi.http`, `pi.schema`, and `pi.telemetry` provide the environment protocol, streaming transport, schema validation and telemetry.
+- `pi.transport` builds `pi-fetch`, a Blood worker for HTTP and HTTPS. Blocking DNS and TLS operations run in the worker so Pi can cancel them. Loopback HTTP uses a direct socket. Proxies use the machine's `http_proxy`, `https_proxy` and `no_proxy` settings.
+
+**Development use only.** Anomaly describes its [Blood TLS implementation](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/http/tls) as early pre-alpha and unaudited. It requires TLS 1.3. Keep testing with local fixtures and disposable credentials.
 
 This is a development branch. Full interactive, RPC, extension, library and Roam parity is still in progress.

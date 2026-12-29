@@ -1,0 +1,108 @@
+// Proxy policy for the machine on which the request runs.
+namespace pi.http
+
+priv struct Proxy {
+    host: str = "",
+    port: u16 = 1080,
+    authorization: str = "",
+}
+
+priv fn bare(host: str) -> str {
+    if host.starts_with("[") && host.ends_with("]") { return host[1..host.len - 1].clone() }
+    host.clone()
+}
+
+priv fn within(ip: [u8], network: [u8], prefix: u64) -> bool {
+    if prefix > ip.len * 8 || ip.len != network.len { return false }
+    for i in 0..(prefix / 8) { if ip[i] != network[i] { return false } }
+    let extra = prefix % 8
+    if extra == 0 { return true }
+    let divisor = 1u64
+    for _ in 0..(8 - extra) { divisor *= 2 }
+    ip[prefix / 8].to_u64() / divisor == network[prefix / 8].to_u64() / divisor
+}
+
+priv fn address_match(ip: std.sys.IpAddr, rule: str) -> bool {
+    let parts = rule.split("/")
+    if parts.len() > 2 { return false }
+    let .Ok(net) = try std.sys.IpAddr.parse(bare(parts[0])) else { return false }
+    if parts.len() == 1 { return ip == net }
+    let prefix = std.num.parse_u64(parts[1]) ?? 129
+    if ip is .V4(x) && net is .V4(y) { return within(x.octets(), y.octets(), prefix) }
+    if ip is .V6(x) && net is .V6(y) { return within(x.octets(), y.octets(), prefix) }
+    false
+}
+
+priv fn bypass(host: str, exclusions: str) -> bool {
+    let name = bare(host)
+    let addr: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(name)
+    if name == "localhost" || name == "localhost." || name == "::1" { return true }
+    if addr is .Some(.V4(ip)) && ip.octets()[0] == 127 { return true }
+    for part in std.text.replace(std.text.replace(exclusions, ",", " "), "\t", " ").split(" ") {
+        let key = std.text.ascii_lower_str(part.trim())
+        if key == "*" { return true }
+        if key.starts_with(".") { key = key[1..key.len].clone() }
+        if key.is_empty() { continue }
+        if addr is .Some(ip) {
+            if address_match(ip, key) { return true }
+        } else if name == key || name.ends_with(".$key") { return true }
+    }
+    false
+}
+
+priv fn proxy_var(name: str) -> str needs { std.sys.Env } {
+    let value = std.sys.Env.var(name) ?? ""
+    if !value.is_empty() { return value }
+    std.sys.Env.var(std.text.ascii_upper_str(name)) ?? ""
+}
+
+priv fn parse_proxy(raw: str, name: str) -> Proxy fails { pi.core.Error } {
+    if raw.is_empty() { return Proxy {} }
+    let err = invalid("Expected an HTTP proxy in $name")
+    if !clean(raw) { fail err }
+    // parse_view retains an explicitly specified port 80. It differs from the
+    // proxy default, even though WHATWG URL normalization drops it.
+    let text = if raw.contains("://") { raw.clone() } else { "http://$raw" }
+    let .Ok(url) = try std.url.parse_view(text) else { fail err }
+    if !std.text.eq_ignore_ascii_case(url.scheme, "http") || url.host.is_empty() ||
+        (!url.path.is_empty() && url.path != "/") || url.query.is_some() || url.fragment.is_some() {
+        fail err
+    }
+    let proxy = Proxy { host: url.host.to_owned(), port: url.port ?? 1080 }
+    if proxy.port == 0 { fail err }
+    if !url.userinfo.is_empty() {
+        let .Ok(creds) = try std.enc.percent_decode_bytes(url.userinfo) else { fail err }
+        if !url.userinfo.contains(":") { creds.push(58) }
+        proxy.authorization = "Proxy-Authorization: Basic ${std.enc.base64_str(creds.view_of(), .Standard)}\r\n"
+    }
+    proxy
+}
+
+priv fn proxy_for(url: std.url.Url) -> Proxy needs { std.sys.Env } fails { pi.core.Error } {
+    if bypass(url.host, proxy_var("no_proxy")) { return Proxy {} }
+    let name = "${url.scheme}_proxy"
+    parse_proxy(proxy_var(name), name)?
+}
+
+test "loopback and NO_PROXY match complete names, IP addresses and both CIDR families" {
+    assert bypass("localhost", "")
+    assert bypass("[::1]", "")
+    assert bypass("127.19.3.4", "")
+    assert !bypass("127.example.org", "")
+    assert bypass("test.local", "foo, .LOCAL")
+    assert !bypass("otherlocal", "foo,local")
+    assert bypass("10.3.1.2", "10.0.0.0/13")
+    assert !bypass("10.8.1.2", "10.0.0.0/13")
+    assert bypass("[fd00:abcd::2]", "fd00::/8")
+    assert !bypass("[fe00::1]", "fd00::/8")
+    assert !bypass("192.0.2.1", "192.0.2.1/33")
+}
+
+test "HTTP proxies retain explicit ports, decode authentication and never echo invalid values" {
+    assert parse_proxy("gateway", "http_proxy")?.port == 1080
+    let proxy = parse_proxy("http://a:b%40c@gateway:80", "https_proxy")?
+    assert proxy.port == 80 && proxy.host == "gateway"
+    assert proxy.authorization == "Proxy-Authorization: Basic YTpiQGM=\r\n"
+    let .Err(e) = try parse_proxy("socks5://user:private@host", "http_proxy") else { assert false; return }
+    assert !e.message.contains("private")
+}

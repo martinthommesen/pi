@@ -1,0 +1,113 @@
+// One blocking DNS and socket exchange per process. The client owns its lifetime,
+// deadline, HTTP framing and flow control. Neither addresses nor headers enter argv.
+namespace pi.transport
+
+priv fn dial(host: str, port: u16, ms: u64) -> std.os.Fd
+    needs { http.HostLookup, std.sys.Net } fails { pi.core.Error }
+{
+    let .Ok(addresses) = try http.HostLookup.resolve(host) else {
+        fail pi.core.Error { code: "ENOTFOUND", message: "DNS failure" }
+    }
+    let limit = std.os.Timespec { sec: (ms / 1000).to_i64(), nsec: (ms % 1000).to_i64() * 1000000 }
+    let timeout = false
+    for ip in addresses {
+        let .Ok(addr) = try std.sys.SocketAddr.parse_ip(ip, port) else { continue }
+        match try std.sys.Net.connect(addr, .Some(limit)) {
+            .Ok(fd) => return move fd
+            .Err(e) => { if e.kind == .TimedOut { timeout = true } }
+        }
+    }
+    fail pi.core.Error { code: if timeout { "ETIMEDOUT" } else { "ECONNREFUSED" }, message: "Connect failure" }
+}
+
+priv fn tunnel(fd: std.os.Fd, request: str) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, request)?
+    let head = std.bytes.Bytes.new()
+    while head.len() < 65536 {
+        if std.sys.Net.recv_upto(fd, mut head, 8192)? == 0 { return false }
+        let end = std.bytes.find(head.view_of(), 0, head.len(), "\r\n\r\n")
+        if end == head.len() { continue }
+        if end < 12 || end + 4 != head.len() { return false }
+        let part = head.view_range(0, 12)
+        if !std.bytes.starts_with(part, "HTTP/1.0 ") && !std.bytes.starts_with(part, "HTTP/1.1 ") { return false }
+        let status = std.num.parse_u64(std.text.from_utf8_lossy(part[9..12])) ?? 0
+        return status >= 200 && status < 300
+    }
+    false
+}
+
+priv fn plain(fd: std.os.Fd, payload: [u8]) needs { std.sys.Stdio, std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, payload)?
+    let buf = std.bytes.Bytes.new()
+    loop {
+        buf.clear()
+        if std.sys.Net.recv_upto(fd, mut buf, 65536)? == 0 { return }
+        std.sys.Stdio.write_out(buf.view_of())?
+    }
+}
+
+priv fn secure(stream: http.TlsStream, payload: [u8]) needs { std.sys.Stdio, http.Tls } fails { std.sys.IoError, http.ClientError } {
+    let pos = 0u64
+    while pos < payload.len {
+        let n = http.Tls.write_some(stream, payload[pos..payload.len])?
+        if n == 0 { fail std.sys.io(.BrokenPipe, "TLS") }
+        pos += n
+    }
+    let _ = http.Tls.write_some(stream, "")?
+    loop {
+        let data = http.Tls.read(stream, 65536)?
+        if data.is_empty() { return }
+        std.sys.Stdio.write_out(data.view_of())?
+    }
+}
+
+priv fn run() -> u8 needs { std.sys.Net, std.sys.Stdio, http.Tls, http.HostLookup } fails { std.sys.IoError } {
+    let input = std.sys.Stdio.read_all_bytes(268435456)?
+    let line = std.bytes.find_byte(input.view_of(), 0, input.len(), 10)
+    if line == input.len() || line > 131072 { return 3 }
+    let .Ok(plan) = try std.json.Value.parse_bytes(input.view_range(0, line)) else { return 3 }
+    let host = pi.text(plan, "host")
+    let port = pi.count(plan, "port")
+    let timeout = pi.count(plan, "timeoutMs", 30000)
+    if host.is_empty() || port == 0 || port > 65535 || timeout == 0 || timeout > 31536000000 { return 3 }
+    let fd = match try dial(host, port.to_u16(), timeout) {
+        .Ok(sock) => move sock
+        .Err(e) => return match e.code { "ETIMEDOUT" => 28, "ENOTFOUND" => 6, _ => 7 }
+    }
+    let data = input.view_range(line + 1, input.len())
+    let server_name = pi.text(plan, "tls")
+    if server_name.is_empty() {
+        defer std.sys.Net.close_quiet(move fd)
+        plain(fd, data)?
+        return 0
+    }
+    let connect = pi.text(plan, "connect")
+    if !connect.is_empty() && !(tunnel(fd, connect) ?? false) {
+        std.sys.Net.close_quiet(move fd)
+        return 22
+    }
+    let config = http.TlsConnectConfig { server_name, alpn_h2: false, timeout_ms: timeout }
+    let raw = std.os.into_raw(move fd)
+    match try http.Tls.connect(raw.to_u64(), config) {
+        .Err(err) => {
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+            if err is .Request { kind: .Timeout { .. }, .. } { return 28 }
+            if err is .Request { kind: .Tls { kind, .. }, .. } {
+                if kind is .BadCert || kind is .UnknownCa || kind is .HostnameMismatch || kind is .Expired { return 60 }
+            }
+            35
+        }
+        .Ok(http.TlsOpened { stream, .. }) => {
+            defer http.Tls.close(move stream)
+            try { secure(stream, data)?; 0u8 } catch {
+                http.ClientError.Request { .. } => 56u8
+                http.ClientError.Response { .. } => 56u8
+                std.sys.IoError { .. } => 56u8
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    provide { http.DnsLookup, http.tls.Live } { run() ?? 56 }
+}

@@ -1,5 +1,4 @@
-// The OS curl executable supplies proxy handling and certificate verification.
-// URLs, authorization headers and request bodies travel over stdin, never in process arguments.
+// Request and header validation shared by both native HTTP transports.
 namespace pi.http
 
 pub struct Header { name: str, value: str }
@@ -84,66 +83,4 @@ pub fn validate(req: Request) -> std.url.Url fails { pi.core.Error } {
         }
     }
     url
-}
-
-priv fn option(mut config: str, key: str, value: str) {
-    config.push("$key = \"")
-    let at: u64 = 0
-    let start: u64 = 0
-    while at < value.len {
-        let c = value.byte(at)
-        if c == 34 || c == 92 || c == 10 || c == 13 || c == 9 {
-            config.push(value[start..at])
-            config.push(match c { 34 => "\\\"", 92 => "\\\\", 10 => "\\n", 13 => "\\r", _ => "\\t" })
-            start = at + 1
-        }
-        at += 1
-    }
-    config.push(value[start..value.len])
-    config.push("\"\n")
-}
-
-priv fn configuration(req: Request, url: std.url.Url, file: str) -> str {
-    let config = ""
-    option(mut config, "url", url.text)
-    option(mut config, "request", req.method)
-    if req.method == "HEAD" { config.push("head\n") }
-    if req.decompress { config.push("compressed\n") }
-    if url.host == "localhost" || url.host == "[::1]" || url.host.starts_with("127.") {
-        option(mut config, "noproxy", "*")
-    }
-    for h in req.headers {
-        let value = if h.value.is_empty() { "${h.name};" } else { "${h.name}: ${h.value}" }
-        option(mut config, "header", value)
-    }
-    for key in ["Accept", "User-Agent", "Expect", "Content-Type"] {
-        if find_header(req.headers, key).is_empty() { option(mut config, "header", "$key:") }
-    }
-    if !file.is_empty() {
-        option(mut config, "data-binary", "@$file")
-    } else if !req.body.is_empty() || req.method == "POST" || req.method == "PUT" || req.method == "PATCH" {
-        option(mut config, "data-raw", std.text.from_utf8_lossy(req.body.view_of()))
-    }
-    config
-}
-
-// curl config lines are bounded and cannot contain arbitrary binary data. Such payloads use
-// a private, exclusively created file. It is removed as soon as the response starts or on abort.
-priv fn body_file(body: Vec<u8>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { pi.core.Error } {
-    if body.len() < 4194304 && (try std.text.from_utf8_slice(body.view_of())) is .Ok(text) && !text.contains("\x00") { return "" }
-    let path = std.path.join_in(std.path.host_flavor(), std.sys.temp_dir(), "pi-request-${pi.uuid()?}")
-    let .Ok(fd) = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600) else {
-        fail pi.core.Error { message: "Cannot open temporary HTTP body", code: "EIO" }
-    }
-    let result = try std.sys.Fs.write_all(fd, body.view_of())
-    let closed = try std.sys.Fs.close(move fd)
-    if result.is_err() || closed.is_err() {
-        cleanup(path)
-        fail pi.core.Error { message: "Cannot write temporary HTTP body", code: "EIO" }
-    }
-    path
-}
-
-priv fn cleanup(path: str) needs { std.sys.Fs } {
-    if !path.is_empty() && (try std.sys.Fs.remove(path)).is_err() { return }
 }

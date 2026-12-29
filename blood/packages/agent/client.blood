@@ -6,13 +6,13 @@ pub linear struct Client { priv streams: Vec<pi.ai.Stream> = [] }
 
 pub fn Client.new() -> Client { Client {} }
 
-pub fn Client.close(move client: Client) needs { std.sys.Net, std.sys.Fs, std.sys.Process } {
+pub fn Client.close(move client: Client) needs { std.sys.Net, std.sys.Process } {
     let Client { streams } = move client
     Vec.drain_with<pi.ai.Stream>(move streams) { move s => let _ = s.close() }
 }
 
 pub fn Client.abort(mut client: Client, mut a: Agent)
-    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Process, std.sys.Clock }
 {
     if move client.streams.try_remove(0) is .Some(s) {
         s.cancel()
@@ -61,14 +61,14 @@ priv fn end_retry(mut a: Agent, failed: bool, reason: str) {
 }
 
 priv fn open_stream(a: Agent, auth: pi.ai.Credentials) -> pi.ai.Stream
-    needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+    needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { pi.core.Error }
 {
     let access = auth.resolve(a.model)?
     pi.ai.stream(a.model, access, a.context, a.options, a.updates)?
 }
 
 pub fn Client.poll(mut client: Client, mut a: Agent, auth: pi.ai.Credentials, wait_ns: u64 = 0)
-    needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
 {
     if a.phase == .Retry {
         let now = pi.now()

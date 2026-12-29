@@ -9,12 +9,12 @@ priv linear struct HttpJob {
     body: std.bytes.Bytes = std.bytes.Bytes.new(),
 }
 
-priv fn HttpJob.close(move j: HttpJob) needs { std.sys.Net, std.sys.Process, std.sys.Fs } {
+priv fn HttpJob.close(move j: HttpJob) needs { std.sys.Net, std.sys.Process } {
     let HttpJob { transfer, .. } = move j
     transfer.close()
 }
 
-priv fn close_http(move transfers: Vec<HttpJob>) needs { std.sys.Net, std.sys.Process, std.sys.Fs } {
+priv fn close_http(move transfers: Vec<HttpJob>) needs { std.sys.Net, std.sys.Process } {
     Vec.drain_with<HttpJob>(move transfers) { move job => job.close() }
 }
 
@@ -81,7 +81,7 @@ priv fn http_message(
 }
 
 priv fn HttpJob.pump(mut j: HttpJob, mut frames: Vec<Frame>) -> bool
-    needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { pi.core.Error }
+    needs { std.sys.Net, std.sys.Clock } fails { pi.core.Error }
 {
     if j.credit == 0 { return false }
     if j.body.is_empty() {
@@ -107,7 +107,7 @@ priv fn HttpJob.pump(mut j: HttpJob, mut frames: Vec<Frame>) -> bool
 }
 
 priv fn run_http(mut jobs: Vec<HttpJob>, mut queue: Vec<Frame>) -> bool
-    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError }
+    needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError }
 {
     while jobs.len_linear() < 64 && !queue.is_empty() {
         let .Some(f) = queue.try_remove(0) else { break }
