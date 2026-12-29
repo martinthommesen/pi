@@ -71,7 +71,14 @@ priv fn file_system(
         "rename" => {
             let to = pi.text(f.json, "to")
             if to.is_empty() || to.contains("\x00") { return problem(id, "EINVAL", "Expected a destination") }
-            std.sys.Fs.rename(path, to)?
+            if (try std.sys.Fs.rename(path, to)) is .Err(e) {
+                // Blood normalizes directory replacement errors to POSIX. Node's
+                // MoveFileExW reports ERROR_ACCESS_DENIED for these conflicts.
+                if std.os.target() is .Windows && (e.kind == .IsDir || e.kind == .NotDir || e.kind == .NotEmpty) {
+                    fail std.sys.io(.NotPermitted, to)
+                }
+                fail e
+            }
         }
         "rm" => {
             let stat = try std.sys.Fs.lstat(path)

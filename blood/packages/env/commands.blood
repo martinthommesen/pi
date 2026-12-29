@@ -58,7 +58,7 @@ pub fn command(spec: std.json.Value) -> std.sys.Command needs { std.sys.Env, std
         if script.contains("\x00") { fail pi.core.Error { code: "spawn_error", message: "NUL in command" } }
         if std.os.target() is .Windows && std.text.ascii_lower_str(name(exe)) == "bash.exe" {
             vars = pi.extend(move vars, [("PI_BASH_COMMAND", .Str(script.clone()))])
-            args = [exe, "-c", r#"eval "$PI_BASH_COMMAND""#]
+            args = [exe, "-c", r#"eval -- "unset PI_BASH_COMMAND; $PI_BASH_COMMAND""#]
         } else { args = [exe, "-c", script] }
     }
     if args.is_empty() || args[0].is_empty() { fail pi.core.Error { code: "spawn_error", message: "Expected an executable" } }
