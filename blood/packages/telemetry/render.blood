@@ -1,0 +1,57 @@
+// Terminal trace rendering, including orphaned spans in distributed traces.
+namespace pi.telemetry
+
+priv fn suffix(attributes: std.json.Value) -> str {
+    let out = ""
+    for key in pi.keys(attributes) {
+        out.push(" ${pi.visible(key)}=${pi.visible(pi.field(attributes, key).encode())}")
+    }
+    out
+}
+
+priv fn ms(us: u64) -> str {
+    let out = ""
+    std.text.push_f64_trimmed(mut out, millis(us), 3)
+    out
+}
+
+pub fn render_trace(spans: Vec<Span>) -> str {
+    let sorted = spans.clone()
+    sorted.sort_by_key(|s: Span| -> u64 { s.start_us })
+    let ids = Set.new<str>()
+    let children = Map.new<str, Vec<u64>>()
+    let pending = Vec.new<(u64, u64)>()
+    for span in sorted { ids.insert(span.carrier.id()) }
+    for i in 0..sorted.len() {
+        if sorted[i].parent is .Some(c) && ids.contains(c.id()) {
+            children.push_entry(c.id(), i)
+        } else { pending.push((i, 0)) }
+    }
+    pending.reverse()
+    let lines = Vec.new<str>()
+    let seen = Set.new<str>()
+    while pending.try_pop() is .Some(item) {
+        let s = sorted[item.0]
+        let id = s.carrier.id()
+        if seen.contains(id) { continue }
+        seen.insert(id.clone())
+        let indent = std.text.repeat("  ", item.1)
+        let error = match s.status {
+            .Ok => ""
+            .Error => " error"
+            .Failure { name, message } => " error ${pi.visible(name)}: ${pi.visible(message)}"
+        }
+        lines.push("$indent${pi.visible(s.name)}${suffix(s.attributes)} (${ms(s.duration_us)}ms)$error")
+        for e in s.events {
+            lines.push("$indent  · ${pi.visible(e.name)}${suffix(e.attributes)} (+${ms(e.elapsed_us)}ms)")
+        }
+        for link in s.links {
+            lines.push("$indent  → link trace ${pi.visible(link.carrier.trace)} span ${pi.visible(link.carrier.id())}${suffix(link.attributes)}")
+        }
+        if children.get_view(id) is .Some(descendants) {
+            let i = descendants.len()
+            while i > 0 { i -= 1; pending.push((descendants[i], item.1 + 1)) }
+        }
+    }
+    std.text.join(lines, "\n")
+}

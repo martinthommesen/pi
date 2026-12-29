@@ -1,0 +1,140 @@
+// A recorder owns its spans. A context can travel independently, including across a JSON transport.
+namespace pi.telemetry
+
+pub struct Carrier { scope: str, span: str, trace: str }
+
+pub fn Carrier.id(c: Carrier) -> str { "${c.scope}:${c.span}" }
+
+pub enum Context {
+    Root,
+    Live { index: u64, carrier: Carrier },
+    Extracted(Carrier),
+    Inert,
+}
+
+pub fn Context.carrier(ctx: Context) -> Option<Carrier> {
+    match ctx {
+        .Live { carrier, .. } => .Some(carrier.clone())
+        .Extracted(c) => .Some(c.clone())
+        _ => .None
+    }
+}
+
+pub fn Context.inject(ctx: Context) -> std.json.Value {
+    let .Some(c) = ctx.carrier() else { return .Null }
+    pi.obj([("pi-memory-scope", .Str(c.scope)), ("pi-memory-span", .Str(c.span)), ("pi-memory-trace", .Str(c.trace))])
+}
+
+pub fn extract(data: std.json.Value) -> Context {
+    let .Some(scope) = pi.field(data, "pi-memory-scope").as_str() else { return .Root }
+    let .Some(span) = pi.field(data, "pi-memory-span").as_str() else { return .Root }
+    let .Some(trace) = pi.field(data, "pi-memory-trace").as_str() else { return .Root }
+    .Extracted(Carrier { scope, span, trace })
+}
+
+pub enum Status { Ok, Error, Failure { name: str, message: str } }
+
+pub struct Event {
+    name: str,
+    elapsed_us: u64,
+    attributes: std.json.Value,
+}
+
+pub struct Link {
+    carrier: Carrier,
+    attributes: std.json.Value,
+}
+
+pub struct Span {
+    name: str,
+    carrier: Carrier,
+    parent: Option<Carrier>,
+    attributes: std.json.Value,
+    events: Vec<Event> = [],
+    links: Vec<Link> = [],
+    start_us: u64,
+    tick: u64,
+    duration_us: u64 = 0,
+    end_sequence: u64 = 0,
+    status: Status = .Ok,
+    explicit_status: bool = false,
+}
+
+pub struct Recorder {
+    scope: str = "",
+    spans: Vec<Span> = [],
+    measurements: Vec<Measurement> = [],
+    settled: u64 = 0,
+}
+
+/// A default Recorder {} has no backing scope and stores nothing.
+pub fn memory() -> Recorder needs { std.sys.Random } fails { pi.core.Error } {
+    Recorder { scope: pi.uuid()? }
+}
+
+priv fn active(r: Recorder, ctx: Context) -> Option<u64> {
+    if ctx is .Live { index, carrier } && carrier.scope == r.scope && index < r.spans.len() && r.spans[index].end_sequence == 0 {
+        return .Some(index)
+    }
+    .None
+}
+
+pub fn Recorder.start(
+    mut r: Recorder, name: str, attributes: std.json.Value = .Null, parent: Context = .Root, links: Vec<Link> = [],
+) -> Context needs { std.sys.Clock } {
+    if r.scope.is_empty() || parent is .Inert { return .Inert }
+    if parent is .Live { .. } && active(r, parent) is .None { return .Inert }
+    let index = r.spans.len()
+    let span = "${index + 1}"
+    let source = parent.carrier()
+    let trace = if source is .Some(c) { c.trace.clone() } else { "${r.scope}:$span" }
+    let carrier = Carrier { scope: r.scope.clone(), span, trace }
+    r.spans.push(Span {
+        name: name.clone(), parent: source, carrier: carrier.clone(), attributes: pi.merge(pi.obj([]), attributes),
+        start_us: (std.sys.Clock.wall().ns / 1000).to_u64(), tick: std.sys.Clock.now(), links: links.clone(),
+    })
+    .Live { index, carrier }
+}
+
+pub fn Recorder.set(mut r: Recorder, ctx: Context, attributes: std.json.Value) {
+    if active(r, ctx) is .Some(i) { r.spans[i].attributes = pi.merge(r.spans[i].attributes.clone(), attributes) }
+}
+
+pub fn Recorder.event(mut r: Recorder, ctx: Context, name: str, attributes: std.json.Value = .Null) needs { std.sys.Clock } {
+    if active(r, ctx) is .Some(i) {
+        let elapsed_us = (std.sys.Clock.now() - r.spans[i].tick) / 1000
+        r.spans[i].events.push(Event { name: name.clone(), elapsed_us, attributes: pi.merge(pi.obj([]), attributes) })
+    }
+}
+
+pub fn Recorder.link(mut r: Recorder, ctx: Context, target: Context, attributes: std.json.Value = .Null) {
+    if active(r, ctx) is .Some(i) && target.carrier() is .Some(carrier) {
+        r.spans[i].links.push(Link { carrier, attributes: pi.merge(pi.obj([]), attributes) })
+    }
+}
+
+pub fn Recorder.status(mut r: Recorder, ctx: Context, move value: Status) {
+    if active(r, ctx) is .Some(i) {
+        r.spans[i].status = value
+        r.spans[i].explicit_status = true
+    }
+}
+
+pub fn Recorder.finish(mut r: Recorder, ctx: Context, move status: Status = .Ok) needs { std.sys.Clock } {
+    if active(r, ctx) is .Some(i) {
+        r.settled += 1
+        r.spans[i].end_sequence = r.settled
+        r.spans[i].duration_us = (std.sys.Clock.now() - r.spans[i].tick) / 1000
+        if !r.spans[i].explicit_status { r.spans[i].status = status }
+    }
+}
+
+pub fn Recorder.record<T>(
+    mut r: Recorder, name: str, parent: Context, attrs: std.json.Value, f: |mut Recorder, Context| -> Result<T, pi.core.Error>,
+) -> T needs { std.sys.Clock } fails { pi.core.Error } {
+    let ctx = r.start(name, attrs, parent)
+    match f(mut r, ctx) {
+        .Ok(value) => { r.finish(ctx); value }
+        .Err(e) => { r.finish(ctx, .Failure { name: "Error", message: e.message.clone() }); fail e }
+    }
+}

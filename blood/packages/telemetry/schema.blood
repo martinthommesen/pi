@@ -1,0 +1,129 @@
+// Bind serialized telemetry definitions once, before the first measurement.
+namespace pi.telemetry
+
+pub struct SpanSpec {
+    parents: std.json.Value,
+    start: pi.schema.Validator,
+    end: pi.schema.Validator,
+    events: Map<str, pi.schema.Validator> = Map.new<str, pi.schema.Validator>(),
+}
+
+pub struct MetricSpec { instrument: Instrument, attributes: pi.schema.Validator }
+
+pub struct Schema {
+    spans: Map<str, SpanSpec> = Map.new<str, SpanSpec>(),
+    metrics: Map<str, MetricSpec> = Map.new<str, MetricSpec>(),
+}
+
+priv fn attributes(defs: std.json.Value) -> pi.schema.Validator fails { pi.core.Error } {
+    let fields = Vec.new<pi.schema.Field>()
+    for key in pi.keys(defs) {
+        let def = pi.field(defs, key)
+        let kind = pi.text(def, "type")
+        let list = kind.ends_with("[]")
+        let primitive = if list { kind[0..kind.len - 2].clone() } else { kind.clone() }
+        if primitive != "string" && primitive != "number" && primitive != "boolean" {
+            fail pi.core.Error { message: "Unknown telemetry attribute type $kind" }
+        }
+        let shape = pi.schema.typed(primitive)
+        let choices = pi.field(def, if list { "elementValues" } else { "values" })
+        if choices.is_array() { shape = pi.extend(move shape, [("enum", choices)]) }
+        if list { shape = pi.schema.arr(move shape) }
+        fields.push(pi.schema.Field { name: key.clone(), schema: shape, optional: !pi.flag(def, "required") })
+    }
+    pi.schema.compile(pi.schema.obj(move fields))?
+}
+
+priv fn metric(name: str, def: std.json.Value) -> MetricSpec fails { pi.core.Error } {
+    let kind: Kind = match pi.text(def, "kind") {
+        "counter" => .Counter
+        "upDownCounter" => .UpDownCounter
+        "histogram" => .Histogram
+        _ => fail pi.core.Error { message: "Unknown metric kind for $name" }
+    }
+    let instrument = Instrument { name: name.clone(), kind, unit: pi.text(def, "unit"), description: pi.text(def, "description") }
+    for boundary in pi.items(pi.field(def, "boundaries")) {
+        let .Some(value) = boundary.as_f64() else { fail pi.core.Error { message: "Invalid histogram boundary for $name" } }
+        let n = instrument.boundaries.len()
+        if kind != .Histogram || (n > 0 && instrument.boundaries[n - 1] >= value) {
+            fail pi.core.Error { message: "Expected increasing histogram boundaries for $name" }
+        }
+        instrument.boundaries.push(value)
+    }
+    MetricSpec { instrument, attributes: attributes(pi.field(def, "attributes"))? }
+}
+
+pub fn bind(definitions: Vec<std.json.Value>) -> Schema fails { pi.core.Error } {
+    let schema = Schema {}
+    for definition in definitions {
+        let spans = pi.field(definition, "spans")
+        for name in pi.keys(spans) {
+            if schema.spans.get_view(name).is_some() { fail pi.core.Error { message: "Duplicate span $name" } }
+            let def = pi.field(spans, name)
+            let spec = SpanSpec {
+                parents: pi.field(def, "parents"), start: attributes(pi.field(def, "startAttributes"))?,
+                end: attributes(pi.field(def, "endAttributes"))?,
+            }
+            let events = pi.field(def, "events")
+            for key in pi.keys(events) {
+                spec.events.insert(key.clone(), attributes(pi.field(pi.field(events, key), "attributes"))?)
+            }
+            schema.spans.insert(name.clone(), move spec)
+        }
+        let metrics = pi.field(definition, "metrics")
+        for name in pi.keys(metrics) {
+            if schema.metrics.get_view(name).is_some() { fail pi.core.Error { message: "Duplicate metric $name" } }
+            schema.metrics.insert(name.clone(), metric(name, pi.field(metrics, name))?)
+        }
+    }
+    schema
+}
+
+priv fn require_attributes(name: str, validator: pi.schema.Validator, attrs: std.json.Value) fails { pi.core.Error } {
+    let errors = validator.errors(attrs)
+    if !errors.is_empty() {
+        fail pi.core.Error { message: "$name${errors[0].path}: ${errors[0].message}" }
+    }
+}
+
+pub fn Schema.start(
+    s: Schema, mut r: Recorder, name: str, attrs: std.json.Value, parent: Context = .Root,
+) -> Context needs { std.sys.Clock } fails { pi.core.Error } {
+    let .Some(spec) = s.spans.get_view(name) else { fail pi.core.Error { message: "Undeclared span $name" } }
+    require_attributes(name, spec.start, attrs)?
+    let policy = pi.text(spec.parents, "kind")
+    if parent is .Live { index, .. } && index < r.spans.len() {
+        let accepted = pi.string_list(pi.field(spec.parents, "spans"))
+        if policy == "root_or_external" || (policy == "spans" && !accepted.contains(r.spans[index].name)) {
+            fail pi.core.Error { message: "Invalid parent for $name" }
+        }
+    } else if policy == "spans" && parent is .Root { fail pi.core.Error { message: "Missing parent for $name" } }
+    r.start(name, attrs, parent)
+}
+
+pub fn Schema.event(
+    s: Schema, mut r: Recorder, ctx: Context, name: str, attrs: std.json.Value,
+) needs { std.sys.Clock } fails { pi.core.Error } {
+    let .Some(i) = active(r, ctx) else { return }
+    let .Some(spec) = s.spans.get_view(r.spans[i].name) else { fail pi.core.Error { message: "Unknown span" } }
+    let .Some(v) = spec.events.get_view(name) else { fail pi.core.Error { message: "Undeclared event $name" } }
+    require_attributes(name, v, attrs)?
+    r.event(ctx, name, attrs)
+}
+
+pub fn Schema.set(s: Schema, mut r: Recorder, ctx: Context, attrs: std.json.Value) fails { pi.core.Error } {
+    let .Some(i) = active(r, ctx) else { return }
+    let name = r.spans[i].name
+    let .Some(spec) = s.spans.get_view(name) else { fail pi.core.Error { message: "Unknown span" } }
+    require_attributes(name, spec.end, attrs)?
+    r.set(ctx, attrs)
+}
+
+pub fn Schema.measure(
+    s: Schema, mut r: Recorder, name: str, value: f64, attrs: std.json.Value, ctx: Context = .Root,
+) needs { std.sys.Clock } fails { pi.core.Error } {
+    let .Some(spec) = s.metrics.get_view(name) else { fail pi.core.Error { message: "Undeclared metric $name" } }
+    if spec.instrument.kind == .Counter && value < 0.0 { fail pi.core.Error { message: "Negative counter increment" } }
+    require_attributes(name, spec.attributes, attrs)?
+    r.measure(spec.instrument, value, attrs, ctx)
+}

@@ -1,0 +1,131 @@
+namespace pi.telemetry
+
+test "recorders resume a detached carrier and preserve links and error status" {
+    provide { std.sys.Host } {
+        let origin = memory()?
+        let worker = memory()?
+        let root = origin.start("origin")
+        origin.finish(root)
+        let json = std.json.Value.parse(root.inject().encode())?
+        let remote = extract(json)
+        let child = worker.start("work", pi.obj([("agent", .Str("local"))]), remote)
+        worker.event(child, "started")
+        worker.link(child, remote, pi.obj([("source", .Bool(true))]))
+        worker.status(child, .Failure { name: "Disk", message: "full" })
+        let id = pi.text(json, "pi-memory-trace")
+        assert worker.get_trace(id).is_none()
+        worker.finish(child)
+        worker.event(child, "late")
+        worker.finish(child, .Ok)
+        assert worker.start("ignored", .Null, child) is .Inert
+        let .Some(trace) = worker.get_trace(id) else { assert false; return }
+        let s = trace.spans[0]
+        assert s.status is .Failure { .. }
+        assert s.events.len() == 1
+        assert s.links[0].carrier.trace == id
+        assert pi.text(s.wire(), "parentId") == id
+        assert pi.text(trace.wire(), "traceId") == id
+        assert extract(pi.extend(json.clone(), [("pi-memory-span", pi.number(1))])) is .Root
+        assert worker.spans.len() == 1
+        assert origin.scope != worker.scope
+    }
+}
+
+test "query inclusive bounds and page complete traces even when all starts tie" {
+    provide { std.sys.Clock.Fixed } {
+        let r = Recorder { scope: "scope" }
+        for _ in 0..13 {
+            let root = r.start("request", pi.obj([("x", pi.number(1))]))
+            let child = r.start("tool", pi.obj([("y", pi.number(2))]), root)
+            r.finish(child, .Error)
+            r.finish(root)
+        }
+        // With a tied start, scope:10 sorts before its parent scope:9.
+        assert r.find_traces(Query { name: "tool" })?.traces.len() == 1
+        let q = Query { errors: true, attributes: pi.obj([("y", pi.number(2))]), start_max: 0.0, limit: 3 }
+        let seen = Set.new<str>()
+        loop {
+            let page = r.find_traces(q)?
+            for trace in page.traces {
+                assert !seen.contains(trace.id)
+                seen.insert(trace.id.clone())
+                assert trace.spans.len() == 2
+            }
+            if page.cursor.is_empty() { break }
+            q.cursor = page.cursor
+        }
+        assert seen.len() == 13
+        q.attributes = pi.obj([("x", pi.number(1)), ("y", pi.number(2))])
+        q.cursor = ""
+        assert r.find_traces(q)?.traces.is_empty()
+        assert (try r.find_traces(Query { cursor: "invalid" })).is_err()
+    }
+}
+
+test "durations use the monotonic clock, control characters are escaped and children are ordered" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.set_step(std.time.Duration { ns: 0 })
+        let r = Recorder { scope: "local" }
+        let root = r.start("job\n", pi.obj([("step", pi.number(4))]))
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1234000 })
+        r.event(root, "queued")
+        let sub = r.start("tool", .Null, root)
+        r.finish(sub, .Failure { name: "Oops", message: "\x1b[2J" })
+        r.finish(root)
+        r.spans.reverse()
+        assert render_trace(r.spans) == "job\\u000a step=4 (1.234ms)\n  · queued (+1.234ms)\n  tool (0ms) error Oops: \\u001b[2J"
+    }
+}
+
+test "typed instruments preserve metadata, filter by attributes and reject schema mistakes" {
+    provide { std.sys.Clock.Fixed } {
+        let def = std.json.Value.parse(r#"{
+            "version":1,
+            "spans":{"work":{
+                "startAttributes":{"kind":{"type":"string","required":true,"values":["read","write"]}},
+                "endAttributes":{"ok":{"type":"boolean"}},
+                "events":{"used":{"attributes":{"flags":{"type":"string[]","elementValues":["a","b"]}}}}
+            }},
+            "metrics":{"time":{"kind":"histogram","unit":"ms","boundaries":[1,10],"attributes":{"tool":{"type":"string","required":true}}}}
+        }"#)?
+        assert (try bind([def.clone(), def.clone()])).is_err()
+        let schema = bind([def.clone()])?
+        let r = Recorder { scope: "scope" }
+        assert (try schema.start(mut r, "work", pi.obj([]))).is_err()
+        let root = schema.start(mut r, "work", pi.obj([("kind", .Str("read"))]))?
+        assert (try schema.set(mut r, root, pi.obj([("unknown", .Bool(true))]))).is_err()
+        schema.set(mut r, root, pi.obj([("ok", .Bool(true))]))?
+        assert (try schema.event(mut r, root, "used", pi.obj([("flags", pi.strings(["c"]))]))).is_err()
+        schema.event(mut r, root, "used", pi.obj([("flags", pi.strings(["a"]))]))?
+        let attrs = pi.obj([("tool", .Str("read"))])
+        schema.measure(mut r, "time", 5.5, attrs, root)?
+        r.finish(root)
+        assert r.measurements[0].instrument.boundaries.len() == 2
+        assert r.measurements[0].context == root.inject()
+        let rows = r.find_metrics(Query { name: "time", attributes: attrs, start_max: 0.0 })
+        assert rows.len() == 1
+        assert pi.real(rows[0], "sum") == 5.5
+        assert pi.text(rows[0], "unit") == "ms"
+    }
+}
+
+test "a failed callback always settles and a disabled recorder returns callback values" {
+    provide { std.sys.Clock.Fixed } {
+        let r = Recorder { scope: "scope" }
+        let result = try r.record("fail", .Root, .Null, |mut sink: Recorder, ctx: Context| -> Result<u64, pi.core.Error> {
+            sink.set(ctx, pi.obj([("seen", .Bool(true))]))
+            .Err(pi.core.Error { message: "failed" })
+        })
+        assert result.is_err()
+        assert r.spans[0].status is .Failure { .. }
+        assert r.spans[0].end_sequence == 1
+        let noop = Recorder {}
+        let answer = noop.record("work", .Root, .Null, |mut sink: Recorder, ctx: Context| -> Result<u64, pi.core.Error> {
+            sink.set(ctx, pi.obj([]))
+            .Ok(42)
+        })?
+        assert noop.spans.is_empty()
+        assert answer == 42
+    }
+}

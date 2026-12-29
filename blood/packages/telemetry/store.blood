@@ -1,0 +1,150 @@
+// Queries only see finished spans. A cursor describes the last root returned, independent of insertion order.
+namespace pi.telemetry
+
+pub struct Query {
+    name: str = "",
+    attributes: std.json.Value = .Null,
+    errors: bool = false,
+    start_min: f64 = 0.0,
+    start_max: f64 = 1.0e20,
+    limit: u64 = 20,
+    cursor: str = "",
+}
+
+pub struct Trace { id: str, spans: Vec<Span> = [] }
+pub struct Page { traces: Vec<Trace> = [], cursor: str = "" }
+
+priv fn millis(us: u64) -> f64 { us.to_f64() / 1000.0 }
+
+priv fn matches(attrs: std.json.Value, query: std.json.Value) -> bool {
+    for key in pi.keys(query) {
+        let .Some(value) = attrs.get_view(key) else { return false }
+        if !pi.schema.equal(value, pi.field(query, key)) { return false }
+    }
+    true
+}
+
+pub fn Recorder.find_metrics(r: Recorder, q: Query) -> Vec<std.json.Value> {
+    let rows = Vec.new<std.json.Value>()
+    for m in r.measurements {
+        if m.instrument.name != q.name || m.interval_ms.to_f64() < q.start_min || m.interval_ms.to_f64() > q.start_max { continue }
+        if !matches(m.attributes, q.attributes) { continue }
+        let row = pi.obj([
+            ("kind", .Str(m.instrument.kind.name())), ("name", .Str(m.instrument.name.clone())),
+            ("intervalMs", pi.number(m.interval_ms)), ("attributes", m.attributes.clone()), ("count", pi.number(1)),
+            ("min", pi.decimal(m.value)), ("max", pi.decimal(m.value)), ("sum", pi.decimal(m.value)),
+        ])
+        if !m.instrument.unit.is_empty() { row = pi.extend(move row, [("unit", .Str(m.instrument.unit.clone()))]) }
+        rows.push(row)
+    }
+    rows
+}
+
+priv fn chronological(mut spans: Vec<Span>) {
+    spans.sort_by(|a: Span, b: Span| -> std.Ordering {
+        if a.start_us == b.start_us { return a.carrier.id().cmp(b.carrier.id()) }
+        a.start_us.cmp(b.start_us)
+    })
+}
+
+pub fn Recorder.get_trace(r: Recorder, id: str) -> Option<Trace> {
+    let trace = Trace { id: id.clone() }
+    for s in r.spans {
+        if s.end_sequence != 0 && s.carrier.trace == id { trace.spans.push(s.clone()) }
+    }
+    if trace.spans.is_empty() { return .None }
+    chronological(mut trace.spans)
+    .Some(trace)
+}
+
+priv fn selected(trace: Trace, q: Query, after_ms: f64, after_id: str) -> bool {
+    let first = trace.spans[0]
+    if !q.name.is_empty() && q.name != first.name { return false }
+    let ts = millis(first.start_us)
+    if ts < q.start_min || ts > q.start_max || ts > after_ms || (ts == after_ms && trace.id <= after_id) { return false }
+    let error = !q.errors
+    let attrs = pi.keys(q.attributes).is_empty()
+    for s in trace.spans {
+        if !(s.status is .Ok) { error = true }
+        if !attrs && matches(s.attributes, q.attributes) { attrs = true }
+        if error && attrs { return true }
+    }
+    false
+}
+
+pub fn Recorder.find_traces(r: Recorder, q: Query = Query {}) -> Page fails { pi.core.Error } {
+    if q.limit == 0 { fail pi.core.Error { message: "Trace limit must be positive" } }
+    let after_ms = q.start_max + 1.0
+    let after_id = ""
+    if !q.cursor.is_empty() {
+        let bad = pi.core.Error { message: "Invalid trace cursor" }
+        let .Ok(pair) = try std.json.Value.parse(q.cursor) else { fail bad }
+        let values = pi.items(pair)
+        if values.len() != 2 { fail bad }
+        let .Some(ts) = values[0].as_f64() else { fail bad }
+        let .Some(id) = values[1].as_str() else { fail bad }
+        after_ms = ts
+        after_id = id
+    }
+    let positions = Map.new<str, u64>()
+    let grouped = Vec.new<Trace>()
+    for s in r.spans {
+        if s.end_sequence == 0 { continue }
+        let id = s.carrier.trace
+        let i = positions.get_cloned(id) ?? grouped.len()
+        if i == grouped.len() {
+            positions.insert(id.clone(), i)
+            grouped.push(Trace { id: id.clone() })
+        }
+        grouped[i].spans.push(s.clone())
+    }
+    let page = Page {}
+    for trace in move grouped {
+        chronological(mut trace.spans)
+        if selected(trace, q, after_ms, after_id) { page.traces.push(trace) }
+    }
+    page.traces.sort_by(|a: Trace, b: Trace| -> std.Ordering {
+        if a.spans[0].start_us == b.spans[0].start_us { return a.id.cmp(b.id) }
+        b.spans[0].start_us.cmp(a.spans[0].start_us)
+    })
+    if page.traces.len() > q.limit {
+        page.traces.truncate(q.limit)
+        let last = page.traces[q.limit - 1]
+        page.cursor = pi.array([pi.decimal(millis(last.spans[0].start_us)), .Str(last.id.clone())]).encode()
+    }
+    page
+}
+
+pub fn Status.wire(s: Status) -> std.json.Value {
+    match s {
+        .Ok => pi.obj([("status", .Str("ok"))])
+        .Error => pi.obj([("status", .Str("error"))])
+        .Failure { name, message } => pi.obj([
+            ("status", .Str("error")), ("error", pi.obj([("name", .Str(name.clone())), ("message", .Str(message.clone()))])),
+        ])
+    }
+}
+
+pub fn Span.wire(s: Span) -> std.json.Value {
+    let events = Vec.new<std.json.Value>()
+    for e in s.events {
+        events.push(pi.obj([("name", .Str(e.name.clone())), ("timeMs", pi.decimal(millis(e.elapsed_us))), ("attributes", e.attributes.clone())]))
+    }
+    let links = Vec.new<std.json.Value>()
+    for link in s.links {
+        links.push(pi.obj([("traceId", .Str(link.carrier.trace.clone())), ("spanId", .Str(link.carrier.id())), ("attributes", link.attributes.clone())]))
+    }
+    let row = pi.obj([
+        ("id", .Str(s.carrier.id())), ("traceId", .Str(s.carrier.trace.clone())), ("name", .Str(s.name.clone())),
+        ("startedMs", pi.decimal(millis(s.start_us))), ("endedMs", pi.decimal(millis(s.start_us + s.duration_us))),
+        ("attributes", s.attributes.clone()), ("events", pi.array(move events)), ("links", pi.array(move links)), ("status", s.status.wire()),
+    ])
+    if s.parent is .Some(c) { return pi.extend(move row, [("parentId", .Str(c.id()))]) }
+    row
+}
+
+pub fn Trace.wire(t: Trace) -> std.json.Value {
+    let records = Vec.new<std.json.Value>()
+    for span in t.spans { records.push(span.wire()) }
+    pi.obj([("traceId", .Str(t.id.clone())), ("spans", pi.array(move records))])
+}

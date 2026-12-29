@@ -1,0 +1,34 @@
+namespace pi.telemetry
+
+@derive(Copy, Eq)
+pub enum Kind { Counter, UpDownCounter, Histogram }
+
+pub fn Kind.name(k: Kind) -> str {
+    match k { .Counter => "counter", .UpDownCounter => "upDownCounter", .Histogram => "histogram" }
+}
+
+pub struct Instrument {
+    name: str,
+    kind: Kind,
+    unit: str = "",
+    description: str = "",
+    boundaries: Vec<f64> = [],
+}
+
+pub struct Measurement {
+    instrument: Instrument,
+    value: f64,
+    interval_ms: u64,
+    attributes: std.json.Value,
+    context: std.json.Value,
+}
+
+pub fn Recorder.measure(
+    mut r: Recorder, instrument: Instrument, value: f64, attributes: std.json.Value = .Null, ctx: Context = .Root,
+) needs { std.sys.Clock } {
+    if r.scope.is_empty() { return }
+    r.measurements.push(Measurement {
+        instrument: instrument.clone(), interval_ms: pi.now() / 10000 * 10000,
+        value, attributes: pi.merge(pi.obj([]), attributes), context: ctx.inject(),
+    })
+}
