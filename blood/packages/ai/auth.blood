@@ -1,0 +1,120 @@
+// Do not put credentials or configured header values in model descriptors, sessions or events.
+// Only resolve command-backed values on a request for the selected provider.
+namespace pi.ai
+
+pub struct Credentials {
+    providers: std.json.Value = .Null,
+    stored: std.json.Value = .Null,
+    runtime: str = "",
+    runtime_provider: str = "",
+}
+
+pub struct Access {
+    key: str = "",
+    source: str = "",
+    bearer: bool = false,
+    account: str = "",
+    headers: std.json.Value = .Null,
+}
+
+pub fn credentials(dir: str, runtime: str = "", provider: str = "") -> Credentials needs { std.sys.Fs } fails { pi.core.Error } {
+    let models = pi.env.read_json(pi.env.join(dir, "models.json"))?
+    let providers = pi.field(models, "providers")
+    if !models.is_null() && !(providers is .Object { .. }) { fail settings_error("models.json must contain a providers object") }
+    let stored = pi.env.read_json(pi.env.join(dir, "auth.json"))?
+    if !stored.is_null() && !(stored is .Object { .. }) { fail settings_error("auth.json must contain a provider map") }
+    Credentials { providers, stored, runtime: runtime.clone(), runtime_provider: provider.clone() }
+}
+
+priv fn key_of(c: Credentials, name: str) -> Access needs { std.sys.Env } {
+    let config = pi.field(c.providers, name)
+    let bearer = pi.flag(config, "authHeader")
+    if !c.runtime.is_empty() && (c.runtime_provider.is_empty() || c.runtime_provider == name) {
+        return Access { key: c.runtime.clone(), source: "runtime", bearer }
+    }
+    let stored = pi.field(c.stored, name)
+    let kind = pi.text(stored, "type")
+    if kind == "api_key" { return Access { key: pi.text(stored, "key"), source: "auth.json", bearer } }
+    if kind == "oauth" {
+        return Access { key: pi.text(stored, "access"), source: "oauth", bearer: true, account: pi.text(stored, "accountId") }
+    }
+    if pi.has(config, "apiKey") {
+        return Access { key: pi.text(config, "apiKey"), source: "models.json", bearer }
+    }
+    for key in env_keys(name) {
+        let value = pi.env.variable(key)
+        if !value.is_empty() { return Access { key: value, source: key.clone(), bearer: bearer || key == "ANTHROPIC_AUTH_TOKEN" || key == "ANTHROPIC_OAUTH_TOKEN" } }
+    }
+    Access {}
+}
+
+pub fn Credentials.source(c: Credentials, provider: str) -> str needs { std.sys.Env } {
+    key_of(c, provider).source
+}
+
+pub fn Credentials.available(c: Credentials, provider: str) -> bool needs { std.sys.Env } {
+    !c.source(provider).is_empty()
+}
+
+priv fn var_letter(c: u8) -> bool { c == 95 || std.text.is_ascii_alpha(c) }
+
+pub fn interpolate(value: str) -> str needs { std.sys.Env } fails { pi.core.Error } {
+    let out = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < value.len {
+        if value.byte(i) != 36 || i + 1 == value.len { i += 1; continue }
+        out.push(value[start..i])
+        i += 1
+        let c = value.byte(i)
+        if c == 33 || c == 36 {
+            out.push(value[i..i + 1])
+            i += 1
+            start = i
+            continue
+        }
+        let braces = c == 123
+        if braces { i += 1 }
+        if i >= value.len || !var_letter(value.byte(i)) { fail settings_error("Expected an environment variable after $$") }
+        let at = i
+        while i < value.len && (var_letter(value.byte(i)) || std.text.is_ascii_digit(value.byte(i))) { i += 1 }
+        let key = value[at..i].clone()
+        if braces {
+            if i >= value.len || value.byte(i) != 125 { fail settings_error("Unclosed variable $key") }
+            i += 1
+        }
+        let .Some(text) = std.sys.Env.var(key) else { fail settings_error("Missing environment variable $key") }
+        out.push(text)
+        start = i
+    }
+    out.push(value[start..value.len])
+    out
+}
+
+priv fn resolve_secret(value: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { pi.core.Error } {
+    if !value.starts_with("!") { return interpolate(value)? }
+    let cmd = pi.env.command(pi.obj([("command", .Str(value[1..value.len].clone())), ("timeoutMs", pi.number(10000))]))?
+    let failure = settings_error("Credential command failed")
+    let .Ok(r) = try std.sys.run_bytes(cmd, 65536) else { fail failure }
+    if r.timed_out || r.truncated || pi.env.exit_code(r.status) != 0 { fail failure }
+    let text = std.text.from_utf8_lossy(r.stdout.view_of())
+    text.trim().clone()
+}
+
+pub fn Credentials.resolve(c: Credentials, m: Model) -> Access needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { pi.core.Error } {
+    let a = key_of(c, m.provider)
+    if a.source == "auth.json" || a.source == "models.json" { a.key = resolve_secret(a.key)? }
+    let h = pi.merge(pi.field(pi.field(c.providers, m.provider), "headers"), m.headers)
+    let fields = Vec.new<(str, std.json.Value)>()
+    for name in pi.keys(h) {
+        let v = pi.field(h, name)
+        if v.as_str() is .Some(text) { fields.push((name.clone(), .Str(resolve_secret(text)?))) }
+        else if v.is_null() { fields.push((name.clone(), .Null)) }
+        else { fail settings_error("Expected a string or null for header $name") }
+    }
+    a.headers = pi.obj(move fields)
+    if a.key.is_empty() && pi.keys(a.headers).is_empty() {
+        fail pi.core.Error { code: "auth", message: "No API key for ${m.provider}. Use pi auth login ${m.provider} or configure models.json." }
+    }
+    a
+}

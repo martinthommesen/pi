@@ -1,0 +1,74 @@
+namespace pi.ai
+
+pub struct Usage {
+    input: u64 = 0,
+    output: u64 = 0,
+    cache_read: u64 = 0,
+    cache_write: u64 = 0,
+    long_write: u64 = 0,
+    reasoning: Option<u64> = .None,
+    image_output: Option<u64> = .None,
+    billed: Option<f64> = .None,
+    total: Option<u64> = .None,
+}
+
+pub fn Usage.tokens(u: Usage) -> u64 { u.total ?? (u.input + u.output + u.cache_read + u.cache_write) }
+
+pub fn Usage.cost(u: Usage, prices: std.json.Value) -> std.json.Value {
+    let rates = prices.clone()
+    let context = u.input + u.cache_read + u.cache_write
+    let best: Option<u64> = .None
+    let tiers = pi.field(prices, "tiers")
+    for tier in pi.items(tiers) {
+        let threshold = pi.count(tier, "inputTokensAbove")
+        if context > threshold && (best.is_none() || threshold > (best ?? 0)) {
+            rates = tier.clone()
+            best = .Some(threshold)
+        }
+    }
+    let long = pi.min(u.long_write, u.cache_write)
+    let images = if pi.has(prices, "imageOutput") { pi.min(u.output, u.image_output ?? u.output) } else { 0u64 }
+    let input = pi.real(rates, "input") / 1000000.0 * u.input.to_f64()
+    let output = (pi.real(rates, "output") * (u.output - images).to_f64() + pi.real(prices, "imageOutput") * images.to_f64()) / 1000000.0
+    let read = pi.real(rates, "cacheRead") / 1000000.0 * u.cache_read.to_f64()
+    let write = (pi.real(rates, "cacheWrite") * (u.cache_write - long).to_f64() + pi.real(rates, "input") * 2.0 * long.to_f64()) / 1000000.0
+    pi.obj([
+        ("input", pi.decimal(input)), ("output", pi.decimal(output)), ("cacheRead", pi.decimal(read)), ("cacheWrite", pi.decimal(write)),
+        ("total", pi.decimal(u.billed ?? (input + output + read + write))), ("totalFromProvider", .Bool(u.billed.is_some())),
+    ])
+}
+
+pub fn Usage.json(u: Usage, model: Model) -> std.json.Value {
+    let v = pi.obj([
+        ("input", pi.number(u.input)), ("output", pi.number(u.output)),
+        ("cacheRead", pi.number(u.cache_read)), ("cacheWrite", pi.number(u.cache_write)),
+        ("totalTokens", pi.number(u.tokens())), ("cost", u.cost(pi.field(model.metadata, "cost"))),
+    ])
+    if u.long_write > 0 { v = pi.extend(move v, [("cacheWrite1h", pi.number(u.long_write))]) }
+    if u.reasoning is .Some(n) { v = pi.extend(move v, [("reasoning", pi.number(n))]) }
+    if u.image_output is .Some(n) { v = pi.extend(move v, [("imageOutput", pi.number(n))]) }
+    v
+}
+
+pub fn usage_from(v: std.json.Value) -> Usage {
+    Usage {
+        input: pi.count(v, "input"), output: pi.count(v, "output"), cache_read: pi.count(v, "cacheRead"),
+        cache_write: pi.count(v, "cacheWrite"), long_write: pi.count(v, "cacheWrite1h"),
+        total: pi.field(v, "totalTokens").as_u64(), reasoning: pi.field(v, "reasoning").as_u64(),
+        image_output: pi.field(v, "imageOutput").as_u64(),
+    }
+}
+
+test "tiered pricing uses all input and distinguishes cache writes and generated images" {
+    let rates = std.json.Value.parse(r#"{"input":1,"output":2,"cacheRead":0.5,"cacheWrite":1.25,"imageOutput":10,"tiers":[{"inputTokensAbove":100,"input":3,"output":4,"cacheRead":1,"cacheWrite":5}]}"#)?
+    let u = Usage { input: 95, cache_read: 1, cache_write: 4, long_write: 1, output: 10, image_output: .Some(3) }
+    assert u.tokens() == 110
+    assert pi.real(u.cost(rates), "output") == 0.000044
+    assert pi.real(u.cost(rates), "cacheWrite") == 0.00000575
+    u.cache_read += 1
+    assert pi.real(u.cost(rates), "output") == 0.000058
+    assert pi.real(u.cost(rates), "cacheWrite") == 0.000021
+    u.billed = .Some(0.005)
+    assert pi.real(u.cost(rates), "total") == 0.005
+    assert pi.flag(u.cost(rates), "totalFromProvider")
+}

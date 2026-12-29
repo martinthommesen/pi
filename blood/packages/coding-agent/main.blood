@@ -1,11 +1,82 @@
 namespace pi.coding
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
-    let args = std.os.args()
-    if args.len() == 1 && (args[0] == "--version" || args[0] == "-v") {
-        std.sys.Stdio.write_out("${pi.core.VERSION}\n")?
-        return 0
+pub fn agent_dir(a: Args, cwd: str) -> str needs { std.sys.Env } fails { pi.core.Error } {
+    let base = pi.env.join(pi.env.home(), ".pi")
+    pi.env.resolve(cwd, a.get("agent-dir", pi.env.variable("PI_CODING_AGENT_DIR", pi.env.join(base, "agent"))))?
+}
+
+priv fn label(count: u64) -> str {
+    if count < 1000 { return "$count" }
+    let step = if count < 1000000 { 1000u64 } else { 1000000u64 }
+    let suffix = if step == 1000 { "K" } else { "M" }
+    let n = (count + step / 20) / (step / 10)
+    if n % 10 == 0 { return "${n / 10}$suffix" }
+    "${n / 10}.${n % 10}$suffix"
+}
+
+priv fn pad(s: str, n: u64) -> str {
+    if s.len >= n { return s.clone() }
+    "$s${std.text.repeat(" ", n - s.len)}"
+}
+
+priv fn listing(a: Args, c: pi.ai.Catalog, auth: pi.ai.Credentials) -> str needs { std.sys.Env } {
+    let query = a.get("list-models")
+    let available = c.available(auth)
+    let hits = c.search(query, available, "chat", a.has("all"))
+    if a.has("json") {
+        let models = Vec.new<std.json.Value>()
+        for i in hits { models.push(c.models[i].describe()) }
+        return "${pi.array(move models).encode()}\n"
     }
-    std.sys.Stdio.eprintln("Usage: pi --version")
+    if hits.is_empty() {
+        if query.is_empty() { return "No models available. Configure a provider or use --list-models --all.\n" }
+        return "No models matching \"${pi.visible(query)}\"\n"
+    }
+    let p: u64 = 8
+    let id: u64 = 5
+    for i in hits {
+        p = pi.max(p, c.models[i].provider.len)
+        id = pi.max(id, c.models[i].id.len)
+    }
+    let out = "${pad("provider", p)}  ${pad("model", id)}  context  max-out  thinking  images\n"
+    for i in hits {
+        let m = c.models[i]
+        let context = pad(label(m.context_window), 7)
+        let max_out = pad(label(m.max_tokens), 7)
+        let thinking = if m.reasoning { "yes" } else { "no" }
+        let images = if m.accepts_images() { "yes" } else { "no" }
+        out.push("${pad(pi.visible(m.provider), p)}  ${pad(pi.visible(m.id), id)}  $context  $max_out  ${pad(thinking, 8)}  $images\n")
+    }
+    out
+}
+
+priv fn help() -> str {
+    "Pi ${pi.core.VERSION}\n\nUsage: pi [options] [--] [@files...] [messages...]\n\n  --agent-dir <dir>         Set the configuration and session directory\n  --list-models [search]    Show configured models (--all for full catalog, --json for JSON)\n  --provider <name>         Choose a provider\n  --model <id>              Choose a model by ID or provider/ID\n  --thinking <level>        off, minimal, low, medium, high, xhigh, max\n  -v, --version             Print version\n  -h, --help                Print help\n"
+}
+
+priv fn run(a: Args) -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc } fails { pi.core.Error, std.sys.IoError }
+{
+    if a.has("version") { std.sys.Stdio.write_out("${pi.core.VERSION}\n")?; return 0 }
+    if a.has("help") { std.sys.Stdio.write_out(help())?; return 0 }
+    let cwd = std.sys.Fs.resolve(".")?
+    let dir = agent_dir(a, cwd)?
+    let auth = pi.ai.credentials(dir, a.get("api-key"), a.get("provider"))?
+    let catalog = pi.ai.catalog()?
+    catalog.apply(auth.providers)?
+    if a.has("list-models") { std.sys.Stdio.write_out(listing(a, catalog, auth))?; return 0 }
+    std.sys.Stdio.eprintln(help())
     1
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    provide { std.os.Libc } {
+        try {
+            let args = parse_args(std.os.args())?
+            run(args)?
+        } catch {
+            pi.core.Error { message, .. } => { std.sys.Stdio.eprintln("pi: ${pi.visible(message, true)}"); 1u8 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("pi: ${pi.visible(path)}: ${kind.message()}"); 1u8 }
+        }
+    }
 }

@@ -1,0 +1,181 @@
+// Keep the catalog beside the executable so Pi also works outside its checkout. Verify the
+// pin before using a URL from it. Only the user's own models.json can override destinations.
+namespace pi.ai
+
+pub const REVISION: str = "sha256-de187325a7394a89bff69c34d682687ecd9ecdf1d10719aabaf873b92c43a7ca"
+
+pub struct Model {
+    id: str,
+    provider: str,
+    api: str,
+    base_url: str,
+    kind: str = "chat",
+    name: str = "",
+    reasoning: bool = false,
+    context_window: u64 = 128000,
+    max_tokens: u64 = 16384,
+    metadata: std.json.Value = .Null,
+    headers: std.json.Value = .Null,
+}
+
+pub fn Model.reference(m: Model) -> str { "${m.provider}/${m.id}" }
+
+pub fn Model.describe(m: Model) -> std.json.Value {
+    pi.extend(m.metadata.clone(), [
+        ("id", .Str(m.id.clone())), ("provider", .Str(m.provider.clone())), ("name", .Str(m.name.clone())),
+        ("type", .Str(m.kind.clone())), ("api", .Str(m.api.clone())), ("baseUrl", .Str(m.base_url.clone())),
+        ("contextWindow", pi.number(m.context_window)), ("maxTokens", pi.number(m.max_tokens)),
+        ("reasoning", .Bool(m.reasoning)),
+    ])
+}
+
+pub fn Model.accepts_images(m: Model) -> bool {
+    pi.string_list(pi.field(m.metadata, "input")).contains("image")
+}
+
+pub fn Model.levels(m: Model) -> Vec<str> {
+    if !m.reasoning { return ["off"] }
+    let levels = Vec.new<str>()
+    let mapping = pi.field(m.metadata, "thinkingLevelMap")
+    for key in ["off", "minimal", "low", "medium", "high", "xhigh", "max"] {
+        if pi.has(mapping, key) {
+            if pi.field(mapping, key).as_str().is_some() { levels.push(key.clone()) }
+        } else if key != "xhigh" && key != "max" { levels.push(key.clone()) }
+    }
+    if levels.is_empty() { levels.push("off") }
+    levels
+}
+
+pub fn Model.level(m: Model, wanted: str) -> str {
+    let levels = m.levels()
+    if levels.contains(wanted) { return wanted.clone() }
+    let reached = false
+    for key in ["off", "minimal", "low", "medium", "high", "xhigh", "max"] {
+        if key == wanted { reached = true }
+        if reached && levels.contains(key) { return key.clone() }
+    }
+    if reached { levels[levels.len() - 1].clone() } else { levels[0].clone() }
+}
+
+pub struct Catalog {
+    models: Vec<Model> = [],
+    pinned: bool = false,
+}
+
+priv fn settings_error(message: str) -> pi.core.Error { pi.core.Error { code: "config", message: message.clone() } }
+
+pub fn model_from(provider: str, v: std.json.Value) -> Model fails { pi.core.Error } {
+    let id = pi.text(v, "id")
+    let kind = pi.text(v, "type", "chat")
+    let api = pi.text(v, "api")
+    if provider.is_empty() || id.is_empty() || api.is_empty() { fail settings_error("Missing provider, id or api for $provider/$id") }
+    if kind != "chat" && kind != "image" && kind != "classifier" { fail settings_error("Unknown model type $kind for $provider/$id") }
+    let base_url = pi.text(v, "baseUrl")
+    if base_url.is_empty() && provider != "azure" && api != "azure-openai-responses" { fail settings_error("Missing baseUrl for $provider/$id") }
+    let metadata = pi.without(v, ["headers", "apiKey", "provider", "id", "name", "api", "type", "baseUrl", "reasoning", "contextWindow", "maxTokens"])
+    if !pi.has(metadata, "input") { metadata = pi.extend(move metadata, [("input", pi.strings(["text"]))]) }
+    let model = Model {
+        provider: provider.clone(), api, name: pi.text(v, "name", id), id, kind, base_url, metadata, headers: pi.field(v, "headers"),
+        reasoning: pi.flag(v, "reasoning"), context_window: pi.count(v, "contextWindow", 128000),
+        max_tokens: pi.count(v, "maxTokens", 16384),
+    }
+    if model.context_window == 0 || model.max_tokens == 0 { fail settings_error("Invalid context or output limit for ${model.reference()}") }
+    model
+}
+
+priv fn fallback() -> Catalog {
+    let c = Catalog {}
+    for (provider, api, url) in [
+        ("anthropic", "anthropic-messages", "https://api.anthropic.com"),
+        ("openai", "openai-responses", "https://api.openai.com/v1"),
+        ("openai-codex", "openai-codex-responses", "https://chatgpt.com/backend-api"),
+        ("google", "google-generative-ai", "https://generativelanguage.googleapis.com/v1beta"),
+        ("deepseek", "openai-completions", "https://api.deepseek.com/v1"),
+        ("openrouter", "openai-completions", "https://openrouter.ai/api/v1"),
+    ] {
+        let id = default_id(provider)
+        c.models.push(Model {
+            provider: provider.clone(), api: api.clone(), base_url: url.clone(), id: id.clone(), name: id,
+            reasoning: true, metadata: pi.obj([("input", pi.strings(["text", "image"]))]),
+        })
+    }
+    c
+}
+
+pub fn load_catalog(path: str) -> Catalog needs { std.sys.Fs } fails { pi.core.Error } {
+    let bytes = match try std.sys.Fs.read_regular_bounded(path, 16777216) {
+        .Ok(b) => b
+        .Err(e) => {
+            if e.kind == .NotFound { return fallback() }
+            fail pi.env.io_error(e)
+        }
+    }
+    let digest = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+    if "sha256-$digest" != REVISION { fail settings_error("Catalog checksum mismatch. Reinstall pi-models.json.") }
+    let .Ok(data) = try std.json.Value.parse_bytes(bytes.view_of()) else { fail settings_error("Invalid model catalog") }
+    let c = Catalog { pinned: true }
+    for provider in pi.keys(data) {
+        let .Some(entries) = data.get_view(provider) else { continue }
+        for v in pi.items(entries) { c.models.push(model_from(provider, v)?) }
+    }
+    c
+}
+
+pub fn catalog() -> Catalog needs { std.sys.Fs, std.os.Libc } fails { pi.core.Error } {
+    let .Ok(exe) = try std.os.self_path() else { return fallback() }
+    load_catalog(pi.env.join(pi.env.parent(exe), "pi-models.json"))?
+}
+
+pub fn Catalog.index(c: Catalog, provider: str, id: str, kind: str = "chat") -> Option<u64> {
+    for i in 0..c.models.len() {
+        if c.models[i].provider == provider && c.models[i].id == id && c.models[i].kind == kind { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Catalog.find(c: Catalog, provider: str, id: str, kind: str = "chat") -> Option<Model> {
+    if c.index(provider, id, kind) is .Some(i) { return .Some(c.models[i].clone()) }
+    .None
+}
+
+priv fn override_model(m: Model, config: std.json.Value) -> Model fails { pi.core.Error } {
+    let key = match m.kind { "image" => "imageModelOverrides", "classifier" => "classifierModelOverrides", _ => "modelOverrides" }
+    let fields = pi.field(pi.field(config, key), m.id)
+    let value = m.describe()
+    if pi.has(config, "baseUrl") { value = pi.extend(move value, [("baseUrl", pi.field(config, "baseUrl"))]) }
+    let compat = pi.merge(pi.field(m.metadata, "compat"), pi.field(config, "compat"))
+    value = pi.extend(move value, [("compat", compat), ("headers", m.headers.clone())])
+    for name in pi.keys(fields) {
+        let v = pi.field(fields, name)
+        if v is .Object { .. } { v = pi.merge(pi.field(value, name), v) }
+        value = pi.extend(move value, [(name.clone(), v)])
+    }
+    model_from(m.provider, value)?
+}
+
+pub fn Catalog.apply(mut c: Catalog, providers: std.json.Value) fails { pi.core.Error } {
+    for name in pi.keys(providers) {
+        let config = pi.field(providers, name)
+        for i in 0..c.models.len() {
+            if c.models[i].provider == name { c.models[i] = override_model(c.models[i], config)? }
+        }
+        let models = pi.field(config, "models")
+        for entry in pi.items(models) {
+            let id = pi.text(entry, "id")
+            let kind = pi.text(entry, "type", "chat")
+            let index = c.index(name, id, kind)
+            let api = if kind == "chat" { pi.text(config, "api") } else { "" }
+            let base = pi.text(config, "baseUrl")
+            if index is .Some(i) {
+                if api.is_empty() { api = c.models[i].api.clone() }
+                if base.is_empty() { base = c.models[i].base_url.clone() }
+            }
+            let compat = pi.merge(pi.field(config, "compat"), pi.field(entry, "compat"))
+            let v = pi.extend(entry.clone(), [
+                ("api", .Str(pi.text(entry, "api", api))), ("baseUrl", .Str(pi.text(entry, "baseUrl", base))), ("compat", compat),
+            ])
+            let m = model_from(name, v)?
+            if index is .Some(i) { c.models[i] = move m } else { c.models.push(move m) }
+        }
+    }
+}

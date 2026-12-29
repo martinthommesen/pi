@@ -1,0 +1,162 @@
+namespace pi.ai
+
+pub struct Choice { model: Model, thinking: str }
+pub struct Selection { provider: str = "", id: str = "", thinking: str = "", kind: str = "chat" }
+
+pub fn thinking_level(level: str) -> bool {
+    match level { "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => true, _ => false }
+}
+
+pub fn Catalog.available(c: Catalog, auth: Credentials) -> Set<str> needs { std.sys.Env } {
+    let seen = Set.new<str>()
+    let result = Set.new<str>()
+    for m in c.models {
+        if seen.contains(m.provider) { continue }
+        seen.insert(m.provider.clone())
+        if auth.available(m.provider) { result.insert(m.provider.clone()) }
+    }
+    result
+}
+
+/// Return indices so a search can render a short list without duplicating the full catalog.
+pub fn Catalog.search(c: Catalog, query: str, available: Set<str>, kind: str = "chat", all: bool = false) -> Vec<u64> {
+    let lines = Vec.new<str>()
+    let indices = Vec.new<u64>()
+    for i in 0..c.models.len() {
+        let m = c.models[i]
+        if m.kind != kind || (!all && !available.contains(m.provider)) { continue }
+        if !query.is_empty() { lines.push("${m.provider} ${m.id} ${m.name}") }
+        indices.push(i)
+    }
+    if query.is_empty() { return indices }
+    let matcher = fuzzy.Matcher.new(.Insensitive)
+    let hits = matcher.rank_lines(query, lines.view_of(), 0, .Fuzzy)
+    let result = Vec.new<u64>()
+    for hit in hits { result.push(indices[hit.index]) }
+    result
+}
+
+priv fn select_default(c: Catalog, auth: Credentials, provider: str, kind: str) -> Model needs { std.sys.Env } fails { pi.core.Error } {
+    let available = c.available(auth)
+    let first: Option<u64> = .None
+    for i in 0..c.models.len() {
+        let m = c.models[i]
+        if m.kind != kind { continue }
+        if provider.is_empty() {
+            if !available.contains(m.provider) { continue }
+        } else if m.provider != provider { continue }
+        if first.is_none() { first = .Some(i) }
+        if m.id == default_id(m.provider) { return m.clone() }
+    }
+    if first is .Some(index) { return c.models[index].clone() }
+    if provider.is_empty() { fail settings_error("No $kind models available. Configure a provider in auth.json, models.json or the environment.") }
+    fail settings_error("No $kind models for provider $provider")
+}
+
+priv fn match_ref(
+    c: Catalog, auth: Credentials, provider: str, text: str, kind: str, fuzzy_match: bool,
+) -> Option<Model> needs { std.sys.Env } fails { pi.core.Error } {
+    let key = std.text.ascii_lower_str(text)
+    let prefix = ""
+    let rest = ""
+    if (try std.text.split_once(key, "/")) is .Ok(p) { prefix = p.before.clone(); rest = p.after.clone() }
+    let named: Option<u64> = .None
+    let candidates = Vec.new<u64>()
+    for i in 0..c.models.len() {
+        let m = c.models[i]
+        if m.kind != kind || (!provider.is_empty() && m.provider != provider) { continue }
+        let id = std.text.ascii_lower_str(m.id)
+        if m.provider == prefix && !rest.is_empty() && (id == rest || id == key) {
+            named = .Some(i)
+        } else if !fuzzy_match && id == key {
+            candidates.push(i)
+        } else if fuzzy_match {
+            let name = std.text.ascii_lower_str(m.name)
+            if m.provider == prefix && !rest.is_empty() && (id.contains(rest) || name.contains(rest)) {
+                if named.is_none() { named = .Some(i) }
+            } else if id.contains(key) || name.contains(key) { candidates.push(i) }
+        }
+    }
+    if named is .Some(i) && auth.available(c.models[i].provider) { return .Some(c.models[i].clone()) }
+    let providers = Set.new<str>()
+    let usable = Vec.new<u64>()
+    for index in candidates {
+        let name = c.models[index].provider
+        if providers.contains(name) { continue }
+        providers.insert(name.clone())
+        if auth.available(name) { usable.push(index) }
+    }
+    if usable.len() == 1 { return .Some(c.models[usable[0]].clone()) }
+    if usable.is_empty() {
+        if named is .Some(i) { return .Some(c.models[i].clone()) }
+        if candidates.is_empty() { return .None }
+        if providers.len() == 1 { return .Some(c.models[candidates[0]].clone()) }
+    }
+    let names = Vec.new<str>()
+    for i in candidates {
+        if names.len() >= 8 { break }
+        let name = c.models[i].provider
+        if !names.contains(name) { names.push(name.clone()) }
+    }
+    fail settings_error("Ambiguous model '$text'. Specify --provider (${std.text.join(names, ", ")}).")
+}
+
+pub fn Catalog.select(c: Catalog, auth: Credentials, request: Selection) -> Choice needs { std.sys.Env } fails { pi.core.Error } {
+    let Selection { provider, id, thinking, kind } = request
+    if !thinking.is_empty() && !thinking_level(thinking) { fail settings_error("Invalid thinking level '$thinking'") }
+    let name = std.text.ascii_lower_str(provider)
+    let level = if thinking.is_empty() { "medium" } else { thinking.clone() }
+    if id.is_empty() {
+        let m = select_default(c, auth, name, kind)?
+        return Choice { thinking: m.level(level), model: m }
+    }
+    // Literal ids such as "amazon.nova-lite-v1:0" always win over a suffix.
+    let selected = match_ref(c, auth, name, id, kind, false)?
+    let text = id.clone()
+    if selected.is_none() && (try std.text.rsplit_once(id, ":")) is .Ok(pair) && thinking_level(pair.after) {
+        if thinking.is_empty() { level = pair.after.clone() }
+        text = pair.before.clone()
+        selected = match_ref(c, auth, name, text, kind, false)?
+    }
+    if selected.is_none() && !text.is_empty() { selected = match_ref(c, auth, name, text, kind, true)? }
+    let .Some(m) = selected else { fail settings_error("Model '$id' not found. Run pi --list-models to see available models.") }
+    Choice { thinking: m.level(level), model: m }
+}
+
+test "custom models and credential precedence do not disclose keys in descriptors" {
+    provide { std.sys.Host } {
+        let providers = std.json.Value.parse(r#"{"local":{"baseUrl":"http://localhost/v1","apiKey":"first","api":"openai-completions","models":[{"id":"chat:low","headers":{"X-Id":"private"}},{"id":"chat","reasoning":true,"thinkingLevelMap":{"low":null,"xhigh":"extended"}},{"id":"x/chat"}]},"x":{"api":"openai-responses","baseUrl":"https://example.test","models":[{"id":"chat"}]}}"#)?
+        let auth = Credentials { providers: providers.clone() }
+        let c = Catalog {}
+        c.apply(providers)?
+        assert c.models.len() == 4
+        let m = c.select(auth, Selection { id: "chat:low" })?.model
+        assert m.id == "chat:low"
+        assert !m.describe().encode().contains("private")
+        assert c.select(auth, Selection { id: "x/chat" })?.model.provider == "local"
+        assert c.select(auth, Selection { provider: "local", id: "chat:high" })?.thinking == "high"
+        assert c.select(auth, Selection { provider: "local", id: "chat", thinking: "low" })?.thinking == "medium"
+        assert c.select(auth, Selection { provider: "local", id: "chat:max" })?.thinking == "xhigh"
+        assert c.search("local", c.available(auth)).len() == 3
+        assert auth.resolve(m)?.key == "first"
+        auth.stored = std.json.Value.parse(r#"{"local":{"type":"api_key","key":"second"}}"#)?
+        assert auth.resolve(m)?.key == "second"
+        auth.runtime = "third"
+        assert auth.resolve(m)?.key == "third"
+        assert c.select(auth, Selection { id: "x/chat" })?.model.provider == "x"
+        assert (try c.select(auth, Selection { id: "chat" })).is_err()
+        assert interpolate("a$$$$b$$!c")? == "a$$b!c"
+    }
+}
+
+test "catalog overrides merge prices and keep the model namespace separate from images" {
+    let c = Catalog {}
+    c.apply(std.json.Value.parse(r#"{"foo":{"api":"openai-responses","baseUrl":"https://a.test","models":[{"id":"a","cost":{"input":1,"output":3}},{"id":"a","api":"openrouter-images","type":"image"}]}}"#)?)?
+    c.apply(std.json.Value.parse(r#"{"foo":{"baseUrl":"https://b.test","modelOverrides":{"a":{"cost":{"input":2}},"b":{"name":"ignored"}}}}"#)?)?
+    let .Some(m) = c.find("foo", "a") else { assert false; return }
+    assert m.base_url == "https://b.test"
+    assert pi.count(pi.field(m.metadata, "cost"), "output") == 3
+    assert pi.count(pi.field(m.metadata, "cost"), "input") == 2
+    assert c.find("foo", "a", "image").is_some()
+    assert c.find("foo", "b").is_none()
+}

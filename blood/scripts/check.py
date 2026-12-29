@@ -5,6 +5,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from catalog import install
+
 ROOT = Path(__file__).resolve().parent.parent
 BIN = ROOT / "bin"
 
@@ -18,12 +20,29 @@ def build(entry, name):
 
 def main():
     BIN.mkdir(exist_ok=True)
+    catalog = json.loads(install().read_bytes())
     pi = build("pi.coding.main", "pi")
     daemon = build("pi.envd.main", "pi-env")
     with tempfile.TemporaryDirectory() as folder:
         version = subprocess.check_output([pi, "--version"], text=True, cwd=folder, timeout=10)
         if version.strip() != "1.12.0":
             raise RuntimeError(f"unexpected version {version!r}")
+        listing = json.loads(subprocess.check_output(
+            [pi, "--agent-dir", folder, "--list-models", "--all", "--json"], cwd=folder, timeout=30))
+        expected = {(provider, m["id"]) for provider, models in catalog.items()
+                    for m in models if m["type"] == "chat"}
+        actual = {(m["provider"], m["id"]) for m in listing}
+        if actual != expected or len(listing) != len(expected):
+            raise RuntimeError("Model list does not match the pinned catalog")
+        print(f"Verified {len(listing)} chat models")
+        (Path(folder) / "models.json").write_text(json.dumps({"providers": {"local": {
+            "api": "openai-completions", "baseUrl": "http://127.0.0.1:12345/v1",
+            "apiKey": "example-only", "models": [{"id": "demo"}],
+        }}}), encoding="utf-8")
+        result = subprocess.check_output(
+            [pi, "--agent-dir", folder, "--list-models", "local", "--json"], cwd=folder, timeout=30)
+        if b"example-only" in result or not any(m["id"] == "demo" for m in json.loads(result)):
+            raise RuntimeError("Custom model lookup returned unexpected output")
         paths = json.loads(subprocess.check_output(
             [daemon, "paths", "--state", folder, "--json"], cwd=folder, timeout=10))
         if paths["data"] != folder or paths["state"] != folder or Path(paths["tools"]).name != "tools":
