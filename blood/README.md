@@ -27,6 +27,7 @@ bin/pi --no-session --no-tools -p "Explain what an append-only log is"
 bin/pi --tools read,find,grep,ls --mode json "Find the application entry point"
 bin/pi --tools read,find,codemode -p "Count files by extension using a script"
 bin/pi --continue -p "Summarize the result"
+bin/pi --mode rpc
 ```
 
 Use a configured provider or a local service described by `models.json`. The default agent directory is `~/.pi/agent`. Use `--agent-dir <directory>` for isolated configuration and session storage. Tool calls run with your user permissions. The default tools include shell execution and file changes. Use `--no-tools` or an explicit allowlist to limit them.
@@ -34,7 +35,7 @@ Use a configured provider or a local service described by `models.json`. The def
 ## Native components
 
 - `pi.ai` and `pi.agent` implement model selection, requests, streaming, tool validation, retries and the turn loop. Provider tests use fixtures and local services. Live service and subscription compatibility remain unverified.
-- `pi.coding` handles print and JSONL output, attachments, project configuration, and version 3 session files.
+- `pi.coding` handles print and JSONL output, attachments, project configuration, and version 3 session files. RPC reads one JSON command per line. Try `{"id":"example","type":"get_state"}`. Responses carry the command ID alongside streamed agent events. The client can interrupt a model or shell, manage queued messages, select models, navigate sessions and export transcripts.
 - `pi.tools` uses Blood's image and diff packages. Anomaly's [bgrep and bfd](https://github.com/anomalyco/blood/tree/dev/apps) perform searches. Their pinned release versions and platform digests are in `scripts/search_tools.py`.
 - `pi.codemode` runs guest JavaScript in the [Blood implementation of PsychoScript](https://github.com/anomalyco/psychoscript/tree/aebf7d674d4c1467d543d125d1b00e3827797ac8/blood). The separate worker has no OS modules installed. The parent validates nested tool calls against the selected tools. Successful scripts can save JSON values in the session. Script failure discards pending store changes. Previously completed tool actions still take effect.
 - `pi.env`, `pi.http`, `pi.schema`, and `pi.telemetry` provide the environment protocol, streaming transport, schema validation and telemetry. Remote HTTP currently uses curl, with a direct native loopback transport.

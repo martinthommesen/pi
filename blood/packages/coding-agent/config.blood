@@ -134,6 +134,9 @@ pub struct Runtime {
     tools: pi.tools.Settings,
     store: std.json.Value = .Null,
     active_tools: Vec<std.json.Value> = [],
+    auto_compact: bool = true,
+    compacting: bool = false,
+    scoped_models: Vec<str> = [],
 }
 
 pub fn runtime(a: Args, dir: str, cwd: str, catalog: pi.ai.Catalog, auth: pi.ai.Credentials) -> Runtime
@@ -144,7 +147,13 @@ pub fn runtime(a: Args, dir: str, cwd: str, catalog: pi.ai.Catalog, auth: pi.ai.
     if session.cwd() != cwd { cfg = config(a, dir, session.cwd())? }
     let settings = cfg.values
     let replay = session.replay()
-    let choice = choose(a, settings, replay, catalog, auth)?
+    let choice = match try choose(a, settings, replay, catalog, auth) {
+        .Ok(c) => c
+        .Err(e) => {
+            if (a.get("mode") != "rpc" && (a.has("print") || a.get("mode") == "json")) || a.has("model") || a.has("provider") { fail e }
+            pi.ai.Choice { model: pi.ai.Model { id: "", api: "", provider: "", base_url: "" }, thinking: "off" }
+        }
+    }
     let active = enabled(a, settings)?
     let system = system_prompt(a, cfg, active)?
     let expose = if pi.text(pi.field(settings, "codemode"), "mode") == "only" && !pi.tools.filter(active, ["codemode"], []).is_empty() {
@@ -164,10 +173,10 @@ pub fn runtime(a: Args, dir: str, cwd: str, catalog: pi.ai.Catalog, auth: pi.ai.
         let .Some(n) = number else { fail invalid("Invalid --max-turns") }
         agent.max_turns = n
     }
-    if replay.provider != choice.model.provider || replay.model != choice.model.id {
+    if !choice.model.id.is_empty() && (replay.provider != choice.model.provider || replay.model != choice.model.id) {
         session.append("model_change", [("provider", .Str(choice.model.provider.clone())), ("modelId", .Str(choice.model.id.clone()))])?
     }
-    if replay.thinking != choice.thinking { session.append("thinking_level_change", [("thinkingLevel", .Str(choice.thinking.clone()))])? }
+    if !choice.model.id.is_empty() && replay.thinking != choice.thinking { session.append("thinking_level_change", [("thinkingLevel", .Str(choice.thinking.clone()))])? }
     if a.has("name") { session.rename(a.get("name"))? }
     let env = pi.obj([
         ("PI_CODING_AGENT_DIR", .Str(dir.clone())), ("PI_SESSION_ID", .Str(session.id())),
@@ -181,5 +190,7 @@ pub fn runtime(a: Args, dir: str, cwd: str, catalog: pi.ai.Catalog, auth: pi.ai.
         images: choice.model.accepts_images(), resize: pi.flag(pi.field(settings, "images"), "autoResize", true),
         image_limits: pi.field(limits, "resize"),
     }
-    Runtime { config: cfg, session, agent, tools, store: replay.store.clone(), active_tools: active }
+    let auto_compact = pi.flag(pi.field(settings, "compaction"), "enabled", true)
+    let scoped_models = if a.has("models") { pi.tools.csv(a.get("models")) } else { pi.string_list(pi.field(settings, "enabledModels")) }
+    Runtime { config: cfg, session, agent, tools, store: replay.store.clone(), active_tools: active, auto_compact, scoped_models }
 }

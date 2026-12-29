@@ -27,5 +27,12 @@ pub fn input_ready(wait_ms: u32) -> bool needs { std.sys.Clock, std.os.Libc, Pip
 
 pub fn send(f: Frame) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let .Ok(bytes) = try f.encode() else { fail std.sys.io(.Invalid, "pi-env frame") }
-    std.sys.Stdio.write_out(bytes.view_of())?
+    // Keep each synchronous Windows write within the reader's pipe buffer.
+    // The decoder reassembles frames independently of pipe boundaries.
+    let at = 0u64
+    while at < bytes.len() {
+        let end = if std.os.target() is .Windows { pi.min(at + 32768, bytes.len()) } else { bytes.len() }
+        std.sys.Stdio.write_out(bytes.view_range(at, end))?
+        at = end
+    }
 }

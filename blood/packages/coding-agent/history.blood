@@ -1,0 +1,218 @@
+namespace pi.coding
+
+pub fn last_text(messages: Vec<std.json.Value>) -> str {
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        let message = messages[i]
+        if pi.text(message, "role") == "assistant" { return pi.ai.message_text(message) }
+    }
+    ""
+}
+
+pub fn estimate(messages: Vec<std.json.Value>) -> u64 {
+    let tokens: u64 = 0
+    for message in messages {
+        let usage = pi.ai.usage_from(pi.field(message, "usage"))
+        if usage.tokens() != 0 { tokens = usage.tokens() }
+        else { tokens += (message.encode().len + 3) / 4 }
+    }
+    tokens
+}
+
+pub fn stats(rt: Runtime) -> std.json.Value {
+    let users: u64 = 0
+    let assistants: u64 = 0
+    let calls: u64 = 0
+    let results: u64 = 0
+    let totals = pi.ai.Usage {}
+    let cost: f64 = 0.0
+    let messages = rt.agent.context.messages
+    for msg in messages {
+        match pi.text(msg, "role") {
+            "user" => users += 1
+            "assistant" => {
+                assistants += 1
+                calls += pi.ai.tool_calls(msg).len()
+                let data = pi.field(msg, "usage")
+                let u = pi.ai.usage_from(data)
+                totals.input += u.input
+                totals.output += u.output
+                totals.cache_read += u.cache_read
+                totals.cache_write += u.cache_write
+                cost += pi.real(pi.field(data, "cost"), "total")
+            }
+            "toolResult" => results += 1
+            _ => ()
+        }
+    }
+    let tokens = pi.obj([
+        ("input", pi.number(totals.input)), ("output", pi.number(totals.output)),
+        ("cacheRead", pi.number(totals.cache_read)), ("cacheWrite", pi.number(totals.cache_write)), ("total", pi.number(totals.tokens())),
+    ])
+    let window = rt.agent.model.context_window
+    let used = estimate(messages)
+    let context = pi.obj([
+        ("tokens", pi.number(used)), ("contextWindow", pi.number(window)),
+        ("percent", pi.decimal(used.to_f64() * 100.0 / pi.max(1, window).to_f64())),
+    ])
+    let data = pi.obj([
+        ("sessionId", .Str(rt.session.id())), ("userMessages", pi.number(users)), ("assistantMessages", pi.number(assistants)),
+        ("toolCalls", pi.number(calls)), ("toolResults", pi.number(results)), ("totalMessages", pi.number(messages.len())),
+        ("tokens", tokens), ("cost", pi.decimal(cost)), ("contextUsage", context),
+    ])
+    if !rt.session.file.is_empty() { data = pi.extend(move data, [("sessionFile", .Str(rt.session.file.clone()))]) }
+    data
+}
+
+priv fn with_leaf(s: Session, key: str, move list: Vec<std.json.Value>) -> std.json.Value {
+    let leaf: std.json.Value = if s.leaf.is_empty() { .Null } else { .Str(s.leaf.clone()) }
+    pi.obj([(key.clone(), pi.array(move list)), ("leafId", leaf)])
+}
+
+pub fn Session.since(s: Session, id: str) -> std.json.Value fails { pi.core.Error } {
+    let entries = Vec.new<std.json.Value>()
+    let found = id.is_empty()
+    for entry in s.entries {
+        if found { entries.push(entry.clone()) }
+        else if pi.text(entry, "id") == id { found = true }
+    }
+    if !found { fail invalid("Entry not found: $id") }
+    with_leaf(s, "entries", move entries)
+}
+
+pub fn Session.tree(s: Session) -> std.json.Value {
+    let indices = Map.new<str, u64>()
+    let branches = Vec.new<Vec<std.json.Value>>()
+    let labels = Map.new<str, str>()
+    for entry in s.entries {
+        indices.insert(pi.text(entry, "id"), branches.len())
+        branches.push([])
+        if pi.text(entry, "type") == "label" { labels.insert(pi.text(entry, "targetId"), pi.text(entry, "label")) }
+    }
+    let roots = Vec.new<std.json.Value>()
+    let i = s.entries.len()
+    while i > 0 {
+        i -= 1
+        let entry = s.entries[i]
+        let children = std.mem.replace(mut branches[i], Vec.new<std.json.Value>())
+        children.reverse()
+        let node = pi.obj([("entry", entry.clone()), ("children", pi.array(move children))])
+        if labels.lookup(pi.text(entry, "id")) is .Some(label) && !label.is_empty() {
+            node = pi.extend(move node, [("label", .Str(label.clone()))])
+        }
+        if indices.lookup(pi.text(entry, "parentId")) is .Some(parent) && parent < i {
+            branches[parent].push(node)
+        } else { roots.push(node) }
+    }
+    roots.reverse()
+    with_leaf(s, "tree", move roots)
+}
+
+pub fn Session.fork_messages(s: Session) -> std.json.Value {
+    let list = Vec.new<std.json.Value>()
+    for entry in s.entries {
+        if pi.text(entry, "type") != "message" { continue }
+        let message = pi.field(entry, "message")
+        if pi.text(message, "role") != "user" { continue }
+        list.push(pi.obj([("entryId", pi.field(entry, "id")), ("text", .Str(pi.ai.message_text(message)))]))
+    }
+    pi.obj([("messages", pi.array(move list))])
+}
+
+pub fn Session.fork(s: Session, target: str, before: bool) -> (Session, str)
+    needs { std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    if target.is_empty() { fail invalid("Cannot clone session: no current entry selected") }
+    let text = ""
+    let old = s.clone()
+    let found = for entry in s.entries {
+        if pi.text(entry, "id") != target { continue }
+        let msg = pi.field(entry, "message")
+        if before && pi.text(msg, "role") != "user" { fail invalid("Can only fork before a user message") }
+        text = pi.ai.message_text(msg)
+        old.leaf = if before { pi.text(entry, "parentId") } else { target.clone() }
+        break true
+    } else { false }
+    if !found { fail invalid("Entry not found: $target") }
+    let child = new_session(s.cwd(), s.dir, "", s.file.is_empty(), s.file)?
+    child.entries = old.branch()
+    child.leaf = old.leaf.clone()
+    for entry in child.entries { if pi.text(entry, "type") == "session_info" { child.name = pi.text(entry, "name") } }
+    (child, text)
+}
+
+priv fn render_block(b: std.json.Value) -> str {
+    let kind = pi.text(b, "type")
+    match kind {
+        "text" => md.to_html_with(pi.text(b, "text"), md.Options.gfm())
+        "thinking" => "<details><summary>Thinking</summary>${md.to_html(pi.text(b, "thinking"))}</details>"
+        "toolCall" => {
+            let name = html.escape_text(pi.text(b, "name"))
+            let args = html.escape_text(pi.field(b, "arguments").encode())
+            "<details><summary>$name</summary><pre>$args</pre></details>"
+        }
+        "image" => {
+            let mime = pi.text(b, "mimeType")
+            if mime != "image/png" && mime != "image/jpeg" && mime != "image/webp" && mime != "image/gif" { return "" }
+            "<img alt=\"Attachment\" src=\"data:$mime;base64,${html.escape_attr(pi.text(b, "data"))}\">"
+        }
+        _ => ""
+    }
+}
+
+pub fn transcript_html(s: Session) -> str {
+    let title = html.escape_text(if s.name.is_empty() { "Pi session" } else { s.name.clone() })
+    let out = r#"<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">
+<style>
+body{font:16px/1.6 system-ui,sans-serif;max-width:52rem;padding:3rem 5vw;margin:auto;color:#202b2e;background:#f8f9f7}
+small,h2,summary{font:600 .78rem/1.4 monospace;color:#006458;letter-spacing:.03em;text-transform:uppercase}
+h1{font:600 2rem/1.2 system-ui;margin:.5rem 0}header{padding-bottom:2rem}article{border-top:1px solid #cbd4d2;padding:1rem 0}
+article,pre{overflow-wrap:anywhere}pre{white-space:pre-wrap;background:#e8eeeb;padding:1rem;border-radius:.4rem}
+a{color:#045aa0}code,pre{font-size:.9rem}summary{cursor:pointer}img,table{max-width:100%}details{margin:1rem 0}
+@media(prefers-color-scheme:dark){body{color:#e0e9e5;background:#151b1b}pre{background:#22302c}small,h2,summary{color:#80ddc6}a{color:#8abfff}}
+</style>"#
+    out.push("<title>$title</title><header><small>Pi · ${html.escape_text(s.id())}</small><h1>$title</h1>${html.escape_text(s.cwd())}</header>")
+    for entry in s.branch() {
+        if pi.text(entry, "type") != "message" { continue }
+        let msg = pi.field(entry, "message")
+        let role = pi.text(msg, "role")
+        let label = if role == "toolResult" { pi.text(msg, "toolName") } else { role.clone() }
+        out.push("<article><h2>${html.escape_text(label)} · ${html.escape_text(pi.text(entry, "timestamp"))}</h2>")
+        if role == "toolResult" || role == "bashExecution" {
+            out.push("<pre>${html.escape_text(pi.text(msg, "output", pi.ai.message_text(msg)))}</pre>")
+            for b in pi.ai.blocks(msg) { if pi.text(b, "type") == "image" { out.push(render_block(b)) } }
+        } else {
+            for b in pi.ai.blocks(msg) { out.push(render_block(b)) }
+        }
+        out.push("</article>")
+    }
+    out.push("</html>\n")
+    out
+}
+
+pub fn export_html(s: Session, target: str) -> str needs { std.sys.Fs, std.sys.Env } fails { pi.core.Error } {
+    let name = if target.is_empty() { "pi-${s.id()}.html" } else { target.clone() }
+    let file = pi.env.resolve(s.cwd(), name)?
+    if file == s.file { fail invalid("Export destination must differ from the session") }
+    if (try pi.env.write_file(file, transcript_html(s), .Truncate, true, 0o600)) is .Err(e) { fail pi.env.io_error(e) }
+    file
+}
+
+test "tree nodes keep branches in insertion order and session export escapes untrusted content" {
+    let s = Session { header: .Null, dir: "", leaf: "child", name: "<header>" }
+    s.entries = [
+        std.json.Value.parse(r#"{"id":"first","type":"message","message":{"role":"user","content":"<script>run()</script>"}}"#)?,
+        std.json.Value.parse(r#"{"id":"child","parentId":"first","type":"message","message":{"role":"assistant","content":"**OK**"}}"#)?,
+        std.json.Value.parse(r#"{"id":"other","parentId":"first","type":"message","message":{"role":"user","content":"removed"}}"#)?,
+    ]
+    let tree = s.tree()
+    let root = pi.items(pi.field(tree, "tree"))[0]
+    assert pi.items(pi.field(root, "children")).len == 2
+    assert (try s.since("missing")).is_err()
+    let page = transcript_html(s)
+    assert page.contains("&lt;header&gt;") && page.contains("<strong>OK</strong>")
+    assert !page.contains("<script>") && !page.contains("removed")
+}

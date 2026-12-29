@@ -1,0 +1,93 @@
+namespace pi.coding
+
+priv fn id_field(cmd: std.json.Value, move value: std.json.Value) -> std.json.Value {
+    if !pi.has(cmd, "id") { return value }
+    pi.extend(move value, [("id", pi.field(cmd, "id"))])
+}
+
+pub fn response(cmd: std.json.Value, data: std.json.Value = .Null, error: str = "") -> std.json.Value {
+    let kind = pi.text(cmd, "type", "parse")
+    let value = pi.agent.event("response", [("command", .Str(kind.clone())), ("success", .Bool(error.is_empty()))])
+    if !error.is_empty() { value = pi.extend(move value, [("error", .Str(error.clone()))]) }
+    else if !data.is_null() || kind == "cycle_model" || kind == "cycle_thinking_level" {
+        value = pi.extend(move value, [("data", data.clone())])
+    }
+    id_field(cmd, move value)
+}
+
+pub fn handle(cmd: std.json.Value, mut rt: Runtime, mut engine: Engine, catalog: pi.ai.Catalog, auth: pi.ai.Credentials, args: Args) -> std.json.Value
+    needs { std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Process, std.os.Libc } fails { pi.core.Error }
+{
+    let kind = pi.text(cmd, "type")
+    match kind {
+        "prompt" | "steer" | "follow_up" => return accept(mut engine, mut rt, cmd)?
+        "get_state" => return state(rt)
+        "get_messages" => return pi.obj([("messages", pi.array(rt.agent.context.messages.clone()))])
+        "get_entries" => return rt.session.since(pi.text(cmd, "since"))?
+        "get_tree" => return rt.session.tree()
+        "get_fork_messages" => return rt.session.fork_messages()
+        "get_session_stats" => return stats(rt)
+        "get_last_assistant_text" => {
+            let text = last_text(rt.agent.context.messages)
+            return pi.obj([("text", if text.is_empty() { .Null } else { .Str(text) })])
+        }
+        "get_available_models" => {
+            let models = Vec.new<std.json.Value>()
+            for i in catalog.search("", catalog.available(auth), "chat") { models.push(catalog.models[i].describe()) }
+            return pi.obj([("models", pi.array(move models))])
+        }
+        "get_available_thinking_levels" => return pi.obj([("levels", pi.strings(rt.agent.model.levels()))])
+        "set_model" => {
+            let provider = pi.text(cmd, "provider")
+            let id = pi.text(cmd, "modelId")
+            let .Some(m) = catalog.find(provider, id) else { fail invalid("Model not found: $provider/$id") }
+            if !auth.available(provider) { fail invalid("Model not found: $provider/$id") }
+            rt.set_model(m)?
+            return m.describe()
+        }
+        "cycle_model" => return rt.cycle_model(catalog, auth)?
+        "set_thinking_level" => rt.set_level(pi.text(cmd, "level"))?
+        "cycle_thinking_level" => {
+            let level = rt.cycle_level()?
+            if !level.is_empty() { return pi.obj([("level", .Str(level))]) }
+        }
+        "set_steering_mode" | "set_follow_up_mode" => {
+            let value = pi.text(cmd, "mode")
+            if value != "all" && value != "one-at-a-time" { fail invalid("Expected all or one-at-a-time") }
+            if kind == "set_steering_mode" { rt.agent.all_steering = value == "all" }
+            else { rt.agent.all_follow_up = value == "all" }
+        }
+        "abort" => engine.abort(mut rt)
+        "abort_retry" => if rt.agent.phase == .Retry { engine.abort(mut rt) }
+        "clear_queue" => {
+            let value = queue(rt.agent)
+            rt.agent.clear_queue()
+            return value
+        }
+        "new_session" | "switch_session" | "clone" | "fork" => return replace_session(mut rt, cmd, catalog, args)?
+        "set_session_name" => {
+            let name = pi.text(cmd, "name").trim()
+            if name.is_empty() { fail invalid("Session name cannot be empty") }
+            rt.session.rename(name)?
+            rt.session.flush()?
+        }
+        "set_auto_compaction" | "set_auto_retry" => {
+            let .Some(on) = pi.field(cmd, "enabled").as_bool() else { fail invalid("Expected enabled to be a boolean") }
+            if kind == "set_auto_compaction" { rt.auto_compact = on }
+            else { rt.agent.max_retries = if on { pi.count(pi.field(rt.config.values, "retry"), "maxRetries", 3) } else { 0u64 } }
+        }
+        "export_html" => return pi.obj([("path", .Str(export_html(rt.session, pi.text(cmd, "outputPath"))?))])
+        "get_commands" => return pi.obj([("commands", pi.array([]))])
+        _ => fail invalid("Unknown command: $kind")
+    }
+    .Null
+}
+
+test "responses keep request ids and distinguish missing data from empty results" {
+    let cmd = pi.obj([("type", .Str("get_state")), ("id", .Str("test-2"))])
+    let error = response(cmd, .Null, "message")
+    assert pi.text(error, "command") == "get_state"
+    assert pi.text(error, "id") == "test-2"
+    assert !pi.flag(error, "success") && !pi.has(error, "data")
+    assert pi.flag(response(cmd), "success")
+}

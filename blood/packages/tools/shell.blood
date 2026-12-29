@@ -124,6 +124,8 @@ pub linear struct Shell {
     priv progress: u64 = 0,
     priv dirty: bool = false,
     output: Output = Output {},
+    stream: bool = false,
+    deltas: Vec<str> = [],
 }
 
 pub fn Shell.new() -> Shell { Shell {} }
@@ -136,6 +138,7 @@ pub fn Shell.start(mut s: Shell, spec: std.json.Value) needs { std.sys.Env, std.
     s.progress = s.started
     s.dirty = false
     s.output = Output {}
+    s.deltas.clear()
     s.jobs.push_linear(move job)
 }
 
@@ -163,7 +166,11 @@ pub fn Shell.poll(mut s: Shell, wait_ns: u64 = 0) -> bool
         .Err(e) => { s.output.status = e.message.clone(); true }
     }
     for frame in batch {
-        if frame.kind == pi.env.EVENT { s.output.append(frame.payload.view_of()); s.dirty = true }
+        if frame.kind == pi.env.EVENT {
+            s.output.append(frame.payload.view_of())
+            if s.stream { s.deltas.push(std.text.from_utf8_lossy(frame.payload.view_of())) }
+            s.dirty = true
+        }
         else {
             s.output.code = pi.count(frame.json, "exitCode")
             if frame.kind == pi.env.ERROR { s.output.status = pi.text(frame.json, "message") }

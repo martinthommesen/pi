@@ -86,12 +86,12 @@ priv fn write_pending(mut j: Job) needs { std.sys.Process } {
 }
 
 priv fn read_pipe(
-    mut proc: std.sys.IoChild, mut stream: Stream, stderr: bool, raw: bool, mut file: Option<Spill>,
+    mut proc: std.sys.IoChild, mut stream: Stream, stderr: bool, raw: bool, mut file: Option<Spill>, wait: u64 = 0,
 ) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { pi.core.Error } {
     if stream.eof { return [] }
     let start = stream.pending.len()
     let read = if stderr { try proc.read_stderr_within(mut stream.pending, 0) }
-               else { try proc.read_stdout_within(mut stream.pending, 0) }
+               else { try proc.read_stdout_within(mut stream.pending, wait) }
     match read {
         .Err(e) => {
             if e.kind == .TimedOut || e.kind == .WouldBlock { return [] }
@@ -151,18 +151,25 @@ pub fn Job.cancel(j: Job, kill_only: bool = false) -> Frame {
     finished(j, problem(j.id, "aborted", "Command aborted"))
 }
 
-/// Collect available output without waiting. A result or error is the last frame for this job.
+/// Collect available output. A result or error is the last frame for this job.
 pub fn Job.pump(mut j: Job, mut batch: Vec<Frame>) -> bool
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } fails { pi.core.Error }
 {
     let now = std.sys.Clock.now()
+    // A timed-out IOCP read cancels the overlapped operation. Let a Windows
+    // filter answer fresh input before cancelling, once per reactor tick.
+    let wait = if std.os.target() is .Windows && !j.input.is_empty() { 1000000u64 } else { 0u64 }
     write_pending(mut j)
+    let bytes = 0u64
     for _ in 0..16 {
-        let out = read_pipe(mut j.proc, mut j.out, false, j.interactive, mut j.spill)?
+        let out = read_pipe(mut j.proc, mut j.out, false, j.interactive, mut j.spill, wait)?
+        wait = 0
         let err = read_pipe(mut j.proc, mut j.err, true, j.interactive, mut j.spill)?
         if out.is_empty() && err.is_empty() { break }
+        bytes += out.len() + err.len()
         collect(mut j, now, "stdout", move out, mut batch)
         collect(mut j, now, "stderr", move err, mut batch)
+        if bytes >= 262144 { break }
     }
     if j.status.is_none() {
         let state = try j.proc.try_wait()

@@ -8,6 +8,7 @@ import tempfile
 from catalog import install
 import conversations
 import psychoscript
+import rpc_test
 import search_tools
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -53,6 +54,7 @@ def main():
         if paths["data"] != folder or paths["state"] != folder or Path(paths["tools"]).name != "tools":
             raise RuntimeError(f"unexpected pi-env paths {paths!r}")
     conversations.main()
+    rpc_test.main()
 
 
 if __name__ == "__main__":

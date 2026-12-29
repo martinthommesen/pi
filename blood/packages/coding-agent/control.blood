@@ -1,0 +1,182 @@
+namespace pi.coding
+
+pub fn queue(agent: pi.agent.Agent) -> std.json.Value {
+    let steering = Vec.new<str>()
+    let follow = Vec.new<str>()
+    for msg in agent.steering { steering.push(pi.ai.message_text(msg)) }
+    for msg in agent.follow_up { follow.push(pi.ai.message_text(msg)) }
+    pi.obj([("steering", pi.strings(steering)), ("followUp", pi.strings(follow))])
+}
+
+priv fn mode(all: bool) -> str { if all { "all" } else { "one-at-a-time" } }
+
+pub fn state(rt: Runtime) -> std.json.Value {
+    let a = rt.agent
+    let value = pi.obj([
+        ("thinkingLevel", .Str(a.options.thinking.clone())), ("isStreaming", .Bool(!a.idle())),
+        ("isCompacting", .Bool(rt.compacting)), ("steeringMode", .Str(mode(a.all_steering))), ("followUpMode", .Str(mode(a.all_follow_up))),
+        ("sessionId", .Str(rt.session.id())), ("autoCompactionEnabled", .Bool(rt.auto_compact)),
+        ("messageCount", pi.number(a.context.messages.len())), ("pendingMessageCount", pi.number(a.steering.len() + a.follow_up.len())),
+    ])
+    if !a.model.id.is_empty() { value = pi.extend(move value, [("model", a.model.describe())]) }
+    if !rt.session.file.is_empty() { value = pi.extend(move value, [("sessionFile", .Str(rt.session.file.clone()))]) }
+    if !rt.session.name.is_empty() { value = pi.extend(move value, [("sessionName", .Str(rt.session.name.clone()))]) }
+    value
+}
+
+priv fn update_tool_env(mut rt: Runtime) {
+    let model = rt.agent.model
+    rt.tools.env = pi.extend(rt.tools.env.clone(), [
+        ("PI_SESSION_ID", .Str(rt.session.id())), ("PI_MODEL", .Str(model.id.clone())),
+        ("PI_PROVIDER", .Str(model.provider.clone())), ("PI_THINKING_LEVEL", .Str(rt.agent.options.thinking.clone())),
+    ])
+    rt.tools.cwd = rt.session.cwd()
+    rt.tools.images = model.accepts_images()
+    rt.tools.image_limits = pi.field(pi.field(pi.field(model.metadata, "inputLimits"), "images"), "resize")
+}
+
+pub fn Runtime.set_level(mut rt: Runtime, level: str) needs { std.sys.Clock, std.sys.Random } fails { pi.core.Error } {
+    if !pi.ai.thinking_level(level) { fail invalid("Unknown thinking level: $level") }
+    let next = rt.agent.model.level(level)
+    if next != rt.agent.options.thinking {
+        rt.session.append("thinking_level_change", [("thinkingLevel", .Str(next.clone()))])?
+        rt.agent.options.thinking = next
+        update_tool_env(mut rt)
+    }
+}
+
+pub fn Runtime.cycle_level(mut rt: Runtime, backward: bool = false) -> str needs { std.sys.Clock, std.sys.Random } fails { pi.core.Error } {
+    let levels = rt.agent.model.levels()
+    if levels.len() < 2 { return "" }
+    let i: u64 = 0
+    while i < levels.len() && levels[i] != rt.agent.options.thinking { i += 1 }
+    let step = if backward { levels.len() - 1 } else { 1u64 }
+    let next = levels[(i + step) % levels.len()]
+    rt.set_level(next)?
+    next.clone()
+}
+
+pub fn Runtime.set_model(mut rt: Runtime, model: pi.ai.Model, thinking: str = "") needs { std.sys.Clock, std.sys.Random } fails { pi.core.Error } {
+    if !rt.agent.idle() || rt.compacting { fail invalid("Wait for the current turn before changing models") }
+    let level = if thinking.is_empty() { rt.agent.options.thinking.clone() } else { thinking.clone() }
+    if model.reference() != rt.agent.model.reference() {
+        rt.session.append("model_change", [("provider", .Str(model.provider.clone())), ("modelId", .Str(model.id.clone()))])?
+        rt.agent.model = model.clone()
+    }
+    rt.set_level(level)?
+    update_tool_env(mut rt)
+}
+
+pub fn scoped(rt: Runtime, catalog: pi.ai.Catalog, auth: pi.ai.Credentials) -> Vec<u64> needs { std.sys.Env } {
+    let indices = catalog.search("", catalog.available(auth), "chat")
+    if rt.scoped_models.is_empty() { return indices }
+    let list = Vec.new<u64>()
+    for pattern in rt.scoped_models {
+        let key = pattern.clone()
+        if (try std.text.rsplit_once(pattern, ":")) is .Ok(pair) && pi.ai.thinking_level(pair.after) { key = pair.before.clone() }
+        for i in indices {
+            let m = catalog.models[i]
+            if (pi.tools.matches(key, m.id) || pi.tools.matches(key, m.reference())) && !list.contains(i) { list.push(i) }
+        }
+    }
+    list
+}
+
+pub fn Runtime.cycle_model(mut rt: Runtime, catalog: pi.ai.Catalog, auth: pi.ai.Credentials, backward: bool = false) -> std.json.Value
+    needs { std.sys.Env, std.sys.Clock, std.sys.Random } fails { pi.core.Error }
+{
+    let indices = scoped(rt, catalog, auth)
+    if indices.len() < 2 { return .Null }
+    let i: u64 = 0
+    while i < indices.len() && catalog.models[indices[i]].reference() != rt.agent.model.reference() { i += 1 }
+    let step = if backward { indices.len() - 1 } else { 1u64 }
+    let index = if i == indices.len() { 0u64 } else { (i + step) % indices.len() }
+    rt.set_model(catalog.models[indices[index]])?
+    pi.obj([
+        ("model", rt.agent.model.describe()), ("thinkingLevel", .Str(rt.agent.options.thinking.clone())), ("isScoped", .Bool(!rt.scoped_models.is_empty())),
+    ])
+}
+
+pub fn Runtime.switch(mut rt: Runtime, move next: Session, catalog: pi.ai.Catalog) needs { std.sys.Clock, std.sys.Random } fails { pi.core.Error } {
+    if !rt.agent.idle() || rt.compacting { fail invalid("Cannot switch sessions during a turn") }
+    let replay = next.replay()
+    if catalog.find(replay.provider, replay.model) is .Some(m) { rt.agent.model = m.clone() }
+    if !replay.thinking.is_empty() { rt.agent.options.thinking = rt.agent.model.level(replay.thinking) }
+    if replay.model.is_empty() && !rt.agent.model.id.is_empty() {
+        next.append("model_change", [("provider", .Str(rt.agent.model.provider.clone())), ("modelId", .Str(rt.agent.model.id.clone()))])?
+        next.append("thinking_level_change", [("thinkingLevel", .Str(rt.agent.options.thinking.clone()))])?
+    }
+    rt.session = next
+    rt.agent.options.session_id = rt.session.id()
+    rt.agent.context.messages = replay.messages.clone()
+    rt.agent.clear_queue()
+    rt.agent.last = .Null
+    rt.store = replay.store.clone()
+    rt.config.cwd = rt.session.cwd()
+    update_tool_env(mut rt)
+}
+
+priv fn replace_session(mut rt: Runtime, cmd: std.json.Value, catalog: pi.ai.Catalog, a: Args)
+    -> std.json.Value needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, std.os.Libc } fails { pi.core.Error }
+{
+    let kind = pi.text(cmd, "type")
+    let reply = pi.obj([("cancelled", .Bool(false))])
+    if kind == "new_session" {
+        let next = new_session(rt.session.cwd(), rt.session.dir, "", rt.session.file.is_empty(), pi.text(cmd, "parentSession"))?
+        rt.switch(move next, catalog)?
+    } else if kind == "switch_session" {
+        let path = pi.env.resolve(rt.session.cwd(), pi.text(cmd, "sessionPath"))?
+        let next = open_session(path, a.has("no-session"))?
+        let cfg = config(a, rt.config.dir, next.cwd())?
+        let active = enabled(a, cfg.values)?
+        let prompt = system_prompt(a, cfg, active)?
+        rt.switch(move next, catalog)?
+        rt.agent.context.tools = active.clone()
+        rt.active_tools = active
+        rt.agent.context.system = prompt
+        rt.tools.shell_path = pi.text(cfg.values, "shellPath")
+        rt.tools.command_prefix = pi.text(cfg.values, "shellCommandPrefix")
+        rt.config = cfg
+    } else {
+        let before = kind == "fork"
+        let target = if before { pi.text(cmd, "entryId") } else { rt.session.leaf.clone() }
+        let (child, text) = rt.session.fork(target, before)?
+        rt.switch(move child, catalog)?
+        rt.session.flush()?
+        if before { reply = pi.extend(move reply, [("text", .Str(text))]) }
+    }
+    reply
+}
+
+pub fn prompt_message(cmd: std.json.Value) -> std.json.Value needs { std.sys.Clock } fails { pi.core.Error } {
+    let text = pi.text(cmd, "message")
+    let images = pi.field(cmd, "images")
+    if text.trim().is_empty() && pi.items(images).is_empty() { fail invalid("Expected a prompt message or image") }
+    if pi.items(images).is_empty() { return pi.ai.user(.Str(text), pi.now()) }
+    let blocks: Vec<std.json.Value> = [pi.ai.text_block(text)]
+    for image in pi.items(images) {
+        if pi.text(image, "type") != "image" || pi.text(image, "data").is_empty() || !pi.text(image, "mimeType").starts_with("image/") {
+            fail invalid("Invalid prompt image")
+        }
+        blocks.push(image.clone())
+    }
+    pi.ai.user(pi.array(move blocks), pi.now())
+}
+
+pub fn accept(mut engine: Engine, mut rt: Runtime, cmd: std.json.Value) -> std.json.Value needs { std.sys.Clock } fails { pi.core.Error } {
+    let kind = pi.text(cmd, "type")
+    let message = prompt_message(cmd)?
+    if rt.agent.model.id.is_empty() { fail invalid("No model selected. Configure a provider or select an available model.") }
+    let disposition = "queued"
+    if kind == "prompt" && rt.agent.idle() && !rt.compacting {
+        engine.prompt(mut rt, move message)?
+        disposition = "started"
+    } else {
+        let behavior = if kind == "prompt" { pi.text(cmd, "streamingBehavior") } else { kind.clone() }
+        if behavior != "steer" && behavior != "follow_up" && behavior != "followUp" {
+            fail invalid("Agent is already processing a prompt. Specify streamingBehavior to queue the new message.")
+        }
+        rt.agent.enqueue(move message, behavior == "steer")
+    }
+    pi.obj([("disposition", .Str(disposition))])
+}

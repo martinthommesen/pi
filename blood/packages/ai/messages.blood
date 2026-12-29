@@ -90,6 +90,26 @@ pub fn normalize(ctx: Context) -> Context {
     let c = Context { system: ctx.system.clone(), tools: ctx.tools.clone() }
     let sections = pi.obj([])
     for m in ctx.messages {
+        if pi.text(m, "role") == "bashExecution" {
+            if !pi.flag(m, "excludeFromContext") {
+                let output = pi.text(m, "output")
+                let body = if output.is_empty() { "(no output)" } else { "```\n$output\n```" }
+                let text = "Ran `${pi.text(m, "command")}`\n$body"
+                if pi.flag(m, "cancelled") { text.push("\n\n(command cancelled)") }
+                else if pi.count(m, "exitCode") != 0 { text.push("\n\nCommand exited with code ${pi.count(m, "exitCode")}") }
+                if pi.flag(m, "truncated") { text.push("\n\n[Output truncated. Full output: ${pi.text(m, "fullOutputPath")}]") }
+                c.messages.push(user(.Str(text), pi.count(m, "timestamp")))
+            }
+            continue
+        }
+        if pi.text(m, "role") == "custom" {
+            c.messages.push(user(pi.field(m, "content"), pi.count(m, "timestamp")))
+            continue
+        }
+        if pi.text(m, "role") == "branchSummary" || pi.text(m, "role") == "compactionSummary" {
+            c.messages.push(user(.Str("Summary of earlier conversation:\n${pi.text(m, "summary")}"), pi.count(m, "timestamp")))
+            continue
+        }
         if pi.text(m, "role") != "system" { c.messages.push(m.clone()); continue }
         let prompt = message_text(m)
         if !prompt.is_empty() {
