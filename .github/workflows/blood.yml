@@ -1,0 +1,96 @@
+name: Blood
+
+on:
+  push:
+    paths:
+      - "blood/**"
+      - ".github/workflows/blood.yml"
+  pull_request:
+    paths:
+      - "blood/**"
+      - ".github/workflows/blood.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blood-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    name: Blood (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+            sha256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+          - runner: macos-15
+            platform: macos-arm64
+            sha256: d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
+          - runner: windows-2025
+            platform: windows-x86_64
+            sha256: 99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb
+    defaults:
+      run:
+        working-directory: blood
+    env:
+      BLOOD_VERSION: "0.0.26"
+      BLOOD_TOOLCHAIN_AUTO: "0"
+      PLATFORM: ${{ matrix.platform }}
+      SHA256: ${{ matrix.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Blood on Linux and macOS
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/blood"
+          mkdir "$root"
+          archive="blood-$BLOOD_VERSION-$PLATFORM.tar.gz"
+          curl -fsSL --retry 3 --max-time 300 "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$archive" -o "$root/$archive"
+          cd "$root"
+          echo "$SHA256  $archive" | shasum -a 256 -c -
+          tar -xzf "$archive"
+          echo "$root" >> "$GITHUB_PATH"
+          clang --version
+
+      - name: Install Blood and select the x64 MSVC toolchain on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $v = $env:BLOOD_VERSION
+          $root = Join-Path $env:RUNNER_TEMP blood
+          $archive = "$root.zip"
+          curl.exe -fsSL --retry 3 --max-time 300 "https://github.com/anomalyco/blood/releases/download/v$v/blood-$v-$env:PLATFORM.zip" -o $archive
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash $archive -Algorithm SHA256).Hash -ne $env:SHA256) {
+            throw "Blood download failed verification"
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $root
+          "$root\bin" >> $env:GITHUB_PATH
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          foreach ($key in 'LIB','LIBPATH','INCLUDE','WindowsSdkDir','WindowsSDKVersion','VCToolsInstallDir') {
+            "$key=$([Environment]::GetEnvironmentVariable($key))" >> $env:GITHUB_ENV
+          }
+          "$env:VCToolsInstallDir\bin\Hostx64\x64" >> $env:GITHUB_PATH
+          "$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_PATH
+          "BLOOD_WIN_DIRECT_LLD=1" >> $env:GITHUB_ENV
+          & "$env:ProgramFiles\LLVM\bin\clang.exe" --version
+
+      - run: blood --version
+      - run: blood --frozen check
+      - run: blood --frozen lint
+      - run: blood --frozen test --all-reaching
+      - name: Build native executables and exercise them
+        run: python3 scripts/check.py

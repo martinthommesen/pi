@@ -1,0 +1,72 @@
+// Values crossing Pi's JSONL boundaries. Unknown provider fields survive a round trip.
+namespace pi
+
+/// Construct an object in wire order, taking ownership of its fields.
+pub fn obj(move fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let keys = Vec.with_capacity<str>(fields.len())
+    let values = Vec.with_capacity<std.json.Value>(fields.len())
+    for pair in move fields {
+        keys.push(pair.0)
+        values.push(pair.1)
+    }
+    .Object { keys: keys.items, values: values.items }
+}
+
+pub fn array(move items: Vec<std.json.Value>) -> std.json.Value {
+    .List(items.items)
+}
+
+pub fn strings(values: Vec<str>) -> std.json.Value {
+    let result = Vec.with_capacity<std.json.Value>(values.len())
+    for s in values { result.push(.Str(s.clone())) }
+    array(move result)
+}
+
+pub fn number(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+
+/// Read a string from a wire object. Missing or mistyped fields use the supplied default.
+pub fn text(value: std.json.Value, key: str, fallback: str = "") -> str {
+    if value.get_view(key) is .Some(v) { return v.as_str() ?? fallback.clone() }
+    fallback.clone()
+}
+
+pub fn count(value: std.json.Value, key: str, fallback: u64 = 0) -> u64 {
+    if value.get_view(key) is .Some(v) { return v.as_u64() ?? fallback }
+    fallback
+}
+
+pub fn flag(value: std.json.Value, key: str, fallback: bool = false) -> bool {
+    if value.get_view(key) is .Some(v) { return v.as_bool() ?? fallback }
+    fallback
+}
+
+priv const EMPTY_ITEMS: [std.json.Value; 0] = []
+priv const EMPTY_KEYS: [str; 0] = []
+
+pub fn items(value: std.json.Value, fallback: [std.json.Value] = EMPTY_ITEMS) -> [std.json.Value] from { value, fallback } {
+    if value is .List(xs) { return xs.view_of() }
+    fallback
+}
+
+pub fn keys(value: std.json.Value, fallback: [str] = EMPTY_KEYS) -> [str] from { value, fallback } {
+    if value is .Object { keys, .. } { return keys.view_of() }
+    fallback
+}
+
+/// Replace fields without emitting duplicate JSON keys.
+pub fn extend(move base: std.json.Value, move fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let .Object { keys, values } = move base else { return obj(move fields) }
+    let names: Vec<str> = Vec { items: keys }
+    let data: Vec<std.json.Value> = Vec { items: values }
+    for field in move fields {
+        let i: u64 = 0
+        while i < names.len() && names[i] != field.0 { i += 1 }
+        if i == names.len() {
+            names.push(field.0)
+            data.push(field.1)
+        } else {
+            data[i] = field.1
+        }
+    }
+    .Object { keys: names.items, values: data.items }
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "pi"
+    version: "1.12.0"
+    entry: "pi.coding.main"
+}

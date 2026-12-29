@@ -1,0 +1,11 @@
+namespace pi.coding
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() == 1 && (args[0] == "--version" || args[0] == "-v") {
+        std.sys.Stdio.write_out("${pi.core.VERSION}\n")?
+        return 0
+    }
+    std.sys.Stdio.eprintln("Usage: pi --version")
+    1
+}

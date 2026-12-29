@@ -1,0 +1,24 @@
+namespace pi
+
+test "wire objects preserve arrays, numbers, null and extension fields" {
+    let payload = obj([
+        ("type", .Str("message")), ("ok", .Bool(true)), ("id", number(15)),
+        ("content", array([obj([("type", .Str("text")), ("text", .Str("hello\nworld"))])])),
+        ("custom", .Null),
+    ])
+    let row = extend(move payload, [("id", number(23)), ("metadata", strings(["a", "b"]))])
+    assert count(row, "id") == 23
+    assert flag(row, "ok")
+    assert row.get("custom")?.is_null()
+    assert text(items(row.get("content")?)[0], "text") == "hello\nworld"
+    assert keys(row).len() == 6
+    assert std.json.Value.parse(row.encode())? == row
+}
+
+test "optional wire fields default on absent or mistyped input" {
+    let row = std.json.Value.parse(r#"{"key":false}"#)?
+    assert text(row, "key", "default") == "default"
+    assert count(row, "missing", 4) == 4
+    assert items(row).len() == 0
+    assert keys(.Null).len() == 0
+}

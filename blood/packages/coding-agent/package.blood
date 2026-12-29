@@ -1,0 +1,5 @@
+Package {
+    name: "pi.coding"
+    entry: "pi.coding.main"
+    deps: [Dep { name: "pi.core" }]
+}
