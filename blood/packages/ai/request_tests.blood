@@ -1,0 +1,46 @@
+namespace pi.ai
+
+priv fn example_context() -> Context fails { std.json.Bad } {
+    normalize_json(std.json.Value.parse(r#"{"systemPrompt":"system","tools":[{"name":"read","description":"Read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}],"messages":[{"role":"user","content":"hello"},{"role":"assistant","content":[{"type":"toolCall","id":"c1|fc_27","name":"read","arguments":{"path":"a"}}]},{"role":"toolResult","toolCallId":"c1|fc_27","toolName":"read","content":[{"type":"text","text":"body"}]}]}"#)?)
+}
+
+test "provider requests keep the selected model, tool definition and matching result" {
+    provide { std.sys.Host } {
+        let c = example_context()?
+        let auth = Access { key: "fixture-token" }
+        for (api, suffix) in [
+            ("openai-completions", "/chat/completions"), ("openai-responses", "/responses"),
+            ("anthropic-messages", "/v1/messages"), ("google-generative-ai", "/models/demo:streamGenerateContent?alt=sse"),
+            ("openai-codex-responses", "/codex/responses"), ("mistral-conversations", "/v1/chat/completions"),
+            ("pi-messages", "/messages"), ("google-interactions", "/interactions:createPerUserQuota"),
+            ("bedrock-converse-stream", "/model/demo/converse"),
+        ] {
+            let m = Model { id: "demo", provider: "test", api: api.clone(), base_url: "https://example.test/" }
+            let request = chat_request(m, auth, c, Options {})?
+            assert request.url == "https://example.test$suffix"
+            assert request.method == "POST"
+            let payload = std.text.from_utf8_lossy(request.body.view_of())
+            assert !payload.contains(auth.key)
+            assert payload.contains("hello") && payload.contains("system") && payload.contains("read") && payload.contains("body")
+            if api == "anthropic-messages" { assert pi.http.find_header(request.headers, "x-api-key") == auth.key }
+            else if api == "google-generative-ai" { assert pi.http.find_header(request.headers, "x-goog-api-key") == auth.key }
+            else { assert pi.http.find_header(request.headers, "authorization") == "Bearer fixture-token" }
+            if api == "openai-responses" {
+                let body = std.json.Value.parse(payload)?
+                let input = pi.field(body, "input")
+                assert pi.text(pi.items(input)[1], "call_id") == "c1"
+                assert pi.text(pi.items(input)[2], "call_id") == "c1"
+                assert pi.text(pi.items(input)[2], "output") == "body"
+            }
+        }
+    }
+}
+
+test "provider compatibility switches and per-level sampling merge with defaults" {
+    let m = model_from("local", std.json.Value.parse(r#"{"id":"demo","baseUrl":"http://localhost","api":"openai-completions","reasoning":true,"samplingParams":{"top_p":0.5},"samplingParamsByThinkingLevel":{"high":{"top_p":0.9}},"compat":{"supportsUsageInStreaming":false,"maxTokensField":"max_tokens"}}"#)?)?
+    let body = chat_payload(m, example_context()?, Options { max_tokens: 100, thinking: "high" })?
+    assert !pi.has(body, "stream_options")
+    assert pi.count(body, "max_tokens") == 100
+    assert pi.real(body, "top_p") == 0.9
+    assert pi.text(body, "reasoning_effort") == "high"
+}

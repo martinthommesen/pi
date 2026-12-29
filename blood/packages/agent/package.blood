@@ -1,0 +1,8 @@
+Package {
+    name: "pi.agent"
+    deps: [
+        Dep { name: "pi.core" }
+        Dep { name: "pi.ai", allow_ffi: true, caps: [.Env, .Fs] }
+        Dep { name: "pi.schema" }
+    ]
+}

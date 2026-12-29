@@ -51,26 +51,39 @@ priv fn listing(a: Args, c: pi.ai.Catalog, auth: pi.ai.Credentials) -> str needs
 }
 
 priv fn help() -> str {
-    "Pi ${pi.core.VERSION}\n\nUsage: pi [options] [--] [@files...] [messages...]\n\n  --agent-dir <dir>         Set the configuration and session directory\n  --list-models [search]    Show configured models (--all for full catalog, --json for JSON)\n  --provider <name>         Choose a provider\n  --model <id>              Choose a model by ID or provider/ID\n  --thinking <level>        off, minimal, low, medium, high, xhigh, max\n  -v, --version             Print version\n  -h, --help                Print help\n"
+    "Pi ${pi.core.VERSION}\n\nUsage: pi [options] [--] [@files...] [messages...]\n\n  -p, --print               Print the final answer and exit\n  --mode text|json          Text output or JSONL events\n  -c, --continue            Resume the most recent session\n  --session <path|id>       Resume a session by path or ID prefix\n  --session-id <id>         Reopen or create a named session ID\n  --session-dir <dir>       Override the session storage location\n  --fork <path|id>          Start a branch of an existing session\n  --no-session              Keep this conversation in memory\n  -n, --name <name>         Name the session\n  -t, --tools <list>        Select tools or use +name,-name (try +codemode)\n  -xt, --exclude-tools      Exclude comma-separated tool patterns\n  -nt, --no-tools           Disable tools\n  --system-prompt <text>    Replace the built-in system prompt\n  --append-system-prompt    Append instructions or a file\n  -nc, --no-context-files   Skip AGENTS.md and CLAUDE.md\n  -a, --approve             Trust this project's configuration\n  -na, --no-approve         Skip project configuration\n  --agent-dir <dir>         Set the configuration and session directory\n  --list-models [search]    Show configured models (--all for full catalog, --json for JSON)\n  --provider <name>         Choose a provider\n  --model <id>              Choose a model by ID or provider/ID\n  --thinking <level>        off, minimal, low, medium, high, xhigh, max\n  -v, --version             Print version\n  -h, --help                Print help\n"
 }
 
 priv fn run(a: Args) -> u8
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc } fails { pi.core.Error, std.sys.IoError }
+    needs { std.sys.Stdio, std.sys.Signals, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, pi.env.Pipe } fails { pi.core.Error, std.sys.IoError }
 {
     if a.has("version") { std.sys.Stdio.write_out("${pi.core.VERSION}\n")?; return 0 }
     if a.has("help") { std.sys.Stdio.write_out(help())?; return 0 }
     let cwd = std.sys.Fs.resolve(".")?
+    if a.has("cwd") { cwd = pi.env.resolve(cwd, a.get("cwd"))? }
     let dir = agent_dir(a, cwd)?
     let auth = pi.ai.credentials(dir, a.get("api-key"), a.get("provider"))?
     let catalog = pi.ai.catalog()?
     catalog.apply(auth.providers)?
     if a.has("list-models") { std.sys.Stdio.write_out(listing(a, catalog, auth))?; return 0 }
-    std.sys.Stdio.eprintln(help())
-    1
+    if !a.unknown.is_empty() { fail invalid("Unknown option --${a.unknown[0]}") }
+    let rt = runtime(a, dir, cwd, catalog, auth)?
+    let watched: Vec<std.sys.Signal> = if std.os.target() is .Windows { [.Int] } else { [.Int, .Term, .Hup] }
+    let signals = std.sys.Signals.open(watched)?
+    let engine = Engine.new()
+    let code = try {
+        one_shot(a, mut rt, auth, mut engine, signals)?
+    } catch {
+        pi.core.Error { message, .. } => { std.sys.Stdio.eprintln("pi: ${pi.visible(message, true)}"); 1u8 }
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("pi: ${pi.visible(path)}: ${kind.message()}"); 1u8 }
+    }
+    engine.close()
+    signals.close()?
+    code
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
-    provide { std.os.Libc } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Signals, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    provide { std.os.Libc, pi.env.Pipe } {
         try {
             let args = parse_args(std.os.args())?
             run(args)?

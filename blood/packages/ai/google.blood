@@ -1,0 +1,144 @@
+namespace pi.ai
+
+priv fn google_contents(m: Model, ctx: Context) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    for msg in ctx.messages {
+        let role = pi.text(msg, "role")
+        let parts = Vec.new<std.json.Value>()
+        if role == "toolResult" {
+            let key = if pi.flag(msg, "isError") { "error" } else { "output" }
+            let response = pi.obj([
+                ("name", pi.field(msg, "toolName")), ("response", pi.obj([(key, .Str(message_text(msg)))])),
+            ])
+            parts.push(pi.obj([("functionResponse", response)]))
+        }
+        for b in blocks(msg) {
+            let kind = pi.text(b, "type")
+            if kind == "text" && role != "toolResult" {
+                let part = pi.obj([("text", pi.field(b, "text"))])
+                if same_provider(m, msg) && pi.has(b, "textSignature") {
+                    part = pi.extend(move part, [("thoughtSignature", pi.field(b, "textSignature"))])
+                }
+                parts.push(move part)
+            } else if kind == "thinking" && same_provider(m, msg) && pi.has(b, "thinkingSignature") {
+                parts.push(pi.obj([
+                    ("thought", .Bool(true)), ("text", pi.field(b, "thinking")), ("thoughtSignature", pi.field(b, "thinkingSignature")),
+                ]))
+            } else if kind == "image" && m.accepts_images() {
+                let data = pi.obj([("mimeType", pi.field(b, "mimeType")), ("data", pi.field(b, "data"))])
+                parts.push(pi.obj([("inlineData", data)]))
+            } else if kind == "toolCall" {
+                let call = pi.obj([("name", pi.field(b, "name")), ("args", pi.field(b, "arguments"))])
+                let part = pi.obj([("functionCall", call)])
+                if same_provider(m, msg) && pi.has(b, "thoughtSignature") {
+                    part = pi.extend(move part, [("thoughtSignature", pi.field(b, "thoughtSignature"))])
+                }
+                parts.push(move part)
+            }
+        }
+        group_messages(mut out, if role == "assistant" { "model" } else { "user" }, "parts", move parts)
+    }
+    out
+}
+
+priv fn google_body(m: Model, c: Context, opt: Options) -> std.json.Value {
+    let config = pi.obj([("maxOutputTokens", pi.number(budget(m, opt)))])
+    if opt.temperature is .Some(t) { config = pi.extend(move config, [("temperature", pi.decimal(t))]) }
+    if m.reasoning && !opt.thinking.is_empty() {
+        let level = m.level(opt.thinking)
+        let thinking = pi.obj([("includeThoughts", .Bool(level != "off"))])
+        if m.id.starts_with("gemini-2") {
+            thinking = pi.extend(move thinking, [("thinkingBudget", pi.number(thinking_budget(level)))])
+        } else {
+            let value = if level == "off" { "minimal" } else { effort(m, level) }
+            thinking = pi.extend(move thinking, [("thinkingLevel", .Str(std.text.ascii_upper_str(value)))])
+        }
+        config = pi.extend(move config, [("thinkingConfig", thinking)])
+    }
+    let body = pi.obj([("contents", pi.array(google_contents(m, c))), ("generationConfig", config)])
+    if !c.system.is_empty() {
+        let section = pi.obj([("parts", pi.array([pi.obj([("text", .Str(c.system.clone()))])]))])
+        body = pi.extend(move body, [("systemInstruction", section)])
+    }
+    if !c.tools.is_empty() {
+        let declarations = Vec.new<std.json.Value>()
+        for t in c.tools {
+            declarations.push(pi.obj([
+                ("name", pi.field(t, "name")), ("description", pi.field(t, "description")),
+                ("parametersJsonSchema", pi.without(pi.field(t, "parameters"), ["$$schema"])),
+            ]))
+        }
+        body = pi.extend(move body, [("tools", pi.array([pi.obj([("functionDeclarations", pi.array(move declarations))])]))])
+        if !opt.tool_choice.is_empty() {
+            let mode = match opt.tool_choice { "required" => "ANY", "none" => "NONE", _ => "AUTO" }
+            body = pi.extend(move body, [("toolConfig", pi.obj([("functionCallingConfig", pi.obj([("mode", .Str(mode))]))]))])
+        }
+    }
+    body
+}
+
+priv fn interaction_parts(m: Model, message: std.json.Value) -> std.json.Value {
+    let parts = Vec.new<std.json.Value>()
+    for b in blocks(message) {
+        match pi.text(b, "type") {
+            "text" => parts.push(text_block(pi.text(b, "text")))
+            "image" => {
+                if m.accepts_images() {
+                    parts.push(pi.obj([("type", .Str("image")), ("mime_type", pi.field(b, "mimeType")), ("data", pi.field(b, "data"))]))
+                }
+            }
+            _ => {}
+        }
+    }
+    pi.array(move parts)
+}
+
+priv fn interaction_steps(m: Model, c: Context) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    for msg in c.messages {
+        match pi.text(msg, "role") {
+            "user" => out.push(pi.obj([("type", .Str("user_input")), ("content", interaction_parts(m, msg))]))
+            "assistant" => {
+                for b in blocks(msg) {
+                    match pi.text(b, "type") {
+                        "text" => out.push(pi.obj([("type", .Str("model_output")), ("content", pi.array([text_block(pi.text(b, "text"))]))]))
+                        "thinking" => {
+                            if same_provider(m, msg) && pi.has(b, "thinkingSignature") {
+                                out.push(pi.obj([("type", .Str("thought")), ("signature", pi.field(b, "thinkingSignature"))]))
+                            }
+                        }
+                        "toolCall" => out.push(pi.obj([
+                            ("type", .Str("function_call")), ("id", pi.field(b, "id")),
+                            ("name", pi.field(b, "name")), ("arguments", pi.field(b, "arguments")),
+                        ]))
+                        _ => {}
+                    }
+                }
+            }
+            "toolResult" => out.push(pi.obj([
+                ("type", .Str("function_result")), ("call_id", pi.field(msg, "toolCallId")), ("name", pi.field(msg, "toolName")),
+                ("result", interaction_parts(m, msg)), ("is_error", .Bool(pi.flag(msg, "isError"))),
+            ]))
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn interactions_body(m: Model, c: Context, opt: Options) -> std.json.Value {
+    let config = pi.obj([("max_output_tokens", pi.number(budget(m, opt)))])
+    if m.reasoning && !opt.thinking.is_empty() {
+        config = pi.extend(move config, [("thinking_level", .Str(effort(m, m.level(opt.thinking)))), ("thinking_summaries", .Str("auto"))])
+    }
+    let body = pi.obj([
+        ("model", .Str(m.id.clone())), ("stream", .Bool(true)), ("store", .Bool(false)),
+        ("input", pi.array(interaction_steps(m, c))), ("generation_config", config),
+    ])
+    if !c.system.is_empty() { body = pi.extend(move body, [("system_instruction", .Str(c.system.clone()))]) }
+    if !c.tools.is_empty() {
+        let tools = Vec.new<std.json.Value>()
+        for t in c.tools { tools.push(pi.extend(function_tool(t), [("type", .Str("function"))])) }
+        body = pi.extend(move body, [("tools", pi.array(move tools))])
+    }
+    body
+}

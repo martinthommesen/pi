@@ -1,0 +1,131 @@
+namespace pi.ai
+
+priv fn anthropic_parts(m: Model, msg: std.json.Value) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    for b in blocks(msg) {
+        match pi.text(b, "type") {
+            "text" => {
+                let text = pi.text(b, "text")
+                if !text.is_empty() { out.push(text_block(text)) }
+            }
+            "image" => {
+                if !m.accepts_images() { out.push(text_block("[image omitted]")); continue }
+                let image = pi.obj([("type", .Str("base64")), ("media_type", pi.field(b, "mimeType")), ("data", pi.field(b, "data"))])
+                out.push(pi.obj([("type", .Str("image")), ("source", image)]))
+            }
+            "thinking" => {
+                let sig = pi.text(b, "thinkingSignature")
+                if !same_provider(m, msg) || sig.is_empty() { continue }
+                if pi.flag(b, "redacted") { out.push(pi.obj([("type", .Str("redacted_thinking")), ("data", .Str(sig))])) }
+                else {
+                    out.push(pi.obj([("type", .Str("thinking")), ("thinking", pi.field(b, "thinking")), ("signature", .Str(sig))]))
+                }
+            }
+            "toolCall" => out.push(pi.obj([
+                ("type", .Str("tool_use")), ("id", .Str(call_id(pi.text(b, "id")))),
+                ("name", pi.field(b, "name")), ("input", pi.field(b, "arguments")),
+            ]))
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn group_messages(
+    mut out: Vec<std.json.Value>, role: str, key: str, move parts: Vec<std.json.Value>,
+) {
+    if parts.is_empty() { return }
+    if !out.is_empty() && pi.text(out[out.len() - 1], "role") == role {
+        let .Some(prev) = out.try_remove(out.len() - 1) else { return }
+        let content = pi.field(prev, key)
+        let all = std.slice.to_vec<std.json.Value>(pi.items(content))
+        for p in move parts { all.push(move p) }
+        out.push(pi.obj([("role", .Str(role.clone())), (key.clone(), pi.array(move all))]))
+    } else { out.push(pi.obj([("role", .Str(role.clone())), (key.clone(), pi.array(move parts))])) }
+}
+
+priv fn cache_control(opt: Options) -> std.json.Value {
+    let value = pi.obj([("type", .Str("ephemeral"))])
+    if opt.cache == "long" { value = pi.extend(move value, [("ttl", .Str("1h"))]) }
+    value
+}
+
+priv fn anthropic_messages(m: Model, c: Context, opt: Options) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    for msg in c.messages {
+        let role = pi.text(msg, "role")
+        let parts = anthropic_parts(m, msg)
+        if role == "toolResult" {
+            let result = pi.obj([
+                ("type", .Str("tool_result")), ("tool_use_id", .Str(call_id(pi.text(msg, "toolCallId")))),
+                ("is_error", .Bool(pi.flag(msg, "isError"))), ("content", pi.array(move parts)),
+            ])
+            group_messages(mut out, "user", "content", [result])
+        } else if role == "assistant" || role == "user" { group_messages(mut out, role, "content", move parts) }
+    }
+    if opt.cache != "none" && !out.is_empty() && pi.text(out[out.len() - 1], "role") == "user" {
+        let i = out.len() - 1
+        let value = pi.field(out[i], "content")
+        let items = std.slice.to_vec<std.json.Value>(pi.items(value))
+        if !items.is_empty() {
+            let j = items.len() - 1
+            items[j] = pi.extend(items[j].clone(), [("cache_control", cache_control(opt))])
+            out[i] = role_message("user", pi.array(move items))
+        }
+    }
+    out
+}
+
+priv fn thinking_budget(level: str) -> u64 {
+    match level {
+        "off" => 0
+        "minimal" => 1024
+        "low" => 2048
+        "medium" => 8192
+        "high" => 16384
+        _ => 32768
+    }
+}
+
+priv fn anthropic_body(m: Model, c: Context, opt: Options) -> std.json.Value {
+    let max_tokens = budget(m, opt)
+    let body = pi.obj([
+        ("model", .Str(m.id.clone())), ("stream", .Bool(true)), ("max_tokens", pi.number(max_tokens)),
+        ("messages", pi.array(anthropic_messages(m, c, opt))),
+    ])
+    if !c.system.is_empty() {
+        let block = text_block(c.system)
+        if opt.cache != "none" { block = pi.extend(move block, [("cache_control", cache_control(opt))]) }
+        body = pi.extend(move body, [("system", pi.array([block]))])
+    }
+    let compat = pi.field(m.metadata, "compat")
+    if !c.tools.is_empty() {
+        let tools = Vec.new<std.json.Value>()
+        for t in c.tools {
+            tools.push(pi.obj([
+                ("name", pi.field(t, "name")), ("description", pi.field(t, "description")), ("input_schema", pi.field(t, "parameters")),
+            ]))
+        }
+        body = pi.extend(move body, [("tools", pi.array(move tools))])
+        if !opt.tool_choice.is_empty() {
+            let choice = if opt.tool_choice == "required" { "any" } else { opt.tool_choice.clone() }
+            body = pi.extend(move body, [("tool_choice", pi.obj([("type", .Str(choice))]))])
+        }
+    }
+    let level = m.level(opt.thinking)
+    if m.reasoning && !opt.thinking.is_empty() && level != "off" {
+        if pi.flag(compat, "forceAdaptiveThinking") || m.id.starts_with("claude-opus-4-") || m.id.starts_with("claude-sonnet-4-6") {
+            let value = if level == "minimal" { "low" } else { effort(m, level) }
+            body = pi.extend(move body, [
+                ("thinking", pi.obj([("type", .Str("adaptive"))])), ("output_config", pi.obj([("effort", .Str(value))])),
+            ])
+        } else if max_tokens > 1024 {
+            let tokens = pi.min(thinking_budget(level), max_tokens - 1)
+            let thinking = pi.obj([("type", .Str("enabled")), ("budget_tokens", pi.number(tokens))])
+            body = pi.extend(move body, [("thinking", thinking)])
+        }
+    } else if opt.temperature is .Some(temp) && pi.flag(compat, "supportsTemperature", true) {
+        body = pi.extend(move body, [("temperature", pi.decimal(temp))])
+    }
+    body
+}

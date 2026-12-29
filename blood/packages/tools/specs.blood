@@ -1,0 +1,123 @@
+namespace pi.tools
+
+pub const MAX_BYTES: u64 = 51200
+pub const MAX_LINES: u64 = 2000
+
+pub struct Settings {
+    cwd: str,
+    bin_dir: str = "",
+    shell_path: str = "",
+    command_prefix: str = "",
+    env: std.json.Value = .Null,
+    resize: bool = true,
+    image_limits: std.json.Value = .Null,
+    images: bool = true,
+}
+
+pub fn failure(message: str) -> pi.core.Error { pi.core.Error { code: "tool", message: message.clone() } }
+
+pub fn definition(name: str, desc: str, move params: std.json.Value) -> std.json.Value {
+    pi.obj([("name", .Str(name.clone())), ("description", .Str(desc.clone())), ("parameters", params)])
+}
+
+priv fn path() -> pi.schema.Field { pi.schema.field("path", pi.schema.string("Relative or absolute path")) }
+priv fn root() -> pi.schema.Field { pi.schema.opt("path", pi.schema.string("Path to search. Defaults to the working directory.")) }
+priv fn amount(description: str) -> pi.schema.Field {
+    pi.schema.opt("limit", pi.extend(pi.schema.integer(description), [("minimum", pi.number(1))]))
+}
+
+pub fn builtins() -> Vec<std.json.Value> {
+    let result = Vec.new<std.json.Value>()
+    result.push(definition("read", "Read a text file or image. Text is limited to 2000 lines or 50 KiB. Continue at the indicated offset.", pi.schema.obj([
+        path(), pi.schema.opt("offset", pi.schema.integer("First line to read, starting at 1")), amount("Maximum number of lines"),
+    ])))
+    for shell in ["bash", "powershell"] {
+        result.push(definition(shell, "Execute a $shell command in the current directory. Returns the last 2000 lines or 50 KiB of combined output and a log path when truncated.", pi.schema.obj([
+            pi.schema.field("command", pi.schema.string("Command to run")), pi.schema.opt("timeout", pi.schema.num("Timeout in seconds")),
+        ])))
+    }
+    let change = pi.schema.obj([
+        pi.schema.field("oldText", pi.schema.string("Exact, unique text from the original file")),
+        pi.schema.field("newText", pi.schema.string("Replacement text")),
+    ])
+    result.push(definition("edit", "Replace unique, non-overlapping text in a single file. All edits match the original file.", pi.schema.obj([
+        path(), pi.schema.field("edits", pi.extend(pi.schema.arr(move change), [("minItems", pi.number(1))])),
+    ])))
+    result.push(definition("write", "Write or overwrite a file, creating its parent directories.", pi.schema.obj([
+        path(), pi.schema.field("content", pi.schema.string("Full file contents")),
+    ])))
+    result.push(definition("ls", "List directory entries, including dotfiles. Directories have a trailing slash.", pi.schema.obj([
+        root(), amount("Maximum entries. Defaults to 500."),
+    ])))
+    result.push(definition("find", "Find files by glob pattern, respecting Git ignore rules. Paths are relative to the search directory.", pi.schema.obj([
+        pi.schema.field("pattern", pi.schema.string("Glob such as **/*.ts")), root(), amount("Maximum matches. Defaults to 1000."),
+    ])))
+    result.push(definition("grep", "Search text with regular expressions or literal strings. Returns matching file names, line numbers and lines.", pi.schema.obj([
+        pi.schema.field("pattern", pi.schema.string("Search expression")), root(), pi.schema.opt("glob", pi.schema.string("File filter")),
+        pi.schema.opt("ignoreCase", pi.schema.boolean()), pi.schema.opt("literal", pi.schema.boolean()),
+        pi.schema.opt("context", pi.schema.integer("Lines before and after each match")), amount("Maximum matches. Defaults to 100."),
+    ])))
+    result
+}
+
+pub fn matches(pattern: str, name: str) -> bool {
+    if pattern == name || pattern == "*" { return true }
+    if !pattern.contains("*") { return false }
+    let parts = pattern.split("*")
+    let at: u64 = 0
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p.is_empty() { continue }
+        if i == 0 && !name.starts_with(p) { return false }
+        if i + 1 == parts.len() { return at + p.len <= name.len && name.ends_with(p) }
+        let found = std.bytes.find(name, at, name.len, p)
+        if found == name.len { return false }
+        at = found + p.len
+    }
+    true
+}
+
+pub fn csv(text: str) -> Vec<str> {
+    let result = Vec.new<str>()
+    for s in text.split(",") { if !s.trim().is_empty() { result.push(s.trim().clone()) } }
+    result
+}
+
+pub fn selection(defaults: Vec<str>, entries: Vec<str>) -> Vec<str> fails { pi.core.Error } {
+    if entries.is_empty() { return defaults.clone() }
+    let list = defaults.clone()
+    let adjusted = false
+    let plain = false
+    for name in entries {
+        if name.starts_with("+") || name.starts_with("-") {
+            adjusted = true
+            let value = name[1..name.len].clone()
+            if value.is_empty() || value.contains("*") { fail failure("Expected an exact tool name after + or -") }
+            if name.starts_with("-") { list.retain(|s: str| -> bool { s != value }) }
+            else if !list.contains(value) { list.push(value) }
+        } else { plain = true }
+    }
+    if plain && adjusted { fail failure("Cannot combine tool names with +name or -name modifiers") }
+    if plain { entries.clone() } else { list }
+}
+
+pub fn filter(available: Vec<std.json.Value>, names: Vec<str>, exclude: Vec<str>) -> Vec<std.json.Value> {
+    let result = Vec.new<std.json.Value>()
+    for t in available {
+        let name = pi.text(t, "name")
+        let enabled = for key in names { if matches(key, name) { break true } } else { false }
+        let disabled = for key in exclude { if matches(key, name) { break true } } else { false }
+        if enabled && !disabled { result.push(t.clone()) }
+    }
+    result
+}
+
+test "selection adds or subtracts named tools before applying wildcard exclusions" {
+    let names = selection(["read", "bash", "edit", "write"], ["+ls", "-write"])?
+    assert names == ["read", "bash", "edit", "ls"]
+    let selected = filter(builtins(), names, ["b*"])
+    assert selected.len() == 3
+    assert (try selection([], ["read", "+ls"])).is_err()
+    assert matches("mcp__*__list", "mcp__files__list")
+    assert !matches("aa*aa", "aaa")
+}

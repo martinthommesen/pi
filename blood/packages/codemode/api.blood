@@ -1,0 +1,204 @@
+// Pi's public tool contract. Only the adapter that installs the globals below runs as guest code.
+namespace pi.codemode
+
+pub fn definition() -> std.json.Value {
+    pi.tools.definition("codemode",
+        "Run a JavaScript function body in PsychoScript. Use await tools.name(args), text(value), image(value), store(key,value), load(key), api(...names), searchTools(query), console.log or return. No direct system access. Only the script's output reaches the model.",
+        pi.schema.obj([pi.schema.field("code", pi.schema.string("Raw JavaScript source."))]))
+}
+
+@derive(Copy)
+pub struct Options { tokens: u64 = 10000, timeout_ms: u64 = 0 }
+
+pub fn options(source: str) -> Options fails { pi.core.Error } {
+    let opts = Options {}
+    let tag = "// @options:"
+    let end = std.bytes.find_byte(source, 0, source.len, 10)
+    let first = source[0..end].trim()
+    if end < source.len && source[end..source.len].contains("\n$tag") { fail pi.tools.failure("The @options directive must be the first line") }
+    if !first.starts_with(tag) { return opts }
+    let .Ok(v) = try std.json.Value.parse(first[tag.len..first.len].trim()) else { fail pi.tools.failure("Invalid @options JSON") }
+    if !v.is_object() { fail pi.tools.failure("Expected an @options object") }
+    for key in pi.keys(v) {
+        let .Some(value) = pi.field(v, key).as_u64() else { fail pi.tools.failure("$key must be a positive integer") }
+        if value == 0 || value > 2147483647 { fail pi.tools.failure("$key is out of range") }
+        match key {
+            "max_output_tokens" => opts.tokens = value
+            "timeout_ms" => opts.timeout_ms = value
+            _ => fail pi.tools.failure("Unknown @options key: $key")
+        }
+    }
+    opts
+}
+
+pub fn identifier(name: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < name.len {
+        let c = name.byte(i)
+        if std.text.is_ascii_digit(c) || std.text.is_ascii_alpha(c) || c == 95 || c == 36 {
+            if i == 0 && std.text.is_ascii_digit(c) { out.push("_") }
+            out.push(name[i..i + 1].clone())
+        } else { out.push("_") }
+        i += std.text.scalar_len(c)
+    }
+    out
+}
+
+priv fn folded(name: str) -> str {
+    let out = ""
+    for i in 0..name.len {
+        let c = name.byte(i)
+        if std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) { out.push(name[i..i + 1].clone()) }
+    }
+    std.text.ascii_lower_str(out)
+}
+
+pub fn resolve(tools: Vec<std.json.Value>, query: str) -> str fails { pi.core.Error } {
+    let key = folded(query)
+    let hit = ""
+    let count: u64 = 0
+    for tool in tools {
+        let name = pi.text(tool, "name")
+        if name == "codemode" { continue }
+        if name == query { return name }
+        if folded(name) == key { hit = name; count += 1 }
+    }
+    if count != 1 { fail pi.tools.failure("Unknown or ambiguous tool: $query") }
+    hit
+}
+
+priv fn catalog(tools: Vec<std.json.Value>) -> std.json.Value {
+    let list = Vec.new<std.json.Value>()
+    for tool in tools {
+        let name = pi.text(tool, "name")
+        if name != "codemode" { list.push(pi.obj([("name", .Str(identifier(name))), ("description", pi.field(tool, "description"))])) }
+    }
+    pi.array(move list)
+}
+
+pub fn search_tools(tools: Vec<std.json.Value>, query: str, limit: u64 = 8, prefix: str = "") -> std.json.Value {
+    let list = Vec.new<(u64, std.json.Value)>()
+    let words = std.text.ascii_lower_str(query).split(" ")
+    for t in pi.items(catalog(tools)) {
+        let name = std.text.ascii_lower_str(pi.text(t, "name"))
+        if !prefix.is_empty() && !name.starts_with(prefix) && !name.starts_with("mcp__${prefix}__") { continue }
+        let body = std.text.ascii_lower_str(pi.text(t, "description"))
+        let score: u64 = 0
+        for word in words {
+            if word.is_empty() { continue }
+            if word == name { score += 16 }
+            if name.contains(word) { score += 4 }
+            if body.contains(word) { score += 1 }
+        }
+        if score != 0 || query.is_empty() { list.push((score, t.clone())) }
+    }
+    list.sort_by_key(|p: (u64, std.json.Value)| -> u64 { 0x7fffffffffffffff - p.0 })
+    let hits = Vec.new<std.json.Value>()
+    for i in 0..pi.min(list.len(), limit) { hits.push(list[i].1.clone()) }
+    pi.array(move hits)
+}
+
+priv fn ts(schema: std.json.Value) -> str {
+    match pi.text(schema, "type") {
+        "integer" | "number" => "number"
+        "string" => "string"
+        "boolean" => "boolean"
+        "null" => "null"
+        "array" => "Array<${ts(pi.field(schema, "items"))}>"
+        "object" => {
+            let props = pi.field(schema, "properties")
+            let required = pi.string_list(pi.field(schema, "required"))
+            let parts = Vec.new<str>()
+            for name in pi.keys(props) {
+                let opt = if required.contains(name) { "" } else { "?" }
+                parts.push("$name$opt: ${ts(pi.field(props, name))}")
+            }
+            "{ ${std.text.join(parts, ", ")} }"
+        }
+        _ => "unknown"
+    }
+}
+
+pub fn signature(tool: std.json.Value) -> str {
+    let name = identifier(pi.text(tool, "name"))
+    let params = ts(pi.field(tool, "parameters"))
+    "tools.$name(args: $params): Promise<unknown>"
+}
+
+pub fn describe(tools: Vec<std.json.Value>, query: str) -> std.json.Value {
+    let .Ok(name) = try resolve(tools, query) else { return .Null }
+    for tool in tools {
+        if pi.text(tool, "name") == name {
+            return pi.obj([("name", .Str(identifier(name))), ("description", pi.field(tool, "description")), ("signature", .Str(signature(tool)))])
+        }
+    }
+    .Null
+}
+
+pub fn api(tools: Vec<std.json.Value>, queries: std.json.Value) -> str {
+    let out = Vec.new<str>()
+    for query in pi.items(queries) {
+        let text = query.as_str() ?? pi.text(query, "query")
+        let desc = describe(tools, text)
+        if !desc.is_null() { out.push("${pi.text(desc, "description")}\n${pi.text(desc, "signature")}"); continue }
+        let names = search_tools(tools, text, pi.count(query, "limit", 6), pi.text(query, "namespace"))
+        for info in pi.items(names) { out.push(pi.text(describe(tools, pi.text(info, "name")), "signature")) }
+    }
+    if out.is_empty() { return catalog(tools).encode() }
+    std.text.join(out, "\n")
+}
+
+// All authority lives in the Blood parent. Methods in this guest prelude forward plain JSON
+// and yield between starting a tool and joining it, so Promise.all can overlap subprocesses.
+priv fn source(code: str, tools: Vec<std.json.Value>) -> str {
+    let names = catalog(tools).encode()
+    let bridge = r#"
+const __call = request => {
+  const reply = JSON.parse(__pi(JSON.stringify(request)))
+  if (reply.error) throw new Error(reply.error)
+  return reply.value
+}
+const __run = async (name, args = {}) => {
+  const id = __call({op:"start", name, args})
+  await Promise.resolve()
+  return __call({op:"wait", id})
+}
+const text = value => __call({op:"text", value})
+const image = value => __call({op:"image", value})
+const store = (key, value) => __call({op:"store", key, value})
+const load = key => __call({op:"load", key})
+const exit = () => __call({op:"exit"})
+const api = async (...queries) => __call({op:"api", queries})
+const searchTools = async (query, options={}) => __call({op:"search", query, options})
+const describeTool = async name => __call({op:"describe", name})
+const describeNamespace = async name => __call({op:"namespace", name})
+const tools = Object.create(null)
+"#
+    let out = "const ALL_TOOLS = $names\n$bridge"
+    for tool in tools {
+        let name = pi.text(tool, "name")
+        if name == "codemode" { continue }
+        let key = std.json.Value.Str(name.clone()).encode()
+        let alias = identifier(name)
+        out.push("tools[$key] = args => __run($key, args)\n")
+        if alias != name { out.push("tools[${std.json.Value.Str(alias.clone()).encode()}] = tools[$key]\n") }
+        if !alias.is_empty() {
+            let title = "${std.text.ascii_upper_str(alias[0..1].clone())}${alias[1..alias.len]}"
+            out.push("tools[${std.json.Value.Str(title).encode()}] = tools[$key]\n")
+        }
+    }
+    out.push("return await (async () => {\n$code\n})()")
+    out
+}
+
+test "codemode validates options and hides itself" {
+    let opts = options("// @options: {\"timeout_ms\":60}\nreturn 1")?
+    assert opts.timeout_ms == 60
+    assert (try options("return 1\n// @options: {}")).is_err()
+    let tools: Vec<std.json.Value> = [definition(), pi.tools.builtins()[0].clone()]
+    assert pi.items(catalog(tools)).len == 1
+    assert resolve(tools, "Read")? == "read"
+    assert (try resolve(tools, "codemode")).is_err()
+    assert signature(tools[1]).contains("path: string")
+}

@@ -1,0 +1,62 @@
+namespace pi.ai
+
+priv fn bedrock_parts(m: Model, msg: std.json.Value) -> Vec<std.json.Value> {
+    let parts = Vec.new<std.json.Value>()
+    for b in blocks(msg) {
+        match pi.text(b, "type") {
+            "text" => parts.push(pi.obj([("text", pi.field(b, "text"))]))
+            "image" => {
+                if !m.accepts_images() { continue }
+                let format = pi.text(b, "mimeType").replace("image/", "")
+                let source = pi.obj([("bytes", pi.field(b, "data"))])
+                parts.push(pi.obj([("image", pi.obj([("format", .Str(format)), ("source", source)]))]))
+            }
+            "toolCall" => {
+                let tool = pi.obj([
+                    ("toolUseId", .Str(call_id(pi.text(b, "id")))), ("name", pi.field(b, "name")), ("input", pi.field(b, "arguments")),
+                ])
+                parts.push(pi.obj([("toolUse", tool)]))
+            }
+            "thinking" => {
+                if !same_provider(m, msg) || !pi.has(b, "thinkingSignature") { continue }
+                let signed = pi.obj([("text", pi.field(b, "thinking")), ("signature", pi.field(b, "thinkingSignature"))])
+                parts.push(pi.obj([("reasoningContent", pi.obj([("reasoningText", signed)]))]))
+            }
+            _ => {}
+        }
+    }
+    parts
+}
+
+priv fn bedrock_body(m: Model, c: Context, opt: Options) -> std.json.Value {
+    let messages = Vec.new<std.json.Value>()
+    for msg in c.messages {
+        let role = pi.text(msg, "role")
+        let parts = bedrock_parts(m, msg)
+        if role == "toolResult" {
+            let status = if pi.flag(msg, "isError") { "error" } else { "success" }
+            let result = pi.obj([
+                ("toolUseId", .Str(call_id(pi.text(msg, "toolCallId")))), ("status", .Str(status)), ("content", pi.array(move parts)),
+            ])
+            group_messages(mut messages, "user", "content", [pi.obj([("toolResult", result)])])
+        } else { group_messages(mut messages, role, "content", move parts) }
+    }
+    let config = pi.obj([("maxTokens", pi.number(budget(m, opt)))])
+    if opt.temperature is .Some(t) { config = pi.extend(move config, [("temperature", pi.decimal(t))]) }
+    let body = pi.obj([("messages", pi.array(move messages)), ("inferenceConfig", config)])
+    if !c.system.is_empty() {
+        body = pi.extend(move body, [("system", pi.array([pi.obj([("text", .Str(c.system.clone()))])]))])
+    }
+    if !c.tools.is_empty() {
+        let tools = Vec.new<std.json.Value>()
+        for t in c.tools {
+            let spec = pi.obj([
+                ("name", pi.field(t, "name")), ("description", pi.field(t, "description")),
+                ("inputSchema", pi.obj([("json", pi.field(t, "parameters"))])),
+            ])
+            tools.push(pi.obj([("toolSpec", spec)]))
+        }
+        body = pi.extend(move body, [("toolConfig", pi.obj([("tools", pi.array(move tools))]))])
+    }
+    body
+}

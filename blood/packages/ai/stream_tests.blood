@@ -1,0 +1,84 @@
+namespace pi.ai
+
+priv fn sample(api: str) -> Assistant {
+    Assistant.new(Model { id: "model", provider: "local", api: api.clone(), base_url: "http://localhost" }, 1)
+}
+
+priv fn streamed(api: str, records: Vec<str>) -> Assistant fails { pi.core.Error } {
+    let d = Decoder {}
+    let a = sample(api)
+    let head = pi.http.Head { status: 200, headers: [pi.http.Header { name: "content-type", value: "text/event-stream" }] }
+    d.accept(mut a, pi.http.Chunk { head: .Some(head) })?
+    for record in records {
+        let wire = "data: $record\r\n\r\n"
+        for i in 0..wire.len { d.accept(mut a, pi.http.Chunk { data: [wire.byte(i)] })? }
+    }
+    d.accept(mut a, pi.http.Chunk { done: true })?
+    a.finish(40)
+    a
+}
+
+test "parallel calls can interleave deltas and report usage after the finish reason" {
+    let a = streamed("openai-completions", [
+        r#"{"id":"r1","choices":[{"delta":{"reasoning_content":"think"}}]}"#,
+        r#"{"choices":[{"delta":{"content":"你好"}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read","arguments":"{\"pat"}},{"index":1,"id":"b","function":{"name":"write","arguments":"{\"text\":"}}]}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"\"hello\"}"}},{"index":0,"function":{"arguments":"h\":\"x\"}"}}]},"finish_reason":"tool_calls"}]}"#,
+        r#"{"choices":[],"usage":{"prompt_tokens":102,"prompt_tokens_details":{"cached_tokens":12},"completion_tokens":6,"completion_tokens_details":{"reasoning_tokens":2}}}"#,
+        "[DONE]",
+    ])?
+    assert a.reason == "toolUse" && a.response_id == "r1"
+    assert message_text(a.message()) == "你好"
+    let calls = tool_calls(a.message())
+    assert calls.len() == 2
+    assert pi.text(pi.field(calls[0], "arguments"), "path") == "x"
+    assert pi.text(pi.field(calls[1], "arguments"), "text") == "hello"
+    assert a.usage.input == 90 && a.usage.reasoning == .Some(2) && a.usage.tokens() == 108
+    let events = a.take_events()
+    assert pi.text(events[0], "type") == "start"
+    assert pi.text(events[events.len() - 1], "type") == "done"
+}
+
+test "responses API preserves item identity and does not duplicate the final response" {
+    let a = streamed("openai-responses", [
+        r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"m"}}"#,
+        r#"{"type":"response.output_text.delta","output_index":0,"delta":"hey"}"#,
+        r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"m","content":[{"text":"hey"}]}}"#,
+        r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_A","name":"read","arguments":""}}"#,
+        r#"{"type":"response.function_call_arguments.delta","output_index":1,"delta":"{\"path\":\"x\"}"}"#,
+        r#"{"type":"response.completed","response":{"id":"resp_a","status":"completed","output":[{"type":"message","content":[{"text":"hey"}]},{"type":"function_call","name":"read","id":"fc_1","call_id":"call_A","arguments":"{\"path\":\"x\"}"}],"usage":{"input_tokens":101,"output_tokens":10}}}"#,
+    ])?
+    assert a.reason == "toolUse" && message_text(a.message()) == "hey"
+    let calls = tool_calls(a.message())
+    assert calls.len() == 1 && pi.text(calls[0], "id") == "call_A|fc_1"
+    assert a.usage.tokens() == 111
+}
+
+test "Anthropic thought signature and cache usage survive block deltas" {
+    let a = streamed("anthropic-messages", [
+        r#"{"type":"message_start","message":{"id":"m","usage":{"input_tokens":2,"cache_read_input_tokens":100}}}"#,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}"#,
+        r#"{"type":"content_block_stop","index":0}"#,
+        r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":"yes"}}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}"#,
+        r#"{"type":"message_stop"}"#,
+    ])?
+    assert a.reason == "stop" && message_text(a.message()) == "yes"
+    assert pi.text(blocks(a.message())[0], "thinkingSignature") == "sig"
+    assert a.usage.tokens() == 106
+}
+
+test "a missing stop event, invalid index and a rate limit remain observable" {
+    let a = streamed("openai-completions", [r#"{"choices":[{"delta":{"content":"partial"}}]}"#])?
+    assert a.reason == "error" && message_text(a.message()) == "partial"
+    let p = sample("pi-messages")
+    let bad = std.json.Value.parse(r#"{"type":"text_delta","contentIndex":1000000000,"delta":"text"}"#)?
+    assert (try p.accept(bad)).is_err()
+    let d = Decoder {}
+    let header = pi.http.Head { status: 429, headers: [pi.http.Header { name: "Retry-After", value: "3" }] }
+    let chunk = pi.http.Chunk { head: .Some(header), data: std.slice.to_vec<u8>(r#"{"error":{"message":"wait"}}"#), done: true }
+    let .Err(e) = try d.accept(mut p, chunk) else { assert false; return }
+    assert d.retry_ms == 3000 && e.code == "429" && e.message == "wait"
+}

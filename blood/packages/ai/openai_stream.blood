@@ -1,0 +1,171 @@
+namespace pi.ai
+
+priv fn response_info(mut a: Assistant, v: std.json.Value) {
+    if v.is_null() { return }
+    a.response_id = pi.text(v, "id", a.response_id)
+    a.response_model = pi.text(v, "model", a.response_model)
+    if v.get_view("usage") is .Some(usage) && !usage.is_null() {
+        let input = pi.count(usage, "input_tokens", pi.count(usage, "prompt_tokens"))
+        let output = pi.count(usage, "output_tokens", pi.count(usage, "completion_tokens"))
+        let source = if pi.has(usage, "input_tokens_details") { "input_tokens_details" } else { "prompt_tokens_details" }
+        let details = pi.field(usage, source)
+        let cached = pi.min(input, pi.count(details, "cached_tokens", pi.count(usage, "prompt_cache_hit_tokens", pi.count(usage, "cached_tokens"))))
+        let written = pi.min(input - cached, pi.count(details, "cache_write_tokens"))
+        let out = pi.field(usage, if pi.has(usage, "output_tokens_details") { "output_tokens_details" } else { "completion_tokens_details" })
+        a.usage = Usage {
+            input: input - cached - written, output, cache_read: cached, cache_write: written,
+            total: pi.field(usage, "total_tokens").as_u64(), reasoning: pi.field(out, "reasoning_tokens").as_u64(),
+        }
+        if pi.has(usage, "cost") && !pi.field(usage, "cost").is_null() { a.usage.billed = .Some(pi.real(usage, "cost")) }
+    }
+}
+
+priv fn arguments_text(v: std.json.Value) -> str {
+    if v.is_null() { return "" }
+    if v.as_str() is .Some(text) { return text }
+    v.encode()
+}
+
+priv fn chat_delta(mut a: Assistant, value: std.json.Value) {
+    for key in ["reasoning_content", "reasoning", "reasoning_text", "thinking"] {
+        let text = pi.text(value, key)
+        if !text.is_empty() { add_text(mut a, "thought", "thinking", text); break }
+    }
+    if value.get_view("content") is .Some(content) {
+        if content.as_str() is .Some(s) { add_text(mut a, "answer", "text", s) }
+        else {
+            for b in pi.items(content) {
+                let kind = pi.text(b, "type")
+                if kind == "thinking" { add_text(mut a, "thought", "thinking", pi.text(b, "thinking", pi.text(b, "text"))) }
+                else { add_text(mut a, "answer", "text", pi.text(b, "text")) }
+            }
+        }
+    }
+    add_text(mut a, "answer", "text", pi.text(value, "refusal"))
+    if value.get_view("tool_calls") is .Some(calls) {
+        let pos: u64 = 0
+        for call in pi.items(calls) {
+            let fnc = pi.field(call, "function")
+            let key = "call${pi.count(call, "index", pos)}"
+            let i = tool_part(mut a, key, pi.text(call, "id"), pi.text(fnc, "name"))
+            append(mut a, i, arguments_text(pi.field(fnc, "arguments")))
+            let signature = pi.text(pi.field(pi.field(call, "extra_content"), "google"), "thought_signature")
+            if !signature.is_empty() { set_meta(mut a, i, "thoughtSignature", .Str(signature)) }
+            pos += 1
+        }
+    }
+    if value.get_view("function_call") is .Some(call) {
+        let i = tool_part(mut a, "call0", "", pi.text(call, "name"))
+        append(mut a, i, arguments_text(pi.field(call, "arguments")))
+    }
+}
+
+priv fn completion_event(mut a: Assistant, v: std.json.Value) {
+    response_info(mut a, v)
+    let .Some(choices) = v.get_view("choices") else { return }
+    let items = pi.items(choices)
+    if items.is_empty() { return }
+    let choice = items[0]
+    if choice.get_view("delta") is .Some(delta) { chat_delta(mut a, delta) }
+    else if choice.get_view("message") is .Some(msg) { chat_delta(mut a, msg) }
+    else { add_text(mut a, "answer", "text", pi.text(choice, "text")) }
+    let finish = pi.text(choice, "finish_reason")
+    match finish {
+        "" => {}
+        "max_tokens" | "length" | "model_length" => set_end(mut a, "length", finish)
+        "function_call" | "tool_calls" | "tool_use" => set_end(mut a, "toolUse", finish)
+        "error" | "content_filter" => {
+            a.error = pi.text(pi.field(choice, "error"), "message", "Provider stopped generation ($finish)")
+            set_end(mut a, "error", finish)
+        }
+        _ => {
+            let reason = infer_stop(a)
+            set_end(mut a, reason, finish)
+        }
+    }
+}
+
+priv fn response_tool(mut a: Assistant, key: str, item: std.json.Value, final_item: bool) {
+    let call = pi.text(item, "call_id")
+    let item_id = pi.text(item, "id")
+    let id = if !call.is_empty() && !item_id.is_empty() { "$call|$item_id" } else if call.is_empty() { item_id } else { call }
+    let i = tool_part(mut a, key, id, pi.text(item, "name"))
+    if pi.has(item, "namespace") { set_meta(mut a, i, "namespace", pi.field(item, "namespace")) }
+    let args = arguments_text(pi.field(item, "arguments"))
+    if a.parts[i].value.is_empty() { append(mut a, i, args) }
+    else if !args.is_empty() && final_item { a.parts[i].value = args }
+    if final_item { close_part(mut a, i) }
+}
+
+priv fn response_item(mut a: Assistant, key: str, item: std.json.Value, final_item: bool) {
+    if find_part(a, key) is .Some(i) && a.parts[i].ended { return }
+    let kind = pi.text(item, "type")
+    if kind == "function_call" { response_tool(mut a, key, item, final_item); return }
+    if kind != "message" && kind != "reasoning" { return }
+    let thinking = kind == "reasoning"
+    let i = ensure_part(mut a, key, if thinking { "thinking" } else { "text" })
+    if !final_item { return }
+    let content = pi.field(item, if thinking { "summary" } else { "content" })
+    if a.parts[i].value.is_empty() {
+        for b in pi.items(content) { append(mut a, i, pi.text(b, "text", pi.text(b, "refusal"))) }
+    }
+    if thinking { set_meta(mut a, i, "thinkingSignature", .Str(item.encode())) }
+    else if pi.has(item, "id") {
+        let signature = pi.obj([("v", pi.number(1)), ("id", pi.field(item, "id"))])
+        if pi.has(item, "phase") { signature = pi.extend(move signature, [("phase", pi.field(item, "phase"))]) }
+        set_meta(mut a, i, "textSignature", .Str(signature.encode()))
+    }
+    close_part(mut a, i)
+}
+
+priv fn completed_response(mut a: Assistant, v: std.json.Value) {
+    response_info(mut a, v)
+    if v.get_view("output") is .Some(output) {
+        let n: u64 = 0
+        for item in pi.items(output) {
+            response_item(mut a, "item$n", item, true)
+            n += 1
+        }
+    }
+    let status = pi.text(v, "status", "completed")
+    if status == "incomplete" { set_end(mut a, "length", pi.text(pi.field(v, "incomplete_details"), "reason", status)) }
+    else if status == "failed" || status == "cancelled" {
+        a.error = pi.text(pi.field(v, "error"), "message", "Response $status")
+        set_end(mut a, "error", status)
+    } else {
+        let reason = infer_stop(a)
+        set_end(mut a, reason, status)
+    }
+    a.terminal = true
+}
+
+priv fn responses_event(mut a: Assistant, v: std.json.Value) {
+    let key = "item${pi.count(v, "output_index")}"
+    let delta = pi.text(v, "delta")
+    let kind = pi.text(v, "type")
+    match kind {
+        "response.created" | "response.in_progress" => response_info(mut a, pi.field(v, "response"))
+        "response.output_item.added" => response_item(mut a, key, pi.field(v, "item"), false)
+        "response.output_text.delta" | "response.refusal.delta" => add_text(mut a, key, "text", delta)
+        "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => add_text(mut a, key, "thinking", delta)
+        "response.reasoning_summary_part.added" => {
+            if find_part(a, key) is .Some(i) && !a.parts[i].value.is_empty() { append(mut a, i, "\n\n") }
+        }
+        "response.function_call_arguments.delta" => {
+            let i = ensure_part(mut a, key, "toolCall")
+            append(mut a, i, delta)
+        }
+        "response.function_call_arguments.done" => {
+            let i = ensure_part(mut a, key, "toolCall")
+            let args = arguments_text(pi.field(v, "arguments"))
+            if a.parts[i].value.is_empty() { append(mut a, i, args) }
+            else if !args.is_empty() { a.parts[i].value = args }
+        }
+        "response.output_text.done" => {
+            if find_part(a, key).is_none() { add_text(mut a, key, "text", pi.text(v, "text")) }
+        }
+        "response.output_item.done" => response_item(mut a, key, pi.field(v, "item"), true)
+        "response.completed" | "response.done" | "response.incomplete" | "response.failed" => completed_response(mut a, pi.field(v, "response"))
+        _ => { if pi.has(v, "output") { completed_response(mut a, v) } }
+    }
+}

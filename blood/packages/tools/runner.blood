@@ -1,0 +1,86 @@
+namespace pi.tools
+
+pub fn prepare_args(name: str, args: std.json.Value) -> Option<std.json.Value> {
+    if name == "edit" { return .Some(prepare_edit(args)) }
+    if name == "codemode" && args.as_str() is .Some(code) { return .Some(pi.obj([("code", .Str(code))])) }
+    .None
+}
+
+pub fn next_call(mut agent: pi.agent.Agent) -> Option<pi.agent.Invocation> needs { std.sys.Clock } {
+    let call = agent.pending_call()
+    agent.next_tool(pi.now(), prepare_args(pi.text(call, "name"), pi.field(call, "arguments")))
+}
+
+pub fn validate(name: str, args: std.json.Value, tools: Vec<std.json.Value>) -> std.json.Value fails { pi.core.Error } {
+    let value = prepare_args(name, args) ?? args.clone()
+    pi.agent.validate(pi.obj([("name", .Str(name.clone())), ("arguments", value)]), tools)?
+}
+
+pub fn local(settings: Settings, name: str, args: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env } fails { pi.core.Error }
+{
+    match name {
+        "read" => read_file(settings, args)?
+        "edit" => edit_file(settings, args)?
+        "write" => write_file(settings, args)?
+        "ls" => ls(settings, args)?
+        _ => fail failure("Unknown tool: $name")
+    }
+}
+
+pub linear struct Runner {
+    priv shell: Shell,
+    priv queries: Vec<Query> = [],
+    output: std.json.Value = .Null,
+    failed: bool = false,
+}
+
+pub fn Runner.new() -> Runner { Runner { shell: Shell.new() } }
+pub fn Runner.busy(r: Runner) -> bool { r.shell.busy() || !r.queries.is_empty_linear() }
+
+pub fn Runner.start(mut r: Runner, settings: Settings, name: str, args: std.json.Value)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { pi.core.Error }
+{
+    if r.busy() { fail failure("A tool is already running") }
+    r.output = .Null
+    r.failed = false
+    match name {
+        "bash" | "powershell" => r.shell.start(shell_spec(settings, name, args)?)?
+        "grep" | "find" => r.queries.push_linear(search(settings, name, args)?)
+        _ => r.output = local(settings, name, args)?
+    }
+}
+
+/// Returns true when a partial or final result has changed.
+pub fn Runner.poll(mut r: Runner, wait_ns: u64 = 0) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random }
+{
+    if r.shell.busy() {
+        if !r.shell.poll(wait_ns) { return false }
+        r.failed = r.shell.output.failed()
+        r.output = r.shell.output.result(!r.shell.busy())
+        return true
+    }
+    if !r.queries.is_empty_linear() && r.queries[0].poll(wait_ns) {
+        if move r.queries.try_remove(0) is .Some(q) {
+            let (output, failed) = q.close()
+            r.output = output
+            r.failed = failed
+            return true
+        }
+    }
+    false
+}
+
+pub fn Runner.abort(mut r: Runner) needs { std.sys.Process } {
+    r.shell.abort()
+    if move r.queries.try_remove(0) is .Some(q) { let _ = q.close() }
+    r.failed = true
+    r.output = pi.agent.result("Tool execution aborted")
+}
+
+pub fn Runner.close(move r: Runner) needs { std.sys.Process } {
+    let Runner { shell, queries, .. } = move r
+    shell.close()
+    Vec.drain_with<Query>(move queries) { move q => let _ = q.close() }
+}

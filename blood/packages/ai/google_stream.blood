@@ -1,0 +1,97 @@
+namespace pi.ai
+
+priv fn google_usage(mut a: Assistant, usage: std.json.Value, interactions: bool) {
+    if usage.is_null() { return }
+    let input = pi.count(usage, if interactions { "total_input_tokens" } else { "promptTokenCount" })
+    let cached = pi.min(input, pi.count(usage, if interactions { "total_cached_tokens" } else { "cachedContentTokenCount" }))
+    let reasoning = pi.field(usage, if interactions { "total_thought_tokens" } else { "thoughtsTokenCount" }).as_u64()
+    let output = pi.count(usage, if interactions { "total_output_tokens" } else { "candidatesTokenCount" })
+    let total = pi.field(usage, if interactions { "total_tokens" } else { "totalTokenCount" }).as_u64()
+    a.usage = Usage { input: input - cached, output: output + (reasoning ?? 0), cache_read: cached, reasoning, total }
+}
+
+priv fn google_event(mut a: Assistant, v: std.json.Value) {
+    a.response_id = pi.text(v, "responseId", a.response_id)
+    a.response_model = pi.text(v, "modelVersion", a.response_model)
+    google_usage(mut a, pi.field(v, "usageMetadata"), false)
+    let block = pi.text(pi.field(v, "promptFeedback"), "blockReason")
+    if !block.is_empty() {
+        a.error = "Provider blocked request: $block"
+        set_end(mut a, "error", block)
+        a.terminal = true
+        return
+    }
+    let candidates = pi.field(v, "candidates")
+    if pi.items(candidates).is_empty() { return }
+    let first = pi.items(candidates)[0]
+    let parts = pi.field(pi.field(first, "content"), "parts")
+    for part in pi.items(parts) {
+        let sig = pi.text(part, "thoughtSignature")
+        if part.get_view("functionCall") is .Some(call) {
+            let key = "call${a.parts.len()}"
+            let i = tool_part(mut a, key, pi.text(call, "id"), pi.text(call, "name"))
+            append(mut a, i, arguments_text(pi.field(call, "args")))
+            if !sig.is_empty() { set_meta(mut a, i, "thoughtSignature", .Str(sig)) }
+            close_part(mut a, i)
+        } else if pi.has(part, "text") || !sig.is_empty() {
+            let thinking = pi.flag(part, "thought")
+            let kind = if thinking { "thinking" } else { "text" }
+            let i = ensure_part(mut a, kind, kind)
+            append(mut a, i, pi.text(part, "text"))
+            if !sig.is_empty() { set_meta(mut a, i, if thinking { "thinkingSignature" } else { "textSignature" }, .Str(sig)) }
+        }
+    }
+    let finish = pi.text(first, "finishReason")
+    match finish {
+        "" | "FINISH_REASON_UNSPECIFIED" => {}
+        "STOP" => {
+            let reason = infer_stop(a)
+            set_end(mut a, reason, finish)
+        }
+        "MAX_TOKENS" => set_end(mut a, "length", finish)
+        _ => {
+            a.error = pi.text(first, "finishMessage", "Generation stopped ($finish)")
+            set_end(mut a, "error", finish)
+        }
+    }
+}
+
+priv fn interactions_event(mut a: Assistant, v: std.json.Value) {
+    let key = "step${pi.count(v, "index")}"
+    match pi.text(v, "event_type") {
+        "step.start" => {
+            let step = pi.field(v, "step")
+            match pi.text(step, "type") {
+                "thought" => {
+                    let i = ensure_part(mut a, key, "thinking")
+                    if pi.has(step, "signature") { append_sig(mut a, i, pi.text(step, "signature")) }
+                }
+                "model_output" => { let _ = ensure_part(mut a, key, "text") }
+                "function_call" => { let _ = tool_part(mut a, key, pi.text(step, "id"), pi.text(step, "name")) }
+                _ => {}
+            }
+        }
+        "step.delta" => {
+            let .Some(i) = find_part(a, key) else { return }
+            let delta = pi.field(v, "delta")
+            match pi.text(delta, "type") {
+                "text" => append(mut a, i, pi.text(delta, "text"))
+                "thought_summary" => append(mut a, i, pi.text(pi.field(delta, "content"), "text"))
+                "thought_signature" => append_sig(mut a, i, pi.text(delta, "signature"))
+                "arguments_delta" => append(mut a, i, pi.text(delta, "arguments"))
+                _ => {}
+            }
+        }
+        "step.stop" => { if find_part(a, key) is .Some(i) { close_part(mut a, i) } }
+        "interaction.completed" => {
+            let interaction = pi.field(v, "interaction")
+            a.response_id = pi.text(interaction, "id")
+            let status = pi.text(interaction, "status")
+            google_usage(mut a, pi.field(interaction, "usage"), true)
+            let reason = match status { "requires_action" => "toolUse", "incomplete" => "length", _ => infer_stop(a) }
+            set_end(mut a, reason, status)
+            a.terminal = true
+        }
+        _ => {}
+    }
+}

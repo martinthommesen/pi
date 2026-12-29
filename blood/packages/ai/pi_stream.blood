@@ -1,0 +1,105 @@
+namespace pi.ai
+
+priv fn pi_event(mut a: Assistant, v: std.json.Value) fails { pi.core.Error } {
+    let kind = pi.text(v, "type")
+    if kind == "start" { return }
+    if kind == "done" || kind == "error" {
+        let msg = if kind == "done" { pi.field(v, "message") } else { pi.field(v, "error") }
+        let usage = if pi.has(v, "usage") { pi.field(v, "usage") } else { pi.field(msg, "usage") }
+        a.usage = usage_from(usage)
+        if pi.has(usage, "cost") { a.reported = usage }
+        a.error = pi.text(v, "errorMessage", pi.text(msg, "errorMessage"))
+        a.response_id = pi.text(v, "responseId", pi.text(msg, "responseId"))
+        a.response_model = pi.text(v, "responseModel", pi.text(msg, "responseModel"))
+        a.provider_level = pi.text(v, "providerThinkingLevel", pi.text(msg, "providerThinkingLevel"))
+        let reason = pi.text(v, "reason", if kind == "error" { "error" } else { infer_stop(a) })
+        set_end(mut a, reason)
+        a.terminal = true
+        return
+    }
+    let .Some(index) = pi.field(v, "contentIndex").as_u64() else { fail bad_stream("Missing content index") }
+    let key = "part$index"
+    if kind.ends_with("_start") {
+        if index != a.parts.len() { fail bad_stream("Unexpected start index") }
+        match kind {
+            "text_start" => { let _ = ensure_part(mut a, key, "text") }
+            "thinking_start" => { let _ = ensure_part(mut a, key, "thinking") }
+            "toolcall_start" => { let _ = tool_part(mut a, key, pi.text(v, "id"), pi.text(v, "toolName")) }
+            _ => fail bad_stream("Unknown start event")
+        }
+        return
+    }
+    if index >= a.parts.len() { fail bad_stream("Unexpected content index") }
+    if kind.ends_with("_delta") { append(mut a, index, pi.text(v, "delta")); return }
+    if kind == "toolcall_end" {
+        let tool = pi.field(v, "toolCall")
+        a.parts[index].id = pi.text(tool, "id", a.parts[index].id)
+        a.parts[index].name = pi.text(tool, "name", a.parts[index].name)
+        if pi.has(tool, "arguments") { a.parts[index].value = pi.field(tool, "arguments").encode() }
+        a.parts[index].extra = pi.without(tool, ["id", "name", "arguments", "type"])
+    } else if kind == "text_end" || kind == "thinking_end" {
+        a.parts[index].value = pi.text(v, "content", a.parts[index].value)
+        if pi.has(v, "contentSignature") {
+            let field = if kind == "text_end" { "textSignature" } else { "thinkingSignature" }
+            set_meta(mut a, index, field, pi.field(v, "contentSignature"))
+        }
+        if pi.flag(v, "redacted") { set_meta(mut a, index, "redacted", .Bool(true)) }
+    } else { fail bad_stream("Unknown Pi message event") }
+    close_part(mut a, index)
+}
+
+priv fn bedrock_response(mut a: Assistant, v: std.json.Value) {
+    let msg = pi.field(pi.field(v, "output"), "message")
+    for b in blocks(msg) {
+        if b.get_view("toolUse") is .Some(call) {
+            let key = "call${a.parts.len()}"
+            let i = tool_part(mut a, key, pi.text(call, "toolUseId"), pi.text(call, "name"))
+            append(mut a, i, pi.field(call, "input").encode())
+            close_part(mut a, i)
+        } else if b.get_view("reasoningContent") is .Some(content) {
+            let signed = pi.field(content, "reasoningText")
+            let i = ensure_part(mut a, "thought", "thinking")
+            append(mut a, i, pi.text(signed, "text"))
+            append_sig(mut a, i, pi.text(signed, "signature"))
+        } else { add_text(mut a, "answer", "text", pi.text(b, "text")) }
+    }
+    let usage = pi.field(v, "usage")
+    a.usage = Usage {
+        input: pi.count(usage, "inputTokens"), output: pi.count(usage, "outputTokens"),
+        cache_read: pi.count(usage, "cacheReadInputTokens"), cache_write: pi.count(usage, "cacheWriteInputTokens"),
+        total: pi.field(usage, "totalTokens").as_u64(),
+    }
+    anthropic_end(mut a, pi.text(v, "stopReason"))
+    a.terminal = true
+}
+
+priv fn bad_stream(message: str) -> pi.core.Error { pi.core.Error { code: "EPROTO", message: message.clone() } }
+
+pub fn provider_error(v: std.json.Value, fallback: str) -> str {
+    let err = pi.field(v, "error")
+    if err.as_str() is .Some(message) && !message.is_empty() { return message }
+    let detail = pi.text(err, "message", pi.text(v, "message", pi.text(v, "errorMessage", fallback)))
+    if detail.is_empty() { return fallback.clone() }
+    detail
+}
+
+pub fn Assistant.accept(mut a: Assistant, v: std.json.Value) fails { pi.core.Error } {
+    if a.complete { return }
+    if !(v is .Object { .. }) { fail bad_stream("Expected a model response object") }
+    a.begin()
+    if a.model.api != "pi-messages" && (pi.text(v, "type") == "error" || pi.text(v, "event_type") == "error" || !pi.field(v, "error").is_null()) {
+        fail bad_stream(provider_error(v, "Model provider returned an error"))
+    }
+    a.received = true
+    let api = a.model.api
+    match api {
+        "openai-completions" | "mistral-conversations" => completion_event(mut a, v)
+        "openai-responses" | "openai-codex-responses" | "azure-openai-responses" => responses_event(mut a, v)
+        "anthropic-messages" => anthropic_event(mut a, v)
+        "google-generative-ai" | "google-vertex" => google_event(mut a, v)
+        "google-interactions" => interactions_event(mut a, v)
+        "pi-messages" => pi_event(mut a, v)?
+        "bedrock-converse-stream" => bedrock_response(mut a, v)
+        _ => fail bad_stream("Unknown response format $api")
+    }
+}

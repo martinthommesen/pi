@@ -16,6 +16,8 @@ pub struct Events {
     limit: u64 = 16777216,
 }
 
+pub fn Events.new(limit: u64 = 16777216) -> Events { Events { limit } }
+
 priv fn dispatch(mut s: Events, mut out: Vec<Event>) {
     if !s.data.is_empty() {
         let name = if s.name.is_empty() { "message" } else { s.name.clone() }

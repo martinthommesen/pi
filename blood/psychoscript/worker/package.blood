@@ -1,0 +1,6 @@
+Package {
+    name: "pi.worker"
+    entry: "pi.worker.main"
+    deps: [Dep { name: "psychoscript", caps: [] }]
+    caps: [.Stdio, .Clock]
+}

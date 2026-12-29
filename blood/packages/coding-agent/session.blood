@@ -1,0 +1,237 @@
+// Pi v3 sessions are append-only JSONL trees. Branch selection follows parentId,
+// so replay never leaks a message or a store write from a sibling branch.
+namespace pi.coding
+
+pub struct Session {
+    header: std.json.Value,
+    dir: str,
+    file: str = "",
+    leaf: str = "",
+    entries: Vec<std.json.Value> = [],
+    saved: u64 = 0,
+    tail_newline: bool = true,
+    opened: bool = false,
+    name: str = "",
+}
+
+pub fn Session.id(s: Session) -> str { pi.text(s.header, "id") }
+pub fn Session.cwd(s: Session) -> str { pi.text(s.header, "cwd") }
+
+pub fn session_folder(cwd: str, dir: str) -> str {
+    let base = if cwd.starts_with("/") || cwd.starts_with("\\") { cwd[1..cwd.len].clone() } else { cwd.clone() }
+    let safe = base.replace("/", "-").replace("\\", "-").replace(":", "-")
+    pi.env.join(pi.env.join(dir, "sessions"), "--$safe--")
+}
+
+pub fn new_session(cwd: str, dir: str, id: str = "", memory: bool = false, parent: str = "") -> Session
+    needs { std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    let key = if id.is_empty() { pi.uuid()? } else { id.clone() }
+    if !session_id_ok(key) { fail invalid("Invalid session ID") }
+    let stamp = pi.iso_time(pi.now())
+    let header = pi.obj([
+        ("type", .Str("session")), ("version", pi.number(3)), ("id", .Str(key.clone())),
+        ("timestamp", .Str(stamp.clone())), ("cwd", .Str(cwd.clone())),
+    ])
+    if !parent.is_empty() { header = pi.extend(move header, [("parentSession", .Str(parent.clone()))]) }
+    let safe = stamp.replace(":", "-").replace(".", "-")
+    let file = if memory { "" } else { pi.env.join(dir, "${safe}_$key.jsonl") }
+    Session { header, dir: dir.clone(), file }
+}
+
+pub fn Session.branch(s: Session) -> Vec<std.json.Value> {
+    let path = Vec.new<std.json.Value>()
+    let at = s.leaf.clone()
+    let i = s.entries.len()
+    while i > 0 && !at.is_empty() {
+        i -= 1
+        let entry = s.entries[i]
+        if pi.text(entry, "id") != at { continue }
+        path.push(entry.clone())
+        at = pi.text(entry, "parentId")
+    }
+    path.reverse()
+    path
+}
+
+pub fn Session.append(mut s: Session, kind: str, move fields: Vec<(str, std.json.Value)>)
+    needs { std.sys.Clock, std.sys.Random } fails { pi.core.Error }
+{
+    let id = pi.uuid()?[0..8].clone()
+    let parent: std.json.Value = if s.leaf.is_empty() { .Null } else { .Str(s.leaf.clone()) }
+    let entry = pi.extend(pi.obj([
+        ("type", .Str(kind.clone())), ("id", .Str(id.clone())), ("parentId", parent),
+        ("timestamp", .Str(pi.iso_time(pi.now()))),
+    ]), move fields)
+    if kind == "session_info" { s.name = pi.text(entry, "name") }
+    s.leaf = id
+    s.entries.push(entry)
+}
+
+pub fn Session.rename(mut s: Session, name: str) needs { std.sys.Clock, std.sys.Random } fails { pi.core.Error } {
+    s.append("session_info", [("name", .Str(name.replace("\r", " ").replace("\n", " ").trim().clone()))])?
+}
+
+pub fn Session.flush(mut s: Session) needs { std.sys.Fs } fails { pi.core.Error } {
+    if s.file.is_empty() || s.saved == s.entries.len() { return }
+    let data = ""
+    if !s.opened { data.push("${s.header.encode()}\n") }
+    else if !s.tail_newline { data.push("\n") }
+    for i in s.saved..s.entries.len() { data.push("${s.entries[i].encode()}\n") }
+    let how: std.sys.OpenHow = if s.opened { .Append } else { .CreateNew }
+    if (try pi.env.write_file(s.file, data, how, true, 0o600)) is .Err(e) { fail pi.env.io_error(e) }
+    s.opened = true
+    s.tail_newline = true
+    s.saved = s.entries.len()
+}
+
+pub fn open_session(file: str, memory: bool = false) -> Session needs { std.sys.Fs } fails { pi.core.Error } {
+    let data = pi.env.read_text(file, 268435456)?
+    let s = Session { header: .Null, dir: pi.env.parent(file), file: if memory { "" } else { file.clone() }, opened: true, tail_newline: data.ends_with("\n") }
+    for line in data.split("\n") {
+        if line.trim().is_empty() { continue }
+        let .Ok(entry) = try std.json.Value.parse(line) else { continue }
+        if s.header.is_null() {
+            if pi.text(entry, "type") != "session" || pi.text(entry, "id").is_empty() || pi.text(entry, "cwd").is_empty() {
+                fail invalid("Invalid session header in $file")
+            }
+            if pi.count(entry, "version") != 3 { fail invalid("Expected a v3 session in $file") }
+            s.header = entry.clone()
+            continue
+        }
+        if pi.text(entry, "type") == "session_info" { s.name = pi.text(entry, "name") }
+        if pi.text(entry, "type") != "label" { s.leaf = pi.text(entry, "id", s.leaf) }
+        s.entries.push(entry.clone())
+    }
+    if s.header.is_null() { fail invalid("Could not read a session from $file") }
+    s.saved = s.entries.len()
+    s
+}
+
+pub fn lookup_session(cwd: str, dir: str, query: str, exact: bool = false) -> str needs { std.sys.Env, std.sys.Fs } fails { pi.core.Error } {
+    if !exact && !query.is_empty() {
+        let path = pi.env.resolve(cwd, query)?
+        if (try std.sys.Fs.stat(path)) is .Ok(st) && st.kind == .File { return path }
+    }
+    let entries = match try std.sys.Fs.list(dir) {
+        .Ok(list) => list
+        .Err(e) => if e.kind == .NotFound { return "" } else { fail pi.env.io_error(e) }
+    }
+    let best = ""
+    let latest: i64 = 0
+    let matches: u64 = 0
+    for entry in entries {
+        if entry.kind != .File || !entry.name.ends_with(".jsonl") { continue }
+        let stem = entry.name[0..entry.name.len - 6]
+        let id = if (try std.text.split_once(stem, "_")) is .Ok(p) { p.after.clone() } else { stem.clone() }
+        if id != query && (exact || !id.starts_with(query)) { continue }
+        let file = pi.env.join(dir, entry.name)
+        if id == query { return file }
+        let .Ok(st) = try std.sys.Fs.stat(file) else { continue }
+        matches += 1
+        if best.is_empty() || st.modified.ns > latest { best = file; latest = st.modified.ns }
+    }
+    if !query.is_empty() && matches > 1 { fail invalid("Ambiguous session prefix: $query") }
+    best
+}
+
+pub fn session(a: Args, cwd: str, dir: str, settings: std.json.Value) -> Session
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    let base = a.get("session-dir", pi.env.variable("PI_CODING_AGENT_SESSION_DIR", pi.text(settings, "sessionDir")))
+    let folder = if base.is_empty() { session_folder(cwd, dir) } else { pi.env.resolve(cwd, base)? }
+    let memory = a.has("no-session")
+    let id = a.get("session-id")
+    let request = a.get("fork", a.get("session"))
+    let existing = if id.is_empty() { "" } else { lookup_session(cwd, folder, id, true)? }
+    if !existing.is_empty() {
+        if a.has("fork") { fail invalid("Session ID $id is already in use") }
+        return open_session(existing, memory)?
+    }
+    if !request.is_empty() || a.has("continue") || a.has("resume") {
+        let path = lookup_session(cwd, folder, request)?
+        if !path.is_empty() {
+            let old = open_session(path, memory)?
+            if !a.has("fork") { return old }
+            let child = new_session(cwd, folder, id, memory, path)?
+            child.entries = old.branch()
+            child.leaf = old.leaf.clone()
+            child.name = old.name.clone()
+            return child
+        }
+        if !request.is_empty() { fail invalid("Session not found: $request") }
+    }
+    new_session(cwd, folder, id, memory)?
+}
+
+pub struct Replay {
+    messages: Vec<std.json.Value> = [],
+    provider: str = "",
+    model: str = "",
+    thinking: str = "",
+    store: std.json.Value = .Null,
+}
+
+pub fn Session.replay(s: Session) -> Replay {
+    let state = Replay {}
+    let ids = Vec.new<str>()
+    for entry in s.branch() {
+        match pi.text(entry, "type") {
+            "model_change" => { state.provider = pi.text(entry, "provider"); state.model = pi.text(entry, "modelId") }
+            "thinking_level_change" => state.thinking = pi.text(entry, "thinkingLevel")
+            "message" => {
+                let msg = pi.field(entry, "message")
+                if pi.text(msg, "role") == "assistant" {
+                    state.provider = pi.text(msg, "provider", state.provider)
+                    state.model = pi.text(msg, "model", state.model)
+                }
+                ids.push(pi.text(entry, "id"))
+                state.messages.push(msg)
+            }
+            "custom" => if pi.text(entry, "customType") == "codemode-store" {
+                let data = pi.field(entry, "data")
+                state.store = pi.merge(pi.without(state.store, pi.string_list(pi.field(data, "delete"))), pi.field(data, "set"))
+            }
+            "custom_message" => state.messages.push(pi.extend(pi.without(entry, ["type", "id", "parentId"]), [("role", .Str("custom"))]))
+            "compaction" => {
+                let keep = pi.text(entry, "firstKeptEntryId")
+                let messages: Vec<std.json.Value> = [pi.ai.user(.Str("Summary of earlier conversation:\n${pi.text(entry, "summary")}"), 0)]
+                let found = false
+                for i in 0..ids.len() {
+                    if ids[i] == keep { found = true }
+                    if found && i < state.messages.len() { messages.push(state.messages[i].clone()) }
+                }
+                state.messages = messages
+                ids = []
+            }
+            _ => ()
+        }
+    }
+    state
+}
+
+pub fn Session.save_store(mut s: Session, prior: std.json.Value, next: std.json.Value)
+    needs { std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    let removed = Vec.new<str>()
+    let changed = Vec.new<(str, std.json.Value)>()
+    for key in pi.keys(prior) { if !pi.has(next, key) { removed.push(key.clone()) } }
+    for key in pi.keys(next) {
+        if !pi.has(prior, key) || pi.field(prior, key).encode() != pi.field(next, key).encode() { changed.push((key.clone(), pi.field(next, key))) }
+    }
+    if changed.is_empty() && removed.is_empty() { return }
+    let data = pi.obj([("set", pi.obj(move changed)), ("delete", pi.strings(removed))])
+    s.append("custom", [("customType", .Str("codemode-store")), ("data", data)])?
+}
+
+test "replay follows only the selected parent chain, including codemode values" {
+    let s = Session { header: .Null, dir: "", leaf: "right" }
+    s.entries = [
+        std.json.Value.parse(r#"{"type":"message","id":"first","parentId":null,"message":{"role":"user","content":"hello"}}"#)?,
+        std.json.Value.parse(r#"{"type":"custom","id":"left","parentId":"first","customType":"codemode-store","data":{"set":{"x":1},"delete":[]}}"#)?,
+        std.json.Value.parse(r#"{"type":"message","id":"right","parentId":"first","message":{"role":"user","content":"other"}}"#)?,
+    ]
+    assert s.replay().messages.len() == 2 && !pi.has(s.replay().store, "x")
+    s.leaf = "left"
+    assert s.replay().messages.len() == 1 && pi.count(s.replay().store, "x") == 1
+}

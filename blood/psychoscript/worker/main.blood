@@ -1,0 +1,110 @@
+// The host supplies one program on stdin, then one reply per request. No OS modules,
+// dynamic imports, credentials or ambient file access are provided to the VM.
+namespace pi.worker
+
+priv fn read_packet() -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < 67108864 {
+        let begin = buf.len()
+        if std.sys.Stdio.read_in(mut buf)? == 0 { fail std.sys.io(.Invalid, "unexpected EOF") }
+        let end = std.bytes.find_byte(buf.view_of(), begin, buf.len(), 10)
+        if end < buf.len() { return std.text.from_utf8_lossy(buf.view_range(0, end)) }
+    }
+    fail std.sys.io(.Invalid, "message too large")
+}
+
+priv fn string(text: str) -> str { std.json.Value.Str(text.clone()).encode() }
+
+priv fn request(input: str) -> ps.Return needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let .Ok(value) = try std.json.Value.parse(input) else {
+        return .Fail { failure: ps.failure("TypeError", "Expected a JSON request") }
+    }
+    std.sys.Stdio.write_out("{\"call\":${value.encode()}}\n")?
+    .Value { value: ps.str(read_packet()?) }
+}
+
+priv layer Bridge: ps.Host needs { std.sys.Stdio } {
+    fn call(name: str, args: Vec<ps.Value>) -> ps.Return {
+        if name == "__pi" && args.len() == 1 && args[0].text() is .Some(input) {
+            match try request(input) {
+                .Ok(result) => return result
+                .Err(_) => return .Interrupt
+            }
+        }
+        .Fail { failure: ps.failure("TypeError", "Invalid host request") }
+    }
+    fn decide(_d: ps.Decision) -> ps.Verdict { .Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { .Allow }
+    fn resolve(ns: str, _path: Vec<str>) -> ps.Resolved {
+        .Missing { failure: ps.failure("NotFound", "Unknown namespace $ns") }
+    }
+    fn module(name: str) -> ps.ModuleSource {
+        .Missing { failure: ps.failure("ModuleNotFound", "Module $name is unavailable") }
+    }
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { .Unhandled }
+}
+
+priv fn json(v: ps.Value) -> std.json.Value {
+    match v {
+        .Bool { value } => .Bool(value)
+        .Number { value } => if value.is_finite() { std.json.Value.from_f64(value) } else { .Null }
+        .Str { value, .. } => .Str(value.clone())
+        .Labeled { value, .. } => json(value)
+        .Array { items } => {
+            let list = Vec.new<std.json.Value>()
+            for item in items { list.push(json(item)) }
+            .List(list.items)
+        }
+        .Object { keys, values } => {
+            let names = Vec.new<str>()
+            let vals = Vec.new<std.json.Value>()
+            for i in 0..keys.len() {
+                if values[i] is .Undefined || values[i] is .Function { continue }
+                names.push(keys[i].clone())
+                vals.push(json(values[i]))
+            }
+            .Object { keys: names.items, values: vals.items }
+        }
+        .Bytes { data } => {
+            let items = Vec.new<std.json.Value>()
+            for byte in data { items.push(std.json.Value.from_u64(byte.to_u64())) }
+            .List(items.items)
+        }
+        .Error { stack, .. } => .Str(stack.clone())
+        _ => .Null
+    }
+}
+
+priv fn execute(msg: std.json.Value) -> str needs { std.sys.Stdio, std.sys.Clock } {
+    let spec = ps.run_spec_default()
+    spec.globals = [.HostFn { name: "__pi" }]
+    spec.limits.max_source_bytes = .Some(4194304)
+    spec.limits.max_heap_bytes = .Some(134217728)
+    spec.limits.max_result_bytes = .Some(16777216)
+    spec.limits.max_output_bytes = .Some(16777216)
+    spec.limits.max_array_length = .Some(16777216)
+    if msg.get_view("timeout_ms") is .Some(ms) { spec.limits.timeout_ms = ms.as_u64() }
+    let code = if msg.get_view("code") is .Some(c) { c.as_str() ?? "" } else { "" }
+    let result = provide { Bridge, ps.InternalSecrets } {
+        ps.run_pure(spec, ps.Script { name: "codemode.js", code })
+    }
+    let logs = Vec.new<str>()
+    for line in result.logs { logs.push(string(line)) }
+    let output = std.text.join(logs, ",")
+    let status = match result.result {
+        .Done { value } => {
+            if value is .Undefined { "\"ok\":true" }
+            else { "\"ok\":true,\"value\":${json(value).encode()}" }
+        }
+        .Failed { error } => "\"ok\":false,\"error\":{\"kind\":${string(error.kind)},\"message\":${string(error.message)}}"
+    }
+    "{$status,\"logs\":[$output]}"
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let .Ok(input) = try read_packet() else { return 1 }
+    let .Ok(message) = try std.json.Value.parse(input) else { return 1 }
+    let response = execute(message)
+    if (try std.sys.Stdio.write_out("$response\n")).is_err() { return 1 }
+    0
+}

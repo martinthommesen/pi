@@ -1,0 +1,156 @@
+namespace pi.tools
+
+pub struct Change { text: str, details: std.json.Value }
+priv struct Replacement { index: u64, start: u64, end: u64, text: str }
+
+/// Accept the legacy single-edit spelling and JSON-string arguments before validation.
+pub fn prepare_edit(input: std.json.Value) -> std.json.Value {
+    let edits = pi.field(input, "edits")
+    if edits.as_str() is .Some(s) {
+        if (try std.json.Value.parse(s)) is .Ok(parsed) { edits = parsed.clone() }
+    }
+    if edits is .Object { .. } && pi.has(edits, "oldText") && pi.has(edits, "newText") {
+        edits = pi.array([edits])
+    }
+    if pi.has(input, "oldText") && pi.has(input, "newText") {
+        let list = std.slice.to_vec<std.json.Value>(pi.items(edits))
+        list.push(pi.obj([("oldText", pi.field(input, "oldText")), ("newText", pi.field(input, "newText"))]))
+        edits = pi.array(move list)
+    }
+    pi.extend(pi.without(input, ["edits", "oldText", "newText"]), [("edits", edits)])
+}
+
+pub fn lf(s: str) -> str { s.replace("\r\n", "\n").replace("\r", "\n") }
+
+priv fn ending_at(s: str, pos: u64) -> str {
+    let i = std.bytes.find_byte(s, pos, s.len, 10)
+    if i == s.len {
+        if (try std.text.rfind(s, "\n")) is .Ok(n) { i = n }
+        else { return if s.contains("\r") { "\r" } else { "\n" } }
+    }
+    if i > 0 && s.byte(i - 1) == 13 { "\r\n" } else { "\n" }
+}
+
+priv fn splice(mut text: str, part: str) {
+    if text.ends_with("\r") && part.starts_with("\n") { text.push("\n") }
+    text.push(part)
+}
+
+priv fn original_offset(raw: str, mut position: u64, mut normalized: u64, wanted: u64) {
+    while normalized < wanted && position < raw.len {
+        if raw.byte(position) == 13 && position + 1 < raw.len && raw.byte(position + 1) == 10 { position += 1 }
+        position += 1
+        normalized += 1
+    }
+}
+
+priv fn apply_changes(source: str, changes: Vec<Replacement>) -> str {
+    let out = ""
+    let pos: u64 = 0
+    let normalized: u64 = 0
+    for edit in changes {
+        let last = pos
+        original_offset(source, mut pos, mut normalized, edit.start)
+        splice(mut out, source[last..pos].clone())
+        let ending = ending_at(source, pos)
+        splice(mut out, edit.text.replace("\n", ending))
+        original_offset(source, mut pos, mut normalized, edit.end)
+    }
+    splice(mut out, source[pos..source.len].clone())
+    out
+}
+
+pub fn change_details(name: str, before: str, after: str) -> std.json.Value {
+    let patch = diff.format_unified(before, after, name, name, 4)
+    let edits = diff.diff_lines(before, after)
+    let old = before.split("\n")
+    let fresh = after.split("\n")
+    let width = "${pi.max(old.len(), fresh.len())}".len
+    let first: u64 = 0
+    let display = Vec.new<str>()
+    for idx in 0..edits.len() {
+        let e = edits[idx]
+        let added = e.op == .Insert
+        let equal = e.op == .Equal
+        if first == 0 && !equal { first = e.b_start + 1 }
+        let prefix = if added { "+" } else if equal { " " } else { "-" }
+        let n = if added { e.b_len } else { e.a_len }
+        let skip = false
+        for i in 0..n {
+            if equal && !(idx > 0 && i < 4) && !(idx + 1 < edits.len() && i + 4 >= n) {
+                if !skip { display.push(" ${std.text.repeat(" ", width)} ...") }
+                skip = true
+                continue
+            }
+            let j = if added { e.b_start + i } else { e.a_start + i }
+            let text = if added { fresh[j].clone() } else { old[j].clone() }
+            let number = "${j + 1}"
+            let spaces = std.text.repeat(" ", width - pi.min(width, number.len))
+            display.push("$prefix$spaces$number $text")
+        }
+    }
+    pi.obj([
+        ("diff", .Str(std.text.join(display, "\n"))), ("patch", .Str(std.text.from_utf8_lossy(patch.view_of()))),
+        ("firstChangedLine", pi.number(first)),
+    ])
+}
+
+/// Every replacement is found against the same immutable source. Convert the selected ranges
+/// back to the original bytes only after checking the whole batch for ambiguity and overlap.
+pub fn edit_text(name: str, input: str, edits: std.json.Value) -> Change fails { pi.core.Error } {
+    if pi.items(edits).is_empty() { fail failure("edits must contain at least one replacement.") }
+    let bom = if input.starts_with("\u{feff}") { "\u{feff}" } else { "" }
+    let source = input[bom.len..input.len].clone()
+    let base = lf(source)
+    let plans = Vec.new<Replacement>()
+    for item in pi.items(edits) {
+        let index = plans.len()
+        let old = lf(pi.text(item, "oldText"))
+        let .Some(replacement) = pi.field(item, "newText").as_str() else { fail failure("Missing newText in edits[$index]") }
+        if old.is_empty() { fail failure("Empty oldText in edits[$index] for $name") }
+        let matches = diff.edit_matches(base, old)
+        if matches.spans.is_empty() { fail failure("Could not find the exact text for edits[$index] in $name. Check the original whitespace and newlines.") }
+        if matches.spans.len() != 1 { fail failure("Found ${matches.spans.len()} occurrences of edits[$index] in $name. Include more context to make the text unique.") }
+        let span = matches.spans[0]
+        plans.push(Replacement { index, start: span.start, end: span.end, text: lf(replacement) })
+    }
+    plans.sort_by_key(|p: Replacement| -> u64 { p.start })
+    for i in 1..plans.len() {
+        if plans[i].start < plans[i - 1].end { fail failure("edits[${plans[i - 1].index}] and edits[${plans[i].index}] overlap in $name. Merge them into one edit.") }
+    }
+    let result = apply_changes(source, plans)
+    let normalized = lf(result)
+    if base == normalized { fail failure("No changes made to $name. The replacement produced identical content.") }
+    Change { text: "$bom$result", details: change_details(name, base, normalized) }
+}
+
+pub fn edit_file(settings: Settings, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env } fails { pi.core.Error } {
+    let name = pi.text(args, "path")
+    let file = pi.env.read_path(settings.cwd, name)?
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded(file, 67108864) else { fail failure("Could not edit file: $name") }
+    let .Ok(source) = try std.text.from_utf8_slice(bytes.view_of()) else { fail failure("Cannot edit non-UTF-8 file: $name") }
+    let edits = pi.field(prepare_edit(args), "edits")
+    let changed = edit_text(name, source, edits)?
+    // Recheck before overwriting so edits made while computing a large diff are not silently lost.
+    let .Ok(current) = try std.sys.Fs.read_regular_bounded(file, 67108864) else { fail failure("Could not re-read file: $name") }
+    if !std.bytes.eq(bytes.view_of(), current.view_of()) { fail failure("$name changed while preparing the edit. Read it again.") }
+    if (try pi.env.write_file(file, changed.text, .Truncate, false)).is_err() { fail failure("Cannot write $name") }
+    pi.agent.result("Successfully replaced ${pi.items(edits).len} block(s) in $name.", changed.details)
+}
+
+test "batched edits preserve UTF-8 BOM, line endings and untouched lines" {
+    let edits = std.json.Value.parse(r#"[{"oldText":"three","newText":"new\nlines"},{"oldText":"one","newText":"a\nb"}]"#)?
+    let change = edit_text("x", "\u{feff}one\r\ntwo   \nthree\n", edits)?
+    assert change.text == "\u{feff}a\r\nb\r\ntwo   \nnew\nlines\n"
+    assert pi.count(change.details, "firstChangedLine") == 1
+    assert pi.text(change.details, "patch").contains("-one")
+    let single = prepare_edit(std.json.Value.parse(r#"{"oldText":"it's fine","newText":"done"}"#)?)
+    assert edit_text("x", "it’s fine\n", pi.field(single, "edits"))?.text == "done\n"
+}
+
+test "no missing, repeated or overlapping matches are applied" {
+    let edits = std.json.Value.parse(r#"[{"oldText":"hi","newText":"a"},{"oldText":"hit","newText":"b"}]"#)?
+    assert (try edit_text("x", "hit", edits)).is_err()
+    assert (try edit_text("x", "hit hit", edits)).is_err()
+    assert (try edit_text("x", "hi", edits)).is_err()
+}

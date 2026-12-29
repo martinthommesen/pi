@@ -1,0 +1,61 @@
+namespace pi.agent
+
+priv fn fixture() -> Agent fails { std.json.Bad } {
+    let a = Agent.new(pi.ai.Model { provider: "local", id: "demo", api: "openai-completions", base_url: "http://localhost" })
+    a.context.tools.push(std.json.Value.parse(r#"{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"}},"required":["path"]}}"#)?)
+    a
+}
+
+test "prompt, validated tool, steering, follow-up and completion stay in order" {
+    let a = fixture()?
+    a.prompt([pi.ai.user(.Str("hello"), 1)])?
+    assert (try a.prompt([pi.ai.user(.Str("second"), 2)])).is_err()
+    a.enqueue(pi.ai.user(.Str("later"), 2), false)
+    a.enqueue(pi.ai.user(.Str("now"), 3), true)
+    a.respond(std.json.Value.parse(r#"{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","name":"read","id":"call","arguments":{"path":"a","limit":"3"}}]}"#)?)
+    let .Some(task) = a.next_tool(10) else { assert false; return }
+    assert task.error.is_empty()
+    assert pi.count(task.args, "limit") == 3
+    a.report(result("body"), false, 12)
+    assert a.phase == .Request
+    assert pi.ai.message_text(a.context.messages[3]) == "now"
+    let reply = std.json.Value.parse(r#"{"role":"assistant","content":[{"type":"text","text":"answer"}],"stopReason":"stop"}"#)?
+    a.respond(reply.clone())
+    assert pi.ai.message_text(a.context.messages[5]) == "later"
+    a.respond(move reply)
+    assert a.idle() && a.turns == 3
+    let events = a.take_events()
+    assert pi.text(events[0], "type") == "agent_start"
+    assert pi.text(events[1], "type") == "turn_start"
+    assert pi.text(events[events.len() - 1], "type") == "agent_end"
+    assert pi.items(pi.field(events[events.len() - 1], "messages")).len == 7
+}
+
+test "unknown, invalid and truncated calls produce errors without execution" {
+    let a = fixture()?
+    a.prompt([pi.ai.user(.Str("hi"), 1)])?
+    a.respond(std.json.Value.parse(r#"{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","name":"no","arguments":{}},{"type":"toolCall","name":"read","arguments":{}}]}"#)?)
+    for _ in 0..2 {
+        let .Some(task) = a.next_tool(1) else { assert false; return }
+        assert !task.error.is_empty()
+        a.report(result(task.error), true, 2)
+    }
+    a.respond(std.json.Value.parse(r#"{"role":"assistant","stopReason":"length","content":[{"type":"toolCall","name":"read","arguments":{"path":"valid"}}]}"#)?)
+    let .Some(task) = a.next_tool(3) else { assert false; return }
+    assert task.error.contains("truncated")
+    a.abort_turn(4)
+    assert a.aborted && a.idle()
+    assert pi.flag(a.context.messages[5], "isError")
+}
+
+test "wire updates are delta-only with tool identity" {
+    let msg = std.json.Value.parse(r#"{"role":"assistant","content":[{"type":"toolCall","name":"read","id":"r"}],"usage":{"input":4}}"#)?
+    let e = event("message_update", [("message", msg.clone()), ("assistantMessageEvent", pi.obj([
+        ("type", .Str("toolcall_start")), ("contentIndex", pi.number(0)), ("partial", msg),
+    ]))])
+    let v = wire(e)
+    assert !pi.has(v, "message")
+    let change = pi.field(v, "assistantMessageEvent")
+    assert !pi.has(change, "partial")
+    assert pi.text(change, "id") == "r" && pi.text(change, "toolName") == "read"
+}

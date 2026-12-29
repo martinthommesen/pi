@@ -1,0 +1,151 @@
+namespace pi.codemode
+
+pub struct State {
+    settings: pi.tools.Settings,
+    tools: Vec<std.json.Value>,
+    options: Options,
+    started: u64,
+    id: str,
+    store: std.json.Value,
+    edited: bool = false,
+    calls: Vec<std.json.Value> = [],
+    items: Vec<std.json.Value> = [],
+    error: str = "",
+    value: std.json.Value = .Null,
+    finished: bool = false,
+    size: u64 = 0,
+}
+
+priv fn printable(v: std.json.Value) -> str { v.as_str() ?? v.encode() }
+
+priv fn decode_image(item: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    let mime = pi.text(item, "mimeType")
+    let data = pi.text(item, "data")
+    let url = item.as_str() ?? pi.text(item, "image_url")
+    if !url.is_empty() {
+        let .Ok(pair) = try std.text.split_once(url, ";base64,") else { fail pi.tools.failure("image expects a base64 data URL") }
+        if !pair.before.starts_with("data:") { fail pi.tools.failure("Remote images are unavailable") }
+        mime = pair.before[5..pair.before.len].clone()
+        data = pair.after.clone()
+    }
+    if mime != "image/png" && mime != "image/jpeg" && mime != "image/webp" && mime != "image/gif" {
+        fail pi.tools.failure("Expected an image block or a base64 image URL")
+    }
+    if data.is_empty() || (try std.enc.base64_decode_vec(data, .Standard)).is_err() { fail pi.tools.failure("Invalid base64 image") }
+    pi.ai.image_block(mime, data)
+}
+
+priv fn collect(mut s: State, move block: std.json.Value) fails { pi.core.Error } {
+    s.size += pi.text(block, "text").len + pi.text(block, "data").len
+    if s.size > 16777216 || s.items.len() >= 100000 { fail pi.tools.failure("Script output exceeded the limit") }
+    s.items.push(block)
+}
+
+priv fn store_item(mut s: State, call: std.json.Value) fails { pi.core.Error } {
+    let .Some(key) = pi.field(call, "key").as_str() else { fail pi.tools.failure("store expects a string key") }
+    let store = pi.without(s.store, [key.clone()])
+    if pi.has(call, "value") {
+        let item = pi.field(call, "value")
+        if item.encode().len > 262144 { fail pi.tools.failure("Value too large to store") }
+        store = pi.extend(move store, [(key, item)])
+        if store.encode().len > 1048576 { fail pi.tools.failure("Codemode store exceeded 1 MiB") }
+    }
+    s.store = store
+    s.edited = true
+}
+
+priv fn response(move v: std.json.Value) -> std.json.Value { pi.obj([("value", v)]) }
+
+priv fn evaluate(mut s: State, op: str, call: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    match op {
+        "text" => collect(mut s, pi.ai.text_block(printable(pi.field(call, "value"))))?
+        "image" => collect(mut s, decode_image(pi.field(call, "value"))?)?
+        "store" => store_item(mut s, call)?
+        "load" => {
+            let key = pi.text(call, "key")
+            if pi.has(s.store, key) { return response(pi.field(s.store, key)) }
+        }
+        "exit" => s.finished = true
+        "search" => {
+            let opts = pi.field(call, "options")
+            return response(search_tools(s.tools, pi.text(call, "query"), pi.count(opts, "limit", 8), pi.text(opts, "namespace")))
+        }
+        "describe" => {
+            let d = describe(s.tools, pi.text(call, "name"))
+            if !d.is_null() { return response(move d) }
+        }
+        "namespace" => {
+            let name = pi.text(call, "name")
+            let list = search_tools(s.tools, "", 10000, name)
+            if !pi.items(list).is_empty() { return response(pi.obj([("name", .Str(name)), ("tools", list)])) }
+        }
+        "api" => return response(.Str(api(s.tools, pi.field(call, "queries"))))
+        _ => fail pi.tools.failure("Unknown script operation")
+    }
+    pi.obj([])
+}
+
+priv fn complete(mut s: State, value: std.json.Value) fails { pi.core.Error } {
+    s.finished = true
+    if !pi.flag(value, "ok") { s.error = pi.text(pi.field(value, "error"), "message", "Script failed") }
+    if pi.has(value, "value") {
+        s.value = pi.field(value, "value")
+        collect(mut s, pi.ai.text_block(printable(s.value)))?
+    }
+    let logs = pi.string_list(pi.field(value, "logs"))
+    if !logs.is_empty() {
+        let output = std.text.join(logs, "\n")
+        collect(mut s, pi.ai.text_block("<console_output>\n$output\n</console_output>"))?
+    }
+}
+
+priv fn save_output(data: [u8], suffix: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { pi.core.Error } {
+    let file = pi.env.join(std.sys.temp_dir(), "pi-codemode-${pi.uuid()?}.$suffix")
+    if (try pi.env.write_file(file, data, .CreateNew, false, 0o600)) is .Err(e) { fail pi.env.io_error(e) }
+    file
+}
+
+priv fn clipped(text: str, budget: u64) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { pi.core.Error } {
+    if text.len <= budget { return text.clone() }
+    let file = save_output(text, "txt")?
+    let start = budget / 2
+    let end = text.len - start
+    while start > 0 && (text.byte(start) & 192) == 128 { start -= 1 }
+    while end < text.len && (text.byte(end) & 192) == 128 { end += 1 }
+    "${text[0..start]}\n[${end - start} bytes omitted. Full output: $file]\n${text[end..text.len]}"
+}
+
+pub fn State.result(s: State, now: u64) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let status = if s.error.is_empty() { "completed" } else { "failed" }
+    let ms = now - pi.min(now, s.started)
+    let content = Vec.new<std.json.Value>()
+    let text = "Script $status\nWall time: ${ms}ms"
+    let count: u64 = 0
+    for item in s.items { if pi.text(item, "type") == "text" && !pi.text(item, "text").starts_with("<console_output>") { count += 1 } }
+    let n: u64 = 0
+    let budget = s.options.tokens * 4
+    for item in s.items {
+        if pi.text(item, "type") == "image" {
+            let mime = pi.text(item, "mimeType")
+            let data = std.enc.base64_decode_vec(pi.text(item, "data"), .Standard) ?? []
+            let path = save_output(data.view_of(), mime[6..mime.len].clone())?
+            text.push("\nImage: $path")
+            content.push(pi.ai.text_block(clipped(text, budget)?))
+            budget -= pi.min(budget, text.len)
+            content.push(item.clone())
+            text = ""
+        } else {
+            let line = pi.text(item, "text")
+            if count > 1 && !line.starts_with("<console_output>") { n += 1; text.push("\n==> text $n/$count <==") }
+            text.push("\n$line")
+        }
+    }
+    if !text.is_empty() { content.push(pi.ai.text_block(clipped(text, budget)?)) }
+    if !s.error.is_empty() { content.push(pi.ai.text_block("Script error:\n${s.error}")) }
+    pi.obj([
+        ("content", pi.array(move content)), ("calls", pi.array(s.calls.clone())),
+        ("details", pi.obj([("durationMs", pi.number(ms)), ("calls", pi.array(s.calls.clone()))])),
+    ])
+}

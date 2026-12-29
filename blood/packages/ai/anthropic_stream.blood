@@ -1,0 +1,97 @@
+namespace pi.ai
+
+priv fn anthropic_usage(mut a: Assistant, v: std.json.Value) {
+    if v.is_null() { return }
+    a.usage.input = pi.count(v, "input_tokens", a.usage.input)
+    a.usage.output = pi.count(v, "output_tokens", a.usage.output)
+    a.usage.cache_read = pi.count(v, "cache_read_input_tokens", a.usage.cache_read)
+    a.usage.cache_write = pi.count(v, "cache_creation_input_tokens", a.usage.cache_write)
+    a.usage.long_write = pi.count(pi.field(v, "cache_creation"), "ephemeral_1h_input_tokens", a.usage.long_write)
+}
+
+priv fn anthropic_block(mut a: Assistant, key: str, block: std.json.Value, full: bool) {
+    let kind = pi.text(block, "type")
+    match kind {
+        "text" => {
+            let i = ensure_part(mut a, key, "text")
+            append(mut a, i, pi.text(block, "text"))
+        }
+        "thinking" | "redacted_thinking" => {
+            let i = ensure_part(mut a, key, "thinking")
+            if kind == "redacted_thinking" {
+                set_meta(mut a, i, "redacted", .Bool(true))
+                set_meta(mut a, i, "thinkingSignature", pi.field(block, "data"))
+                append(mut a, i, "[Reasoning redacted]")
+            } else {
+                append(mut a, i, pi.text(block, "thinking"))
+                if pi.has(block, "signature") { set_meta(mut a, i, "thinkingSignature", pi.field(block, "signature")) }
+            }
+        }
+        "tool_use" => {
+            let i = tool_part(mut a, key, pi.text(block, "id"), pi.text(block, "name"))
+            let input = pi.field(block, "input")
+            if full || !pi.keys(input).is_empty() { append(mut a, i, input.encode()) }
+        }
+        _ => {}
+    }
+}
+
+priv fn anthropic_end(mut a: Assistant, reason: str) {
+    match reason {
+        "" => {}
+        "max_tokens" | "model_context_window_exceeded" => set_end(mut a, "length", reason)
+        "tool_use" => set_end(mut a, "toolUse", reason)
+        "refusal" => { a.error = "Provider refused the request"; set_end(mut a, "error", reason) }
+        _ => {
+            let why = infer_stop(a)
+            set_end(mut a, why, reason)
+        }
+    }
+}
+
+priv fn append_sig(mut a: Assistant, i: u64, value: str) {
+    let sig = pi.text(a.parts[i].extra, "thinkingSignature")
+    sig.push(value)
+    set_meta(mut a, i, "thinkingSignature", .Str(sig))
+}
+
+priv fn anthropic_event(mut a: Assistant, v: std.json.Value) {
+    let key = "block${pi.count(v, "index")}"
+    match pi.text(v, "type") {
+        "message_start" | "message" => {
+            let full = pi.text(v, "type") == "message"
+            let msg = if full { v.clone() } else { pi.field(v, "message") }
+            a.response_id = pi.text(msg, "id")
+            a.response_model = pi.text(msg, "model")
+            anthropic_usage(mut a, pi.field(msg, "usage"))
+            if full {
+                let i: u64 = 0
+                for b in blocks(msg) { anthropic_block(mut a, "block$i", b, true); i += 1 }
+                anthropic_end(mut a, pi.text(msg, "stop_reason"))
+                a.terminal = true
+            }
+        }
+        "content_block_start" => anthropic_block(mut a, key, pi.field(v, "content_block"), false)
+        "content_block_delta" => {
+            let delta = pi.field(v, "delta")
+            match pi.text(delta, "type") {
+                "text_delta" => add_text(mut a, key, "text", pi.text(delta, "text"))
+                "thinking_delta" => add_text(mut a, key, "thinking", pi.text(delta, "thinking"))
+                "input_json_delta" => {
+                    if find_part(a, key) is .Some(i) { append(mut a, i, pi.text(delta, "partial_json")) }
+                }
+                "signature_delta" => {
+                    if find_part(a, key) is .Some(i) { append_sig(mut a, i, pi.text(delta, "signature")) }
+                }
+                _ => {}
+            }
+        }
+        "content_block_stop" => { if find_part(a, key) is .Some(i) { close_part(mut a, i) } }
+        "message_delta" => {
+            anthropic_end(mut a, pi.text(pi.field(v, "delta"), "stop_reason"))
+            anthropic_usage(mut a, pi.field(v, "usage"))
+        }
+        "message_stop" => a.terminal = true
+        _ => {}
+    }
+}

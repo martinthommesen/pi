@@ -1,0 +1,78 @@
+namespace pi.coding
+
+pub fn json_line(value: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${value.encode()}\n")?
+}
+
+priv fn pipe_text() -> str needs { std.sys.Stdio } fails { std.sys.IoError, pi.core.Error } {
+    if std.sys.Stdio.is_tty(0) { return "" }
+    let buffer = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buffer)? != 0 {
+        if buffer.len() > 67108864 { fail invalid("Piped input exceeds 64 MiB") }
+    }
+    std.text.from_utf8_lossy(buffer.view_of())
+}
+
+pub fn initial_content(a: Args, settings: pi.tools.Settings, piped: str) -> std.json.Value
+    needs { std.sys.Env, std.sys.Fs } fails { pi.core.Error }
+{
+    let text = piped.clone()
+    let blocks = Vec.new<std.json.Value>()
+    for name in a.files {
+        let path = pi.env.read_path(settings.cwd, name)?
+        let .Ok(data) = try std.sys.Fs.read_regular_bounded(path, 67108864) else { fail invalid("Cannot read attachment: $path") }
+        if pi.tools.image_magic(data.view_of()) {
+            let result = pi.tools.image_result(path, data.view_of(), settings)?
+            let image = pi.field(result, "structuredContent")
+            if pi.text(image, "type") == "image" {
+                blocks.push(pi.without(image, ["note"]))
+                text.push("<file name=\"$path\"></file>\n")
+            } else { text.push("<file name=\"$path\">${pi.ai.content_text(pi.field(result, "content"))}</file>\n") }
+        } else {
+            let content = std.text.from_utf8_lossy(data.view_of())
+            text.push("<file name=\"$path\">\n$content\n</file>\n")
+        }
+    }
+    text.push(a.word(0))
+    if blocks.is_empty() { return .Str(text) }
+    let content: Vec<std.json.Value> = [pi.ai.text_block(text)]
+    for block in move blocks { content.push(block) }
+    pi.array(move content)
+}
+
+priv fn print_events(mut engine: Engine, mut rt: Runtime, json: bool)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, pi.core.Error }
+{
+    for event in engine.events(mut rt)? {
+        if json { json_line(pi.agent.wire(event))? }
+    }
+}
+
+priv fn one_shot(
+    a: Args, mut rt: Runtime, auth: pi.ai.Credentials, mut engine: Engine, signals: std.sys.SignalWatcher,
+) -> u8 needs { std.sys.Stdio, std.sys.Signals, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock }
+    fails { std.sys.IoError, pi.core.Error }
+{
+    let json = a.get("mode") == "json"
+    let piped = pipe_text()?
+    if a.files.is_empty() && a.words.is_empty() && piped.is_empty() { fail invalid("No prompt provided. Supply a message, an @file, or piped input.") }
+    if json { json_line(rt.session.header)? }
+    rt.agent.updates = json
+    for i in 0..pi.max(a.words.len(), 1) {
+        let content: std.json.Value = if i == 0 { initial_content(a, rt.tools, piped)? } else { .Str(a.word(i)) }
+        engine.prompt(mut rt, pi.ai.user(move content, pi.now()))?
+        print_events(mut engine, mut rt, json)?
+        while !rt.agent.idle() {
+            if std.sys.Signals.try_recv(signals)?.is_some() { engine.abort(mut rt) }
+            else { engine.poll(mut rt, auth, 10000000) }
+            print_events(mut engine, mut rt, json)?
+        }
+        if rt.agent.aborted { return 130 }
+        if pi.text(rt.agent.last, "stopReason") == "error" {
+            std.sys.Stdio.eprintln("pi: ${pi.visible(pi.text(rt.agent.last, "errorMessage", "Model request failed"), true)}")
+            return 1
+        }
+    }
+    if !json { std.sys.Stdio.write_out("${pi.ai.message_text(rt.agent.last)}\n")? }
+    0
+}

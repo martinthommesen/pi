@@ -1,0 +1,200 @@
+// The state machine never runs a tool itself. A host drives it, streams provider and tool
+// events, and supplies a result for each invocation. This also allows a durable host to
+// checkpoint a pending tool call and resume it after reconnecting.
+namespace pi.agent
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Idle, Request, Streaming, Tools, Executing, Retry }
+
+pub struct Agent {
+    model: pi.ai.Model,
+    context: pi.ai.Context = pi.ai.Context {},
+    options: pi.ai.Options = pi.ai.Options {},
+    phase: Phase = .Idle,
+    last: std.json.Value = .Null,
+    active: std.json.Value = .Null,
+    aborted: bool = false,
+    turns: u64 = 0,
+    max_turns: u64 = 0,
+    steering: Vec<std.json.Value> = [],
+    follow_up: Vec<std.json.Value> = [],
+    all_steering: bool = false,
+    all_follow_up: bool = false,
+    updates: bool = true,
+    events: Vec<std.json.Value> = [],
+    priv batch: Vec<std.json.Value> = [],
+    priv pending: Vec<std.json.Value> = [],
+    priv results: Vec<std.json.Value> = [],
+    priv started: bool = false,
+    priv tool_started: u64 = 0,
+    priv retry_at: u64 = 0,
+    priv retries: u64 = 0,
+    max_retries: u64 = 0,
+    retry_base_ms: u64 = 2000,
+    retry_limit_ms: u64 = 60000,
+}
+
+pub fn Agent.new(model: pi.ai.Model, context: pi.ai.Context = pi.ai.Context {}, options: pi.ai.Options = pi.ai.Options {}) -> Agent {
+    Agent { model: model.clone(), context: context.clone(), options: options.clone() }
+}
+
+pub fn Agent.idle(a: Agent) -> bool { a.phase == .Idle }
+pub fn Agent.take_events(mut a: Agent) -> Vec<std.json.Value> { std.mem.replace(mut a.events, Vec.new<std.json.Value>()) }
+
+priv fn deliver(mut a: Agent, move msg: std.json.Value, started: bool = false) {
+    if !started { a.events.push(message_event("message_start", msg)) }
+    a.events.push(message_event("message_end", msg))
+    a.context.messages.push(msg.clone())
+    a.batch.push(move msg)
+}
+
+priv fn next_turn(mut a: Agent) {
+    a.turns += 1
+    a.started = false
+    a.phase = .Request
+    a.events.push(event("turn_start"))
+}
+
+pub fn Agent.prompt(mut a: Agent, move messages: Vec<std.json.Value>) fails { pi.core.Error } {
+    if !a.idle() { fail pi.core.Error { code: "busy", message: "Agent is already processing a prompt" } }
+    if messages.is_empty() && a.context.messages.is_empty() { fail pi.core.Error { code: "empty", message: "No messages to continue" } }
+    a.turns = 0
+    a.aborted = false
+    a.last = .Null
+    a.batch.clear()
+    a.results.clear()
+    a.pending.clear()
+    a.retries = 0
+    a.events.push(event("agent_start"))
+    next_turn(mut a)
+    for m in move messages { deliver(mut a, move m) }
+}
+
+pub fn Agent.enqueue(mut a: Agent, move message: std.json.Value, steer: bool) {
+    if steer { a.steering.push(move message) } else { a.follow_up.push(move message) }
+}
+
+pub fn Agent.clear_queue(mut a: Agent) {
+    a.steering.clear()
+    a.follow_up.clear()
+}
+
+priv fn finish_run(mut a: Agent, retry: bool = false) {
+    let messages = std.mem.replace(mut a.batch, Vec.new<std.json.Value>())
+    a.events.push(event("agent_end", [("messages", pi.array(move messages)), ("willRetry", .Bool(retry))]))
+    a.phase = if retry { .Retry } else { .Idle }
+}
+
+priv fn end_turn(mut a: Agent) {
+    let results = std.mem.replace(mut a.results, Vec.new<std.json.Value>())
+    let tools = !results.is_empty()
+    a.events.push(event("turn_end", [("message", a.last.clone()), ("toolResults", pi.array(move results))]))
+    let reason = pi.text(a.last, "stopReason")
+    if a.aborted || reason == "error" || reason == "aborted" { finish_run(mut a); return }
+    let steer = !a.steering.is_empty()
+    if !tools && !steer && a.follow_up.is_empty() { finish_run(mut a); return }
+    next_turn(mut a)
+    if steer {
+        while !a.steering.is_empty() {
+            if a.steering.try_remove(0) is .Some(m) { deliver(mut a, move m) }
+            if !a.all_steering { break }
+        }
+    } else if !tools {
+        while !a.follow_up.is_empty() {
+            if a.follow_up.try_remove(0) is .Some(m) { deliver(mut a, move m) }
+            if !a.all_follow_up { break }
+        }
+    }
+}
+
+/// Feed an SDK event from a stream or from an application-supplied model.
+pub fn Agent.update(mut a: Agent, e: std.json.Value) {
+    let kind = pi.text(e, "type")
+    if kind == "done" || kind == "error" { return }
+    let partial = pi.field(e, "partial")
+    if !a.started {
+        a.events.push(message_event("message_start", partial))
+        a.started = true
+    }
+    if kind != "start" && a.updates {
+        a.events.push(event("message_update", [("message", partial), ("assistantMessageEvent", e.clone())]))
+    }
+}
+
+pub fn Agent.respond(mut a: Agent, move msg: std.json.Value) {
+    if a.phase != .Request && a.phase != .Streaming { return }
+    let reason = pi.text(msg, "stopReason")
+    a.last = msg.clone()
+    a.pending = pi.ai.tool_calls(msg)
+    let started = a.started
+    deliver(mut a, move msg, started)
+    if reason == "aborted" { a.aborted = true }
+    if a.aborted || reason == "error" || a.pending.is_empty() {
+        a.pending.clear()
+        end_turn(mut a)
+    } else { a.phase = .Tools }
+}
+
+pub fn Agent.pending_call(a: Agent) -> std.json.Value {
+    if a.phase == .Tools && !a.pending.is_empty() { a.pending[0].clone() } else { .Null }
+}
+
+pub fn Agent.next_tool(mut a: Agent, now: u64, prepared: Option<std.json.Value> = .None) -> Option<Invocation> {
+    if a.phase != .Tools { return .None }
+    let .Some(call) = a.pending.try_remove(0) else { return .None }
+    if prepared is .Some(args) { call = pi.extend(move call, [("arguments", args.clone())]) }
+    let check = Invocation { call: call.clone(), args: pi.field(call, "arguments") }
+    if a.aborted { check.error = "Tool execution aborted" }
+    else if pi.text(a.last, "stopReason") == "length" { check.error = "Tool call was truncated at the output limit. Try again with a smaller input." }
+    else {
+        match try validate(call, a.context.tools) {
+            .Ok(args) => check.args = args
+            .Err(e) => check.error = e.message
+        }
+    }
+    a.tool_started = now
+    a.events.push(tool_event("tool_execution_start", call, [("args", check.args.clone())]))
+    a.active = call
+    a.phase = .Executing
+    .Some(check)
+}
+
+pub fn Agent.progress(mut a: Agent, move partial: std.json.Value) {
+    if a.phase != .Executing { return }
+    a.events.push(tool_event("tool_execution_update", a.active, [
+        ("args", pi.field(a.active, "arguments")), ("partialResult", partial),
+    ]))
+}
+
+pub fn Agent.report(mut a: Agent, move output: std.json.Value, error: bool, now: u64) {
+    if a.phase != .Executing { return }
+    let msg = pi.ai.tool_result(a.active, output, error, now)
+    let elapsed = now - pi.min(now, a.tool_started)
+    a.events.push(tool_event("tool_execution_end", a.active, [
+        ("result", output), ("isError", .Bool(error)), ("durationMs", pi.number(elapsed)),
+    ]))
+    a.results.push(msg.clone())
+    deliver(mut a, move msg)
+    a.active = .Null
+    if a.pending.is_empty() { end_turn(mut a) }
+    else { a.phase = .Tools }
+}
+
+pub fn Agent.fail_turn(mut a: Agent, reason: str, now: u64, aborted: bool = false) {
+    let response = pi.ai.Assistant.new(a.model, now, a.options.thinking)
+    response.stop(reason, 0, aborted)
+    a.respond(response.message())
+}
+
+pub fn Agent.abort_turn(mut a: Agent, now: u64) {
+    if a.idle() { return }
+    a.aborted = true
+    if a.phase == .Retry {
+        a.events.push(event("auto_retry_end", [("success", .Bool(false)), ("attempt", pi.number(a.retries)), ("finalError", .Str("Aborted"))]))
+        a.phase = .Idle
+        return
+    }
+    if a.phase == .Request || a.phase == .Streaming { a.fail_turn("Request was aborted", now, true) }
+    if a.phase == .Executing { a.report(result("Tool execution aborted"), true, now) }
+    while a.next_tool(now).is_some() { a.report(result("Tool execution aborted"), true, now) }
+}

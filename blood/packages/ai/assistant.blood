@@ -1,0 +1,235 @@
+// Provider event indices are opaque keys. Never size a vector from a wire index.
+namespace pi.ai
+
+priv struct Part {
+    key: str,
+    kind: str,
+    value: str = "",
+    id: str = "",
+    name: str = "",
+    extra: std.json.Value = .Null,
+    ended: bool = false,
+}
+
+pub struct Assistant {
+    model: Model,
+    timestamp: u64,
+    thinking: str = "",
+    response_id: str = "",
+    response_model: str = "",
+    provider_level: str = "",
+    raw_reason: str = "",
+    reason: str = "pending",
+    error: str = "",
+    duration: u64 = 0,
+    usage: Usage = Usage {},
+    priv reported: std.json.Value = .Null,
+    priv parts: Vec<Part> = [],
+    priv events: Vec<std.json.Value> = [],
+    priv started: bool = false,
+    updates: bool = true,
+    complete: bool = false,
+    terminal: bool = false,
+    received: bool = false,
+}
+
+pub fn Assistant.new(model: Model, timestamp: u64, thinking: str = "") -> Assistant {
+    Assistant { model: model.clone(), timestamp, thinking: thinking.clone() }
+}
+
+priv fn part_value(part: Part) -> std.json.Value {
+    let value = pi.obj([("type", .Str(part.kind.clone()))])
+    if part.kind == "toolCall" {
+        let args = pi.obj([])
+        if !part.value.is_empty() {
+            if (try std.json.Value.parse(part.value)) is .Ok(obj) && obj is .Object { .. } { args = obj.clone() }
+            else if part.ended {
+                value = pi.extend(move value, [("argumentsError", .Str("Expected a JSON object for ${part.name}. Received ${part.value}"))])
+            } else { args = partial_arguments(part.value) }
+        }
+        value = pi.extend(move value, [
+            ("id", .Str(part.id.clone())), ("name", .Str(part.name.clone())), ("arguments", args),
+        ])
+    } else { value = pi.extend(move value, [(part.kind.clone(), .Str(part.value.clone()))]) }
+    pi.merge(move value, part.extra)
+}
+
+// Repair only incomplete prefixes shown while streaming. Final arguments always go through the
+// strict parser again before schema validation, so a truncated command is never run.
+pub fn partial_arguments(text: str) -> std.json.Value {
+    if text.len > 1048576 { return pi.obj([]) }
+    let stack = Vec.new<str>()
+    let quoted = false
+    let escape = false
+    for i in 0..text.len {
+        let b = text.byte(i)
+        if quoted {
+            if escape { escape = false } else if b == 92 { escape = true } else if b == 34 { quoted = false }
+        } else if b == 34 { quoted = true }
+        else if b == 123 { stack.push("}") }
+        else if b == 91 { stack.push("]") }
+        else if b == 125 || b == 93 {
+            if stack.is_empty() { return pi.obj([]) }
+            let _ = stack.try_remove(stack.len() - 1)
+        }
+        if stack.len() > 128 { return pi.obj([]) }
+    }
+    let s = text.trim().clone()
+    if quoted {
+        if escape && s.ends_with("\\") { s = s[0..s.len - 1].clone() }
+        s.push("\"")
+    }
+    if s.ends_with(",") { s = s[0..s.len - 1].clone() }
+    if s.ends_with(":") { s.push("null") }
+    let i = stack.len()
+    while i != 0 { i -= 1; s.push(stack[i]) }
+    if (try std.json.Value.parse(s)) is .Ok(v) && v is .Object { .. } { return v.clone() }
+    pi.obj([])
+}
+
+pub fn Assistant.message(a: Assistant) -> std.json.Value {
+    let parts = Vec.new<std.json.Value>()
+    for part in a.parts { parts.push(part_value(part)) }
+    let usage = if a.reported.is_null() { a.usage.json(a.model) } else { a.reported.clone() }
+    let v = pi.obj([
+        ("role", .Str("assistant")), ("content", pi.array(move parts)), ("api", .Str(a.model.api.clone())),
+        ("provider", .Str(a.model.provider.clone())), ("model", .Str(a.model.id.clone())), ("usage", usage),
+        ("stopReason", .Str(a.reason.clone())), ("timestamp", pi.number(a.timestamp)),
+    ])
+    for (key, value) in [
+        ("responseId", a.response_id.clone()), ("responseModel", a.response_model.clone()),
+        ("thinkingLevel", a.thinking.clone()), ("providerThinkingLevel", a.provider_level.clone()),
+        ("rawStopReason", a.raw_reason.clone()), ("errorMessage", a.error.clone()),
+    ] {
+        if !value.is_empty() { v = pi.extend(move v, [(key.clone(), .Str(value.clone()))]) }
+    }
+    if a.complete { v = pi.extend(move v, [("durationMs", pi.number(a.duration))]) }
+    v
+}
+
+pub fn Assistant.take_events(mut a: Assistant) -> Vec<std.json.Value> {
+    std.mem.replace(mut a.events, Vec.new<std.json.Value>())
+}
+
+pub fn Assistant.begin(mut a: Assistant) {
+    if a.started { return }
+    a.started = true
+    if a.updates {
+        let msg = a.message()
+        a.events.push(pi.obj([("type", .Str("start")), ("partial", msg)]))
+    }
+}
+
+priv fn emit(mut a: Assistant, index: u64, event: str, data: str = "") {
+    if !a.updates { return }
+    let kind = std.text.ascii_lower_str(a.parts[index].kind)
+    let v = pi.obj([
+        ("type", .Str("${kind}_$event")), ("contentIndex", pi.number(index)), ("partial", a.message()),
+    ])
+    if event == "delta" { v = pi.extend(move v, [("delta", .Str(data.clone()))]) }
+    if event == "end" {
+        if kind == "toolcall" { v = pi.extend(move v, [("toolCall", part_value(a.parts[index]))]) }
+        else { v = pi.extend(move v, [("content", .Str(a.parts[index].value.clone()))]) }
+    }
+    a.events.push(move v)
+}
+
+priv fn find_part(a: Assistant, key: str) -> Option<u64> {
+    let i = a.parts.len()
+    while i > 0 {
+        i -= 1
+        if a.parts[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn close_part(mut a: Assistant, index: u64) {
+    if a.parts[index].ended { return }
+    a.parts[index].ended = true
+    emit(mut a, index, "end")
+}
+
+priv fn start_part(mut a: Assistant, move part: Part) -> u64 {
+    let index = a.parts.len()
+    if index > 0 && a.parts[index - 1].kind != "toolCall" { close_part(mut a, index - 1) }
+    a.parts.push(move part)
+    emit(mut a, index, "start")
+    index
+}
+
+priv fn ensure_part(mut a: Assistant, key: str, kind: str) -> u64 {
+    if find_part(a, key) is .Some(i) && !a.parts[i].ended && a.parts[i].kind == kind { return i }
+    start_part(mut a, Part { key: key.clone(), kind: kind.clone() })
+}
+
+priv fn tool_part(mut a: Assistant, key: str, id: str, name: str) -> u64 {
+    if find_part(a, key) is .Some(i) {
+        if !id.is_empty() { a.parts[i].id = id.clone() }
+        if !name.is_empty() { a.parts[i].name = name.clone() }
+        return i
+    }
+    let tag = if id.is_empty() { "call_${a.timestamp}_${a.parts.len()}" } else { id.clone() }
+    start_part(mut a, Part { key: key.clone(), kind: "toolCall", id: tag, name: name.clone() })
+}
+
+priv fn append(mut a: Assistant, i: u64, value: str) {
+    if value.is_empty() || a.parts[i].ended { return }
+    a.parts[i].value.push(value)
+    emit(mut a, i, "delta", value)
+}
+
+priv fn add_text(mut a: Assistant, key: str, kind: str, value: str) {
+    if value.is_empty() { return }
+    let i = ensure_part(mut a, key, kind)
+    append(mut a, i, value)
+}
+
+priv fn set_meta(mut a: Assistant, i: u64, key: str, move value: std.json.Value) {
+    a.parts[i].extra = pi.extend(a.parts[i].extra.clone(), [(key.clone(), value)])
+}
+
+priv fn set_end(mut a: Assistant, reason: str, raw: str = "") {
+    a.reason = reason.clone()
+    if !raw.is_empty() { a.raw_reason = raw.clone() }
+}
+
+priv fn infer_stop(a: Assistant) -> str {
+    for part in a.parts { if part.kind == "toolCall" { return "toolUse" } }
+    "stop"
+}
+
+pub fn Assistant.finish(mut a: Assistant, duration: u64) {
+    if a.complete { return }
+    a.begin()
+    for i in 0..a.parts.len() { close_part(mut a, i) }
+    if a.reason == "pending" {
+        if a.received && a.terminal { a.reason = infer_stop(a) }
+        else { a.reason = "error"; a.error = "Model response ended before completion" }
+    }
+    a.duration = duration
+    a.complete = true
+    let failed = a.reason == "error" || a.reason == "aborted"
+    let kind = if failed { "error" } else { "done" }
+    let field = if failed { "error" } else { "message" }
+    let final_message = a.message()
+    a.events.push(pi.obj([("type", .Str(kind)), ("reason", .Str(a.reason.clone())), (field, final_message)]))
+}
+
+pub fn Assistant.stop(mut a: Assistant, message: str, duration: u64, aborted: bool = false) {
+    if a.complete { return }
+    a.reason = if aborted { "aborted" } else { "error" }
+    a.error = message.clone()
+    a.finish(duration)
+}
+
+test "incomplete JSON is shown provisionally but never used as final tool arguments" {
+    let a = Assistant { model: Model { provider: "test", api: "openai-completions", id: "x", base_url: "https://example.test" }, timestamp: 42 }
+    let index = tool_part(mut a, "call0", "read1", "read")
+    append(mut a, index, "{\"path\":\"abc")
+    let preview = tool_calls(a.message())
+    assert pi.text(pi.field(preview[0], "arguments"), "path") == "abc"
+    close_part(mut a, index)
+    let calls = tool_calls(a.message())
+    assert pi.has(calls[0], "argumentsError")
+    assert pi.keys(pi.field(calls[0], "arguments")).is_empty()
+}

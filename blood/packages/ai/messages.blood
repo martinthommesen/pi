@@ -1,0 +1,166 @@
+// Pi's public message shape is also its on-disk format. Provider adapters receive the
+// same normalized context, including section and tool changes from a resumed session.
+namespace pi.ai
+
+pub struct Context {
+    system: str = "",
+    messages: Vec<std.json.Value> = [],
+    tools: Vec<std.json.Value> = [],
+}
+
+pub struct Options {
+    thinking: str = "",
+    max_tokens: u64 = 0,
+    temperature: Option<f64> = .None,
+    session_id: str = "",
+    cache: str = "short",
+    tool_choice: str = "",
+    timeout_ms: u64 = 120000,
+    idle_ms: u64 = 300000,
+    headers: std.json.Value = .Null,
+    extra: std.json.Value = .Null,
+}
+
+pub fn text_block(text: str) -> std.json.Value {
+    pi.obj([("type", .Str("text")), ("text", .Str(text.clone()))])
+}
+
+pub fn image_block(mime: str, data: str) -> std.json.Value {
+    pi.obj([("type", .Str("image")), ("mimeType", .Str(mime.clone())), ("data", .Str(data.clone()))])
+}
+
+pub fn user(move content: std.json.Value, time: u64) -> std.json.Value {
+    pi.obj([("role", .Str("user")), ("content", content), ("timestamp", pi.number(time))])
+}
+
+pub fn tool_result(call: std.json.Value, result: std.json.Value, error: bool, time: u64) -> std.json.Value {
+    let value = pi.obj([
+        ("role", .Str("toolResult")), ("toolCallId", .Str(pi.text(call, "id"))), ("toolName", .Str(pi.text(call, "name"))),
+        ("content", pi.field(result, "content")), ("isError", .Bool(error)), ("timestamp", pi.number(time)),
+    ])
+    if pi.has(result, "details") { value = pi.extend(move value, [("details", pi.field(result, "details"))]) }
+    if pi.has(result, "calls") { value = pi.extend(move value, [("calls", pi.field(result, "calls"))]) }
+    value
+}
+
+pub fn blocks(message: std.json.Value) -> Vec<std.json.Value> {
+    let .Some(v) = message.get_view("content") else { return [] }
+    if v.as_str() is .Some(s) { return [text_block(s)] }
+    std.slice.to_vec<std.json.Value>(pi.items(v))
+}
+
+pub fn content_text(content: std.json.Value, separator: str = "\n") -> str {
+    if content.as_str() is .Some(s) { return s }
+    let parts = Vec.new<str>()
+    for part in pi.items(content) {
+        if pi.text(part, "type") == "text" { parts.push(pi.text(part, "text")) }
+    }
+    std.text.join(parts, separator)
+}
+
+pub fn message_text(message: std.json.Value, separator: str = "\n") -> str {
+    if message.get_view("content") is .Some(v) { return content_text(v, separator) }
+    ""
+}
+
+pub fn tool_calls(message: std.json.Value) -> Vec<std.json.Value> {
+    let calls = Vec.new<std.json.Value>()
+    if message.get_view("content") is .Some(v) {
+        for item in pi.items(v) { if pi.text(item, "type") == "toolCall" { calls.push(item.clone()) } }
+    }
+    calls
+}
+
+pub fn system(prompt: str, tools: Vec<std.json.Value>, time: u64) -> std.json.Value {
+    let value = pi.obj([("role", .Str("system")), ("content", .Str(prompt.clone())), ("timestamp", pi.number(time))])
+    if !tools.is_empty() { value = pi.extend(move value, [("toolsAdded", pi.array(tools.clone()))]) }
+    value
+}
+
+pub fn upsert_tool(mut tools: Vec<std.json.Value>, tool: std.json.Value) {
+    let name = pi.text(tool, "name")
+    if name.is_empty() { return }
+    for i in 0..tools.len() {
+        if pi.text(tools[i], "name") == name { tools[i] = tool.clone(); return }
+    }
+    tools.push(tool.clone())
+}
+
+pub fn normalize(ctx: Context) -> Context {
+    let c = Context { system: ctx.system.clone(), tools: ctx.tools.clone() }
+    let sections = pi.obj([])
+    for m in ctx.messages {
+        if pi.text(m, "role") != "system" { c.messages.push(m.clone()); continue }
+        let prompt = message_text(m)
+        if !prompt.is_empty() {
+            if !c.system.is_empty() { c.system.push("\n\n") }
+            c.system.push(prompt)
+        }
+        sections = pi.merge(move sections, pi.field(m, "sections"))
+        if m.get_view("toolsRemoved") is .Some(items) {
+            for item in pi.items(items) {
+                let name = pi.text(item, "name")
+                c.tools.retain(|t: std.json.Value| -> bool { pi.text(t, "name") != name })
+            }
+        }
+        if m.get_view("toolsAdded") is .Some(items) {
+            for item in pi.items(items) { upsert_tool(mut c.tools, item) }
+        }
+    }
+    for key in pi.keys(sections) {
+        let value = pi.text(sections, key)
+        if !value.is_empty() { c.system.push(value) }
+    }
+    c
+}
+
+pub fn normalize_json(v: std.json.Value) -> Context {
+    let c = Context { system: pi.text(v, "systemPrompt") }
+    if v.get_view("messages") is .Some(ms) { c.messages = std.slice.to_vec<std.json.Value>(pi.items(ms)) }
+    if v.get_view("tools") is .Some(ts) { c.tools = std.slice.to_vec<std.json.Value>(pi.items(ts)) }
+    normalize(c)
+}
+
+priv fn transcript(ctx: Context) -> std.json.Value {
+    let messages = Vec.new<std.json.Value>()
+    if !ctx.system.is_empty() || !ctx.tools.is_empty() { messages.push(system(ctx.system, ctx.tools, 0)) }
+    for m in ctx.messages { messages.push(m.clone()) }
+    pi.obj([("messages", pi.array(move messages))])
+}
+
+priv fn same_provider(m: Model, msg: std.json.Value) -> bool {
+    m.provider == pi.text(msg, "provider") && m.api == pi.text(msg, "api") && m.id == pi.text(msg, "model")
+}
+
+priv fn call_id(value: str) -> str {
+    if (try std.text.split_once(value, "|")) is .Ok(pair) { return pair.before.clone() }
+    value.clone()
+}
+
+priv fn image_url(block: std.json.Value) -> str { "data:${pi.text(block, "mimeType")};base64,${pi.text(block, "data")}" }
+
+priv fn effort(m: Model, level: str) -> str {
+    let mapped = pi.field(m.metadata, "thinkingLevelMap")
+    pi.text(mapped, level, level)
+}
+
+priv fn budget(m: Model, options: Options) -> u64 {
+    if options.max_tokens == 0 { pi.min(m.max_tokens, 32000) } else { pi.min(m.max_tokens, options.max_tokens) }
+}
+
+priv fn role_message(role: str, move content: std.json.Value) -> std.json.Value {
+    pi.obj([("role", .Str(role.clone())), ("content", content)])
+}
+
+priv fn function_tool(t: std.json.Value) -> std.json.Value {
+    pi.obj([
+        ("name", pi.field(t, "name")), ("description", pi.field(t, "description")), ("parameters", pi.field(t, "parameters")),
+    ])
+}
+
+test "system transcript applies ordered sections and tool changes" {
+    let ctx = normalize_json(std.json.Value.parse(r#"{"systemPrompt":"base","tools":[{"name":"read"}],"messages":[{"role":"system","sections":{"one":"1","two":"2"},"toolsAdded":[{"name":"edit"}]},{"role":"user","content":"go"},{"role":"system","sections":{"one":null,"two":"replace"},"toolsRemoved":[{"name":"read"}]}]}"#)?)
+    assert ctx.system == "basereplace"
+    assert ctx.tools.len() == 1 && pi.text(ctx.tools[0], "name") == "edit"
+    assert ctx.messages.len() == 1 && message_text(ctx.messages[0]) == "go"
+}

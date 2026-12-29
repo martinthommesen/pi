@@ -6,5 +6,8 @@ Package {
         Dep { name: "pi.core" }
         Dep { name: "pi.env", allow_ffi: true, caps: [.Env, .Fs] }
         Dep { name: "pi.ai", allow_ffi: true, caps: [.Env, .Fs] }
+        Dep { name: "pi.agent", allow_ffi: true, caps: [.Env, .Fs] }
+        Dep { name: "pi.tools", allow_ffi: true, caps: [.Env, .Fs] }
+        Dep { name: "pi.codemode", allow_ffi: true, caps: [.Env, .Fs] }
     ]
 }

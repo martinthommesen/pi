@@ -1,0 +1,201 @@
+namespace pi.tools
+
+priv const STRUCTURED: u64 = 1048576
+
+pub fn shell_spec(settings: Settings, shell: str, args: std.json.Value) -> std.json.Value needs { std.sys.Env, std.sys.Fs } fails { pi.core.Error } {
+    let command = pi.text(args, "command")
+    if !settings.command_prefix.is_empty() { command = "${settings.command_prefix}\n$command" }
+    let timeout = pi.real(args, "timeout") * 1000.0
+    if pi.has(args, "timeout") && (timeout <= 0.0 || timeout > 2147483647.0) {
+        fail failure("Invalid timeout: expected a positive duration up to 2147483.647 seconds")
+    }
+    let ms = if timeout > 0.0 { pi.max(1, timeout.to_u64()) } else { 0u64 }
+    let spec = pi.obj([
+        ("op", .Str("exec")), ("cwd", .Str(settings.cwd.clone())), ("env", settings.env.clone()),
+        ("timeoutMs", pi.number(ms)), ("spill", pi.obj([("afterBytes", pi.number(MAX_BYTES)), ("afterLines", pi.number(MAX_LINES))])),
+    ])
+    if shell == "powershell" {
+        let exe = std.sys.which("pwsh", .BinaryOnly) ?? "powershell"
+        return pi.extend(move spec, [("argv", pi.strings([exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command]))])
+    }
+    pi.extend(move spec, [("shellPath", .Str(settings.shell_path.clone())), ("command", .Str(command))])
+}
+
+/// Keep enough text for structured callers, independently of the smaller model-visible tail.
+pub struct Output {
+    priv buffer: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv total: u64 = 0,
+    priv lines: u64 = 0,
+    priv width: u64 = 0,
+    priv last_width: u64 = 0,
+    code: u64 = 0,
+    status: str = "",
+    path: str = "",
+    elapsed: u64 = 0,
+}
+
+pub fn Output.new() -> Output { Output {} }
+
+pub fn Output.append(mut s: Output, data: [u8]) {
+    if data.len == 0 { return }
+    for byte in data {
+        if byte == 10 {
+            s.lines += 1
+            if s.width != 0 { s.last_width = s.width }
+            s.width = 0
+        } else { s.width += 1 }
+    }
+    s.total += data.len
+    s.buffer.push_bytes(data)
+    if s.buffer.len() > STRUCTURED * 2 {
+        let start = s.buffer.len() - STRUCTURED
+        while start < s.buffer.len() && (s.buffer.byte(start) & 192) == 128 { start += 1 }
+        s.buffer.consume(start)
+    }
+}
+
+pub fn Output.failed(s: Output) -> bool { s.code != 0 || !s.status.is_empty() }
+
+pub fn Output.text(s: Output, limit: u64 = STRUCTURED) -> str {
+    let start = s.buffer.len() - pi.min(s.buffer.len(), limit)
+    while start < s.buffer.len() && (s.buffer.byte(start) & 192) == 128 { start += 1 }
+    std.text.from_utf8_lossy(s.buffer.view_range(start, s.buffer.len()))
+}
+
+pub fn Output.result(s: Output, final: bool = true) -> std.json.Value {
+    let lines = s.lines + (if s.width != 0 { 1u64 } else { 0u64 })
+    let text = s.text(MAX_BYTES + 1)
+    let details: std.json.Value = .Null
+    if lines > MAX_LINES || s.total > MAX_BYTES {
+        let end = text.len
+        if text.ends_with("\n") { end -= 1 }
+        let start = end
+        let shown: u64 = 0
+        let partial = false
+        while shown < MAX_LINES && shown < lines {
+            let i = start
+            if shown > 0 {
+                if i == 0 { break }
+                i -= 1
+            }
+            while i > 0 && text.byte(i - 1) != 10 { i -= 1 }
+            if end - i > MAX_BYTES || (i == 0 && text.len < s.total) {
+                if shown > 0 && !text[start..end].trim().is_empty() { break }
+                i = end - pi.min(end, MAX_BYTES)
+                while i < end && (text.byte(i) & 192) == 128 { i += 1 }
+                partial = true
+            }
+            start = i
+            shown += 1
+            if partial || start == 0 { break }
+        }
+        let by = if shown == MAX_LINES { "lines" } else { "bytes" }
+        text = text[start..end].clone()
+        details = pi.obj([("truncation", truncation(text, shown, lines, s.total, by, false, partial))])
+        let note = ""
+        if !s.path.is_empty() {
+            details = pi.extend(move details, [("fullOutputPath", .Str(s.path.clone()))])
+            note = " Full output: ${s.path}"
+        }
+        let first = lines - pi.min(lines, shown) + 1
+        if partial {
+            let bytes = if s.width == 0 { s.last_width } else { s.width }
+            text.push("\n\n[Showing last ${size(text.len)} of line $first (line is ${size(bytes)}).$note]")
+        } else {
+            let cap = if by == "bytes" { " (${size(MAX_BYTES)} limit)" } else { "" }
+            text.push("\n\n[Showing lines $first-$lines of $lines$cap.$note]")
+        }
+    }
+    if !final { return pi.agent.result(text, details) }
+    if text.is_empty() { text = "(no output)" }
+    if !s.status.is_empty() { text.push("\n\n${s.status}") }
+    else if s.code != 0 { text.push("\n\nCommand exited with code ${s.code}") }
+    let body = pi.obj([
+        ("output", .Str(s.text())), ("truncated", .Bool(s.total > STRUCTURED)), ("exit_code", pi.number(s.code)),
+        ("wall_time_seconds", pi.decimal(((s.elapsed + 50) / 100).to_f64() / 10.0)),
+    ])
+    if s.total > STRUCTURED && !s.path.is_empty() { body = pi.extend(move body, [("full_output_path", .Str(s.path.clone()))]) }
+    pi.extend(pi.agent.result(text, details), [("structuredContent", body)])
+}
+
+pub linear struct Shell {
+    priv jobs: Vec<pi.env.Job> = [],
+    priv started: u64 = 0,
+    priv progress: u64 = 0,
+    priv dirty: bool = false,
+    output: Output = Output {},
+}
+
+pub fn Shell.new() -> Shell { Shell {} }
+pub fn Shell.busy(s: Shell) -> bool { !s.jobs.is_empty_linear() }
+
+pub fn Shell.start(mut s: Shell, spec: std.json.Value) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { pi.core.Error } {
+    if s.busy() { fail failure("Command already running") }
+    let job = pi.env.start_job(1, spec)?
+    s.started = pi.now()
+    s.progress = s.started
+    s.dirty = false
+    s.output = Output {}
+    s.jobs.push_linear(move job)
+}
+
+pub fn Shell.abort(mut s: Shell) needs { std.sys.Process } {
+    if move s.jobs.try_remove(0) is .Some(j) {
+        s.output.path = j.spill_path()
+        j.kill()
+        s.output.status = "Command aborted"
+    }
+}
+
+pub fn Shell.close(move s: Shell) needs { std.sys.Process } {
+    let Shell { jobs, .. } = move s
+    Vec.drain_with<pi.env.Job>(move jobs) { move j => j.kill() }
+}
+
+/// Report whether any new output is ready. An idle shell always has its final result.
+pub fn Shell.poll(mut s: Shell, wait_ns: u64 = 0) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random }
+{
+    if !s.busy() { return false }
+    let batch = Vec.new<pi.env.Frame>()
+    let done = match try s.jobs[0].pump(mut batch) {
+        .Ok(end) => end
+        .Err(e) => { s.output.status = e.message.clone(); true }
+    }
+    for frame in batch {
+        if frame.kind == pi.env.EVENT { s.output.append(frame.payload.view_of()); s.dirty = true }
+        else {
+            s.output.code = pi.count(frame.json, "exitCode")
+            if frame.kind == pi.env.ERROR { s.output.status = pi.text(frame.json, "message") }
+        }
+    }
+    let now = pi.now()
+    s.output.elapsed = now - pi.min(now, s.started)
+    if done {
+        if move s.jobs.try_remove(0) is .Some(job) {
+            s.output.path = job.spill_path()
+            if !s.output.status.is_empty() { job.kill() }
+            else if (try job.finish()) is .Err(e) { s.output.status = pi.env.io_error(e).message }
+        }
+        return true
+    }
+    if s.dirty && now >= s.progress {
+        s.dirty = false
+        s.progress = now + 80
+        return true
+    }
+    if batch.is_empty() && wait_ns > 0 { std.sys.Clock.sleep(std.time.Duration { ns: wait_ns.to_i64() }) }
+    false
+}
+
+test "bounded output keeps complete lines, partial Unicode tails and the full structured value" {
+    let out = Output {}
+    out.append(std.text.repeat("abc\n", MAX_LINES + 1))
+    let details = pi.field(out.result(), "details")
+    assert pi.count(pi.field(details, "truncation"), "outputLines") == MAX_LINES
+    out.append(std.text.repeat("語", 20000))
+    let value = out.result()
+    assert pi.flag(pi.field(pi.field(value, "details"), "truncation"), "lastLinePartial")
+    assert !pi.text(pi.field(value, "structuredContent"), "output").contains("�")
+    assert pi.ai.content_text(pi.field(value, "content")).contains("Showing last")
+}

@@ -1,0 +1,65 @@
+namespace pi.agent
+
+pub fn event(kind: str, move fields: Vec<(str, std.json.Value)> = []) -> std.json.Value {
+    pi.extend(pi.obj([("type", .Str(kind.clone()))]), move fields)
+}
+
+pub fn message_event(kind: str, message: std.json.Value) -> std.json.Value {
+    event(kind, [("message", message.clone())])
+}
+
+/// The SDK receives snapshots. The JSONL interface sends only the delta and usage to
+/// avoid writing every prefix of a long response to the pipe.
+pub fn wire(e: std.json.Value) -> std.json.Value {
+    if pi.text(e, "type") != "message_update" { return e.clone() }
+    let msg = pi.field(e, "message")
+    let change = pi.field(e, "assistantMessageEvent")
+    let delta = pi.without(change, ["partial"])
+    if pi.text(change, "type") == "toolcall_start" {
+        let index = pi.count(change, "contentIndex")
+        if msg.get_view("content") is .Some(content) && index < pi.items(content).len {
+            let part = pi.items(content)[index]
+            delta = pi.extend(move delta, [("id", pi.field(part, "id")), ("toolName", pi.field(part, "name"))])
+        }
+    }
+    event("message_update", [("usage", pi.field(msg, "usage")), ("assistantMessageEvent", delta)])
+}
+
+pub fn tool_event(kind: str, call: std.json.Value, move fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    pi.extend(event(kind, [
+        ("toolCallId", pi.field(call, "id")), ("toolName", pi.field(call, "name")),
+    ]), move fields)
+}
+
+pub fn result(text: str, details: std.json.Value = .Null) -> std.json.Value {
+    let r = pi.obj([("content", pi.array([pi.ai.text_block(text)]))])
+    if details.is_null() { return r }
+    pi.extend(move r, [("details", details.clone())])
+}
+
+pub struct Invocation {
+    call: std.json.Value,
+    args: std.json.Value,
+    error: str = "",
+}
+
+pub fn Invocation.name(t: Invocation) -> str { pi.text(t.call, "name") }
+pub fn Invocation.id(t: Invocation) -> str { pi.text(t.call, "id") }
+
+pub fn validate(call: std.json.Value, tools: Vec<std.json.Value>) -> std.json.Value fails { pi.core.Error } {
+    let name = pi.text(call, "name")
+    if pi.has(call, "argumentsError") { fail pi.core.Error { code: "invalid", message: pi.text(call, "argumentsError") } }
+    for tool in tools {
+        if pi.text(tool, "name") != name { continue }
+        let schema = pi.schema.compile(pi.field(tool, "parameters"))?
+        match schema.parse(pi.field(call, "arguments")) {
+            .Ok(v) => return v
+            .Err(issues) => {
+                let text = "Validation failed for tool $name"
+                for issue in issues { text.push("\n  ${issue.path}: ${issue.message}") }
+                fail pi.core.Error { code: "invalid", message: text }
+            }
+        }
+    }
+    fail pi.core.Error { code: "missing_tool", message: "Tool $name not found" }
+}

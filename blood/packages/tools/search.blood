@@ -1,0 +1,272 @@
+namespace pi.tools
+
+priv struct Lines {
+    text: str = "",
+    bytes: u64 = 0,
+    count: u64 = 0,
+    shown: u64 = 0,
+    shortened: bool = false,
+    skipped: u64 = 0,
+}
+
+priv fn Lines.add(mut out: Lines, line: str) {
+    if out.count > 0 { out.bytes += 1 }
+    out.count += 1
+    out.bytes += line.len
+    if out.bytes > MAX_BYTES { return }
+    if out.shown > 0 { out.text.push("\n") }
+    out.shown += 1
+    out.text.push(line)
+}
+
+priv fn Lines.finish(out: Lines, fallback: str, key: str, noun: str, limit: u64, more: bool) -> std.json.Value {
+    let result = if out.count == 0 { fallback.clone() } else { out.text.clone() }
+    let details: std.json.Value = .Null
+    let notes = Vec.new<str>()
+    if more {
+        notes.push("$limit $noun limit reached. Use limit=${limit * 2} for more")
+        details = pi.obj([("${key}LimitReached", pi.number(limit))])
+    }
+    if out.bytes > MAX_BYTES {
+        notes.push("${size(MAX_BYTES)} limit reached")
+        let info = truncation(out.text, out.shown, out.count, out.bytes, "bytes", out.shown == 0, false, 9007199254740991)
+        details = pi.extend(move details, [("truncation", info)])
+    }
+    if out.shortened {
+        notes.push("Some lines truncated to 500 characters. Use read to see full lines")
+        details = pi.extend(move details, [("linesTruncated", .Bool(true))])
+    }
+    if out.skipped > 0 { notes.push("${out.skipped} files too large or unreadable") }
+    if !notes.is_empty() { result.push("\n\n[${std.text.join(notes, ". ")}]") }
+    pi.agent.result(result, details)
+}
+
+pub fn ls(settings: Settings, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env } fails { pi.core.Error } {
+    let dir = pi.env.resolve(settings.cwd, pi.text(args, "path", "."))?
+    let limit = pi.min(pi.count(args, "limit", 500), 9007199254740991)
+    let entries = match try std.sys.Fs.list(dir) {
+        .Ok(list) => list
+        .Err(e) => fail pi.env.io_error(e)
+    }
+    entries.sort_by_key(|d: std.sys.DirEntry| -> str { std.text.ascii_lower_str(d.name) })
+    let out = Lines {}
+    for e in entries {
+        if out.count >= limit { break }
+        let kind = e.kind
+        if kind == .Symlink || kind == .Other {
+            let .Ok(st) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(pi.env.join(dir, e.name))) else { continue }
+            kind = st.kind
+        }
+        let suffix = if kind == .Dir { "/" } else { "" }
+        out.add("${pi.visible(e.name)}$suffix")
+    }
+    out.finish("(empty directory)", "entry", "entries", limit, entries.len() > limit)
+}
+
+pub fn binary(dir: str, name: str) -> str {
+    let file = if std.os.target() is .Windows { "$name.exe" } else { name.clone() }
+    if dir.is_empty() { file } else { pi.env.join(dir, file) }
+}
+
+priv fn relative(path: str) -> str {
+    let clean = if std.os.target() is .Windows { path.replace("\\", "/") } else { path.clone() }
+    let start: u64 = 0
+    while start + 2 <= clean.len && clean[start..start + 2] == "./" { start += 2 }
+    clean[start..clean.len].clone()
+}
+
+priv fn literal_root(dir: str) -> str {
+    let path = relative(dir)
+    let out = ""
+    let i: u64 = 0
+    while i < path.len {
+        let size = std.text.scalar_len(path.byte(i))
+        let c = path[i..i + size].clone()
+        if r#"\*?[]{}"#.contains(c) { out.push("\\") }
+        out.push(c)
+        i += size
+    }
+    if !out.ends_with("/") { out.push("/") }
+    out
+}
+
+priv fn field_text(v: std.json.Value, key: str) -> str {
+    let field = pi.field(v, key)
+    if pi.has(field, "text") { return pi.text(field, "text") }
+    let bytes = std.enc.base64_decode_vec(pi.text(field, "bytes"), .Standard) ?? []
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv struct Search {
+    grep: bool,
+    limit: u64,
+    context: u64,
+    single: bool = false,
+    hits: u64 = 0,
+    after: u64 = 0,
+    lines: Lines = Lines {},
+    more: bool = false,
+    err: str = "",
+    buffer: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv fn Search.line(mut s: Search, file: str, line: str, n: u64, hit: bool) {
+    let end: u64 = 0
+    for _ in 0..500 {
+        if end == line.len { break }
+        end += std.text.scalar_len(line.byte(end))
+    }
+    let text = pi.visible(line[0..end].clone(), true)
+    if end < line.len { text.push("... [truncated]"); s.lines.shortened = true }
+    let sep = if hit { ":" } else { "-" }
+    s.lines.add("$file$sep$n$sep $text")
+}
+
+priv fn Search.record(mut s: Search, data: [u8]) {
+    if data.is_empty() { return }
+    if !s.grep {
+        if s.hits >= s.limit { s.more = true; return }
+        s.hits += 1
+        s.lines.add(pi.visible(relative(std.text.from_utf8_lossy(data))))
+        return
+    }
+    let .Ok(e) = try std.json.Value.parse_bytes(data) else { s.err = "Malformed bgrep record"; return }
+    let kind = pi.text(e, "type")
+    if kind != "match" && kind != "context" { return }
+    let info = pi.field(e, "data")
+    let path = field_text(info, "path")
+    let file = if s.single { pi.env.name(path) } else { relative(path) }
+    let hit = kind == "match"
+    if s.hits >= s.limit {
+        if hit || s.after == 0 { s.more = true; return }
+        s.after -= 1
+    }
+    let text = field_text(info, "lines")
+    let end = text.len
+    if end > 0 && text.byte(end - 1) == 10 { end -= 1 }
+    if end > 0 && text.byte(end - 1) == 13 { end -= 1 }
+    s.line(pi.visible(file), text[0..end].clone(), pi.count(info, "line_number"), hit)
+    if hit {
+        s.hits += 1
+        if s.hits == s.limit {
+            s.after = s.context
+            s.more = s.after == 0
+        }
+    }
+}
+
+priv fn Search.feed(mut s: Search, bytes: [u8]) {
+    let sep: u8 = if s.grep { 10 } else { 0 }
+    let start: u64 = 0
+    while start < bytes.len && !s.more && s.err.is_empty() {
+        let end = std.bytes.find_byte(bytes, start, bytes.len, sep)
+        if s.buffer.len() + end - start > 16777216 { s.err = "Search result exceeded 16 MiB"; return }
+        if s.buffer.len() == 0 && end < bytes.len {
+            s.record(bytes[start..end])
+        } else {
+            s.buffer.push_bytes(bytes[start..end])
+            if end < bytes.len {
+                let buf = std.mem.replace(mut s.buffer, std.bytes.Bytes.new())
+                s.record(buf.view_of())
+            }
+        }
+        start = end + 1
+    }
+}
+
+priv fn Search.result(s: Search) -> std.json.Value {
+    if !s.err.is_empty() { return pi.agent.result(s.err) }
+    if s.grep { s.lines.finish("No matches found", "match", "matches", s.limit, s.more || s.hits == s.limit) }
+    else { s.lines.finish("No files found matching pattern", "result", "results", s.limit, s.more) }
+}
+
+pub linear struct Query { priv job: pi.env.Job, priv search: Search }
+
+/// Run Anomaly's Blood tools directly. Patterns and file names are argv elements, never shell source.
+pub fn search(settings: Settings, tool: str, args: std.json.Value) -> Query
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { pi.core.Error }
+{
+    let root = pi.env.read_path(settings.cwd, pi.text(args, "path", "."))?
+    let .Ok(st) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(root)) else { fail failure("Cannot access $root") }
+    let grep = tool == "grep"
+    let limit = pi.max(1, pi.min(pi.count(args, "limit", if grep { 100u64 } else { 1000u64 }), 9007199254740991))
+    let context = pi.min(pi.count(args, "context"), 10000)
+    let single = st.kind != .Dir
+    let cwd = if single { pi.env.parent(root) } else { root.clone() }
+    let pattern = pi.text(args, "pattern")
+    let argv = Vec.new<str>()
+    if grep {
+        argv = [binary(settings.bin_dir, "bgrep"), "--no-config", "--json", "--line-number", "--color=never", "--hidden"]
+        if pi.flag(args, "ignoreCase") { argv.push("--ignore-case") }
+        if pi.flag(args, "literal") { argv.push("--fixed-strings") }
+        let glob = pi.text(args, "glob")
+        if !glob.is_empty() { argv.push("--glob=${relative(glob)}") }
+        if context > 0 { argv.push("--context=$context") }
+        argv.push("--")
+        argv.push(pattern)
+        argv.push(if single { root.clone() } else { "." })
+    } else {
+        if single { fail failure("Not a directory: $root") }
+        argv = [binary(settings.bin_dir, "bfd"), "--color=never", "--hidden", "--no-require-git", "--glob", "--print0", "--max-results=${limit + 1}"]
+        pattern = relative(pattern)
+        if pattern.contains("/") {
+            argv.push("--full-path")
+            if !std.path.is_abs_in(std.path.host_flavor(), pattern) {
+                if std.text.ascii_lower_str(pattern) == pattern { argv.push("--ignore-case") }
+                pattern = "${literal_root(root)}$pattern"
+            }
+        }
+        argv.push("--")
+        argv.push(pattern)
+        argv.push(".")
+    }
+    let spec = pi.obj([("op", .Str("process")), ("argv", pi.strings(argv)), ("cwd", .Str(cwd))])
+    let job = pi.env.start_job(1, spec)?
+    job.end_input()
+    Query { job: move job, search: Search { grep, limit, context, single } }
+}
+
+pub fn Query.poll(mut q: Query, wait_ns: u64 = 0) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random }
+{
+    let batch = Vec.new<pi.env.Frame>()
+    let done = match try q.job.pump(mut batch) {
+        .Ok(end) => end
+        .Err(e) => { q.search.err = e.message.clone(); true }
+    }
+    for f in batch {
+        if f.kind == pi.env.EVENT {
+            if pi.text(f.json, "stream") == "stdout" { q.search.feed(f.payload.view_of()) }
+            else if q.search.err.len < 8192 { q.search.err.push(std.text.from_utf8_lossy(f.payload.view_of())) }
+        } else if f.kind == pi.env.ERROR { q.search.err = pi.text(f.json, "message") }
+        else if pi.count(f.json, "exitCode") > (if q.search.grep { 1u64 } else { 0u64 }) && q.search.err.is_empty() {
+            q.search.err = "Search exited with code ${pi.count(f.json, "exitCode")}"
+        }
+        if q.search.more || !q.search.err.is_empty() { return true }
+    }
+    if !done && wait_ns > 0 && batch.is_empty() { std.sys.Clock.sleep(std.time.Duration { ns: wait_ns.to_i64() }) }
+    done
+}
+
+pub fn Query.close(move q: Query) -> (std.json.Value, bool) needs { std.sys.Process } {
+    let Query { job, search } = move q
+    job.kill()
+    (search.result(), !search.err.is_empty())
+}
+
+test "framed bgrep matches and context survive packet boundaries" {
+    let s = Search { grep: true, context: 1, limit: 2 }
+    s.feed(r#"{"type":"context","data":{"path":{"text":"./src/x"},"lines":{"text":"before\n"},"line_number":1}}"#)
+    s.feed("\n")
+    s.feed(r#"{"type":"match","data":{"path":{"text":"./src/x"},"lines":{"text":"abc\r\n"},"line_number":2}}"#)
+    s.feed("\n")
+    assert s.hits == 1
+    assert s.lines.text == "src/x-1- before\nsrc/x:2: abc"
+}
+
+test "bfd paths stay distinct across embedded newlines and a limit" {
+    let s = Search { grep: false, context: 0, limit: 2 }
+    s.feed("./a\nb\x00./c\x00./d\x00")
+    assert s.lines.text == "a\\u000ab\nc"
+    assert s.more
+}

@@ -1,0 +1,178 @@
+namespace pi.codemode
+
+priv linear struct Pending {
+    runner: pi.tools.Runner,
+    started: u64,
+    index: u64,
+}
+
+pub linear struct Run {
+    state: State,
+    priv worker: pi.env.Job,
+    priv tasks: Vec<Pending> = [],
+    priv replies: Vec<std.json.Value> = [],
+    priv waiting: u64 = 0,
+    priv buffer: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv diagnostics: str = "",
+}
+
+/// One dedicated VM process per script. The parent supplies only JSON and the selected tools.
+/// In particular the worker inherits no provider configuration or authentication environment.
+pub fn start(id: str, code: str, settings: pi.tools.Settings, tools: Vec<std.json.Value>, store: std.json.Value = .Null) -> Run
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { pi.core.Error }
+{
+    let opts = options(code)?
+    let started = pi.now()
+    let path = pi.tools.binary(settings.bin_dir, "pi-psychoscript")
+    let spec = pi.obj([
+        ("op", .Str("process")), ("argv", pi.strings([path])), ("cwd", .Str(settings.cwd.clone())), ("inheritEnv", .Bool(false)),
+    ])
+    let data = pi.obj([("code", .Str(source(code, tools)))])
+    if opts.timeout_ms > 0 { data = pi.extend(move data, [("timeout_ms", pi.number(opts.timeout_ms))]) }
+    let worker = pi.env.start_job(1, spec)?
+    if !worker.write("${data.encode()}\n") {
+        worker.kill()
+        fail pi.tools.failure("PsychoScript input too large")
+    }
+    Run {
+        state: State { settings: settings.clone(), tools: tools.clone(), options: opts, started, id: id.clone(), store: store.clone() },
+        worker: move worker,
+    }
+}
+
+priv fn rejected(reason: str) -> std.json.Value { pi.obj([("error", .Str(reason.clone()))]) }
+
+priv fn nested(mut run: Run, call: std.json.Value) -> std.json.Value
+    needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pi.core.Error }
+{
+    if run.tasks.len_linear() >= 32 { fail pi.tools.failure("Too many concurrent tools") }
+    let i = run.replies.len()
+    if i >= 4096 { fail pi.tools.failure("Script tool call limit exceeded") }
+    let name = resolve(run.state.tools, pi.text(call, "name"))?
+    let args = pi.tools.validate(name, pi.field(call, "args"), run.state.tools)?
+    let started = pi.now()
+    let runner = pi.tools.Runner.new()
+    if (try runner.start(run.state.settings, name, args)) is .Err(e) {
+        runner.close()
+        fail e
+    }
+    let preview = args.encode()
+    let summary = if preview.len > 1024 { "${std.text.from_utf8_lossy(preview[0..1024])}…" } else { preview.clone() }
+    run.state.calls.push(pi.obj([
+        ("id", .Str("${run.state.id}/${i + 1}")), ("name", .Str(name.clone())), ("args", .Str(summary)), ("status", .Str("running")),
+    ]))
+    run.tasks.push_linear(Pending { runner: move runner, started, index: i })
+    run.replies.push(.Null)
+    response(pi.number(i + 1))
+}
+
+priv fn reply(mut run: Run, value: std.json.Value) fails { pi.core.Error } {
+    if !run.worker.write("${value.encode()}\n") { fail pi.tools.failure("Cannot return value to PsychoScript") }
+}
+
+priv fn service(mut run: Run, call: std.json.Value)
+    needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pi.core.Error }
+{
+    let op = pi.text(call, "op")
+    if op == "wait" {
+        let id = pi.count(call, "id")
+        if id == 0 || id > run.replies.len() { reply(mut run, rejected("No such tool call"))? }
+        else if run.replies[id - 1].is_null() { run.waiting = id }
+        else {
+            let answer = run.replies[id - 1].clone()
+            reply(mut run, answer)?
+        }
+        return
+    }
+    let result = if op == "start" { try nested(mut run, call) } else { try evaluate(mut run.state, op, call) }
+    match result {
+        .Ok(answer) => if !run.state.finished { reply(mut run, answer)? }
+        .Err(e) => reply(mut run, rejected(e.message))?
+    }
+}
+
+priv fn answer(output: std.json.Value, failed: bool) -> std.json.Value {
+    let value = pi.field(output, "structuredContent")
+    let text = pi.ai.content_text(pi.field(output, "content"))
+    if failed && !pi.has(value, "exit_code") { return rejected(text) }
+    if !value.is_null() { return response(move value) }
+    response(.Str(text))
+}
+
+priv fn advance_tasks(mut run: Run)
+    needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { pi.core.Error }
+{
+    let i: u64 = 0
+    while i < run.tasks.len_linear() {
+        if run.tasks[i].runner.busy() { let _ = run.tasks[i].runner.poll() }
+        if run.tasks[i].runner.busy() { i += 1; continue }
+        if move run.tasks.try_remove(i) is .Some(task) {
+            let Pending { runner, started, index } = move task
+            let result = answer(runner.output, runner.failed)
+            runner.close()
+            let status = if pi.has(result, "error") { "error" } else { "ok" }
+            let now = pi.now()
+            run.state.calls[index] = pi.extend(run.state.calls[index].clone(), [
+                ("status", .Str(status)), ("durationMs", pi.number(now - pi.min(started, now))),
+            ])
+            if run.waiting == index + 1 {
+                run.waiting = 0
+                reply(mut run, result)?
+            }
+            run.replies[index] = result
+        }
+    }
+}
+
+priv fn consume(mut run: Run, bytes: [u8]) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pi.core.Error } {
+    let prior = run.buffer.len()
+    run.buffer.push_bytes(bytes)
+    if run.buffer.len() > 67108864 { fail pi.tools.failure("Script response too large") }
+    let n = std.bytes.find_byte(run.buffer.view_of(), prior, run.buffer.len(), 10)
+    if n == run.buffer.len() { return }
+    let .Ok(value) = try std.json.Value.parse_bytes(run.buffer.view_range(0, n)) else { fail pi.tools.failure("Invalid worker response") }
+    run.buffer.consume(n + 1)
+    if value.get_view("call") is .Some(call) { service(mut run, call)? }
+    else { complete(mut run.state, value)? }
+}
+
+priv fn pump(mut run: Run, wait_ns: u64)
+    needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { pi.core.Error }
+{
+    let timeout = run.state.options.timeout_ms
+    if timeout > 0 && pi.now() >= run.state.started + timeout { fail pi.tools.failure("Script timed out after ${timeout}ms") }
+    advance_tasks(mut run)?
+    let batch = Vec.new<pi.env.Frame>()
+    let ended = run.worker.pump(mut batch)?
+    for f in batch {
+        if f.kind != pi.env.EVENT { continue }
+        if pi.text(f.json, "stream") == "stdout" {
+            consume(mut run, f.payload.view_of())?
+            if run.state.finished { return }
+        } else if run.diagnostics.len < 8192 { run.diagnostics.push(std.text.from_utf8_lossy(f.payload.view_of())) }
+    }
+    if ended { fail pi.tools.failure("PsychoScript worker terminated before returning a result. ${run.diagnostics}") }
+    if batch.is_empty() && wait_ns != 0 { std.sys.Clock.sleep(std.time.Duration { ns: pi.min(2000000, wait_ns).to_i64() }) }
+}
+
+pub fn Run.poll(mut run: Run, wait_ns: u64 = 0) -> bool
+    needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random }
+{
+    if run.state.finished { return true }
+    if (try pump(mut run, wait_ns)) is .Err(e) { run.state.error = e.message.clone(); run.state.finished = true }
+    run.state.finished
+}
+
+pub fn Run.close(move run: Run) -> State needs { std.sys.Process } {
+    let Run { worker, tasks, state, .. } = move run
+    worker.kill()
+    Vec.drain_with<Pending>(move tasks) { move task =>
+        let Pending { runner, .. } = move task
+        runner.close()
+    }
+    for i in 0..state.calls.len() {
+        if pi.text(state.calls[i], "status") == "running" { state.calls[i] = pi.extend(state.calls[i].clone(), [("status", .Str("cancelled"))]) }
+    }
+    if !state.finished { state.error = "Script aborted"; state.finished = true }
+    state
+}

@@ -1,0 +1,141 @@
+namespace pi.tools
+
+pub fn size(n: u64) -> str {
+    if n < 1024 { return "${n}B" }
+    let unit = if n < 1048576 { "KB" } else { "MB" }
+    let divisor = if unit == "KB" { 1024u64 } else { 1048576u64 }
+    let tenth = (n * 10 + divisor / 2) / divisor
+    "${tenth / 10}.${tenth % 10}$unit"
+}
+
+priv fn truncation(text: str, lines: u64, total: u64, bytes: u64, by: str, first: bool = false, partial: bool = false, limit: u64 = MAX_LINES) -> std.json.Value {
+    pi.obj([
+        ("content", .Str(text.clone())), ("truncated", .Bool(true)), ("truncatedBy", .Str(by.clone())),
+        ("totalLines", pi.number(total)), ("totalBytes", pi.number(bytes)),
+        ("outputLines", pi.number(lines)), ("outputBytes", pi.number(text.len)),
+        ("lastLinePartial", .Bool(partial)), ("firstLineExceedsLimit", .Bool(first)),
+        ("maxLines", pi.number(limit)), ("maxBytes", pi.number(MAX_BYTES)),
+    ])
+}
+
+priv fn text_result(text: str, details: std.json.Value = .Null) -> std.json.Value {
+    pi.extend(pi.agent.result(text, details), [("structuredContent", .Str(text.clone()))])
+}
+
+pub fn image_result(name: str, data: [u8], settings: Settings) -> std.json.Value fails { pi.core.Error } {
+    let .Some(header) = image.probe(data, image.Caps {}) else { fail failure("Invalid or unsupported image: $name") }
+    let mime = header.format.mime()
+    let note = "Read image file $name [$mime]"
+    let opts = settings.image_limits
+    let limits = image.Limits {
+        max_width: pi.min(65535, pi.max(1, pi.count(opts, "maxWidth", 2000))).to_u32(),
+        max_height: pi.min(65535, pi.max(1, pi.count(opts, "maxHeight", 2000))).to_u32(),
+        max_base64_bytes: pi.count(opts, "maxBase64Bytes", 4718592), auto_resize: settings.resize,
+    }
+    let block = match image.normalize(data, limits) {
+        .Unchanged => pi.ai.image_block(mime, std.enc.base64_str(data, .Standard))
+        .Content { bytes, mime: kind } => {
+            note = "Read image file $name [$kind]\n[Original dimensions: ${header.w}x${header.h}]"
+            pi.ai.image_block(kind, std.enc.base64_str(bytes.view_of(), .Standard))
+        }
+        .SizeError { .. } => return text_result("$note\nImage exceeds the model input limit.")
+        .Unsupported | .DecodeError => return text_result("$note\nUnable to process this image.")
+    }
+    let result = pi.obj([
+        ("structuredContent", pi.extend(block.clone(), [("note", .Str(note.clone()))])),
+        ("content", pi.array([pi.ai.text_block(note), block])),
+    ])
+    if settings.images { result } else { pi.extend(move result, [("details", pi.obj([("imageUnsupportedByModel", .Bool(true))]))]) }
+}
+
+pub fn image_magic(b: [u8]) -> bool {
+    if b.len < 8 { return false }
+    (b[0] == 137 && std.bytes.starts_with(b[1..b.len], "PNG\r\n\x1a\n"))
+        || (b[0] == 255 && b[1] == 216 && b[2] == 255)
+        || std.bytes.starts_with(b, "GIF87a") || std.bytes.starts_with(b, "GIF89a")
+        || (std.bytes.starts_with(b, "BM") && b[6] == 0 && b[7] == 0)
+        || (b.len >= 12 && std.bytes.starts_with(b, "RIFF") && std.bytes.starts_with(b[8..b.len], "WEBP"))
+}
+
+priv fn load_chunk(fd: std.os.Fd, start: u64, len: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(len)
+    while buf.len() < len {
+        let n = std.sys.Fs.read_at(fd, start + buf.len(), len - buf.len(), mut buf)?
+        if n == 0 { break }
+    }
+    buf
+}
+
+/// Scan the whole file for accurate continuation offsets but retain only the requested prefix.
+priv fn read_fd(fd: std.os.Fd, name: str, args: std.json.Value, settings: Settings) -> std.json.Value
+    needs { std.sys.Fs } fails { std.sys.IoError, pi.core.Error }
+{
+    let st = std.sys.Fs.stat_fd(fd)?
+    if st.kind != .File { fail failure("$name is not a regular file") }
+    if image_magic(load_chunk(fd, 0, 12)?.view_of()) {
+        if st.len > 67108864 { fail failure("Image too large: $name") }
+        return image_result(name, load_chunk(fd, 0, st.len)?.view_of(), settings)?
+    }
+    let offset = pi.max(1, pi.min(pi.count(args, "offset", 1), 9007199254740991))
+    let limit = pi.max(1, pi.min(pi.count(args, "limit", 9007199254740991), 9007199254740991))
+    let first = offset - 1
+    let scan = pi.env.scan_lines(fd, first, first + limit)?
+    let total = scan.newlines + 1
+    if first >= total { fail failure("Offset $offset is beyond end of file ($total lines total)") }
+    let selected = pi.min(limit, total - first)
+    let content = load_chunk(fd, scan.start, pi.min(scan.end - scan.start, MAX_BYTES + 7))?
+    let raw = content.view_of()
+    let skip = if first == 0 && std.bytes.starts_with(raw, "\u{feff}") { 3u64 } else { 0u64 }
+    let value = std.text.from_utf8_lossy(raw[skip..raw.len])
+    let lines = if scan.selected == 0 { 0u64 } else if scan.last_start == scan.end { selected - 1 } else { selected }
+    if scan.selected <= MAX_BYTES && lines <= MAX_LINES {
+        let next = offset + selected
+        if next <= total { return text_result("$value\n\n[${total - next + 1} more lines in file. Use offset=$next to continue.]") }
+        return text_result(value)
+    }
+    let large = scan.first_bytes > MAX_BYTES
+    let output = ""
+    let shown: u64 = 0
+    for line in value.split("\n") {
+        let extra = if shown == 0 { 0u64 } else { 1u64 }
+        if shown == MAX_LINES || output.len + extra + line.len > MAX_BYTES { break }
+        if shown > 0 { output.push("\n") }
+        output.push(line)
+        shown += 1
+    }
+    let by = if shown == MAX_LINES { "lines" } else { "bytes" }
+    let details = pi.obj([("truncation", truncation(output, shown, lines, scan.selected, by, large))])
+    let cap = size(MAX_BYTES)
+    if large {
+        let length = size(scan.first_bytes)
+        return text_result("[Line $offset is $length, exceeds $cap limit. Use bash: sed -n '${offset}p' $name | head -c $MAX_BYTES]", details)
+    }
+    let next = offset + shown
+    let suffix = if by == "lines" { "" } else { " ($cap limit)" }
+    text_result("$output\n\n[Showing lines $offset-${next - 1} of $total$suffix. Use offset=$next to continue.]", details)
+}
+
+pub fn read_file(settings: Settings, args: std.json.Value) -> std.json.Value needs { std.sys.Env, std.sys.Fs } fails { pi.core.Error } {
+    let name = pi.text(args, "path")
+    let path = pi.env.read_path(settings.cwd, name)?
+    let fd = match try std.sys.Fs.open(path, .ReadNonBlock) {
+        .Ok(f) => move f
+        .Err(e) => fail pi.env.io_error(e)
+    }
+    let result: Result<std.json.Value, pi.core.Error> = try {
+        .Ok(read_fd(fd, name, args, settings)?)
+    } catch {
+        std.sys.IoError { path: file, kind } => .Err(pi.env.io_error(std.sys.IoError { path: file, kind }))
+        pi.core.Error { code, message } => .Err(pi.core.Error { code, message })
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match result { .Ok(v) => v, .Err(err) => fail err }
+}
+
+pub fn write_file(settings: Settings, args: std.json.Value) -> std.json.Value needs { std.sys.Env, std.sys.Fs } fails { pi.core.Error } {
+    let name = pi.text(args, "path")
+    let path = pi.env.resolve(settings.cwd, name)?
+    let data = pi.text(args, "content")
+    if (try pi.env.write_file(path, data)) is .Err(e) { fail pi.env.io_error(e) }
+    pi.agent.result("Successfully wrote to $name")
+}

@@ -1,0 +1,142 @@
+namespace pi.ai
+
+@derive(Copy)
+priv enum Format { Unknown, Events, Lines, Json, Error }
+
+pub struct Decoder {
+    priv format: Format = .Unknown,
+    priv events: pi.http.Events = pi.http.Events.new(16777216),
+    priv buffer: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub status: u64 = 0,
+    pub retry_ms: u64 = 0,
+}
+
+pub fn Decoder.new() -> Decoder { Decoder {} }
+
+pub linear struct Stream {
+    priv transport: pi.http.Transfer,
+    priv decoder: Decoder = Decoder {},
+    priv started: u64,
+    assistant: Assistant,
+    code: str = "",
+}
+
+pub fn stream(model: Model, access: Access, context: Context, options: Options, updates: bool = true) -> Stream
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    let req = chat_request(model, access, context, options)?
+    let started = std.sys.Clock.now()
+    let assistant = Assistant { model: model.clone(), timestamp: pi.now(), thinking: options.thinking.clone(), updates }
+    assistant.begin()
+    let transport = pi.http.start(req)?
+    Stream { transport: move transport, assistant, started }
+}
+
+priv fn http_head(mut d: Decoder, head: pi.http.Head) {
+    d.status = head.status
+    let after = pi.http.find_header(head.headers, "retry-after")
+    let ms = pi.http.find_header(head.headers, "retry-after-ms")
+    d.retry_ms = std.num.parse_u64(ms) ?? (pi.min(std.num.parse_u64(after) ?? 0, 86400) * 1000)
+    if head.status < 200 || head.status >= 300 { d.format = .Error; return }
+    let kind = std.text.ascii_lower_str(pi.http.find_header(head.headers, "content-type"))
+    if kind.contains("event-stream") { d.format = .Events }
+    else if kind.contains("ndjson") || kind.contains("jsonl") { d.format = .Lines }
+    else if kind.contains("json") { d.format = .Json }
+}
+
+priv fn receive(mut a: Assistant, data: str, event_name: str = "") fails { pi.core.Error } {
+    let s = data.trim()
+    if s.is_empty() || a.terminal { return }
+    if s == "[DONE]" {
+        if !a.received { fail bad_stream("Provider sent an empty stream") }
+        a.terminal = true
+        return
+    }
+    let .Ok(v) = try std.json.Value.parse(s) else { fail bad_stream("Invalid JSON in model response") }
+    if v is .List(_) {
+        for item in pi.items(v) { a.accept(item)? }
+    } else if !event_name.is_empty() && event_name != "message" && !pi.has(v, "type") {
+        a.accept(pi.extend(move v, [("type", .Str(event_name.clone()))]))?
+    } else { a.accept(v)? }
+}
+
+priv fn format_guess(b: std.bytes.Bytes) -> Format {
+    for c in b.view_of() {
+        if c == 9 || c == 32 || c == 13 || c == 10 { continue }
+        if c == 91 || c == 123 { return .Json }
+        return .Events
+    }
+    .Unknown
+}
+
+pub fn Decoder.accept(mut d: Decoder, mut a: Assistant, chunk: pi.http.Chunk) fails { pi.core.Error } {
+    if chunk.head is .Some(head) { http_head(mut d, head) }
+    if d.format is .Events {
+        for event in d.events.feed(chunk.data.view_of(), chunk.done)? { receive(mut a, event.data, event.name)? }
+        return
+    }
+    d.buffer.push_bytes(chunk.data.view_of())
+    if d.format is .Unknown { d.format = format_guess(d.buffer) }
+    if d.format is .Error {
+        if !chunk.done && d.buffer.len() < 1048576 { return }
+        let raw = std.text.from_utf8_lossy(d.buffer.view_of())
+        let message = "HTTP ${d.status}"
+        if (try std.json.Value.parse(raw)) is .Ok(v) { message = provider_error(v, message) }
+        else if !raw.trim().is_empty() && raw.len <= 4096 && !raw.contains("<html") { message = "$message: ${raw.trim()}" }
+        fail pi.core.Error { code: "${d.status}", message }
+    }
+    if d.buffer.len() > 33554432 { fail bad_stream("Model response exceeds 32 MiB") }
+    if d.format is .Lines {
+        loop {
+            let i = std.bytes.find_byte(d.buffer.view_of(), 0, d.buffer.len(), 10)
+            if i == d.buffer.len() { break }
+            receive(mut a, std.text.from_utf8_lossy(d.buffer.view_range(0, i)))?
+            d.buffer.consume(i + 1)
+        }
+    }
+    if d.format is .Events {
+        for event in d.events.feed(d.buffer.view_of(), chunk.done)? { receive(mut a, event.data, event.name)? }
+        d.buffer.clear()
+    } else if chunk.done && !d.buffer.is_empty() {
+        receive(mut a, std.text.from_utf8_lossy(d.buffer.view_of()))?
+    }
+}
+
+pub fn Stream.status(s: Stream) -> u64 { s.decoder.status }
+pub fn Stream.retry_ms(s: Stream) -> u64 { s.decoder.retry_ms }
+
+pub fn Stream.poll(mut s: Stream, wait_ns: u64 = 0) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    if s.assistant.complete { return true }
+    let ended = try {
+        let chunk = s.transport.poll(wait_ns)?
+        s.decoder.accept(mut s.assistant, chunk)?
+        chunk.done || s.assistant.terminal
+    } catch { pi.core.Error { code, message } => {
+        s.code = code
+        s.assistant.stop(message, (std.sys.Clock.now() - s.started) / 1000000)
+        return true
+    } }
+    if ended { s.assistant.finish((std.sys.Clock.now() - s.started) / 1000000) }
+    ended
+}
+
+pub fn Stream.cancel(mut s: Stream, reason: str = "Request was aborted") needs { std.sys.Clock } {
+    if s.assistant.complete { return }
+    s.code = "aborted"
+    s.assistant.stop(reason, (std.sys.Clock.now() - s.started) / 1000000, true)
+}
+
+pub fn Stream.close(move s: Stream) -> Assistant needs { std.sys.Net, std.sys.Fs, std.sys.Process } {
+    let Stream { transport, assistant, .. } = move s
+    transport.close()
+    assistant
+}
+
+pub fn complete(model: Model, access: Access, context: Context, options: Options = Options {}) -> std.json.Value
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    let s = stream(model, access, context, options, false)?
+    while !s.poll(100000000) {}
+    let assistant = s.close()
+    assistant.message()
+}

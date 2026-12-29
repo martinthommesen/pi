@@ -1,0 +1,8 @@
+// The upstream monorepo vendors regex via a shell script. Resolve it through the Blood lockfile instead.
+Package {
+    name: "psychoscript"
+    src: "src"
+    deps: [Dep { name: "regex", source: .Blood, caps: [] }]
+    caps: []
+    test_caps: [.Clock]
+}

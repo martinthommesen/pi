@@ -6,6 +6,9 @@ import subprocess
 import tempfile
 
 from catalog import install
+import conversations
+import psychoscript
+import search_tools
 
 ROOT = Path(__file__).resolve().parent.parent
 BIN = ROOT / "bin"
@@ -21,6 +24,8 @@ def build(entry, name):
 def main():
     BIN.mkdir(exist_ok=True)
     catalog = json.loads(install().read_bytes())
+    search_tools.install()
+    psychoscript.build()
     pi = build("pi.coding.main", "pi")
     daemon = build("pi.envd.main", "pi-env")
     with tempfile.TemporaryDirectory() as folder:
@@ -47,6 +52,7 @@ def main():
             [daemon, "paths", "--state", folder, "--json"], cwd=folder, timeout=10))
         if paths["data"] != folder or paths["state"] != folder or Path(paths["tools"]).name != "tools":
             raise RuntimeError(f"unexpected pi-env paths {paths!r}")
+    conversations.main()
 
 
 if __name__ == "__main__":

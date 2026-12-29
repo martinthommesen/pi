@@ -1,0 +1,216 @@
+namespace pi.ai
+
+priv fn input_parts(m: Model, msg: std.json.Value, responses: bool) -> std.json.Value {
+    let list = Vec.new<std.json.Value>()
+    let has_image = false
+    for block in blocks(msg) {
+        let kind = pi.text(block, "type")
+        if kind == "text" {
+            let name = if responses { "input_text" } else { "text" }
+            list.push(pi.obj([("type", .Str(name)), ("text", pi.field(block, "text"))]))
+        } else if kind == "image" {
+            if !m.accepts_images() {
+                let name = if responses { "input_text" } else { "text" }
+                list.push(pi.obj([("type", .Str(name)), ("text", .Str("[image omitted]"))]))
+                continue
+            }
+            has_image = true
+            let url = image_url(block)
+            if responses {
+                list.push(pi.obj([("type", .Str("input_image")), ("detail", .Str("auto")), ("image_url", .Str(url))]))
+            } else {
+                list.push(pi.obj([("type", .Str("image_url")), ("image_url", pi.obj([("url", .Str(url))]))]))
+            }
+        }
+    }
+    if !has_image && list.len() == 1 { return pi.field(list[0], "text") }
+    pi.array(move list)
+}
+
+priv fn chat_messages(m: Model, c: Context, compat: std.json.Value) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    if !c.system.is_empty() {
+        let role = if m.reasoning && pi.flag(compat, "supportsDeveloperRole", m.provider == "openai") { "developer" } else { "system" }
+        out.push(role_message(role, .Str(c.system.clone())))
+    }
+    let was_tool = false
+    for msg in c.messages {
+        let role = pi.text(msg, "role")
+        if role == "user" {
+            if was_tool && pi.flag(compat, "requiresAssistantAfterToolResult") {
+                out.push(role_message("assistant", .Str("I have processed the tool results.")))
+            }
+            out.push(role_message("user", input_parts(m, msg, false)))
+        } else if role == "assistant" {
+            let calls = Vec.new<std.json.Value>()
+            let thinking = ""
+            let text = ""
+            for b in blocks(msg) {
+                match pi.text(b, "type") {
+                    "toolCall" => {
+                        let name = pi.text(b, "name")
+                        let args = pi.field(b, "arguments").encode()
+                        let function = pi.obj([("name", .Str(name)), ("arguments", .Str(args))])
+                        calls.push(pi.obj([("id", .Str(call_id(pi.text(b, "id")))), ("type", .Str("function")), ("function", function)]))
+                    }
+                    "text" => text.push(pi.text(b, "text"))
+                    "thinking" => {
+                        if !pi.flag(b, "redacted") && same_provider(m, msg) { thinking.push(pi.text(b, "thinking")) }
+                    }
+                    _ => {}
+                }
+            }
+            if !thinking.is_empty() && pi.flag(compat, "requiresThinkingAsText") { text = "$thinking\n\n$text"; thinking = "" }
+            if text.is_empty() && calls.is_empty() { continue }
+            let assistant = role_message("assistant", if text.is_empty() { .Null } else { .Str(text) })
+            if !calls.is_empty() { assistant = pi.extend(move assistant, [("tool_calls", pi.array(move calls))]) }
+            if !thinking.is_empty() {
+                let key = if pi.text(compat, "thinkingFormat") == "openrouter" { "reasoning" } else { "reasoning_content" }
+                assistant = pi.extend(move assistant, [(key, .Str(thinking))])
+            }
+            out.push(move assistant)
+        } else if role == "toolResult" {
+            let result = pi.obj([
+                ("role", .Str("tool")), ("tool_call_id", .Str(call_id(pi.text(msg, "toolCallId")))),
+                ("content", .Str(message_text(msg))),
+            ])
+            if pi.flag(compat, "requiresToolResultName") { result = pi.extend(move result, [("name", pi.field(msg, "toolName"))]) }
+            out.push(move result)
+            if m.accepts_images() {
+                let images = Vec.new<std.json.Value>()
+                for b in blocks(msg) {
+                    if pi.text(b, "type") == "image" { images.push(b.clone()) }
+                }
+                if !images.is_empty() {
+                    let image_msg = role_message("user", pi.array(move images))
+                    out.push(role_message("user", input_parts(m, image_msg, false)))
+                }
+            }
+        }
+        was_tool = role == "toolResult"
+    }
+    out
+}
+
+priv fn response_input(m: Model, c: Context) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    for msg in c.messages {
+        match pi.text(msg, "role") {
+            "user" => out.push(role_message("user", input_parts(m, msg, true)))
+            "assistant" => {
+                for b in blocks(msg) {
+                    match pi.text(b, "type") {
+                        "thinking" => {
+                            if same_provider(m, msg) && (try std.json.Value.parse(pi.text(b, "thinkingSignature"))) is .Ok(v) && pi.text(v, "type") == "reasoning" {
+                                out.push(v.clone())
+                            }
+                        }
+                        "text" => {
+                            let part = pi.obj([("type", .Str("output_text")), ("text", pi.field(b, "text")), ("annotations", pi.array([]))])
+                            out.push(pi.obj([
+                                ("type", .Str("message")), ("role", .Str("assistant")), ("content", pi.array([part])), ("status", .Str("completed")),
+                            ]))
+                        }
+                        "toolCall" => {
+                            let id = pi.text(b, "id")
+                            let item = pi.obj([
+                                ("type", .Str("function_call")), ("call_id", .Str(call_id(id))),
+                                ("name", pi.field(b, "name")), ("arguments", .Str(pi.field(b, "arguments").encode())),
+                            ])
+                            if same_provider(m, msg) && (try std.text.split_once(id, "|")) is .Ok(pair) && !pair.after.is_empty() {
+                                item = pi.extend(move item, [("id", .Str(pair.after.clone()))])
+                            }
+                            if pi.has(b, "namespace") { item = pi.extend(move item, [("namespace", pi.field(b, "namespace"))]) }
+                            out.push(move item)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "toolResult" => out.push(pi.obj([
+                ("type", .Str("function_call_output")), ("call_id", .Str(call_id(pi.text(msg, "toolCallId")))),
+                ("output", input_parts(m, msg, true)),
+            ]))
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn openai_reasoning(move base: std.json.Value, m: Model, opt: Options, responses: bool) -> std.json.Value {
+    if !m.reasoning || opt.thinking.is_empty() { return base }
+    let compat = pi.field(m.metadata, "compat")
+    let level = m.level(opt.thinking)
+    let value = effort(m, level)
+    let off = level == "off"
+    if responses {
+        let reason = if off { pi.obj([("effort", .Str(if value == "off" { "none" } else { value }))]) }
+            else { pi.obj([("effort", .Str(value)), ("summary", .Str("auto"))]) }
+        return pi.extend(move base, [("reasoning", reason), ("include", pi.strings(["reasoning.encrypted_content"]))])
+    }
+    let format = pi.text(compat, "thinkingFormat", if m.provider == "openrouter" { "openrouter" } else { "openai" })
+    match format {
+        "openrouter" => {
+            let reason = if off { pi.obj([("enabled", .Bool(false))]) } else { pi.obj([("effort", .Str(value))]) }
+            base = pi.extend(move base, [("reasoning", reason)])
+        }
+        "zai" | "deepseek" | "kimi" => {
+            let mode = if off { "disabled" } else { "enabled" }
+            base = pi.extend(move base, [("thinking", pi.obj([("type", .Str(mode))]))])
+        }
+        "qwen" | "qwen-chat-template" => {
+            let kwargs = pi.obj([("enable_thinking", .Bool(!off))])
+            base = pi.extend(move base, [("chat_template_kwargs", kwargs)])
+        }
+        "qwen-enable-thinking" => base = pi.extend(move base, [("enable_thinking", .Bool(!off))])
+        _ => {
+            if pi.flag(compat, "supportsReasoningEffort", true) && (!off || value != "off") {
+                base = pi.extend(move base, [("reasoning_effort", .Str(value))])
+            }
+        }
+    }
+    base
+}
+
+priv fn openai_body(m: Model, c: Context, opt: Options, responses: bool) -> std.json.Value {
+    let compat = pi.field(m.metadata, "compat")
+    let codex = m.api == "openai-codex-responses"
+    let mistral = m.api == "mistral-conversations"
+    let body = pi.obj([("model", .Str(m.id.clone())), ("stream", .Bool(true))])
+    if responses {
+        body = pi.extend(move body, [("input", pi.array(response_input(m, c))), ("store", .Bool(false))])
+        if !c.system.is_empty() || codex { body = pi.extend(move body, [("instructions", .Str(c.system.clone()))]) }
+        if codex { body = pi.extend(move body, [("parallel_tool_calls", .Bool(true)), ("tool_choice", .Str("auto"))]) }
+    } else {
+        body = pi.extend(move body, [("messages", pi.array(chat_messages(m, c, compat)))])
+        if pi.flag(compat, "supportsUsageInStreaming", !mistral) {
+            body = pi.extend(move body, [("stream_options", pi.obj([("include_usage", .Bool(true))]))])
+        }
+        if pi.flag(compat, "supportsStore", m.provider == "openai") { body = pi.extend(move body, [("store", .Bool(false))]) }
+    }
+    if opt.max_tokens > 0 && !codex && (!responses || pi.flag(compat, "supportsMaxOutputTokens", true)) {
+        let key = if responses { "max_output_tokens" } else if pi.text(compat, "maxTokensField") == "max_tokens" || mistral { "max_tokens" } else { "max_completion_tokens" }
+        body = pi.extend(move body, [(key, pi.number(budget(m, opt)))])
+    }
+    if opt.temperature is .Some(temp) && !codex { body = pi.extend(move body, [("temperature", pi.decimal(temp))]) }
+    if !c.tools.is_empty() {
+        let tools = Vec.new<std.json.Value>()
+        for t in c.tools {
+            let function = function_tool(t)
+            if responses { tools.push(pi.extend(move function, [("type", .Str("function")), ("strict", .Bool(false))])) }
+            else { tools.push(pi.obj([("type", .Str("function")), ("function", function)])) }
+        }
+        body = pi.extend(move body, [("tools", pi.array(move tools))])
+        if pi.flag(compat, "zaiToolStream") { body = pi.extend(move body, [("tool_stream", .Bool(true))]) }
+        if !opt.tool_choice.is_empty() { body = pi.extend(move body, [("tool_choice", .Str(opt.tool_choice.clone()))]) }
+    }
+    if opt.cache != "none" && !opt.session_id.is_empty() && (m.provider == "openai" || codex || pi.text(compat, "promptCacheKeyMode") == "enabled") {
+        body = pi.extend(move body, [("prompt_cache_key", .Str(opt.session_id.clone()))])
+    }
+    if opt.cache == "long" && pi.flag(compat, "supportsLongCacheRetention") {
+        body = pi.extend(move body, [("prompt_cache_retention", .Str("24h"))])
+    }
+    body = openai_reasoning(move body, m, opt, responses)
+    body = pi.merge(move body, pi.field(m.metadata, "samplingParams"))
+    pi.merge(move body, pi.field(pi.field(m.metadata, "samplingParamsByThinkingLevel"), opt.thinking))
+}

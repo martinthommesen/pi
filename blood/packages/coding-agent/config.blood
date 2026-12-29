@@ -1,0 +1,185 @@
+namespace pi.coding
+
+pub struct Config {
+    dir: str,
+    bin_dir: str,
+    cwd: str,
+    trusted: bool,
+    values: std.json.Value,
+}
+
+pub fn ancestors(path: str) -> Vec<str> {
+    let dirs = Vec.new<str>()
+    let dir = path.clone()
+    loop {
+        dirs.push(dir.clone())
+        let parent = pi.env.parent(dir)
+        if parent == dir || parent == "." || parent.is_empty() { break }
+        dir = parent
+    }
+    dirs
+}
+
+priv fn trusted(a: Args, dir: str, cwd: str) -> bool needs { std.sys.Fs } fails { pi.core.Error } {
+    if a.has("approve") { return true }
+    if a.has("no-approve") { return false }
+    let store = pi.env.read_json(pi.env.join(dir, "trust.json"))?
+    for path in ancestors(cwd) {
+        let key = if std.os.target() is .Windows { std.text.ascii_lower_str(path) } else { path.clone() }
+        if pi.has(store, key) { return pi.flag(store, key) }
+        if pi.has(store, path) { return pi.flag(store, path) }
+    }
+    false
+}
+
+priv fn merge_settings(base: std.json.Value, overrides: std.json.Value) -> std.json.Value {
+    let result = base.clone()
+    for key in pi.keys(overrides) {
+        let v = pi.field(overrides, key)
+        let prior = pi.field(base, key)
+        if v.is_object() && prior.is_object() { v = pi.merge(move prior, v) }
+        result = pi.extend(move result, [(key.clone(), v)])
+    }
+    result
+}
+
+pub fn config(a: Args, dir: str, cwd: str) -> Config needs { std.sys.Fs, std.os.Libc } fails { pi.core.Error } {
+    let values = pi.env.read_json(pi.env.join(dir, "settings.json"))?
+    let local = pi.env.read_json(pi.env.join(cwd, ".pi/settings.json"))?
+    let trust = trusted(a, dir, cwd)?
+    if trust { values = merge_settings(values, local) }
+    else if pi.has(local, "sessionDir") { values = pi.extend(move values, [("sessionDir", pi.field(local, "sessionDir"))]) }
+    let bin = if (try std.os.self_path()) is .Ok(path) { pi.env.parent(path) } else { "" }
+    Config { dir: dir.clone(), bin_dir: bin, cwd: cwd.clone(), trusted: trust, values }
+}
+
+priv fn maybe_file(path: str, fallback: str = "") -> str needs { std.sys.Fs } fails { pi.core.Error } {
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(st) && st.kind == .File { return pi.env.read_text(path, 4194304)? }
+    fallback.clone()
+}
+
+priv fn instructions(cfg: Config, name: str) -> str needs { std.sys.Fs } fails { pi.core.Error } {
+    if cfg.trusted {
+        let file = pi.env.join(pi.env.join(cfg.cwd, ".pi"), name)
+        if std.sys.Fs.exists(file) ?? false { return maybe_file(file)? }
+    }
+    maybe_file(pi.env.join(cfg.dir, name))?
+}
+
+pub fn system_prompt(a: Args, cfg: Config, tools: Vec<std.json.Value>) -> str needs { std.sys.Env, std.sys.Fs } fails { pi.core.Error } {
+    let prompt = instructions(cfg, "SYSTEM.md")?
+    if a.has("system-prompt") {
+        let text = a.get("system-prompt")
+        prompt = maybe_file(pi.env.resolve(cfg.cwd, text)?, text)?
+    } else if prompt.is_empty() {
+        prompt = "You are Pi, an expert coding assistant. Help the user work with their code. Inspect relevant files before making changes. Keep changes focused, preserve existing work and verify the result. Explain the outcome concisely."
+        if !tools.is_empty() {
+            prompt.push("\n\nAvailable tools:")
+            for t in tools { prompt.push("\n- ${pi.text(t, "name")}: ${pi.text(t, "description")}") }
+        }
+    }
+    let append = instructions(cfg, "APPEND_SYSTEM.md")?
+    if !append.is_empty() { prompt.push("\n\n$append") }
+    for item in a.all("append-system-prompt") {
+        let text = maybe_file(pi.env.resolve(cfg.cwd, item)?, item)?
+        prompt.push("\n\n$text")
+    }
+    if !a.has("no-context-files") {
+        let dirs = ancestors(cfg.cwd)
+        dirs.reverse()
+        let order: Vec<str> = [cfg.dir.clone()]
+        for dir in dirs { if dir != cfg.dir { order.push(dir.clone()) } }
+        for dir in order {
+            for file in ["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"] {
+                let path = pi.env.join(dir, file)
+                let body = maybe_file(path)?
+                if body.is_empty() { continue }
+                prompt.push("\n\n# $path\n$body")
+                break
+            }
+        }
+    }
+    prompt.push("\n\nCurrent working directory: ${cfg.cwd}")
+    prompt
+}
+
+pub fn enabled(a: Args, settings: std.json.Value) -> Vec<std.json.Value> fails { pi.core.Error } {
+    if a.has("no-tools") { return [] }
+    let available = if a.has("no-builtin-tools") { Vec.new<std.json.Value>() } else { pi.tools.builtins() }
+    if !a.has("no-extensions") { available.push(pi.codemode.definition()) }
+    let defaults = pi.tools.selection(["read", "bash", "edit", "write"], pi.string_list(pi.field(settings, "defaultTools")))?
+    let selected = pi.tools.selection(defaults, pi.tools.csv(a.get("tools")))?
+    pi.tools.filter(available, selected, pi.tools.csv(a.get("exclude-tools")))
+}
+
+priv fn choose(a: Args, settings: std.json.Value, replay: Replay, catalog: pi.ai.Catalog, auth: pi.ai.Credentials) -> pi.ai.Choice
+    needs { std.sys.Env } fails { pi.core.Error }
+{
+    let provider = a.get("provider")
+    let id = a.get("model")
+    let thinking = a.get("thinking")
+    if id.is_empty() && provider.is_empty() {
+        provider = if replay.provider.is_empty() { pi.text(settings, "defaultProvider") } else { replay.provider.clone() }
+        id = if replay.model.is_empty() { pi.text(settings, "defaultModel") } else { replay.model.clone() }
+    }
+    if thinking.is_empty() && !a.has("model") { thinking = replay.thinking.clone() }
+    if thinking.is_empty() && !id.contains(":") { thinking = pi.text(settings, "defaultThinkingLevel") }
+    catalog.select(auth, pi.ai.Selection { provider, id, thinking })?
+}
+
+pub struct Runtime {
+    config: Config,
+    session: Session,
+    agent: pi.agent.Agent,
+    tools: pi.tools.Settings,
+    store: std.json.Value = .Null,
+    active_tools: Vec<std.json.Value> = [],
+}
+
+pub fn runtime(a: Args, dir: str, cwd: str, catalog: pi.ai.Catalog, auth: pi.ai.Credentials) -> Runtime
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { pi.core.Error }
+{
+    let cfg = config(a, dir, cwd)?
+    let session = session(a, cwd, dir, cfg.values)?
+    if session.cwd() != cwd { cfg = config(a, dir, session.cwd())? }
+    let settings = cfg.values
+    let replay = session.replay()
+    let choice = choose(a, settings, replay, catalog, auth)?
+    let active = enabled(a, settings)?
+    let system = system_prompt(a, cfg, active)?
+    let expose = if pi.text(pi.field(settings, "codemode"), "mode") == "only" && !pi.tools.filter(active, ["codemode"], []).is_empty() {
+        pi.tools.filter(active, ["codemode"], [])
+    } else { active.clone() }
+    let ctx = pi.ai.Context { system, messages: replay.messages.clone(), tools: expose }
+    let opts = pi.ai.Options { session_id: session.id(), thinking: choice.thinking.clone() }
+    let agent = pi.agent.Agent.new(choice.model, ctx, opts)
+    let retry = pi.field(settings, "retry")
+    agent.max_retries = if pi.flag(retry, "enabled", true) { pi.min(pi.count(retry, "maxRetries", 3), 50) } else { 0u64 }
+    agent.retry_base_ms = pi.min(pi.count(retry, "baseDelayMs", 2000), 600000)
+    agent.retry_limit_ms = pi.min(pi.count(retry, "maxDelayMs", 60000), 86400000)
+    agent.all_steering = pi.text(settings, "steeringMode") == "all"
+    agent.all_follow_up = pi.text(settings, "followUpMode") == "all"
+    if a.has("max-turns") {
+        let number: Option<u64> = try std.num.parse_u64(a.get("max-turns"))
+        let .Some(n) = number else { fail invalid("Invalid --max-turns") }
+        agent.max_turns = n
+    }
+    if replay.provider != choice.model.provider || replay.model != choice.model.id {
+        session.append("model_change", [("provider", .Str(choice.model.provider.clone())), ("modelId", .Str(choice.model.id.clone()))])?
+    }
+    if replay.thinking != choice.thinking { session.append("thinking_level_change", [("thinkingLevel", .Str(choice.thinking.clone()))])? }
+    if a.has("name") { session.rename(a.get("name"))? }
+    let env = pi.obj([
+        ("PI_CODING_AGENT_DIR", .Str(dir.clone())), ("PI_SESSION_ID", .Str(session.id())),
+        ("PI_MODEL", .Str(choice.model.id.clone())), ("PI_PROVIDER", .Str(choice.model.provider.clone())),
+        ("PI_THINKING_LEVEL", .Str(choice.thinking.clone())),
+    ])
+    let limits = pi.field(pi.field(choice.model.metadata, "inputLimits"), "images")
+    let tools = pi.tools.Settings {
+        cwd: cfg.cwd.clone(), bin_dir: cfg.bin_dir.clone(), env,
+        shell_path: pi.text(settings, "shellPath"), command_prefix: pi.text(settings, "shellCommandPrefix"),
+        images: choice.model.accepts_images(), resize: pi.flag(pi.field(settings, "images"), "autoResize", true),
+        image_limits: pi.field(limits, "resize"),
+    }
+    Runtime { config: cfg, session, agent, tools, store: replay.store.clone(), active_tools: active }
+}
