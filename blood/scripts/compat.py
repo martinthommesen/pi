@@ -19,7 +19,7 @@ def sessions():
         p.cli(*args, "--name", "From Blood", "one")
         file, = (p.agent / "sessions").glob("*/*.jsonl")
         subprocess.run(
-            ["node", VITEST, "--run", "--config", "../vitest.base.ts", "test/session.test.ts"],
+            ["node", VITEST, "--run", "test/session.test.ts"],
             cwd=ROOT / "blood",
             env={**os.environ, "PI_BLOOD_SESSION": str(file), "PI_OFFLINE": "1"}, timeout=120, check=True,
         )
