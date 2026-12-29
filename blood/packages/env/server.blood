@@ -130,7 +130,7 @@ priv fn dispatch(mut h: Handles, f: Frame) -> Frame needs { std.os.Libc, Pipe, s
 
 priv fn listen(
     mut h: Handles, mut jobs: Vec<Job>, mut transfers: Vec<HttpJob>, signals: std.sys.SignalWatcher, http: bool,
-) needs { std.sys.Signals, std.sys.Process, std.os.Libc, Pipe, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, pi.core.Error } {
+) needs { std.sys.Net, std.sys.Signals, std.sys.Process, std.os.Libc, Pipe, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, pi.core.Error } {
     let input = Decoder {}
     let chunk = std.bytes.Bytes.new()
     let last_input = std.sys.Clock.now()
@@ -217,7 +217,7 @@ priv fn listen(
     }
 }
 
-pub fn serve(token: str, http: bool = false) -> u8 needs { std.sys.Signals, std.sys.Process, std.os.Libc, Pipe, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+pub fn serve(token: str, http: bool = false) -> u8 needs { std.sys.Net, std.sys.Signals, std.sys.Process, std.os.Libc, Pipe, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     if token.is_empty() || token.contains("\n") || token.contains("\r") {
         std.sys.Stdio.eprintln("Invalid sync token")
         return 2

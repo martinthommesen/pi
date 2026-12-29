@@ -1,0 +1,145 @@
+// Direct, nonblocking HTTP for loopback services. On cancellation, shut down the write
+// side before releasing the socket. Killing a helper that owns an open Winsock stream
+// otherwise sends a reset, even when all outstanding bytes were read.
+namespace pi.http
+
+priv linear struct Local {
+    fd: std.os.Fd,
+    request: std.bytes.Bytes,
+    sent: u64 = 0,
+    buffer: std.bytes.Bytes = std.bytes.Bytes.new(),
+    method: str,
+    received_head: bool = false,
+    body: Body = Body { framing: .Close },
+    deadline: u64,
+    idle: u64,
+}
+
+pub linear struct Transfer {
+    priv local: Vec<Local> = [],
+    priv external: Vec<Curl> = [],
+}
+
+priv fn loopback(url: std.url.Url) -> Option<std.sys.SocketAddr> {
+    if url.scheme != "http" { return .None }
+    let port = url.port ?? 80
+    if url.host == "localhost" { return .Some(std.sys.SocketAddr.localhost(port)) }
+    if url.host == "[::1]" { return .Some(std.sys.SocketAddr.localhost_v6(port)) }
+    if !url.host.starts_with("127.") { return .None }
+    let .Ok(addr) = try std.sys.SocketAddr.parse_ip(url.host, port) else { return .None }
+    .Some(addr)
+}
+
+priv fn encode_request(req: Request, url: std.url.Url) -> std.bytes.Bytes {
+    let path = url.path.clone()
+    if url.query is .Some(s) { path.push("?$s") }
+    let host = url.host.clone()
+    if url.port is .Some(p) { host.push(":$p") }
+    let data = std.bytes.Bytes.new()
+    data.push_str("${req.method} $path HTTP/1.1\r\n")
+    if find_header(req.headers, "Host").is_empty() { data.push_str("Host: $host\r\n") }
+    for h in req.headers { data.push_str("${h.name}: ${h.value}\r\n") }
+    if find_header(req.headers, "Connection").is_empty() { data.push_str("Connection: close\r\n") }
+    if (!req.body.is_empty() || req.method == "POST" || req.method == "PUT" || req.method == "PATCH") &&
+       find_header(req.headers, "Content-Length").is_empty() {
+        data.push_str("Content-Length: ${req.body.len()}\r\n")
+    }
+    data.push_str("\r\n")
+    data.push_bytes(req.body.view_of())
+    data
+}
+
+priv fn direct(req: Request, url: std.url.Url, addr: std.sys.SocketAddr) -> Local
+    needs { std.sys.Clock, std.sys.Net } fails { pi.core.Error }
+{
+    let timeout = std.os.Timespec { sec: (req.timeout_ms / 1000).to_i64(), nsec: (req.timeout_ms % 1000).to_i64() * 1000000 }
+    let deadline = std.sys.Clock.now() + req.timeout_ms * 1000000
+    let socket = match try std.sys.Net.connect(addr, .Some(timeout)) {
+        .Ok(fd) => move fd
+        .Err(e) => {
+            if e.kind == .TimedOut { fail network("ETIMEDOUT", "HTTP connect timeout") }
+            fail network("ECONNREFUSED", "Connection refused")
+        }
+    }
+    if (try std.sys.Net.set_nonblocking(socket, true)).is_err() {
+        std.sys.Net.close_quiet(move socket)
+        fail network("EIO", "Cannot configure socket")
+    }
+    Local {
+        fd: move socket, request: encode_request(req, url), method: req.method.clone(), deadline,
+        idle: pi.min(req.idle_ms, 31536000000) * 1000000,
+    }
+}
+
+pub fn start(req: Request) -> Transfer
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    let url = validate(req)?
+    if loopback(url) is .Some(addr) && (!req.decompress || find_header(req.headers, "Accept-Encoding").is_empty()) {
+        let socket = direct(req, url, addr)?
+        let local = Vec.new<Local>()
+        local.push_linear(move socket)
+        return Transfer { local }
+    }
+    let proc = curl(req, url)?
+    let external = Vec.new<Curl>()
+    external.push_linear(move proc)
+    Transfer { external }
+}
+
+pub fn Transfer.close(move t: Transfer) needs { std.sys.Net, std.sys.Process, std.sys.Fs } {
+    let Transfer { local, external } = move t
+    Vec.drain_with<Curl>(move external) { move proc => curl_close(move proc) }
+    Vec.drain_with<Local>(move local) { move socket => local_close(move socket) }
+}
+
+priv fn local_close(move socket: Local) needs { std.sys.Net } {
+    let Local { fd, .. } = move socket
+    // EOF or a peer reset can race shutdown. The descriptor is closed in either case.
+    if (try std.sys.Net.shutdown_write(fd)).is_err() { std.sys.Net.close_quiet(move fd); return }
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn local_poll(mut t: Local, wait: u64) -> Chunk needs { std.sys.Net, std.sys.Clock } fails { pi.core.Error } {
+    if t.body.framing is .End { return Chunk { done: true } }
+    let now = std.sys.Clock.now()
+    if t.deadline > 0 && now >= t.deadline { fail network("ETIMEDOUT", "HTTP request timed out") }
+    if t.sent < t.request.len() {
+        match try std.sys.Net.send_from(t.fd, t.request, t.sent) {
+            .Ok(n) => t.sent += n
+            .Err(e) => {
+                if e.kind != .WouldBlock { fail network("EPIPE", "Failed to send HTTP request") }
+            }
+        }
+        if t.sent == t.request.len() { t.request.clear(); t.sent = 0 }
+    }
+    let eof = false
+    match try std.sys.Net.recv_upto(t.fd, mut t.buffer, 65536) {
+        .Ok(n) => eof = n == 0
+        .Err(e) => {
+            if e.kind != .WouldBlock { fail network("ECONNRESET", "HTTP connection reset") }
+            if wait != 0 { std.sys.Clock.sleep(std.time.Duration { ns: pi.min(wait, 2000000).to_i64() }) }
+            return Chunk {}
+        }
+    }
+    let chunk = Chunk {}
+    if !t.received_head {
+        let .Some(head) = decode_head(mut t.buffer)? else {
+            if eof { fail network("ECONNRESET", "Missing HTTP response") }
+            return chunk
+        }
+        t.body = body_for(head, t.method)?
+        t.received_head = true
+        chunk.head = .Some(head)
+    }
+    t.deadline = if t.idle == 0 { 0 } else { now + t.idle }
+    chunk.data = decode_body(mut t.body, mut t.buffer, eof)?
+    chunk
+}
+
+pub fn Transfer.poll(mut t: Transfer, wait_ns: u64 = 0) -> Chunk
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { pi.core.Error }
+{
+    if !t.local.is_empty_linear() { return local_poll(mut t.local[0], wait_ns)? }
+    curl_poll(mut t.external[0], wait_ns)?
+}

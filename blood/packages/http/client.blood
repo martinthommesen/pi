@@ -14,7 +14,7 @@ pub fn Response.json(r: Response) -> std.json.Value fails { pi.core.Error } {
     v
 }
 
-pub linear struct Transfer {
+priv linear struct Curl {
     priv proc: std.sys.IoChild,
     priv upload: str,
     priv deadline: u64,
@@ -42,10 +42,9 @@ priv fn transport_error(status: std.sys.Exit) -> pi.core.Error {
     }
 }
 
-pub fn start(req: Request) -> Transfer
+priv fn curl(req: Request, url: std.url.Url) -> Curl
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
 {
-    let url = validate(req)?
     let .Some(exe) = std.sys.which("curl", .BinaryOnly) else { fail network("ENOENT", "Install curl to use HTTP") }
     let deadline = std.sys.Clock.now() + req.timeout_ms * 1000000
     let file = body_file(req.body)?
@@ -67,11 +66,11 @@ pub fn start(req: Request) -> Transfer
         fail network("EPIPE", "Cannot send HTTP request")
     }
     child.close_stdin()
-    Transfer { proc: move child, upload: file, deadline, idle: pi.min(req.idle_ms, 31536000000) * 1000000 }
+    Curl { proc: move child, upload: file, deadline, idle: pi.min(req.idle_ms, 31536000000) * 1000000 }
 }
 
-pub fn Transfer.close(move t: Transfer) needs { std.sys.Process, std.sys.Fs } {
-    let Transfer { proc, done, upload, .. } = move t
+priv fn curl_close(move t: Curl) needs { std.sys.Process, std.sys.Fs } {
+    let Curl { proc, done, upload, .. } = move t
     if done {
         cleanup(upload)
         // The exit status was observed by poll before closing these handles.
@@ -113,7 +112,7 @@ priv fn decode_head(mut buf: std.bytes.Bytes) -> Option<Head> fails { pi.core.Er
     }
 }
 
-pub fn Transfer.poll(mut t: Transfer, wait_ns: u64 = 0) -> Chunk
+priv fn curl_poll(mut t: Curl, wait_ns: u64) -> Chunk
     needs { std.sys.Fs, std.sys.Clock } fails { pi.core.Error }
 {
     if t.done { return Chunk { done: true } }
@@ -154,7 +153,7 @@ pub fn Transfer.poll(mut t: Transfer, wait_ns: u64 = 0) -> Chunk
     chunk
 }
 
-priv fn collect(mut t: Transfer, limit: u64) -> Response needs { std.sys.Fs, std.sys.Clock } fails { pi.core.Error } {
+priv fn collect(mut t: Transfer, limit: u64) -> Response needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { pi.core.Error } {
     let body = std.bytes.Bytes.new()
     let head = Head { status: 0, headers: [] }
     loop {
@@ -168,9 +167,10 @@ priv fn collect(mut t: Transfer, limit: u64) -> Response needs { std.sys.Fs, std
 }
 
 pub fn fetch(req: Request, limit: u64 = 16777216) -> Response
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
 {
     let t = start(req)?
+    // Close the transport on both a complete response and a parser or size error.
     let result = try collect(mut t, limit)
     t.close()
     match result { .Ok(resp) => resp, .Err(e) => fail e }

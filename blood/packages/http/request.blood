@@ -69,10 +69,15 @@ pub fn validate(req: Request) -> std.url.Url fails { pi.core.Error } {
         fail invalid("Expected HTTP or HTTPS URL without user information")
     }
     let length = false
+    let host = false
     for h in req.headers {
         if !token(h.name) || !clean(h.value) { fail invalid("Invalid HTTP header") }
         let key = std.text.ascii_lower_str(h.name)
         if key == "transfer-encoding" { fail invalid("Request body must have a known length") }
+        if key == "host" {
+            if host || h.value.trim().is_empty() { fail invalid("Ambiguous Host header") }
+            host = true
+        }
         if key == "content-length" {
             if length || h.value.trim() != "${req.body.len()}" { fail invalid("Content-Length does not match body") }
             length = true
