@@ -3,6 +3,8 @@ namespace pi.worker
 
 priv const PARTY_MENTION: str = "pi.mentions.party"
 priv const PLACE_MENTION: str = "pi.mentions.workspace"
+priv const FILE_MENTION: str = "pi.files.file"
+priv const FILE_SCHEMA: str = r#"{"type":"object","properties":{"machine":{"type":"string","minLength":1,"maxLength":200,"pattern":"^(?!\\.\\.?$)[^/\\\\?#%\\s]+$"},"path":{"type":"string","minLength":1,"maxLength":4096,"pattern":"^(?:/|(?:/(?!\\.\\.?(?:/|$))[^/\\x00]+)+)$|^(?:[A-Za-z]:|\\\\\\\\(?!(?:\\.\\.?|\\?)\\\\)[^\\\\/\\x00]+\\\\(?!\\.\\.?\\\\)[^\\\\/\\x00]+)\\\\(?:(?!\\.\\.?(?:\\\\|$))[^\\\\/\\x00]+(?:\\\\(?!\\.\\.?(?:\\\\|$))[^\\\\/\\x00]+)*)?$"}},"required":["machine","path"],"additionalProperties":false}"#
 
 priv fn fields(subject: std.json.Value, names: Vec<str>) -> bool {
     if pi.keys(subject).len != names.len() { return false }
@@ -12,11 +14,19 @@ priv fn fields(subject: std.json.Value, names: Vec<str>) -> bool {
     true
 }
 
+priv fn valid_file(s: std.json.Value) -> bool {
+    if !fields(s, ["machine", "path"]) { return false }
+    let .Ok(schema) = try std.json.Value.parse(FILE_SCHEMA) else { return false }
+    let .Ok(check) = try pi.schema.compile(schema) else { return false }
+    check.check(s)
+}
+
 priv fn valid_subject(kind: str, s: std.json.Value) -> bool {
     if kind == SKILL {
         let n = pi.transcript.units(pi.text(s, "name"))
         return n > 0 && n <= 200 && fields(s, ["name"])
     }
+    if kind == FILE_MENTION { return valid_file(s) }
     if kind == PLACE_MENTION { return fields(s, ["workspace"]) }
     if kind == pi.things.MARKDOWN { return fields(s, ["workspace", "thing"]) }
     if kind != PARTY_MENTION { return true }
@@ -24,8 +34,13 @@ priv fn valid_subject(kind: str, s: std.json.Value) -> bool {
         (pi.text(s, "kind") == "agent" && fields(s, ["kind", "session"]))
 }
 
-priv fn readable(w: pi.things.World, db: pi.store.Store, p: std.json.Value, item: std.json.Value, skills: Vec<pi.resources.Resource>)
-    -> bool fails { pi.core.Error }
+priv fn file_work(w: pi.things.World, db: pi.store.Store, session: str, machine: str) -> bool fails { pi.core.Error } {
+    if machine != w.fixed(db, w.root, pi.things.DEVICE)? { return false }
+    w.answer(db, pi.things.agent(session), session, machine)?.ticks.contains("work")
+}
+
+priv fn readable(w: pi.things.World, db: pi.store.Store, session: str, p: std.json.Value, item: std.json.Value,
+    skills: Vec<pi.resources.Resource>) -> bool fails { pi.core.Error }
 {
     let kind = pi.text(item, "type")
     let s = pi.field(item, "subject")
@@ -33,6 +48,7 @@ priv fn readable(w: pi.things.World, db: pi.store.Store, p: std.json.Value, item
     if kind == SKILL { return skill_index(skills, pi.text(s, "name")).is_some() }
     if kind == PARTY_MENTION { return true }
     if kind == PLACE_MENTION { return w.role(db, p, pi.text(s, "workspace"))? > 0 }
+    if kind == FILE_MENTION { return file_work(w, db, session, pi.text(s, "machine"))? }
     if kind != pi.things.MARKDOWN { return false }
     let id = pi.text(s, "thing")
     let answer = w.open_at(db, p, id)?
@@ -45,7 +61,7 @@ priv fn availability(w: pi.things.World, db: pi.store.Store, session: str, args:
     let result = Vec.new<str>()
     let p = pi.things.agent(session)
     for item in pi.items(pi.field(args, "mentions")) {
-        result.push(if readable(w, db, p, item, skills)? { "readable" } else { "unavailable" })
+        result.push(if readable(w, db, session, p, item, skills)? { "readable" } else { "unavailable" })
     }
     pi.strings(result)
 }
@@ -112,8 +128,127 @@ priv fn workspace_excerpt(w: pi.things.World, db: pi.store.Store, p: std.json.Va
     e.text = "Workspace \"$name\" ($id), a $kind.\n$defaults\nIts things: pi__things__workspace__things({ workspace: \"$id\" })."
 }
 
+priv struct FileEntry {
+    name: str,
+    folder: bool,
+}
+
+priv fn image_mime(head: [u8]) -> Option<str> {
+    if head.len >= 8 && head[0] == 137 && head[1] == 80 && head[2] == 78 && head[3] == 71 &&
+        head[4] == 13 && head[5] == 10 && head[6] == 26 && head[7] == 10 { return .Some("image/png") }
+    if head.len >= 3 && head[0] == 255 && head[1] == 216 && head[2] == 255 { return .Some("image/jpeg") }
+    if head.len >= 6 && (std.bytes.starts_with(head, "GIF87a") || std.bytes.starts_with(head, "GIF89a")) {
+        return .Some("image/gif")
+    }
+    if head.len >= 12 && std.bytes.starts_with(head, "RIFF") && std.bytes.starts_with(head[8..head.len], "WEBP") {
+        return .Some("image/webp")
+    }
+    .None
+}
+
+priv fn read_chunk(fd: std.os.Fd, start: u64, len: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(len)
+    while buf.len() < len {
+        let n = std.sys.Fs.read_at(fd, start + buf.len(), len - buf.len(), mut buf)?
+        if n == 0 { break }
+    }
+    buf
+}
+
+priv fn file_failed(mut e: pi.transcript.Expansion, reason: str) {
+    e.outcome = "failed"
+    e.reason = reason.clone()
+}
+
+priv fn file_expansion(path: str, budget: u64, mut e: pi.transcript.Expansion) needs { std.sys.Fs } {
+    let real = match try std.sys.Fs.resolve(path) {
+        .Ok(r) => r
+        .Err(err) => {
+            file_failed(mut e, if err.kind == .NotFound { "not found on the machine" } else { "the machine could not read it" })
+            return
+        }
+    }
+    let st = match try std.sys.Fs.lstat(real) {
+        .Ok(s) => s
+        .Err(err) => {
+            file_failed(mut e, if err.kind == .NotFound { "not found on the machine" } else { "the machine could not read it" })
+            return
+        }
+    }
+    if st.kind == .Dir {
+        let .Ok(rows) = try std.sys.Fs.list(real) else { file_failed(mut e, "the machine could not read it"); return }
+        let entries = Vec.new<FileEntry>()
+        for row in rows { entries.push(FileEntry { name: row.name.clone(), folder: row.kind == .Dir }) }
+        entries.sort_by { a, b =>
+            if a.folder != b.folder { return if a.folder { .Less } else { .Greater } }
+            a.name.cmp(b.name)
+        }
+        let names = Vec.new<str>()
+        let shown = pi.min(entries.len(), 200)
+        for i in 0..shown {
+            let entry = entries[i]
+            names.push(if entry.folder { "${entry.name}/" } else { entry.name.clone() })
+        }
+        e.text = if names.is_empty() { "(empty folder)" } else { std.text.join(names, "\n") }
+        if entries.len() > shown {
+            e.reason = "${entries.len() - shown} more entries; list them with your tools ($real)"
+        }
+        return
+    }
+    let fd = match try std.sys.Fs.open(real, .ReadNonBlock) {
+        .Ok(f) => move f
+        .Err(err) => {
+            file_failed(mut e, if err.kind == .NotFound { "not found on the machine" } else { "the machine could not read it" })
+            return
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = match try std.sys.Fs.stat_fd(fd) {
+        .Ok(i) => i
+        .Err(_) => { file_failed(mut e, "the machine could not read it"); return }
+    }
+    let size = info.len
+    let head = match try read_chunk(fd, 0, pi.min(size, 12)) {
+        .Ok(b) => b
+        .Err(_) => { file_failed(mut e, "the machine could not read it"); return }
+    }
+    if size <= 20971520 {
+        if image_mime(head.view_of()) is .Some(mime) {
+            let bytes = match try read_chunk(fd, 0, size) {
+                .Ok(b) => b
+                .Err(_) => { file_failed(mut e, "the machine could not read it"); return }
+            }
+            e.images.push((mime, std.enc.base64_str(bytes.view_of(), .Standard)))
+            return
+        }
+    }
+    let bytes = match try read_chunk(fd, 0, pi.min(size, budget)) {
+        .Ok(b) => b
+        .Err(_) => { file_failed(mut e, "the machine could not read it"); return }
+    }
+    let raw = bytes.view_of()
+    if std.bytes.find_byte(raw, 0, raw.len, 0) < raw.len {
+        e.reason = "a binary file of $size bytes; not shown"
+        return
+    }
+    let more = bytes.len() < size
+    let end = if more { pi.complete_prefix(raw) } else { raw.len }
+    let decoded = match try std.text.from_utf8_slice(raw[0..end]) {
+        .Ok(text) => text
+        .Err(_) => { e.reason = "a binary file of $size bytes; not shown"; return }
+    }
+    let lines = decoded.split("\n")
+    let count = pi.min(lines.len(), 2000)
+    let shown = Vec.new<str>()
+    for i in 0..count { shown.push(lines[i].clone()) }
+    e.text = std.text.join(shown, "\n")
+    if more || lines.len() > 2000 {
+        e.reason = "the file goes on after line $count; read the rest with your read tool ($path)"
+    }
+}
+
 priv fn expand(w: pi.things.World, db: pi.store.Store, session: str, args: std.json.Value,
-    skills: Vec<pi.resources.Resource> = []) -> Vec<pi.transcript.Expansion> fails { pi.core.Error }
+    skills: Vec<pi.resources.Resource> = []) -> Vec<pi.transcript.Expansion> needs { std.sys.Fs } fails { pi.core.Error }
 {
     let parts = pi.items(pi.field(args, "parts"))
     let count = 0u64
@@ -146,6 +281,17 @@ priv fn expand(w: pi.things.World, db: pi.store.Store, session: str, args: std.j
             let id = pi.text(s, "workspace")
             e.attributes.push(("workspace", id.clone()))
             if read { workspace_excerpt(w, db, p, id, mut e)? }
+        } else if kind == FILE_MENTION {
+            let machine = pi.text(s, "machine")
+            let path = pi.text(s, "path")
+            e.attributes.push(("machine", machine.clone()))
+            e.attributes.push(("path", path.clone()))
+            if read {
+                if !file_work(w, db, session, machine)? {
+                    e.outcome = "unavailable"
+                    e.reason = "on a machine this session's agents may not work on; a person can give them Work there"
+                } else { file_expansion(path, budget, mut e) }
+            }
         } else if kind == pi.things.MARKDOWN {
             let id = pi.text(s, "thing")
             e.attributes.push(("kind", pi.transcript.agent_name(kind)))

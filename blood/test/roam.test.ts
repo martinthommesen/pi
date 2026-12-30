@@ -21,6 +21,7 @@ import {
 import { Project } from "../../apps/roam/plugins/coding/contract.ts";
 import { Machines } from "../../apps/roam/plugins/environments/contract.ts";
 import { FileShown, Files, FolderListing } from "../../apps/roam/plugins/files/contract.ts";
+import { FileMention } from "../../apps/roam/plugins/files/file-mention.ts";
 import { CodemodeKind } from "../../apps/roam/plugins/harness/codemode-kind.ts";
 import { ShownThings } from "../../apps/roam/plugins/harness/contract.ts";
 import { type FrameId, WidgetFrame, type WidgetId, WidgetKind } from "../../apps/roam/plugins/html-widgets/contract.ts";
@@ -1952,4 +1953,44 @@ it("browses Files through the device catalog, pages a directory and searches pat
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+
+it("expands file mentions with send-time permission checks and reads them as tools do", { timeout: 35000 }, async () => {
+	await scriptedSession(
+		(_request, i) => `Read file ${i}`,
+		async (client, workspace, turns, dir) => {
+			const holder = await agentView(client, workspace);
+			const place = withTicks(await client.get(Workspace, { workspace }, context), "make");
+			assert.ok(place);
+			const machine = holder.location.value!.machine;
+			const file = join(dir, "deploy.md");
+			writeFileSync(file, "step one\nstep two\n");
+			const chat = await mainChat(client, workspace);
+			const mentions = withTicks(
+				await client.get(Mentions, { session: sessionOf(workspace), conversation: ROOT_MAIN }, context),
+				"send",
+			);
+			assert.ok(mentions);
+			const ref = mentionPart(FileMention, { machine, path: file }, "deploy.md");
+			assert.deepEqual(
+				await mentions.check({ mentions: [{ type: ref.type, subject: ref.subject }] }, context),
+				["readable"],
+			);
+			await chat.submit({ requestId: "file", whenBusy: "followUp", parts: [ref] }, context);
+			await eventually(
+				() => JSON.stringify(chat.view.value).includes("Read file 0"),
+				() => chat.view.value,
+			);
+			const sent = JSON.stringify(turns[0]!.messages.at(-1));
+			assert.match(sent, /step one\\nstep two/);
+			assert.match(sent, /pi__files__file/);
+			assert.match(sent, /machine=/);
+			assert.match(sent, /path=/);
+			mentions.release();
+			chat.release();
+			place.release();
+			holder.release();
+		},
+	);
 });

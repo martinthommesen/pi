@@ -12,6 +12,7 @@ pub struct Expansion {
     reason: str = "",
     attributes: Vec<(str, str)> = [],
     text: str = "",
+    images: Vec<(str, str)> = [],
 }
 
 pub fn share(count: u64) -> u64 { pi.min(51200, INPUT_BYTES / pi.max(1, pi.min(count, READ_MENTIONS))) }
@@ -45,7 +46,8 @@ priv fn fit(s: str, size: u64) -> str {
     s[0..end].clone()
 }
 
-priv fn place(mut content: Vec<std.json.Value>, item: std.json.Value, e: Expansion, n: u64, limit: u64, mut left: u64)
+priv fn place(mut content: Vec<std.json.Value>, item: std.json.Value, e: Expansion, n: u64, limit: u64, mut left: u64,
+    mut images: u64)
     -> std.json.Value
 {
     let name = agent_name(pi.text(item, "type"))
@@ -54,6 +56,7 @@ priv fn place(mut content: Vec<std.json.Value>, item: std.json.Value, e: Expansi
     head = "$head label=\"${attribute(words(pi.text(item, "label")))}\""
     let outcome = e.outcome.clone()
     let body = ""
+    let kept = Vec.new<(str, str)>()
     if n > READ_MENTIONS {
         outcome = "over"
         head = "$head over=\"past this message's first 20 mentions: not read\""
@@ -68,20 +71,31 @@ priv fn place(mut content: Vec<std.json.Value>, item: std.json.Value, e: Expansi
         let overhead = head.len + " cut=\"\">".len + pi.max(CUT.len, attribute(words(cut)).len) + CLOSE.len
         body = fit(e.text, if left > overhead { pi.min(limit, left - overhead) } else { 0 })
         if body.len < e.text.len { cut = CUT }
+        let allowed = pi.min(images, 1u64)
+        for i in 0..pi.min(e.images.len(), allowed) { kept.push(e.images[i].clone()) }
+        if kept.len() < e.images.len() { cut = "images past this message's limit were left out" }
+        images -= kept.len()
         if !cut.is_empty() {
             outcome = "cut"
             head = "$head cut=\"${attribute(words(cut))}\""
         }
     }
-    let blocks = if body.is_empty() { 1u64 } else { 3u64 }
+    let has_body = !body.is_empty()
+    let has_content = has_body || !kept.is_empty()
+    let blocks = if has_content { 2 + (if has_body { 1u64 } else { 0u64 }) + kept.len() } else { 1u64 }
     let used = head.len
-    if body.is_empty() {
+    if !has_content {
         used += 2
         content.push(text_part("$head/>"))
     } else {
         used += 1 + body.len + CLOSE.len
         content.push(text_part("$head>"))
-        content.push(text_part(body))
+        if has_body { content.push(text_part(body)) }
+        for (mime, data) in kept {
+            content.push(pi.obj([
+                ("type", .Str("image")), ("mimeType", .Str(mime.clone())), ("data", .Str(data.clone())),
+            ]))
+        }
         content.push(text_part(CLOSE))
     }
     left -= pi.min(left, used)
@@ -93,11 +107,12 @@ priv fn place_all(mentions: Vec<std.json.Value>, expansions: Vec<Expansion>, mut
     -> Vec<std.json.Value>
 {
     let left = INPUT_BYTES
+    let images = 4u64
     let limit = share(mentions.len())
     let info = Vec.new<std.json.Value>()
     for i in 0..mentions.len() {
         let e = if i < expansions.len() { expansions[i].clone() } else { Expansion { outcome: "unavailable" } }
-        info.push(place(mut content, mentions[i], e, i + 1, limit, mut left))
+        info.push(place(mut content, mentions[i], e, i + 1, limit, mut left, mut images))
     }
     info
 }

@@ -39,3 +39,70 @@ test "preview and send use the agent role actually in effect, never a workspace 
         assert (try expand(w, db, id, pi.obj([("parts", pi.array([malformed]))]))).is_err()
     }
 }
+
+
+priv fn cleanup(path: str) needs { std.sys.Fs } { if (try std.sys.Fs.remove_tree(path)).is_err() { assert false } }
+
+test "file mentions read text, folders, images and binary files at send time" {
+    provide { std.sys.Host } {
+        let dir = pi.env.join(std.sys.Fs.resolve(".")?, ".file-mention-${pi.uuid()?}")
+        std.sys.Fs.create_dir(dir)?
+        defer cleanup(dir)
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = pi.things.open(mut db, 100)?
+        let owner = pi.things.person(w.owner)
+        let make = std.json.Value.parse(r#"{"kind":"pi.coding.project","input":{"folder":"/src/project"},"name":"Project"}"#)?
+        let project = pi.text(w.make(mut db, owner, w.root, make, true)?, "workspace")
+        let session = std.json.Value.parse(r#"{"kind":"pi.sessions.session","input":{},"name":"Agent"}"#)?
+        let id = pi.text(w.make(mut db, owner, project, session, true)?, "workspace")
+        let machine = w.fixed(db, w.root, pi.things.DEVICE)?
+        let text = pi.env.join(dir, "deploy.md")
+        pi.env.write_file(text, "# Deploy\nstep one\n")?
+        let subject = pi.obj([("machine", .Str(machine.clone())), ("path", .Str(text.clone()))])
+        let ref = pi.obj([("type", .Str("pi.files.file")), ("subject", subject)])
+        let check = pi.obj([("mentions", pi.array([ref.clone()]))])
+        let send = pi.obj([("parts", pi.array([ref.clone()]))])
+        assert pi.string_list(availability(w, db, id, check)?) == ["readable"]
+        let e = expand(w, db, id, send)?[0]
+        assert e.outcome == "expanded" && e.text == "# Deploy\nstep one\n"
+        assert e.attributes.contains(("machine", machine.clone())) && e.attributes.contains(("path", text.clone()))
+        let folder = pi.env.join(dir, "src")
+        std.sys.Fs.create_dir(folder)?
+        pi.env.write_file(pi.env.join(dir, "b.txt"), "")?
+        pi.env.write_file(pi.env.join(dir, "a.txt"), "")?
+        let folder_ref = pi.obj([("type", .Str("pi.files.file")), ("subject", pi.obj([("machine", .Str(machine.clone())), ("path", .Str(dir.clone()))]))])
+        let listed = expand(w, db, id, pi.obj([("parts", pi.array([folder_ref]))]))?[0]
+        assert listed.text == "src/\na.txt\nb.txt\ndeploy.md"
+        let binary = pi.env.join(dir, "blob.bin")
+        let raw: Vec<u8> = [1, 2, 0, 3]
+        pi.env.write_file(binary, raw.view_of())?
+        let binary_ref = pi.obj([("type", .Str("pi.files.file")), ("subject", pi.obj([("machine", .Str(machine.clone())), ("path", .Str(binary.clone()))]))])
+        let blob = expand(w, db, id, pi.obj([("parts", pi.array([binary_ref]))]))?[0]
+        assert blob.text.is_empty() && blob.reason == "a binary file of 4 bytes; not shown"
+        let pixel = std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", .Standard)?
+        let image = pi.env.join(dir, "shot.png")
+        pi.env.write_file(image, pixel.view_of())?
+        let image_ref = pi.obj([("type", .Str("pi.files.file")), ("subject", pi.obj([("machine", .Str(machine.clone())), ("path", .Str(image.clone()))]))])
+        let shot = expand(w, db, id, pi.obj([("parts", pi.array([image_ref]))]))?[0]
+        assert shot.text.is_empty() && shot.images.len() == 1 && shot.images[0].0 == "image/png"
+        assert shot.images[0].1 == "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+        let missing = pi.obj([("type", .Str("pi.files.file")), ("subject", pi.obj([("machine", .Str(machine.clone())), ("path", .Str(pi.env.join(dir, "gone.txt")))]))])
+        let gone = expand(w, db, id, pi.obj([("parts", pi.array([missing]))]))?[0]
+        assert gone.outcome == "failed" && gone.reason == "not found on the machine"
+        let accent = pi.env.join(dir, "accent.txt")
+        pi.env.write_file(accent, "ab\u{e9}c")?
+        let cut = pi.transcript.Expansion {}
+        file_expansion(accent, 3, mut cut)
+        assert cut.text == "ab" && cut.reason.contains("after line 1")
+        let home = tool_context(pi.things.WORKSPACE, owner, one("workspace", w.root))
+        let grant = pi.obj([("thing", .Str(machine.clone())), ("party", pi.things.agent(id)), ("role", .Str("none"))])
+        let _ = w.invoke(mut db, home, "setRole", grant)?
+        assert pi.string_list(availability(w, db, id, check)?) == ["unavailable"]
+        let denied = expand(w, db, id, send)?[0]
+        assert denied.outcome == "unavailable" && denied.text.is_empty()
+        assert denied.reason.contains("may not work on")
+        let malformed = pi.obj([("type", .Str("pi.files.file")), ("subject", pi.obj([("machine", .Str(machine)), ("path", .Str("relative.txt"))]))])
+        assert (try expand(w, db, id, pi.obj([("parts", pi.array([malformed]))]))).is_err()
+    }
+}

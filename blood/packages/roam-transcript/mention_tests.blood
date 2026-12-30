@@ -31,3 +31,20 @@ test "mentions share bytes, never split a code point, limit to twenty and cut te
     for item in content { bytes += pi.text(item, "text").len }
     assert bytes <= INPUT_BYTES + 150
 }
+
+
+test "mention images stay inside the block and stop at four per message" {
+    let many = Vec.new<std.json.Value>()
+    let expanded = Vec.new<Expansion>()
+    for i in 0..5 {
+        many.push(one("type", "test"))
+        expanded.push(Expansion { images: [("image/png", "YQ==")] })
+    }
+    let content = Vec.new<std.json.Value>()
+    let info = place_all(many, expanded, mut content)
+    let images = content.filter { item => pi.text(item, "type") == "image" }
+    assert images.len() == 4
+    assert pi.text(info[0], "outcome") == "expanded" && pi.count(info[0], "blocks") == 3
+    assert pi.text(info[4], "outcome") == "cut" && pi.count(info[4], "blocks") == 1
+    assert pi.text(content[0], "text").starts_with("<mention n=\"1\"")
+}
