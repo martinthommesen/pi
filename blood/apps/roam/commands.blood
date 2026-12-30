@@ -1,0 +1,148 @@
+// CLI client for the owner-only command socket: `login --link` and `status` against a running server.
+namespace pi.roamd
+
+priv fn failed(message: str) -> pi.core.Error { pi.host.error("unavailable", message) }
+
+priv fn clean_error(message: str) -> str {
+    if message.starts_with("pi-roam: ") { message[9..message.len].clone() } else { message.clone() }
+}
+
+priv fn command_error(message: str) -> pi.core.Error {
+    pi.host.error("unavailable", clean_error(message))
+}
+
+/// The flags naming this Pi, as typed after a command this one prints.
+pub fn which_pi(pi_given: bool, name: str, dir: str) -> str {
+    if pi_given { return " --pi $name" }
+    if !dir.is_empty() { return " --dir ${std.json.Value.Str(dir.clone()).encode()}" }
+    ""
+}
+
+/// Whether `host` is a bare host name a proxy may forward to.
+pub fn valid_public_host(host: str) -> bool {
+    if host.is_empty() || host.len > 260 { return false }
+    for i in 0..host.len {
+        let b = host.byte(i)
+        if b <= 32 || b == 47 || b == 92 || b == 58 && i == 0 { return false }
+    }
+    true
+}
+
+/// The line with owner link `link` at the host name a proxy forwards; the fragment stays the same one-time token.
+pub fn through_proxy(link: str, public_host: str) -> str {
+    let after_scheme = 0u64
+    for i in 0..link.len {
+        if i + 2 < link.len && link.byte(i) == 58 && link.byte(i + 1) == 47 && link.byte(i + 2) == 47 {
+            after_scheme = i + 3
+            break
+        }
+    }
+    let slash = link.len
+    for i in after_scheme..link.len {
+        if link.byte(i) == 47 { slash = i; break }
+    }
+    let rest = if slash < link.len { link[slash..link.len].clone() } else { "/" }
+    "or through the proxy: https://${public_host}${rest}"
+}
+
+/// `pi-roam login --link`: print a fresh owner link from the running server, once for ten minutes.
+pub fn login_link(data_dir: str, public_host: str, which: str)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc } fails { pi.core.Error, std.sys.IoError }
+{
+    let request = pi.obj([("kind", .Str("command")), ("name", .Str("owner-link"))])
+    let reply = pi.roamcommands.exchange(data_dir, request, pi.roamcommands.ASK_MS)
+    let link = match move reply {
+        .Answered { value } => {
+            let kind = pi.text(value, "kind")
+            if kind == "unknown" {
+                fail failed("this Pi makes no sign-in links: its sign-in plugin is off")
+            }
+            if kind == "failed" {
+                fail command_error(pi.text(value, "error"))
+            }
+            if kind != "answer" || !pi.field(value, "value").is_str() {
+                fail failed("the server on $data_dir gave no owner link")
+            }
+            pi.text(value, "value")
+        }
+        .None => fail failed("not running: start the Pi with `pi-roam server --stdio --http` first")
+        .Silent => fail failed("the server on $data_dir does not answer")
+        .Failed { error } => fail command_error(error)
+    }
+    std.sys.Stdio.write_out("Open $link\n")?
+    if !public_host.is_empty() {
+        std.sys.Stdio.write_out("${through_proxy(link, public_host)}\n")?
+    }
+    std.sys.Stdio.write_out("It works once, for 10 minutes. `pi-roam login$which` makes a new one.\n")?
+}
+
+priv fn row(label: str, value: str) -> str {
+    let padded = label.clone()
+    while padded.len < 16 { padded.push(" ") }
+    "  $padded$value\n"
+}
+
+priv fn joined(values: [std.json.Value], empty: str) -> str {
+    if values.is_empty() { return empty.clone() }
+    let out = ""
+    for value in values {
+        if !out.is_empty() { out.push(" ") }
+        match value {
+            .Str(text) => out.push(text.clone())
+            .Number(number) => out.push(number.text.clone())
+            _ => ()
+        }
+    }
+    out
+}
+
+/// `pi-roam status`: say whether the running server answers and what it is; exit 1 when it does not run.
+pub fn status(data_dir: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
+    let request = pi.obj([("kind", .Str("status"))])
+    let reply = pi.roamcommands.exchange(data_dir, request, pi.roamcommands.ASK_MS)
+    match move reply {
+        .Answered { value } => {
+            let kind = pi.text(value, "kind")
+            if kind == "running" {
+                let out = "running\n"
+                out.push(row("data directory", data_dir.clone()))
+                out.push(row("port", "${pi.count(value, "port")}"))
+                let host = pi.text(value, "host", "127.0.0.1")
+                let listens = if host == "0.0.0.0" { "0.0.0.0 (every IPv4 interface)" } else { host }
+                out.push(row("listens on", listens))
+                let hosts = joined(pi.items(pi.field(value, "publicHosts")), "")
+                if !hosts.is_empty() { out.push(row("start's hosts", hosts)) }
+                out.push(row("pid", "${pi.count(value, "pid")}"))
+                out.push(row("workers", joined(pi.items(pi.field(value, "workers")), "none")))
+                out.push(row("version", pi.text(value, "version")))
+                if pi.field(value, "build").is_str() { out.push(row("build", pi.text(value, "build"))) }
+                out.push(row("started", pi.iso_time(pi.count(value, "startedAt"))))
+                let failing = joined(pi.items(pi.field(value, "failing")), "")
+                if !failing.is_empty() { out.push(row("failing", failing)) }
+                std.sys.Stdio.write_out(out)?
+                return 0
+            }
+            if kind == "starting" {
+                let out = "starting\n"
+                out.push(row("data directory", data_dir.clone()))
+                out.push(row("pid", "${pi.count(value, "pid")}"))
+                std.sys.Stdio.write_out(out)?
+                return 1
+            }
+            std.sys.Stdio.write_out("not running\n  data directory  $data_dir\n")?
+            1
+        }
+        .None => {
+            std.sys.Stdio.write_out("not running\n  data directory  $data_dir\n")?
+            1
+        }
+        .Silent => {
+            std.sys.Stdio.write_out("not answering\n  data directory  $data_dir\n")?
+            1
+        }
+        .Failed { error } => {
+            std.sys.Stdio.write_out("not answering\n  data directory  $data_dir\n  ${clean_error(error)}\n")?
+            1
+        }
+    }
+}

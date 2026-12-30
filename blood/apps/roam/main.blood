@@ -1,7 +1,7 @@
 // Pi Roam's trusted local transport. Each process owns one Chord writer for its data directory.
 namespace pi.roamd
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process, std.sys.Unix } {
     provide { std.os.Libc, pi.env.Pipe, pty.PtySys } {
         try { run(std.os.args())? } catch {
             pi.core.Error { message, .. } => { std.sys.Stdio.eprintln("pi-roam: ${pi.visible(message, true)}"); 1u8 }
@@ -12,7 +12,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cloc
 
 priv fn invalid(message: str) -> pi.core.Error { pi.host.error("invalid/args", message) }
 
-priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process, std.os.Libc, pi.env.Pipe, pty.PtySys }
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process, std.sys.Unix, std.os.Libc, pi.env.Pipe, pty.PtySys }
     fails { pi.core.Error, std.sys.IoError }
 {
     let dir = ""
@@ -23,6 +23,9 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env
     let stdio = false
     let http = false
     let public_host = ""
+    let link = false
+    let radius = false
+    let pi_given = false
     let port = 0u16
     let i = 0u64
     while i < args.len() {
@@ -33,7 +36,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env
             "--version" => { std.sys.Stdio.write_out("${pi.core.VERSION}\n")?; return 0 }
             "--pi" | "--dir" => {
                 if !dir.is_empty() || !named.is_empty() || i == args.len() || args[i].is_empty() { fail invalid("Choose one --pi NAME or --dir PATH") }
-                if flag == "--pi" { named = args[i].clone() } else { dir = args[i].clone() }
+                if flag == "--pi" { named = args[i].clone(); pi_given = true } else { dir = args[i].clone() }
                 i += 1
             }
             "--agent-dir" => {
@@ -44,6 +47,8 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env
             "--json" => json = true
             "--stdio" => stdio = true
             "--http" => http = true
+            "--link" => link = true
+            "--radius" => radius = true
             "--public-host" => {
                 if !public_host.is_empty() || i == args.len() || args[i].is_empty() { fail invalid("Choose one --public-host NAME") }
                 public_host = args[i].clone()
@@ -56,7 +61,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env
                 port = parsed.to_u16()
                 i += 1
             }
-            "server" | "paths" => {
+            "server" | "paths" | "login" | "status" => {
                 if !command.is_empty() { fail invalid("Choose one command") }
                 command = flag.clone()
             }
@@ -65,15 +70,31 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env
     }
     if named.is_empty() { named = "default" }
     let folders = pi.roam.directories(named, dir)?
-    if !public_host.is_empty() && (!http || command != "server") { fail invalid("Use --public-host with server --http") }
     if command.is_empty() { usage()?; return 0 }
+    if !public_host.is_empty() && !((command == "server" && http) || command == "login") {
+        fail invalid("Use --public-host with server --http or login")
+    }
     if command == "paths" && !stdio { paths(dirs(folders), json)?; return 0 }
+    if command == "login" {
+        if radius { fail invalid("Radius sign-in is not available in this build") }
+        if !link { fail invalid("not interactive: add --link (opens on this machine)") }
+        if stdio || http || json || port != 0 { fail invalid("Use login --link [--public-host NAME] [--pi NAME | --dir PATH]") }
+        if !public_host.is_empty() && !valid_public_host(public_host) { fail invalid("Invalid --public-host value") }
+        login_link(folders.server.data, public_host, which_pi(pi_given, named, dir))?
+        return 0
+    }
+    if command == "status" {
+        if link || radius || stdio || http || json || !public_host.is_empty() || port != 0 { fail invalid("Use status [--pi NAME | --dir PATH]") }
+        return status(folders.server.data)?
+    }
+    if link || radius { fail invalid("Use --link or --radius with login") }
     if command != "server" || !stdio || json { fail invalid("Use server --stdio [--http [--port N]] or paths [--json]") }
     if agent_dir.is_empty() { agent_dir = pi.env.join(folders.server.config, "agent") }
     let app = pi.roam.open_local(folders.server.data, agent_dir)?
     defer pi.roam.Server.close(move app)
     if !public_host.is_empty() { app.world.allow_host(public_host)? }
-    serve(mut app, http, port)?
+    let started_at = pi.now()
+    serve(mut app, http, port, folders.server.data, public_host, started_at)?
     0
 }
 
@@ -81,8 +102,8 @@ priv fn usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("Usage: pi-roam paths [--json] | server --stdio [--http [--port N] [--public-host NAME]] [--pi NAME | --dir PATH] [--agent-dir PATH]\nRun a local Chord server for a trusted client on stdin and stdout.\n")?
 }
 
-priv fn serve(mut app: pi.roam.Server, http: bool, port: u16)
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process, std.os.Libc, pi.env.Pipe, pty.PtySys } fails { pi.core.Error, std.sys.IoError }
+priv fn serve(mut app: pi.roam.Server, http: bool, port: u16, data_dir: str, public_host: str, started_at: u64)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process, std.sys.Unix, std.os.Libc, pi.env.Pipe, pty.PtySys } fails { pi.core.Error, std.sys.IoError }
 {
     let now = std.sys.Clock.now() / 1000000
     let principal = if http { app.local_principal(pi.now())? } else { pi.roam.person("local", "Owner") }
@@ -91,17 +112,24 @@ priv fn serve(mut app: pi.roam.Server, http: bool, port: u16)
     if http {
         let host = pi.roam.HttpHost.open(port)?
         defer pi.roam.HttpHost.close(move host)
-        std.sys.Stdio.eprintln("pi-roam: listening http://127.0.0.1:${pi.roam.HttpHost.port(host)}")
+        let bound_port = pi.roam.HttpHost.port(host)
+        let hosts = Vec.new<str>()
+        if !public_host.is_empty() { hosts.push(public_host.clone()) }
+        let commands = pi.roamcommands.Host.open(data_dir, bound_port, move hosts, started_at)?
+        defer pi.roamcommands.Host.close(move commands)
+        std.sys.Stdio.eprintln("pi-roam: listening http://127.0.0.1:$bound_port")
         loop {
             let tick = std.sys.Clock.now() / 1000000
             app.drive(tick)?
             let progress = pi.roam.HttpHost.poll(mut host, mut app, tick)
+            let command_progress = pi.roamcommands.Host.poll(mut commands, mut app, tick)
             for frame in peer.flush(mut app.host, tick)? {
                 let packet = pi.remote.packet(frame.view_of())?
                 std.sys.Stdio.write_out(packet.view_of())?
             }
+            if pi.roamcommands.Host.stopping(commands) { break }
             if packets.next()? is .Some(frame) { peer.receive(mut app.host, move frame, tick)?; continue }
-            if !pi.env.input_ready(if progress { 0u32 } else if app.busy() { 3u32 } else { 10u32 }) { continue }
+            if !pi.env.input_ready(if progress || command_progress { 0u32 } else if app.busy() { 3u32 } else { 10u32 }) { continue }
             let input = std.bytes.Bytes.new()
             if std.sys.Stdio.read_in(mut input)? == 0 { break }
             packets.feed(input.view_of())

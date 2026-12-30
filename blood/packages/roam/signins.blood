@@ -1,0 +1,292 @@
+// Sign-in management objects, their queries and authorization.
+namespace pi.signin
+
+pub const MINE: str = "pi.sign-in.mine"
+pub const PEOPLE: str = "pi.sign-in.people"
+pub const SIGN_INS_CONTRACT: str = "pi.sign-in.sign-ins"
+pub const DEVICE_LINKS_CONTRACT: str = "pi.sign-in.device-links"
+pub const MINE_PAGE: u64 = 50
+
+/// Per-server sign-in state: list pages, the current owner link and the device-link address configuration.
+pub struct Host {
+    priv pages: Map<str, u64> = Map.new<str, u64>(),
+    priv owner: OwnerLink = OwnerLink.new(),
+    priv revoked: Vec<str> = Vec.new<str>(),
+    pub hosts: Vec<str> = Vec.new<str>(),
+    pub hosted: str = "",
+}
+
+/// An empty sign-in host.
+pub fn Host.new() -> Host { Host {} }
+
+/// Drop the page state of an identity whose object closed.
+pub fn Host.release(mut host: Host, identity: str) {
+    let _ = host.pages.remove(identity)
+}
+
+/// Take the sign-in ids whose rows ended since the last call, so the caller can close their open links.
+pub fn take_revoked(mut host: Host) -> Vec<str> {
+    let gone = host.revoked.clone()
+    host.revoked = Vec.new<str>()
+    gone
+}
+
+priv fn invalid(message: str) -> pi.core.Error { pi.host.error("invalid/args", "sign-in: $message") }
+priv fn denied(message: str) -> pi.core.Error { pi.host.error("forbidden", message) }
+priv fn waiting(_ctx: pi.host.Context) -> pi.host.Decision {
+    .Wait(pi.host.error("unavailable", "Waiting for sign-in access"))
+}
+
+priv fn is_owner(w: pi.things.World, db: pi.store.Store, person: str) -> bool fails { pi.core.Error } {
+    if person.is_empty() { return false }
+    let row = w.person(db, person)?
+    !row.is_null() && pi.count(row, "owner") == 1
+}
+
+/// Providers for the person-owned and owner-only sign-in objects.
+pub fn providers() -> Vec<pi.host.Provider> fails { pi.core.Error } {
+    let result = Vec.new<pi.host.Provider>()
+    for name in [MINE, PEOPLE] {
+        result.push(pi.host.Provider {
+            plugin: "pi.sign-in", revision: "1", history: pi.contract.history(contract(name)?), admit: .Some(waiting),
+        })
+    }
+    result
+}
+
+/// Authorize the sign-in objects: `MySignIns` is a person's own, `PeopleSignIns` is owners only.
+pub fn decide(w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context) -> pi.host.Decision fails { pi.core.Error } {
+    let p = ctx.principal
+    let person = pi.text(p, "person")
+    if ctx.name == MINE {
+        if pi.text(p, "kind") == "person" && !person.is_empty() { return .Allow { ticks: [], data: pi.obj([]) } }
+        return .Deny("sign-in: `MySignIns` is a person's own")
+    }
+    if ctx.name == PEOPLE {
+        if pi.text(p, "kind") == "person" && is_owner(w, db, person)? { return .Allow { ticks: [], data: pi.obj([]) } }
+        return .Deny("sign-in: owner only")
+    }
+    .Deny("sign-in: unknown sign-in object")
+}
+
+/// Initial state of a sign-in object.
+pub fn initial(mut host: Host, w: pi.things.World, mut db: pi.store.Store, ctx: pi.host.Context) -> std.json.Value
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    if ctx.name == MINE { return mine_state(mut host, mut db, ctx)? }
+    if ctx.name == PEOPLE {
+        let p = ctx.principal
+        if pi.text(p, "kind") != "person" || !is_owner(w, db, pi.text(p, "person"))? {
+            fail denied("sign-in: owner only")
+        }
+        return people_state(mut db)?
+    }
+    fail invalid("unknown sign-in object")
+}
+
+/// Invoke a method on `MySignIns` or `PeopleSignIns`, recording sign-in ids whose links must close.
+pub fn invoke(mut host: Host, w: pi.things.World, mut db: pi.store.Store, ctx: pi.host.Context, method: str,
+    args: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    if ctx.name == MINE { return mine_invoke(mut host, mut db, ctx, method, args)? }
+    if ctx.name == PEOPLE { return people_invoke(mut host, w, mut db, ctx, method, args)? }
+    fail invalid("unknown sign-in object")
+}
+
+priv fn provider_title(provider: str) -> Option<std.json.Value> {
+    match provider {
+        "owner" | "link" | "invite" => Option.Some(pi.obj([
+            ("namespace", .Str("pi.sign-in")), ("key", .Str(provider.clone())),
+            ("params", pi.array(Vec.new<std.json.Value>())),
+        ])),
+        _ => Option.None
+    }
+}
+
+priv fn mine_row(row: std.json.Value) -> std.json.Value {
+    let fields = Vec.new<(str, std.json.Value)>()
+    fields.push(("signIn", pi.field(row, "signIn")))
+    fields.push(("provider", pi.field(row, "provider")))
+    if provider_title(pi.text(row, "provider")) is .Some(via) { fields.push(("via", via)) }
+    fields.push(("label", pi.field(row, "label")))
+    fields.push(("kind", pi.field(row, "kind")))
+    fields.push(("createdAt", pi.field(row, "createdAt")))
+    fields.push(("lastUsedAt", pi.field(row, "lastUsedAt")))
+    pi.obj(move fields)
+}
+
+priv fn mine_state(mut host: Host, mut db: pi.store.Store, ctx: pi.host.Context) -> std.json.Value
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let p = ctx.principal
+    let person = pi.text(p, "person")
+    if pi.text(p, "kind") != "person" || person.is_empty() { fail denied("sign-in: `MySignIns` is a person's own") }
+    let limit = host.pages.lookup(ctx.identity) ?? MINE_PAGE
+    let filter = pi.obj([("eq", pi.strings(["person", person.clone()]))])
+    let q = pi.store.Query {
+        table: SIGN_INS.clone(), filter, order: ["lastUsedAt", "signIn"], desc: true,
+    }
+    let page = db.page(q, limit + 1)?
+    let all = pi.items(pi.field(page, "items"))
+    let more = all.len > limit
+    let rows = Vec.new<std.json.Value>()
+    for i in 0..pi.min(all.len, limit) { rows.push(mine_row(all[i])) }
+    pi.obj([("list", pi.obj([("rows", pi.array(move rows)), ("moreAfter", .Bool(more))]))])
+}
+
+priv fn mine_invoke(mut host: Host, mut db: pi.store.Store, ctx: pi.host.Context, method: str, args: std.json.Value)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    let c = contract(MINE)?
+    let .Some(i) = c.find(method) else { fail invalid("unknown method") }
+    if !c.members[i].accepts(args) { fail invalid("invalid $method arguments") }
+    let p = ctx.principal
+    let person = pi.text(p, "person")
+    if pi.text(p, "kind") != "person" || person.is_empty() { fail denied("sign-in: `MySignIns` is a person's own") }
+    match method {
+        "more" => {
+            let page = host.pages.lookup(ctx.identity) ?? MINE_PAGE
+            host.pages.insert(ctx.identity.clone(), page + MINE_PAGE)
+            .Null
+        }
+        "revoke" => {
+            let sign_in = pi.text(args, "signIn")
+            let ended = revoke(mut db, person, sign_in)?
+            if ended { host.revoked.push(sign_in) }
+            .Bool(ended)
+        }
+        "linkDevice" => {
+            let at = device_link_origin(pi.text(args, "origin"), host.hosts, host.hosted)?
+            let made = device_mint(mut db, person, pi.now())?
+            pi.obj([
+                ("url", .Str(device_link_url(at, pi.text(made, "token")))),
+                ("expiresAt", pi.field(made, "expiresAt")),
+            ])
+        }
+        _ => fail invalid("unknown method")
+    }
+}
+
+priv fn person_row(person: str, count: u64, last_used_at: u64) -> std.json.Value {
+    pi.obj([("person", .Str(person.clone())), ("count", pi.number(count)), ("lastUsedAt", pi.number(last_used_at))])
+}
+
+/// One row per person with at least one sign-in, by person id: how many, and the latest last use.
+pub fn people_rows(mut db: pi.store.Store) -> Vec<std.json.Value> needs { std.sys.Fs } fails { pi.core.Error } {
+    let q = pi.store.Query {
+        table: SIGN_INS.clone(), filter: .Null, order: ["person", "lastUsedAt", "signIn"], desc: false,
+    }
+    let result = Vec.new<std.json.Value>()
+    let current = ""
+    let count = 0u64
+    let last = 0u64
+    for row in pi.items(pi.field(db.page(q, 100000)?, "items")) {
+        let person = pi.text(row, "person")
+        if person != current {
+            if !current.is_empty() {
+                result.push(person_row(current, count, last))
+                count = 0
+                last = 0
+            }
+            current = person.clone()
+        }
+        count += 1
+        let at = pi.count(row, "lastUsedAt")
+        if at > last { last = at }
+    }
+    if !current.is_empty() { result.push(person_row(current, count, last)) }
+    result
+}
+
+priv fn people_state(mut db: pi.store.Store) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error } {
+    pi.obj([("people", pi.obj([
+        ("rows", pi.array(people_rows(mut db)?)), ("moreAfter", .Bool(false)),
+    ]))])
+}
+
+/// End every sign-in of a non-owner person, returning the ids whose links must close.
+pub fn end_sign_ins(mut db: pi.store.Store, w: pi.things.World, person: str) -> Vec<str>
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    if is_owner(w, db, person)? {
+        fail pi.host.error("invalid/args", "Owners can't be signed out here.")
+    }
+    revoke_of(mut db, [person.clone()])?
+}
+
+priv fn people_invoke(mut host: Host, w: pi.things.World, mut db: pi.store.Store, ctx: pi.host.Context, method: str,
+    args: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let c = contract(PEOPLE)?
+    let .Some(i) = c.find(method) else { fail invalid("unknown method") }
+    if !c.members[i].accepts(args) { fail invalid("invalid $method arguments") }
+    let p = ctx.principal
+    if pi.text(p, "kind") != "person" || !is_owner(w, db, pi.text(p, "person"))? {
+        fail denied("sign-in: owner only")
+    }
+    match method {
+        "endSignIns" => {
+            let gone = end_sign_ins(mut db, w, pi.text(args, "person"))?
+            for id in gone { host.revoked.push(id.clone()) }
+            .Null
+        }
+        _ => fail invalid("unknown method")
+    }
+}
+
+/// End sign-ins and unused device links of persons removed from the Pi, returning the sign-in ids to close.
+pub fn removed(mut db: pi.store.Store, persons: Vec<str>) -> Vec<str>
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    device_forget(mut db, persons)?
+    revoke_of(mut db, persons)?
+}
+
+/// Strip a sign-in row to the public query shape, without its hash or person column.
+priv fn shown_row(row: std.json.Value) -> std.json.Value {
+    pi.obj([
+        ("signIn", pi.field(row, "signIn")), ("provider", pi.field(row, "provider")),
+        ("subject", pi.field(row, "subject")), ("label", pi.field(row, "label")),
+        ("kind", pi.field(row, "kind")), ("principal", pi.field(row, "principal")),
+        ("createdAt", pi.field(row, "createdAt")), ("lastUsedAt", pi.field(row, "lastUsedAt")),
+    ])
+}
+
+/// The `SignIns.rows` named queries, each a page of public rows.
+pub fn rows(mut db: pi.store.Store, query: str, args: std.json.Value, limit: u64 = 100, after: str = "")
+    -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let q = match query {
+        "ofPersonByLastUse" => {
+            let person = pi.text(args, "person")
+            if person.is_empty() { fail invalid("person is required") }
+            pi.store.Query {
+                table: SIGN_INS.clone(), filter: pi.obj([("eq", pi.strings(["person", person]))]),
+                order: ["lastUsedAt", "signIn"], desc: true,
+            }
+        }
+        "ofIdentity" => {
+            let provider = pi.text(args, "provider")
+            let subject = pi.text(args, "subject")
+            pi.store.Query {
+                table: SIGN_INS.clone(), filter: pi.obj([("and", pi.array([
+                    pi.obj([("eq", pi.strings(["provider", provider]))]),
+                    pi.obj([("eq", pi.strings(["subject", subject]))]),
+                ]))]), order: ["signIn"], desc: false,
+            }
+        }
+        "ofProvider" => {
+            let provider = pi.text(args, "provider")
+            pi.store.Query {
+                table: SIGN_INS.clone(), filter: pi.obj([("eq", pi.strings(["provider", provider]))]),
+                order: ["subject", "signIn"], desc: false,
+            }
+        }
+        "all" => pi.store.Query { table: SIGN_INS.clone(), filter: .Null, order: ["signIn"], desc: false },
+        _ => fail invalid("unknown rows query")
+    }
+    let page = db.page(q, limit, after)?
+    let items = Vec.new<std.json.Value>()
+    for row in pi.items(pi.field(page, "items")) { items.push(shown_row(row)) }
+    pi.extend(move page, [("items", pi.array(move items))])
+}

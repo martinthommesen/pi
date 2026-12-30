@@ -2,6 +2,8 @@
 namespace pi.signin
 
 pub const SIGN_INS: str = "pi.signin.store:pi.signin.sign-ins"
+pub const DEVICE_LINKS: str = "pi.signin.store:pi.signin.device-links"
+pub const IDENTITIES: str = "pi.signin.store:pi.signin.identities"
 pub const IDLE_MS: u64 = 400 * 24 * 60 * 60 * 1000
 pub const TOUCH_MS: u64 = 60 * 1000
 
@@ -23,6 +25,17 @@ pub fn prepare(mut db: pi.store.Store) needs { std.sys.Fs } fails { pi.core.Erro
         }
     }"#) else { fail failed("Invalid sign-ins table") }
     let _ = db.prepare(pi.store.define("pi.signin.store", "pi.signin.sign-ins", shape)?)?
+    let .Ok(links) = try std.json.Value.parse(r#"{
+        "version":1,"key":["person"],
+        "columns":{"person":{"type":"str"},"hash":{"type":"str"},"expiresAt":{"type":"int"}}
+    }"#) else { fail failed("Invalid device-links table") }
+    let _ = db.prepare(pi.store.define("pi.signin.store", "pi.signin.device-links", links)?)?
+    let .Ok(identities) = try std.json.Value.parse(r#"{
+        "version":1,"key":["provider","subject"],
+        "columns":{"provider":{"type":"str"},"subject":{"type":"str"},"person":{"type":"str"}},
+        "indexes":{"by_person":["person","provider","subject"]}
+    }"#) else { fail failed("Invalid identities table") }
+    let _ = db.prepare(pi.store.define("pi.signin.store", "pi.signin.identities", identities)?)?
 }
 
 pub fn new_token(bytes: u64) -> str needs { std.sys.Random } fails { pi.core.Error } {
@@ -112,14 +125,34 @@ pub fn revoke_of(mut db: pi.store.Store, persons: Vec<str>) -> Vec<str>
     needs { std.sys.Fs } fails { pi.core.Error }
 {
     let gone = Vec.new<str>()
+    let writes = Vec.new<std.json.Value>()
     let q = pi.store.Query { table: SIGN_INS.clone(), filter: .Null, order: ["signIn"], desc: false }
     for row in pi.items(pi.field(db.page(q, 100000)?, "items")) {
         let person = pi.text(row, "person")
         if !persons.contains(person) { continue }
         let id = pi.text(row, "signIn")
         gone.push(id.clone())
-        let _ = db.commit([pi.store.remove(SIGN_INS, key(id))])?
+        writes.push(pi.store.remove(SIGN_INS, key(id)))
     }
+    if !writes.is_empty() { let _ = db.commit(writes)? }
+    gone
+}
+
+/// End every sign-in unused for longer than the idle lifetime, returning their ids so callers can close their links.
+pub fn retire_idle(mut db: pi.store.Store, now: u64) -> Vec<str>
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let gone = Vec.new<str>()
+    let writes = Vec.new<std.json.Value>()
+    let q = pi.store.Query { table: SIGN_INS.clone(), filter: .Null, order: ["lastUsedAt", "signIn"], desc: false }
+    for row in pi.items(pi.field(db.page(q, 100000)?, "items")) {
+        let last = pi.count(row, "lastUsedAt")
+        if now <= last || now - last <= IDLE_MS { continue }
+        let id = pi.text(row, "signIn")
+        gone.push(id.clone())
+        writes.push(pi.store.remove(SIGN_INS, key(id)))
+    }
+    if !writes.is_empty() { let _ = db.commit(writes)? }
     gone
 }
 
@@ -137,6 +170,45 @@ pub fn named(mut db: pi.store.Store, persons: Vec<(str, str)>) needs { std.sys.F
         }
     }
     if !writes.is_empty() { let _ = db.commit(writes)? }
+}
+
+/// Record that identity (`provider`, `subject`) belongs to `person`, replacing any earlier person for that identity.
+pub fn identify(mut db: pi.store.Store, provider: str, subject: str, person: str)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let row = pi.obj([
+        ("provider", .Str(provider.clone())), ("subject", .Str(subject.clone())), ("person", .Str(person.clone())),
+    ])
+    let _ = db.commit([pi.store.put(IDENTITIES, row)])?
+}
+
+/// The person identity (`provider`, `subject`) belongs to, if recorded.
+pub fn person_of(mut db: pi.store.Store, provider: str, subject: str) -> Option<str>
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let key = pi.obj([("provider", .Str(provider.clone())), ("subject", .Str(subject.clone()))])
+    let .Some(row) = db.get(IDENTITIES, key)? else { return Option.None }
+    Option.Some(pi.text(row, "person"))
+}
+
+/// End every sign-in made through identity (`provider`, `subject`), returning their ids for closing links.
+pub fn revoke_identity(mut db: pi.store.Store, provider: str, subject: str) -> Vec<str>
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let gone = Vec.new<str>()
+    let writes = Vec.new<std.json.Value>()
+    let filter = pi.obj([("and", pi.array([
+        pi.obj([("eq", pi.strings(["provider", provider.clone()]))]),
+        pi.obj([("eq", pi.strings(["subject", subject.clone()]))]),
+    ]))])
+    let q = pi.store.Query { table: SIGN_INS.clone(), filter, order: ["signIn"], desc: false }
+    for row in pi.items(pi.field(db.page(q, 100000)?, "items")) {
+        let id = pi.text(row, "signIn")
+        gone.push(id.clone())
+        writes.push(pi.store.remove(SIGN_INS, key(id)))
+    }
+    if !writes.is_empty() { let _ = db.commit(writes)? }
+    gone
 }
 
 pub fn local(mut db: pi.store.Store, person: str, name: str, now: u64) -> std.json.Value
