@@ -5,7 +5,7 @@ priv fn cleanup(path: str) needs { std.sys.Fs } { if (try std.sys.Fs.remove_tree
 priv fn pause() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(5)) }
 
 priv fn send(mut s: Server, method: str, target: str, extra: str, body: str, now: u64) -> (u64, str)
-    needs { std.sys.Fs, std.sys.Random }
+    needs { std.sys.Fs, std.sys.Random, std.sys.Stdio }
 {
     let raw = "$method $target HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: ${body.len}\r\n$extra\r\n$body"
     let bytes = std.bytes.Bytes.new()
@@ -21,7 +21,7 @@ priv fn send(mut s: Server, method: str, target: str, extra: str, body: str, now
 }
 
 priv fn call(mut s: Server, target: str, extra: str, now: u64) -> (u64, str)
-    needs { std.sys.Fs, std.sys.Random }
+    needs { std.sys.Fs, std.sys.Random, std.sys.Stdio }
 {
     send(mut s, "GET", target, extra, "", now)
 }

@@ -1,4 +1,4 @@
-// Signed file transfer routes: path encoding, file type and read helpers for download and page routes.
+// Signed transfer addresses, participant attachment slots and open files owned by HTTP requests.
 namespace pi.files
 
 pub const DOWNLOAD_ROUTE: str = "/x/pi.files/download"
@@ -18,31 +18,30 @@ priv fn escape_segment(name: str) -> str {
 pub fn decode_segment(segment: str) -> Option<str> {
     let .Ok(bytes) = try std.enc.percent_decode_bytes(segment) else { return Option.None }
     let .Ok(text) = try std.text.from_utf8_slice(bytes.view_of()) else { return Option.None }
-    Option.Some(unescape_segment(text))
+    Option.Some(text.clone())
 }
 
-priv fn unescape_segment(segment: str) -> str {
+// Chord decodes the URL first. The path format separately escapes literal percent and backslash characters.
+priv fn unescape_segment(segment: str) -> Option<str> {
+    if segment.contains("\\") || segment.contains("/") || segment.contains("\x00") { return .None }
     let out = ""
     let i = 0u64
-    while i < segment.len() {
-        if segment.byte(i) == 37 && i + 2 < segment.len() {
-            let a = segment.byte(i + 1)
-            let b = segment.byte(i + 2)
-            if (a == 50 && b == 53) || (a == 53 && b == 67) {
-                out = if a == 50 { "$out%" } else { "$out\\" }
-                i += 3
-                continue
-            }
-        }
-        out = "$out${segment[i..i + 1]}"
-        i += 1
+    while i < segment.len {
+        let at = std.text.find_byte_in(segment, i, segment.len, 37)
+        out.push(segment[i..at])
+        if at == segment.len { break }
+        if at + 2 >= segment.len { return .None }
+        if segment.byte(at + 1) == 50 && segment.byte(at + 2) == 53 { out.push("%") }
+        else if segment.byte(at + 1) == 53 && segment.byte(at + 2) == 67 { out.push("\\") }
+        else { return .None }
+        i = at + 3
     }
-    out
+    .Some(out)
 }
 
 pub fn path_segments(path: str) -> Vec<str> {
     let out = Vec.new<str>()
-    if std.os.target() is .Windows {
+    if !path.starts_with("/") {
         let normalized = path.replace("/", "\\")
         if normalized.starts_with("\\\\") {
             let rest = normalized[2..normalized.len].clone()
@@ -70,25 +69,23 @@ pub fn path_segments(path: str) -> Vec<str> {
 pub fn segments_path(segments: Vec<str>) -> Option<str> {
     let names = Vec.new<str>()
     for segment in segments {
-        let name = unescape_segment(segment)
-        if name.contains("%") { return Option.None }
+        let .Some(name) = unescape_segment(segment) else { return .None }
         names.push(name)
     }
     if names.is_empty() { return Option.Some("/") }
     let first = names[0].clone()
     let windows = is_windows_root(first)
     let start = if windows { 1u64 } else { 0u64 }
-    if windows && names.len() < 2 { return Option.None }
     for i in start..names.len() {
         let name = names[i]
-        if name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\\") || name.contains("\x00") {
+        if name.is_empty() || name == "." || name == ".." || (windows && name.contains("\\")) {
             return Option.None
         }
     }
     let out = if windows { "${first}\\" } else { "/" }
     for i in start..names.len() {
-        if i > start { out = if windows { "$out\\" } else { "$out/" } }
-        out = "$out${names[i]}"
+        if i > start { out.push(if windows { "\\" } else { "/" }) }
+        out.push(names[i])
     }
     Option.Some(out)
 }
@@ -96,10 +93,11 @@ pub fn segments_path(segments: Vec<str>) -> Option<str> {
 priv fn is_windows_root(segment: str) -> bool {
     if segment.len() == 2 && segment.byte(0) >= 65 && segment.byte(0) <= 90 && segment.byte(1) == 58 { return true }
     if segment.len() == 2 && segment.byte(0) >= 97 && segment.byte(0) <= 122 && segment.byte(1) == 58 { return true }
-    if segment.starts_with("\\\\") && segment.contains("\\") {
-        let rest = segment[2..segment.len]
-        let slash = std.text.find_byte_in(rest, 0, rest.len, 92)
-        return slash > 0 && slash + 1 < rest.len
+    if segment.starts_with("\\\\") {
+        let parts = segment[2..segment.len].clone().split("\\")
+        if parts.len() != 2 || parts[0] == "?" { return false }
+        for part in parts { if part.is_empty() || part == "." || part == ".." { return false } }
+        return true
     }
     false
 }
@@ -288,11 +286,18 @@ pub fn mint_upload(mut tokens: pi.signin.Tokens, w: pi.things.World, db: pi.stor
     signed_url(mut tokens, ctx, upload_path(pi.text(ctx.params, "workspace"), pi.text(ctx.params, "machine"), path), "once", now)?
 }
 
-pub fn upload_http(mut slots: AttachSlots, w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context,
-    path: str, body: [u8], secret: str, now: u64) -> std.json.Value
+/// The file descriptor stays open across chunks. Either finish or cancel the upload, including on disconnect.
+pub linear struct Upload {
+    priv fd: std.os.Fd,
+    priv temp: str,
+    pub target: str,
+    pub folder: str,
+}
+
+pub fn start_upload(mut slots: AttachSlots, r: Reach, ctx: pi.host.Context, path: str, secret: str, now: u64) -> Upload
     needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
 {
-    let r = reach(w, db, ctx)?
+    let _ = absolute(path)?
     let name = pi.env.name(path)
     if name.is_empty() || name == "." || name == ".." {
         fail invalid("A file needs a name")
@@ -315,40 +320,45 @@ pub fn upload_http(mut slots: AttachSlots, w: pi.things.World, db: pi.store.Stor
         .Ok(file) => move file
         .Err(_) => fail invalid("Cannot create upload file")
     }
-    let failed = false
-    match try std.sys.Fs.write_all(fd, body) {
-        .Ok(_) => ()
-        .Err(_) => failed = true
+    Upload { fd, temp, target, folder: real_folder }
+}
+
+pub fn Upload.append(u: Upload, chunk: [u8]) needs { std.sys.Fs } fails { pi.core.Error } {
+    if (try std.sys.Fs.write_all(u.fd, chunk)).is_err() { fail invalid("Cannot write upload") }
+}
+
+priv fn discard_upload(temp: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if (try std.sys.Fs.remove(temp)) is .Err(e) && e.kind != .NotFound {
+        std.sys.Stdio.eprintln("files: cannot remove temporary upload: ${e.kind.message()}")
     }
-    if !failed {
-        match try std.sys.Fs.sync(fd, .Stable) {
-            .Ok(_) => ()
-            .Err(_) => failed = true
-        }
-    }
-    match try std.sys.Fs.close(move fd) {
-        .Ok(_) => ()
-        .Err(_) => failed = true
-    }
-    if !failed {
-        match try std.sys.Fs.rename(temp, target) {
-            .Ok(_) => ()
-            .Err(_) => failed = true
-        }
-    }
-    if failed {
-        match try std.sys.Fs.remove(temp) {
-            .Ok(_) => ()
-            .Err(_) => ()
-        }
+}
+
+pub fn Upload.cancel(move u: Upload) needs { std.sys.Fs, std.sys.Stdio } {
+    let Upload { fd, temp, .. } = move u
+    std.sys.Fs.close_quiet(move fd)
+    discard_upload(temp)
+}
+
+pub fn Upload.finish(move u: Upload) needs { std.sys.Fs, std.sys.Stdio } fails { pi.core.Error } {
+    let Upload { fd, temp, target, folder } = move u
+    let synced = (try std.sys.Fs.sync(fd, .Stable)).is_ok()
+    let closed = (try std.sys.Fs.close(move fd)).is_ok()
+    if !synced || !closed || (try std.sys.Fs.rename(temp, target)).is_err() {
+        discard_upload(temp)
         fail invalid("Cannot land upload")
     }
-    if !(std.os.target() is .Windows) {
-        match try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(real_folder)) {
-            .Ok(_) => ()
-            .Err(_) => ()
-        }
+    if !(std.os.target() is .Windows) && (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))) is .Err(e) {
+        std.sys.Stdio.eprintln("files: upload landed but folder flush failed: ${e.kind.message()}")
     }
+}
+
+pub fn upload_http(mut slots: AttachSlots, w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context,
+    path: str, body: [u8], secret: str, now: u64) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { pi.core.Error }
+{
+    let upload = start_upload(mut slots, reach(w, db, ctx)?, ctx, path, secret, now)?
+    if (try upload.append(body)) is .Err(err) { upload.cancel(); fail err }
+    upload.finish()?
     pi.obj([])
 }
 
@@ -377,48 +387,66 @@ pub fn mint_page(mut tokens: pi.signin.Tokens, w: pi.things.World, db: pi.store.
     signed_url(mut tokens, ctx, url_path, "hour", now)?
 }
 
-priv fn open_verified(r: Reach, physical: str) -> (str, u64) needs { std.sys.Fs } fails { pi.core.Error } {
+/// All range reads on a response come from the file verified when the response began.
+pub linear struct Download {
+    priv fd: std.os.Fd,
+    pub path: str,
+    pub size: u64,
+}
+
+pub fn start_download(r: Reach, path: str) -> Download needs { std.sys.Fs } fails { pi.core.Error } {
+    let physical = r.resolve(path)?
     let fd = match try std.sys.Fs.open(physical, .ReadNonBlockNoFollow) {
         .Ok(file) => move file
         .Err(_) => fail invalid("Cannot open file")
     }
-    defer std.sys.Fs.close_quiet(move fd)
-    let .Ok(info) = try std.sys.Fs.stat_fd(fd) else { fail invalid("Cannot inspect file") }
-    if info.kind != .File { fail invalid("Expected a regular file") }
-    let same = stat(physical)?
-    if same.dev != info.dev || same.inode != info.inode { fail denied() }
-    (pi.env.name(physical), info.len)
+    let .Ok(info) = try std.sys.Fs.stat_fd(fd) else { std.sys.Fs.close_quiet(move fd); fail invalid("Cannot inspect file") }
+    if info.kind != .File { std.sys.Fs.close_quiet(move fd); fail invalid("Expected a regular file") }
+    let .Ok(same) = try stat(physical) else { std.sys.Fs.close_quiet(move fd); fail absent() }
+    if same.dev != info.dev || same.inode != info.inode || (std.sys.Fs.resolve(physical) ?? "") != physical {
+        std.sys.Fs.close_quiet(move fd)
+        fail denied()
+    }
+    Download { fd, path: physical, size: info.len }
+}
+
+pub fn Download.close(move d: Download) needs { std.sys.Fs } {
+    let Download { fd, .. } = move d
+    std.sys.Fs.close_quiet(move fd)
+}
+
+pub fn Download.read(d: Download, offset: u64, length: u64, mut bytes: std.bytes.Bytes)
+    -> u64 needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let .Ok(n) = try std.sys.Fs.read_at(d.fd, offset, length, mut bytes) else { fail invalid("Cannot read file") }
+    n
+}
+
+pub fn Reach.unchanged(r: Reach, current: Reach) -> bool {
+    if r.full || current.full { return r.full == current.full }
+    if r.folders.len() != current.folders.len() { return false }
+    for i in 0..r.folders.len() { if r.folders[i] != current.folders[i] { return false } }
+    true
 }
 
 pub fn download_info(w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context, path: str)
     -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
 {
-    let r = reach(w, db, ctx)?
-    let physical = r.resolve(path)?
-    let (name, size) = open_verified(r, physical)?
-    pi.obj([("name", .Str(name)), ("size", pi.number(size)), ("path", .Str(physical))])
+    let d = start_download(reach(w, db, ctx)?, path)?
+    defer Download.close(move d)
+    pi.obj([("name", .Str(pi.env.name(d.path))), ("size", pi.number(d.size)), ("path", .Str(d.path.clone()))])
 }
 
 pub fn read_range(w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context, path: str, offset: u64,
     length: u64) -> Vec<u8> needs { std.sys.Fs } fails { pi.core.Error }
 {
-    let r = reach(w, db, ctx)?
-    let physical = r.resolve(path)?
-    let fd = match try std.sys.Fs.open(physical, .ReadNonBlockNoFollow) {
-        .Ok(file) => move file
-        .Err(_) => fail invalid("Cannot open file")
-    }
-    defer std.sys.Fs.close_quiet(move fd)
-    let .Ok(info) = try std.sys.Fs.stat_fd(fd) else { fail invalid("Cannot inspect file") }
-    if info.kind != .File { fail invalid("Expected a regular file") }
-    let same = stat(physical)?
-    if same.dev != info.dev || same.inode != info.inode { fail denied() }
-    let bytes = std.bytes.Bytes.with_capacity(length)
-    while bytes.len() < length {
-        let .Ok(n) = try std.sys.Fs.read_at(fd, offset + bytes.len(), length - bytes.len(), mut bytes) else {
-            fail invalid("Cannot read file")
-        }
+    let d = start_download(reach(w, db, ctx)?, path)?
+    defer Download.close(move d)
+    let limit = pi.min(length, d.size - pi.min(offset, d.size))
+    let bytes = std.bytes.Bytes.with_capacity(limit)
+    while bytes.len() < limit {
+        let n = d.read(offset + bytes.len(), limit - bytes.len(), mut bytes)?
         if n == 0 { break }
     }
-    bytes.view_of().to_vec()
+    bytes.into_vec()
 }

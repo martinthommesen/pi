@@ -1,0 +1,79 @@
+// Exercise the same incremental parser and access checks as the nonblocking listener.
+namespace pi.roam
+
+test "a split head and split chunks including extensions and trailers count only the payload" {
+    let request = "PUT / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+    assert head_end(request, request.len - 1) == .Some(request.len)
+    assert head_end(request[0..request.len - 1], 0).is_none()
+    let req = parse_request(request) ?? fail pi.host.error("invalid", "request")
+    let .Ok(body) = framing(req.headers) else { assert false; return }
+    let wire = "2;id=test\r\nab\r\n3\r\nc\x00d\r\n0\r\nX-Note: ok\r\n\r\n"
+    let result = std.bytes.Bytes.new()
+    for i in 0..wire.len {
+        let chunk = std.bytes.Bytes.new()
+        let .Ok(done) = consume_body(mut body, wire[i..i + 1], mut chunk) else { assert false; return }
+        assert done == (i + 1 == wire.len)
+        result.push_bytes(chunk.view_of())
+    }
+    assert body.received == 5 && std.bytes.eq(result.view_of(), "abc\x00d")
+}
+
+test "an upload refuses ambiguous framing and the first chunk above the cumulative limit" {
+    assert framing([("content-length", "1"), ("transfer-encoding", "chunked")]) is .Err(400)
+    assert framing([("content-length", "3"), ("content-length", "3")]) is .Err(400)
+    assert framing([("content-length", "5x")]) is .Err(400)
+    assert framing([("content-length", "2147483648")]) is .Ok(_)
+    assert framing([("content-length", "18446744073709551616")]) is .Err(413)
+    let body = HttpBody { chunked: true, received: UPLOAD_MAX - 3 }
+    let bytes = std.bytes.Bytes.new()
+    assert consume_body(mut body, "3\r\nabc\r\n", mut bytes) is .Ok(false)
+    bytes.clear()
+    assert consume_body(mut body, "1\r\n", mut bytes) is .Err(413)
+    assert bytes.is_empty()
+}
+
+test "file response matches Chord's ranges and disposition for special characters" {
+    assert parse_range("bytes=-3", 5) is .Part(2, 4)
+    assert parse_range("bytes=1-18446744073709551616", 5) is .Part(1, 4)
+    assert parse_range("bytes=0-", 0) is .Unsatisfiable
+    assert parse_range("bytes=-0", 5) is .Unsatisfiable
+    assert parse_range("bytes=8-9,10-11", 5) is .Whole
+    assert disposition("inline", "a\"\x7f\r\u{202e}b\\c! '()*文") ==
+        "inline; filename=\"a_b_c! '()*_\"; filename*=UTF-8''a%22b%5Cc!%20%27%28%29%2A%E6%96%87"
+}
+
+test "an in-flight PUT and GET lose access on revocation, cancelling removes only the temp file" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let base = pi.env.join(std.sys.temp_dir(), "pi-roam-transfer-${pi.uuid()?}")
+        std.sys.Fs.create_dir(base)?
+        defer cleanup(base)
+        let path = pi.env.join(std.sys.Fs.resolve(base)?, "data.txt")
+        pi.env.write_file(path, "original")?
+        let s = open()?
+        defer Server.close(move s)
+        let now = pi.now()
+        let made = pi.signin.issue(mut s.db, pi.signin.NewSignIn {
+            person: "local", name: "Owner", provider: "owner", subject: "local", label: "Local", kind: "device",
+        }, now)?
+        let auth = "Host: 127.0.0.1\r\nAuthorization: Bearer ${pi.text(made, "token")}\r\n"
+        let machine = s.world.fixed(s.db, s.world.root, pi.things.DEVICE)?
+        let target = pi.files.upload_path(s.world.root, machine, path)
+        let source = pi.files.download_path(s.world.root, machine, path)
+        let put = parse_request("PUT $target HTTP/1.1\r\n${auth}Content-Length: 7\r\n\r\npart") ?? fail pi.host.error("invalid", "put")
+        let get = parse_request("GET $source HTTP/1.1\r\n$auth\r\n") ?? fail pi.host.error("invalid", "get")
+        {
+            let up = Exchange {}
+            defer close_exchange(move up)
+            let down = Exchange {}
+            defer close_exchange(move down)
+            assert serve_http(mut s, mut up, put, now, 80).is_empty()
+            assert up.body.received == 4 && std.sys.Fs.list(base)?.len() == 2
+            let head = serve_http(mut s, mut down, get, now, 80)
+            assert std.text.from_utf8_lossy(head.view_of()).starts_with("HTTP/1.1 200 ")
+            assert down.remaining == 8 && transfer_allowed(mut up, mut s) && transfer_allowed(mut down, mut s)
+            assert pi.signin.revoke(mut s.db, "local", pi.text(made, "signIn"))?
+            assert !transfer_allowed(mut up, mut s) && !transfer_allowed(mut down, mut s)
+        }
+        assert std.sys.Fs.list(base)?.len() == 1 && pi.env.read_text(path)? == "original"
+    }
+}

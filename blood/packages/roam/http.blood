@@ -34,19 +34,9 @@ priv fn query_value(query: str, key: str) -> str {
 }
 
 priv fn parse_request(raw: [u8]) -> Option<HttpRequest> {
-    if raw.len == 0 { return Option.None }
-    let text = std.text.from_utf8_lossy(raw)
-    let end = 0u64
-    let body_start = 0u64
-    match try std.text.find(text, "\r\n\r\n") {
-        .Ok(at) => { end = at; body_start = at + 4 }
-        .Err(_) => match try std.text.find(text, "\n\n") {
-            .Ok(at) => { end = at; body_start = at + 2 }
-            .Err(_) => return Option.None
-        }
-    }
-    if end > MAX_HTTP_HEAD { return Option.None }
-    let head_text = text[0..end].clone()
+    let body_start = head_end(raw, 0) ?? return .None
+    if body_start > MAX_HTTP_HEAD { return .None }
+    let .Ok(head_text) = try std.text.from_utf8_slice(raw[0..body_start]) else { return .None }
     let lines = head_text.split("\n")
     if lines.is_empty() { return Option.None }
     let first = lines[0].trim()
@@ -66,34 +56,18 @@ priv fn parse_request(raw: [u8]) -> Option<HttpRequest> {
             .Err(_) => return Option.None
         }
     }
-    let body = Vec.new<u8>()
-    for i in body_start..raw.len { body.push(raw[i]) }
+    let body = raw[body_start..raw.len].to_vec()
     Option.Some(HttpRequest { method, target, path, query, headers, body })
 }
 
-priv fn head_end_in(data: str) -> Option<(u64, u64)> {
-    match try std.text.find(data, "\r\n\r\n") {
-        .Ok(at) => return Option.Some((at, at + 4)),
-        .Err(_) => ()
+// Only look for the delimiter in newly received bytes. The following bytes can be arbitrary binary data.
+priv fn head_end(data: [u8], from: u64) -> Option<u64> {
+    for i in from..data.len {
+        if data[i] != 10 { continue }
+        if i >= 1 && data[i - 1] == 10 { return .Some(i + 1) }
+        if i >= 3 && data[i - 3] == 13 && data[i - 2] == 10 && data[i - 1] == 13 { return .Some(i + 1) }
     }
-    match try std.text.find(data, "\n\n") {
-        .Ok(at) => Option.Some((at, at + 2)),
-        .Err(_) => Option.None
-    }
-}
-
-priv fn content_length_in(head: str) -> u64 {
-    let lines = head.split("\n")
-    for i in 1..lines.len() {
-        let line = lines[i].trim()
-        match try std.text.split_once(line, ":") {
-            .Ok(pair) => if lower(pair.before.trim()) == "content-length" {
-                return parse_digits(pair.after.trim()) ?? 0u64
-            },
-            .Err(_) => ()
-        }
-    }
-    0u64
+    .None
 }
 
 priv fn bearer_token(headers: Vec<(str, str)>) -> str {
@@ -227,49 +201,79 @@ priv fn parse_digits(text: str) -> Option<u64> {
     for i in 0..text.len() {
         let b = text.byte(i)
         if b < 48 || b > 57 { return Option.None }
-        value = value * 10 + (b - 48).to_u64()
+        let digit = (b - 48).to_u64()
+        value = if value > (u64.MAX - digit) / 10 { u64.MAX } else { value * 10 + digit }
     }
     Option.Some(value)
 }
 
-priv fn parse_range(header: str, size: u64) -> Result<(u64, u64), ()> {
-    if !header.starts_with("bytes=") { return .Err(()) }
-    let spec = header[6..header.len].trim()
-    if spec.contains(",") { return .Err(()) }
+@derive(Copy)
+priv enum ByteRange { Whole, Unsatisfiable, Part(u64, u64) }
+
+// Chord ignores malformed and multiple ranges. Only a valid range that cannot be served gives 416.
+priv fn parse_range(header: str, size: u64) -> ByteRange {
+    if !header.starts_with("bytes=") { return .Whole }
+    let spec = header[6..header.len]
     let dash = std.text.find_byte_in(spec, 0, spec.len, 45)
-    if dash >= spec.len { return .Err(()) }
-    let left = spec[0..dash].trim()
-    let right = spec[dash + 1..spec.len].trim()
+    if dash >= spec.len { return .Whole }
+    let left = spec[0..dash]
+    let right = spec[dash + 1..spec.len]
     if left.is_empty() {
-        let suffix = parse_digits(right) ?? return .Err(())
-        if suffix == 0 || size == 0 { return .Err(()) }
-        let take = pi.min(suffix, size)
-        return .Ok((size - take, size - 1))
+        let suffix = parse_digits(right) ?? return .Whole
+        if suffix == 0 || size == 0 { return .Unsatisfiable }
+        return .Part(size - pi.min(suffix, size), size - 1)
     }
-    let start = parse_digits(left) ?? return .Err(())
-    if start >= size { return .Err(()) }
-    if right.is_empty() { return .Ok((start, size - 1)) }
-    let end = parse_digits(right) ?? return .Err(())
-    if end < start { return .Err(()) }
-    .Ok((start, pi.min(end, size - 1)))
+    let start = parse_digits(left) ?? return .Whole
+    let end = if right.is_empty() { u64.MAX } else { parse_digits(right) ?? return .Whole }
+    if start >= size { return .Unsatisfiable }
+    if end < start { return .Whole }
+    .Part(start, pi.min(end, size - 1))
 }
 
-priv fn escape_filename(name: str) -> str {
-    name.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", "").replace("\n", "")
+priv fn disposition(kind: str, name: str) -> str {
+    let ascii = ""
+    let clean = ""
+    let i = 0u64
+    while i < name.len {
+        let c = std.text.scalar_at(name, i)
+        let start = i
+        i += std.text.scalar_len(name.byte(i))
+        if c < 32 || c == 127 || c == 0x61c || c == 0x200e || c == 0x200f ||
+            (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) { continue }
+        clean.push(name[start..i])
+        if c > 0xffff { ascii.push("__") }
+        else if c > 126 || c == 34 || c == 92 { ascii.push("_") }
+        else { ascii.push(name[start..i]) }
+    }
+    let encoded = ""
+    std.enc.push_percent(mut encoded, clean, .Component)
+    encoded = encoded.replace("%21", "!").replace("'", "%27").replace("(", "%28").replace(")", "%29").replace("*", "%2A")
+    "$kind; filename=\"$ascii\"; filename*=UTF-8''$encoded"
 }
 
 pub fn handle_http(mut s: Server, raw: [u8], now: u64, port: u16 = 80) -> Vec<u8>
-    needs { std.sys.Fs, std.sys.Random }
+    needs { std.sys.Fs, std.sys.Random, std.sys.Stdio }
 {
     let .Some(req) = parse_request(raw) else { return error_response(400, "Bad Request") }
-    serve_http(mut s, req, now, port)
+    let exchange = Exchange {}
+    defer close_exchange(move exchange)
+    let first = serve_http(mut s, mut exchange, req, now, port)
+    if first.is_empty() { return error_response(400, "Bad Request") }
+    if exchange.remaining == 0 { return first }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(first.view_of())
+    while exchange.remaining > 0 {
+        if !read_next(mut exchange, mut out) { return error_response(500, "Internal Server Error") }
+    }
+    out.into_vec()
 }
 
-priv fn serve_http(mut s: Server, req: HttpRequest, now: u64, port: u16) -> Vec<u8>
-    needs { std.sys.Fs, std.sys.Random }
+priv fn serve_http(mut s: Server, mut exchange: Exchange, req: HttpRequest, now: u64, port: u16) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Stdio }
 {
-    if admission(s, req, port, false) is .Err(status) {
-        return error_response(status, if status == 401 { "Unauthorized" } else { "Forbidden" })
+    let allowed = match admission(s, req, port, false) {
+        .Err(status) => return error_response(status, if status == 401 { "Unauthorized" } else { "Forbidden" })
+        .Ok(name) => name
     }
     let upload = req.path.starts_with("${pi.files.UPLOAD_ROUTE}/")
     let download = req.path.starts_with("${pi.files.DOWNLOAD_ROUTE}/")
@@ -297,67 +301,63 @@ priv fn serve_http(mut s: Server, req: HttpRequest, now: u64, port: u16) -> Vec<
         segments.push(decoded)
     }
     let .Some(path) = pi.files.segments_path(segments) else { return error_response(400, "Bad Request") }
+    if pi.utf16_length(path) > 4096 { return error_response(400, "Bad Request") }
     let params = pi.obj([("workspace", .Str(workspace)), ("machine", .Str(machine))])
     let ctx = pi.host.Context { name: pi.files.FILES.clone(), identity: "", params, principal }
-    if upload {
-        let secret = query_value(req.query, "slot")
-        match try pi.files.upload_http(mut s.slots, s.world, s.db, ctx, path, req.body.view_of(), secret, now) {
-            .Ok(_) => {
-                let headers = Vec.new<(str, str)>()
-                headers.push(("Content-Type", "application/json"))
-                return http_respond(200, "OK", headers, std.bytes.of_str("{}"))
-            }
-            .Err(err) => return file_error_response(err)
-        }
-    }
-    let info = match try pi.files.download_info(s.world, s.db, ctx, path) {
-        .Ok(value) => value,
+    let reach = match try pi.files.reach(s.world, s.db, ctx) {
+        .Ok(value) => value
         .Err(err) => return file_error_response(err)
     }
-    let name = pi.text(info, "name")
-    let size = pi.count(info, "size")
+    exchange.watch = .Some(TransferWatch { ctx: ctx.clone(), allowed, reach: reach.clone() })
+    exchange.checked = s.db.meta.seq
+    if upload {
+        if pi.env.name(path).is_empty() { return error_response(400, "Bad Request") }
+        match framing(req.headers) {
+            .Err(status) => return body_error(status)
+            .Ok(value) => exchange.body = value
+        }
+        let slot = query_value(req.query, "slot")
+        match try pi.files.start_upload(mut s.slots, reach, ctx, path, slot, now) {
+            .Ok(file) => exchange.uploads.push_linear(move file)
+            .Err(err) => return file_error_response(err)
+        }
+        return receive_upload(mut exchange, mut s, req.body.view_of())
+    }
+    match try pi.files.start_download(reach, path) {
+        .Ok(file) => exchange.downloads.push_linear(move file)
+        .Err(err) => return file_error_response(err)
+    }
+    let name = pi.env.name(exchange.downloads[0].path)
+    let size = exchange.downloads[0].size
     if page && !pi.files.is_page(name) { return error_response(404, "Not Found") }
     let offset = 0u64
     let length = size
     let status = 200u16
-    let range_header = find_header(req.headers, "range")
-    let content_range = ""
-    if !range_header.is_empty() {
-        match parse_range(range_header, size) {
-            .Ok(pair) => {
-                offset = pair.0
-                length = pair.1 - pair.0 + 1
-                status = 206
-                content_range = "bytes ${pair.0}-${pair.1}/$size"
-            }
-            .Err(_) => {
-                let headers = Vec.new<(str, str)>()
-                headers.push(("Content-Range", "bytes */$size"))
-                return http_respond(416, "Range Not Satisfiable", headers, Vec.new<u8>())
-            }
-        }
-    }
-    let body = if req.method == "HEAD" || length == 0 {
-        Vec.new<u8>()
-    } else {
-        match try pi.files.read_range(s.world, s.db, ctx, path, offset, length) {
-            .Ok(bytes) => bytes,
-            .Err(err) => return file_error_response(err)
-        }
-    }
     let headers = Vec.new<(str, str)>()
+    headers.push(("Accept-Ranges", "bytes"))
     headers.push(("Content-Type", if page { "text/html" } else { pi.files.mime_of(name) }))
-    headers.push(("Content-Disposition", "${if page { "inline" } else { "attachment" }}; filename=\"${escape_filename(name)}\""))
+    headers.push(("Content-Disposition", disposition(if page { "inline" } else { "attachment" }, name)))
     headers.push(("X-Content-Type-Options", "nosniff"))
     if page {
         headers.push(("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox"))
         headers.push(("X-Frame-Options", "SAMEORIGIN"))
     }
-    if status == 206 { headers.push(("Content-Range", content_range)) }
-    let out = std.bytes.Bytes.new()
-    out.push_str(response_head(status, if status == 206 { "Partial Content" } else { "OK" }, headers, length))
-    if req.method != "HEAD" { out.push_bytes(body.view_of()) }
-    out.view_of().to_vec()
+    match parse_range(find_header(req.headers, "range"), size) {
+        .Whole => ()
+        .Part(start, last) => {
+            offset = start
+            length = last - start + 1
+            status = 206
+            headers.push(("Content-Range", "bytes $start-$last/$size"))
+        }
+        .Unsatisfiable => {
+            headers.push(("Content-Range", "bytes */$size"))
+            return http_respond(416, "Range Not Satisfiable", headers, [])
+        }
+    }
+    exchange.offset = offset
+    if req.method != "HEAD" { exchange.remaining = length }
+    std.bytes.of_str(response_head(status, if status == 206 { "Partial Content" } else { "OK" }, headers, length))
 }
 
 priv struct WsFrame {
@@ -454,12 +454,14 @@ priv struct WsSocket {
     partial: std.bytes.Bytes = std.bytes.Bytes.new(),
     opcode: u8 = 0,
     deadline: u64 = 0,
+    upgrading: bool = false,
     closed: bool = false,
 }
 
 pub linear struct HttpHost {
     priv listener: std.os.Fd,
     port: u16,
+    priv pending: Vec<Pending> = [],
     priv sockets: Vec<WsSocket> = Vec.new<WsSocket>(),
 }
 
@@ -484,8 +486,9 @@ pub fn HttpHost.open(port: u16) -> HttpHost needs { std.sys.Net } fails { pi.cor
 
 pub fn HttpHost.port(h: HttpHost) -> u16 { h.port }
 
-pub fn HttpHost.close(move h: HttpHost) needs { std.sys.Net } {
-    let HttpHost { listener, sockets, .. } = move h
+pub fn HttpHost.close(move h: HttpHost) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } {
+    let HttpHost { listener, sockets, pending, .. } = move h
+    Vec.drain_with<Pending>(move pending) { move client => close_pending(move client) }
     for socket in sockets {
         let fd = std.os.from_raw(socket.raw)
         if socket.binding is .Terminal(_) {
@@ -506,54 +509,6 @@ priv fn accept_client(h: HttpHost) -> Option<std.os.Fd> needs { std.sys.Net } {
     match try std.sys.Net.accept_nonblocking(borrowed) {
         .Ok(fd) => Option.Some(move fd)
         .Err(_) => Option.None
-    }
-}
-
-priv fn read_request(mut client: std.os.Fd) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Clock } {
-    let buffer = std.bytes.Bytes.new()
-    let start = std.sys.Clock.now()
-    let have_head = false
-    let body_start = 0u64
-    let content_length = 0u64
-    while std.sys.Clock.now() - start < 5000000000 {
-        match try std.sys.Net.recv_upto(client, mut buffer, 8192) {
-            .Ok(0) => break,
-            .Ok(_) => {
-                let data = buffer.view_of()
-                if buffer.len() > MAX_HTTP_HEAD + content_length { return Option.None }
-                if !have_head {
-                    let text = std.text.from_utf8_lossy(data)
-                    if head_end_in(text) is .Some(pair) {
-                        have_head = true
-                        body_start = pair.1
-                        content_length = content_length_in(text[0..pair.0].clone())
-                    }
-                }
-                if have_head && buffer.len() >= body_start + content_length {
-                    return Option.Some(buffer.view_of().to_vec())
-                }
-            }
-            .Err(e) => {
-                if e.kind != .WouldBlock && e.kind != .TimedOut { return Option.None }
-                std.sys.Clock.sleep(std.time.millis(1))
-            }
-        }
-    }
-    if have_head && buffer.len() >= body_start + content_length { return Option.Some(buffer.view_of().to_vec()) }
-    Option.None
-}
-
-priv fn write_all(mut client: std.os.Fd, bytes: std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock } {
-    let sent = 0u64
-    let start = std.sys.Clock.now()
-    while sent < bytes.len() && std.sys.Clock.now() - start < 5000000000 {
-        match try std.sys.Net.send_from(client, bytes, sent) {
-            .Ok(n) => sent += n,
-            .Err(e) => {
-                if e.kind != .WouldBlock && e.kind != .TimedOut { break }
-                std.sys.Clock.sleep(std.time.millis(1))
-            }
-        }
     }
 }
 
@@ -594,7 +549,7 @@ priv fn upgrade(mut s: Server, req: HttpRequest, port: u16, tick: u64, now: u64)
         .Ok(value) => .Chord(move value),
         .Err(_) => return .Err(403)
     } }
-    let socket = WsSocket { raw: -1, binding, allowed, sign_in, checked: s.db.meta.seq }
+    let socket = WsSocket { raw: -1, binding, allowed, sign_in, checked: s.db.meta.seq, upgrading: true }
     socket.buffer.push_bytes(req.body.view_of())
     .Ok((move socket, accept))
 }
@@ -697,6 +652,12 @@ priv fn service_socket(mut socket: WsSocket, mut s: Server, now: u64)
         }
         socket.checked = s.db.meta.seq
     }
+    // A viewer may immediately close as gone. Finish the HTTP upgrade before replacing any queued output.
+    if socket.upgrading && !socket.closed {
+        drain_socket(mut socket, now)
+        if !socket.closed && !socket.output.is_empty() { return }
+        socket.upgrading = false
+    }
     let frames = if socket.closed || socket.binding is .Closing { [] } else { incoming(mut socket) }
     let binding = move socket.binding
     socket.binding = .Closing
@@ -766,59 +727,28 @@ priv fn service_sockets(mut h: HttpHost, mut s: Server, now: u64)
 }
 
 pub fn HttpHost.poll(mut h: HttpHost, mut s: Server, now: u64) -> bool
-    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, pty.PtySys, std.os.Libc }
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, pty.PtySys, std.os.Libc }
 {
     let served = false
     for _ in 0..16 {
+        if h.pending.len_linear() >= 128 { break }
         let .Some(client) = accept_client(h) else { break }
-        let client_fd = client
-        let raw = match read_request(mut client_fd) {
-            .Some(data) => data,
-            .None => {
-                let out = std.bytes.Bytes.new()
-                out.push_bytes(error_response(400, "Bad Request").view_of())
-                write_all(mut client_fd, out)
-                std.sys.Net.close_quiet(move client_fd)
-                continue
-            }
+        h.pending.push_linear(Pending { fd: move client, deadline: now + 5000 })
+    }
+    let i = h.pending.len_linear()
+    while i > 0 {
+        i -= 1
+        let step = advance_http(mut h.pending[i], mut s, h.port, now)
+        if step is .Wait { continue }
+        if step is .Progress { served = true; continue }
+        if move h.pending.try_remove(i) is .Some(done) {
+            if move step is .Upgrade(socket) {
+                let Pending { fd, exchange, .. } = move done
+                close_exchange(move exchange)
+                socket.raw = std.os.into_raw(move fd)
+                h.sockets.push(move socket)
+            } else { close_pending(move done) }
         }
-        let .Some(req) = parse_request(raw) else {
-            let out = std.bytes.Bytes.new()
-            out.push_bytes(error_response(400, "Bad Request").view_of())
-            write_all(mut client_fd, out)
-            std.sys.Net.close_quiet(move client_fd)
-            continue
-        }
-        if req.path == "/chord" || req.path.starts_with(pi.terminals.ATTACH_PATH) {
-            match upgrade(mut s, req, h.port, now, pi.now()) {
-                .Ok(pair) => {
-                    let offered = find_header(req.headers, "sec-websocket-protocol")
-                    let response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${pair.1}\r\n${if has_token(offered, "pi-roam") { "Sec-WebSocket-Protocol: pi-roam\r\n" } else { "" }}\r\n"
-                    let out = std.bytes.Bytes.new()
-                    out.push_str(response)
-                    write_all(mut client_fd, out)
-                    let socket = pair.0
-                    socket.raw = std.os.into_raw(move client_fd)
-                    h.sockets.push(move socket)
-                    served = true
-                    continue
-                }
-                .Err(status) => {
-                    let reason = if status == 401 { "Unauthorized" } else if status == 403 { "Forbidden" } else if status == 426 { "Upgrade Required" } else if status == 404 { "Not Found" } else { "Bad Request" }
-                    let out = std.bytes.Bytes.new()
-                    out.push_bytes(error_response(status, reason).view_of())
-                    write_all(mut client_fd, out)
-                    std.sys.Net.close_quiet(move client_fd)
-                    served = true
-                    continue
-                }
-            }
-        }
-        let response = serve_http(mut s, req, pi.now(), h.port)
-        let out = std.bytes.Bytes.new()
-        out.push_bytes(response.view_of())
-        write_all(mut client_fd, out)
-        std.sys.Net.close_quiet(move client_fd)
         served = true
     }
     service_sockets(mut h, mut s, now)

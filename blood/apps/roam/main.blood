@@ -97,13 +97,13 @@ priv fn serve(mut app: pi.roam.Server, http: bool, port: u16)
         loop {
             let tick = std.sys.Clock.now() / 1000000
             app.drive(tick)?
-            let _ = pi.roam.HttpHost.poll(mut host, mut app, tick)
+            let progress = pi.roam.HttpHost.poll(mut host, mut app, tick)
             for frame in peer.flush(mut app.host, tick)? {
                 let packet = pi.remote.packet(frame.view_of())?
                 std.sys.Stdio.write_out(packet.view_of())?
             }
             if packets.next()? is .Some(frame) { peer.receive(mut app.host, move frame, tick)?; continue }
-            if !pi.env.input_ready(if app.busy() { 3u32 } else { 10u32 }) { continue }
+            if !pi.env.input_ready(if progress { 0u32 } else if app.busy() { 3u32 } else { 10u32 }) { continue }
             let input = std.bytes.Bytes.new()
             if std.sys.Stdio.read_in(mut input)? == 0 { break }
             packets.feed(input.view_of())

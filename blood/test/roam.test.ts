@@ -2120,7 +2120,11 @@ it("attaches terminal viewers once, hands over resize control and reconnects to 
 			assert.equal(ended.events.at(-1)?.type, "ended");
 			assert.match(ended.state().text, /VIEWER-42/);
 			await eventually(() => terminals.terminals.value.rows[0]?.run.kind === "ended", () => terminals.terminals.value);
+			const unused = await terminals.attach(opened, context);
 			await terminals.close({ ...opened, force: true }, context);
+			const gone = new WebSocket(`ws://127.0.0.1:${port}${unused.url}`);
+			const closed = await new Promise<CloseEvent>((resolve) => { gone.onclose = resolve; });
+			assert.equal(closed.code, 4404);
 			terminals.release();
 			machines.release();
 			root.release();
@@ -2471,6 +2475,120 @@ it("serves signed file downloads, ranges and sandboxed pages over the HTTP host"
 	}
 });
 
+
+it("streams signed uploads and ranges while other clients work, and refreshes live file views", { timeout: 45000 }, async () => {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "roam-stream-")));
+	try {
+		const name = "文 100%2f #.bin";
+		const path = join(dir, name);
+		writeFileSync(path, "original");
+		await runHttp(dir, async (client, port) => {
+			const root = await client.get(Workspace, { workspace: PI_WORKSPACE }, context);
+			const workspace = root.info.value.workspace;
+			const devices = await client.get(Machines, { workspace }, context, { follow: "all" });
+			const device = devices.machines.value.rows.find((row) => row.status === "ready" && row.access === "use");
+			assert.ok(device);
+			const at = { workspace, machine: device.machine };
+			const files = await client.get(Files, at, context, { follow: "all" });
+			const shown = await client.get(FileShown, { ...at, path }, context, { follow: "all" });
+			const list = await client.get(FolderListing, {
+				...at, path: dir, hidden: false, folders: false, screen: "transfer",
+			}, context, { follow: "all" });
+			const upload = async () => (await files.upload({ folder: dir, name }, context)).url;
+			const base = `http://127.0.0.1:${port}`;
+			const download = base + (await files.download({ path, lasts: "hour" }, context)).url;
+			const head = await fetch(download, { method: "HEAD" });
+			assert.equal(head.status, 200, new URL(download).pathname);
+			assert.equal(head.headers.get("accept-ranges"), "bytes");
+			assert.equal(head.headers.get("content-disposition"),
+				`attachment; filename="_ 100%2f #.bin"; filename*=UTF-8''${encodeURIComponent(name)}`);
+			const put = await upload();
+			const data = Buffer.alloc(300013);
+			for (let i = 0; i < data.length; i++) data[i] = i % 256;
+			const waiting = request(base + put, { method: "PUT", headers: { Expect: "100-continue", "Transfer-Encoding": "chunked" } });
+			try {
+				const ready = once(waiting, "continue", { signal: AbortSignal.timeout(5000) });
+				waiting.flushHeaders();
+				await ready;
+				waiting.write(data.subarray(0, 125001));
+				const other = await fetch(download, { signal: AbortSignal.timeout(4000) });
+				assert.equal(await other.text(), "original");
+				assert.equal(readFileSync(path, "utf8"), "original");
+				const answer = new Promise<number>((resolve, reject) => {
+					waiting.once("response", (res) => {
+						res.resume();
+						resolve(res.statusCode ?? 0);
+					});
+					waiting.once("error", reject);
+				});
+				waiting.end(data.subarray(125001));
+				assert.equal(await answer, 200);
+			} finally {
+				waiting.destroy();
+			}
+			assert.deepEqual(readFileSync(path), data);
+			await eventually(
+				() => shown.entry.value.kind === "found" && shown.entry.value.entry.size === data.length &&
+					list.entries.value.rows.some((row) => row.name === name && row.size === data.length),
+				() => ({ shown: shown.entry.value, list: list.entries.value }),
+			);
+			const part = await fetch(download, { headers: { range: "bytes=125-250103" } });
+			assert.equal(part.status, 206);
+			assert.equal(part.headers.get("content-range"), `bytes 125-250103/${data.length}`);
+			assert.deepEqual(Buffer.from(await part.arrayBuffer()), data.subarray(125, 250104));
+			for (const range of ["bytes=-", "bytes=3-1", "bytes=3-4,7-8", "bytes=3- 4", "items=1-3"]) {
+				const whole = await fetch(download, { method: "HEAD", headers: { range } });
+				assert.equal(whole.status, 200, range);
+				assert.equal(whole.headers.get("content-length"), String(data.length));
+			}
+			for (const [body, status] of [
+				["Content-Length: 2147483649\r\n\r\n", 413],
+				["Content-Length: 12\r\n\r\ncut", 400],
+				["Transfer-Encoding: chunked\r\n\r\n3\r\ncut\r\n", 400],
+				["Transfer-Encoding: chunked\r\n\r\ninvalid\r\n", 400],
+			] as const) {
+				const url = await upload();
+				const socket = createConnection(port, "127.0.0.1");
+				socket.end(`PUT ${url} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n${body}`);
+				let reply = "";
+				for await (const chunk of socket) reply += chunk;
+				assert.ok(reply.startsWith(`HTTP/1.1 ${status} `), reply);
+				assert.deepEqual(readFileSync(path), data);
+				assert.ok(!readdirSync(dir).some((entry) => entry.startsWith(".pi-roam-upload-")));
+			}
+			const place = { workspace: PI_WORKSPACE };
+			const things = await client.get(ThingsList, { ...place, kind: PublicAddressKind.name, from: "here" }, context, { follow: "all" });
+			const thing = things.list.value.rows[0]!.thing;
+			const address = withTicks(await client.get(PublicAddressKind.contract, { ...place, thing }, context), "edit");
+			assert.ok(address);
+			await address.change({ add: ["put.example"] }, context);
+			const partial = createConnection(port, "127.0.0.1");
+			try {
+				const url = await upload();
+				partial.write(`PUT ${url} HTTP/1.1\r\nHost: put.example\r\nContent-Length: 12\r\n\r\ncut`);
+				const temps = () => readdirSync(dir).filter((entry) => entry.startsWith(".pi-roam-upload-"));
+				await eventually(() => temps().length === 1, temps);
+				await address.change({ remove: ["put.example"] }, context);
+				let refused = "";
+				for await (const chunk of partial) refused += chunk;
+				assert.match(refused, /^HTTP\/1\.1 403 /);
+				assert.deepEqual(temps(), []);
+				assert.deepEqual(readFileSync(path), data);
+			} finally {
+				partial.destroy();
+			}
+			address.release();
+			things.release();
+			list.release();
+			shown.release();
+			files.release();
+			devices.release();
+			root.release();
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
 
 it("records the owner's onboarding progress and reuses the track's live session across restarts", { timeout: 35000 }, async () => {
 	const dir = mkdtempSync(join(tmpdir(), "roam-onboarding-"));
