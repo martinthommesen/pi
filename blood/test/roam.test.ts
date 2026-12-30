@@ -44,7 +44,12 @@ import { AgentsFilesKind, SkillsKind, TemplatesKind } from "../../apps/roam/plug
 import { SkillMention } from "../../apps/roam/plugins/prompt/skill-mention.ts";
 import { SkillsList } from "../../apps/roam/plugins/prompt/skills-list.ts";
 import { TemplatesList } from "../../apps/roam/plugins/prompt/templates-list.ts";
-import { SessionModels } from "../../apps/roam/plugins/providers/contract.ts";
+import {
+	type ModelId,
+	type ProviderId,
+	SessionModels,
+} from "../../apps/roam/plugins/providers/contract.ts";
+import { ModelMention, ThinkingMention } from "../../apps/roam/plugins/providers/model-mention.ts";
 import { PublicAddressKind } from "../../apps/roam/plugins/public-address/contract.ts";
 import { SessionSearch } from "../../apps/roam/plugins/search/contract.ts";
 import {
@@ -1051,7 +1056,7 @@ async function scriptedSession(
 			apiKey: "fixture-only",
 			baseUrl: `http://127.0.0.1:${address.port}/v1`,
 			models: [
-				{ id: "echo" },
+				{ id: "echo", name: "Echo Model" },
 				{ id: "judge", type: "classifier", api: "pi-decision" },
 				{ id: "draw", type: "image", api: "pi-image", output: ["image"] },
 			],
@@ -1985,6 +1990,84 @@ it("browses Files through the device catalog, pages a directory and searches pat
 	}
 });
 
+
+it("checks and expands model and thinking mentions through the original contracts", { timeout: 35000 }, async () => {
+	await scriptedSession(
+		(_request, i) => `Read mention ${i}`,
+		async (client, workspace, turns) => {
+			const chat = await mainChat(client, workspace);
+			const mentions = withTicks(
+				await client.get(Mentions, { session: sessionOf(workspace), conversation: ROOT_MAIN }, context),
+				"send",
+			);
+			assert.ok(mentions);
+			const model = mentionPart(
+				ModelMention,
+				{ provider: "fixture" as ProviderId, model: "echo" as ModelId },
+				"Echo Model",
+			);
+			const missing = mentionPart(
+				ModelMention,
+				{ provider: "fixture" as ProviderId, model: "missing" as ModelId },
+				"Missing",
+			);
+			const thinking = mentionPart(ThinkingMention, { level: "high" }, "thinking high");
+			const malformed = {
+				kind: "mention" as const,
+				type: ModelMention.name,
+				subject: { provider: "fixture" },
+				label: "Broken",
+			};
+			assert.deepEqual(
+				await mentions.check(
+					{
+						mentions: [
+							{ type: model.type, subject: model.subject },
+							{ type: missing.type, subject: missing.subject },
+							{ type: thinking.type, subject: thinking.subject },
+							{ type: thinking.type, subject: { level: "extreme" } },
+							{ type: malformed.type, subject: malformed.subject },
+						],
+					},
+					context,
+				),
+				["readable", "unavailable", "readable", "unavailable", "unavailable"],
+			);
+			await assert.rejects(
+				chat.submit(
+					{
+						requestId: "malformed",
+						whenBusy: "followUp",
+						parts: [malformed],
+					},
+					context,
+				),
+				{ code: "invalid", reason: "args" },
+			);
+			await chat.submit(
+				{
+					requestId: "models",
+					whenBusy: "followUp",
+					parts: [model, " and ", thinking, " and ", missing],
+				},
+				context,
+			);
+			await eventually(
+				() => JSON.stringify(chat.view.value).includes("Read mention 0"),
+				() => chat.view.value,
+			);
+			const sent = JSON.stringify(turns[0]!.messages.at(-1));
+			assert.match(sent, /type=\\"pi__providers__model\\"/);
+			assert.match(sent, /provider=\\"fixture\\" model=\\"echo\\" name=\\"Echo Model\\" providerName=\\"fixture\\"/);
+			assert.match(sent, /type=\\"pi__providers__thinking\\"/);
+			assert.match(sent, /level=\\"high\\"/);
+			assert.match(sent, /available=\\"false\\" reason=\\"not offered to this session's agents/);
+			assert.doesNotMatch(sent, /name=\\"Missing\\"/);
+			mentions.release();
+			chat.release();
+		},
+	);
+});
 
 it("expands file mentions with send-time permission checks and reads them as tools do", { timeout: 35000 }, async () => {
 	await scriptedSession(

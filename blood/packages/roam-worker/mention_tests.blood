@@ -106,3 +106,51 @@ test "file mentions read text, folders, images and binary files at send time" {
         assert (try expand(w, db, id, pi.obj([("parts", pi.array([malformed]))]))).is_err()
     }
 }
+
+test "model and thinking mentions check offered models and expand their ids and names" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = pi.things.open(mut db, 100)?
+        let owner = pi.things.person(w.owner)
+        let make = std.json.Value.parse(r#"{"kind":"pi.coding.project","input":{"folder":"/src/project"},"name":"Project"}"#)?
+        let project = pi.text(w.make(mut db, owner, w.root, make, true)?, "workspace")
+        let session = std.json.Value.parse(r#"{"kind":"pi.sessions.session","input":{},"name":"Agent"}"#)?
+        let id = pi.text(w.make(mut db, owner, project, session, true)?, "workspace")
+        w.models.insert("fixture", ["echo", "long"])
+        let names = Vec.new<(str, str, str)>()
+        names.push(("fixture", "echo", "Echo Model"))
+        names.push(("fixture", "long", std.text.repeat("x", 250)))
+        let model_ref = pi.obj([("type", .Str("pi.providers.model")), ("subject", pi.obj([("provider", .Str("fixture")), ("model", .Str("echo"))]))])
+        let long_ref = pi.obj([("type", .Str("pi.providers.model")), ("subject", pi.obj([("provider", .Str("fixture")), ("model", .Str("long"))]))])
+        let missing_ref = pi.obj([("type", .Str("pi.providers.model")), ("subject", pi.obj([("provider", .Str("fixture")), ("model", .Str("missing"))]))])
+        let other_ref = pi.obj([("type", .Str("pi.providers.model")), ("subject", pi.obj([("provider", .Str("other")), ("model", .Str("echo"))]))])
+        let thinking_ref = pi.obj([("type", .Str("pi.providers.thinking")), ("subject", pi.obj([("level", .Str("high"))]))])
+        let bad_level = pi.obj([("type", .Str("pi.providers.thinking")), ("subject", pi.obj([("level", .Str("extreme"))]))])
+        let extra_ref = pi.obj([("type", .Str("pi.providers.model")), ("subject", pi.obj([("provider", .Str("fixture")), ("model", .Str("echo")), ("extra", .Bool(true))]))])
+        let long_provider = pi.obj([("type", .Str("pi.providers.model")), ("subject", pi.obj([("provider", .Str(std.text.repeat("p", 201))), ("model", .Str("echo"))]))])
+        let check = pi.obj([("mentions", pi.array([
+            model_ref.clone(), missing_ref.clone(), other_ref.clone(), thinking_ref.clone(), bad_level.clone(), extra_ref.clone(),
+        ]))])
+        assert pi.string_list(availability(w, db, id, check)?) == ["readable", "unavailable", "unavailable", "readable", "unavailable", "unavailable"]
+        let send = pi.obj([("parts", pi.array([model_ref.clone(), thinking_ref.clone(), missing_ref.clone(), long_ref.clone()]))])
+        let expanded = expand(w, db, id, send, [], names)?
+        assert expanded[0].outcome == "expanded" && expanded[0].text.is_empty()
+        assert expanded[0].attributes == [
+            ("provider", "fixture"), ("model", "echo"), ("name", "Echo Model"), ("providerName", "fixture"),
+        ]
+        assert expanded[1].outcome == "expanded" && expanded[1].text.is_empty()
+        assert expanded[1].attributes == [("level", "high")]
+        assert expanded[2].outcome == "unavailable" && expanded[2].text.is_empty()
+        assert expanded[2].reason == "not offered to this session's agents: no model provider they may use here offers it; a person can give them one that does"
+        assert expanded[2].attributes == [("provider", "fixture"), ("model", "missing")]
+        assert expanded[3].outcome == "expanded" && expanded[3].text.is_empty()
+        assert expanded[3].attributes == [
+            ("provider", "fixture"), ("model", "long"), ("name", "${std.text.repeat("x", 200)}…"), ("providerName", "fixture"),
+        ]
+        for bad in [bad_level, extra_ref, long_provider] {
+            let parts = pi.obj([("parts", pi.array([bad.clone()]))])
+            assert (try expand(w, db, id, parts, [], names)).is_err()
+        }
+    }
+}

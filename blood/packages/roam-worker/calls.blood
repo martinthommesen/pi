@@ -70,7 +70,32 @@ priv fn command(mut worker: Worker, w: pi.things.World, db: pi.store.Store, ctx:
             let cwd = pi.text(worker.h.session.snapshot(pi.durable.builtin("pi.agent", c))?, "cwd")
             let input = prepare_input(w, db, worker.session, cwd, args)?
             let skills = mentioned_skills(w, db, worker.session, cwd, input, "parts")?
-            let expansions = expand(w, db, worker.session, input, skills)?
+            let model_names = Vec.new<(str, str, str)>()
+            if sending(worker.session, input) {
+                let count = 0u64
+                for part in pi.items(pi.field(input, "parts")) {
+                    if part.as_str() is .None { count += 1 }
+                }
+                if count <= 100 {
+                    let read = 0u64
+                    for part in pi.items(pi.field(input, "parts")) {
+                        if part.as_str() is .Some(_) { continue }
+                        if read >= pi.transcript.READ_MENTIONS { break }
+                        read += 1
+                        if pi.text(part, "type") != MODEL_MENTION { continue }
+                        let subject = pi.field(part, "subject")
+                        if !model_subject(subject) { continue }
+                        let provider = pi.text(subject, "provider")
+                        let model = pi.text(subject, "model")
+                        if !model_offered(w, provider, model) || has_model(model_names, provider, model) { continue }
+                        let name = if worker.h.host.catalog.index(provider, model) is .Some(i) {
+                            worker.h.host.catalog.models[i].name.clone()
+                        } else { "" }
+                        model_names.push((provider, model, name))
+                    }
+                }
+            }
+            let expansions = expand(w, db, worker.session, input, skills, model_names)?
             let _ = pi.transcript.submit(mut worker.h.session, c, worker.session, author, input, w.now, worker.h.host.settings, expansions)?
             .Null
         }
