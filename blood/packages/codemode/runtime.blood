@@ -30,24 +30,28 @@ pub linear struct Run {
 /// One dedicated VM process per script. The parent supplies only JSON and the selected tools.
 /// In particular the worker inherits no provider configuration or authentication environment.
 pub fn start(id: str, code: str, settings: pi.tools.Settings, tools: Vec<std.json.Value>, store: std.json.Value = .Null,
-             namespaces: Vec<std.json.Value> = [], default_tokens: u64 = 10000) -> Run
+             namespaces: Vec<std.json.Value> = [], default_tokens: u64 = 10000, defaults: Limits = Limits {},
+             globals: Vec<std.json.Value> = []) -> Run
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { pi.core.Error }
 {
     let opts = options(code, default_tokens)?
+    validate_globals(globals)?
+    let limits = limits_of(opts, defaults)
+    opts.timeout_ms = limits.timeout_ms
     let started = pi.now()
     let path = pi.tools.binary(settings.bin_dir, "pi-psychoscript")
     let spec = pi.obj([
         ("op", .Str("process")), ("argv", pi.strings([path])), ("cwd", .Str(settings.cwd.clone())), ("inheritEnv", .Bool(false)),
     ])
-    let data = pi.obj([("code", .Str(source(code, tools)))])
-    if opts.timeout_ms > 0 { data = pi.extend(move data, [("timeout_ms", pi.number(opts.timeout_ms))]) }
+    let data = pi.obj([("code", .Str(source(code, tools, globals))), ("limits", limits_json(limits))])
+    if limits.timeout_ms > 0 { data = pi.extend(move data, [("timeout_ms", pi.number(limits.timeout_ms))]) }
     let worker = pi.env.start_job(1, spec)?
     if !worker.write("${data.encode()}\n") {
         worker.kill()
         fail pi.tools.failure("PsychoScript input too large")
     }
     Run {
-        state: State { settings: settings.clone(), tools: tools.clone(), options: opts, started, id: id.clone(), store: store.clone(), namespaces: namespaces.clone() },
+        state: State { settings: settings.clone(), tools: tools.clone(), options: opts, started, id: id.clone(), store: store.clone(), namespaces: namespaces.clone(), globals: globals.clone() },
         worker: move worker,
     }
 }

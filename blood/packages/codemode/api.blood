@@ -3,29 +3,144 @@ namespace pi.codemode
 
 pub fn definition() -> std.json.Value {
     pi.tools.definition("codemode",
-        "Run a JavaScript function body in PsychoScript. Use await tools.name(args), text(value), image(value), store(key,value), load(key), api(...names), searchTools(query), console.log or return. When model methods are enabled, await api('models') for classifier and image signatures. No direct system access. Only the script's output reaches the model.",
+        "Run a JavaScript function body in PsychoScript. Use await tools.name(args), text(value), image(value), store(key,value), load(key), api(...names), searchTools(query), console.log or return. The first line may set // @options limits. When model methods are enabled, await api('models') for classifier and image signatures. No direct system access. Only the script's output reaches the model.",
         pi.schema.obj([pi.schema.field("code", pi.schema.string("Raw JavaScript source."))]))
 }
 
-@derive(Copy)
-pub struct Options { tokens: u64 = 10000, timeout_ms: u64 = 0 }
+pub const SOURCE_OPTIONS_PREFIX: str = "// @options:"
+pub const SOURCE_GRAMMAR: str = r#"start: options_source | plain_source
+options_source: OPTIONS_LINE NEWLINE SOURCE
+plain_source: SOURCE
+
+OPTIONS_LINE: /[ \t]*\/\/ @options:[^\r\n]*/
+NEWLINE: /\r?\n/
+SOURCE: /[\s\S]+/
+"#
+
+pub fn source_grammar() -> str { SOURCE_GRAMMAR.clone() }
+
+pub struct Options {
+    tokens: u64 = 10000,
+    timeout_ms: u64 = 0,
+    slice_ms: u64 = 0,
+    max_array_length: u64 = 0,
+    max_source_bytes: u64 = 0,
+    max_value_depth: u64 = 0,
+    max_heap_bytes: u64 = 0,
+    max_output_bytes: u64 = 0,
+    max_steps: u64 = 0,
+    max_objects: u64 = 0,
+    max_strings: u64 = 0,
+    max_result_bytes: u64 = 0,
+}
+
+/// Execution limits applied to one PsychoScript VM. Zero optional fields leave the VM default.
+pub struct Limits {
+    timeout_ms: u64 = 0,
+    slice_ms: u64 = 0,
+    max_array_length: u64 = 16777216,
+    max_source_bytes: u64 = 4194304,
+    max_value_depth: u64 = 0,
+    max_heap_bytes: u64 = 134217728,
+    max_output_bytes: u64 = 16777216,
+    max_steps: u64 = 0,
+    max_objects: u64 = 0,
+    max_strings: u64 = 0,
+    max_result_bytes: u64 = 16777216,
+}
+
+pub fn limits_default() -> Limits { Limits {} }
+
+priv fn supported_option(key: str) -> bool {
+    match key {
+        "max_output_tokens" | "timeout_ms" | "slice_ms" | "max_array_length" | "max_source_bytes" |
+        "max_value_depth" | "max_heap_bytes" | "max_output_bytes" | "max_steps" | "max_objects" |
+        "max_strings" | "max_result_bytes" => true
+        _ => false
+    }
+}
+
+priv fn option_error(key: str) -> pi.core.Error {
+    if key == "max_output_tokens" { return pi.tools.failure("@options field `max_output_tokens` must be a non-negative safe integer") }
+    if key == "timeout_ms" { return pi.tools.failure("@options field `timeout_ms` must be a positive integer up to 2147483647") }
+    pi.tools.failure("@options field `$key` must be a positive integer")
+}
 
 pub fn options(source: str, default_tokens: u64 = 10000) -> Options fails { pi.core.Error } {
     let opts = Options { tokens: default_tokens }
-    let tag = "// @options:"
-    let end = std.bytes.find_byte(source, 0, source.len, 10)
-    let first = source[0..end].trim()
-    if end < source.len && source[end..source.len].contains("\n$tag") { fail pi.tools.failure("The @options directive must be the first line") }
-    if !first.starts_with(tag) { return opts }
-    let .Ok(v) = try std.json.Value.parse(first[tag.len..first.len].trim()) else { fail pi.tools.failure("Invalid @options JSON") }
-    if !v.is_object() { fail pi.tools.failure("Expected an @options object") }
+    if source.trim().is_empty() {
+        fail pi.tools.failure("Expected JavaScript source text (non-empty). Provide JS only, optionally with a first line `// @options: {\"max_output_tokens\": 1000}`.")
+    }
+    let lines = source.split("\n")
+    for i in 1..lines.len() {
+        if lines[i].trim_start().starts_with(SOURCE_OPTIONS_PREFIX) {
+            fail pi.tools.failure("The // @options: line must be the first line of the input; found one on line ${i + 1}")
+        }
+    }
+    let newline = std.bytes.find_byte(source, 0, source.len, 10)
+    let first_raw = source[0..newline].clone()
+    let first = if newline < source.len && first_raw.ends_with("\r") { first_raw[0..first_raw.len - 1].clone() } else { first_raw }
+    let trimmed = first.trim_start()
+    if !trimmed.starts_with(SOURCE_OPTIONS_PREFIX) { return opts }
+    let code = if newline == source.len { "" } else { source[newline + 1..source.len].clone() }
+    if code.trim().is_empty() {
+        fail pi.tools.failure("The @options line must be followed by JavaScript source on subsequent lines")
+    }
+    let directive = trimmed[SOURCE_OPTIONS_PREFIX.len..trimmed.len].trim()
+    if directive.is_empty() {
+        fail pi.tools.failure("@options must be a JSON object with supported fields `max_output_tokens` and `timeout_ms`")
+    }
+    let .Ok(v) = try std.json.Value.parse(directive) else {
+        fail pi.tools.failure("@options must be valid JSON with supported fields `max_output_tokens` and `timeout_ms`")
+    }
+    if !v.is_object() {
+        fail pi.tools.failure("@options must be a JSON object with supported fields `max_output_tokens` and `timeout_ms`")
+    }
     for key in pi.keys(v) {
-        let .Some(value) = pi.field(v, key).as_u64() else { fail pi.tools.failure("$key must be a positive integer") }
-        if value == 0 || value > 2147483647 { fail pi.tools.failure("$key is out of range") }
+        if !supported_option(key) {
+            fail pi.tools.failure("@options only supports `max_output_tokens` and `timeout_ms`; got `$key`")
+        }
+    }
+    for key in pi.keys(v) {
+        let .Some(n) = pi.field(v, key).as_u64() else { fail option_error(key) }
+        if key == "max_output_tokens" {
+            if n > 9007199254740991 { fail option_error(key) }
+            opts.tokens = n
+            continue
+        }
+        if n == 0 { fail option_error(key) }
         match key {
-            "max_output_tokens" => opts.tokens = value
-            "timeout_ms" => opts.timeout_ms = value
-            _ => fail pi.tools.failure("Unknown @options key: $key")
+            "timeout_ms" => {
+                if n > 2147483647 { fail option_error(key) }
+                opts.timeout_ms = n
+            }
+            "slice_ms" => {
+                if n > 2147483647 { fail option_error(key) }
+                opts.slice_ms = n
+            }
+            "max_array_length" => {
+                if n > 1073741824 { fail option_error(key) }
+                opts.max_array_length = n
+            }
+            "max_value_depth" => {
+                if n > 256 { fail option_error(key) }
+                opts.max_value_depth = n
+            }
+            "max_objects" | "max_strings" => {
+                if n > 4294901759 { fail option_error(key) }
+                if key == "max_objects" { opts.max_objects = n } else { opts.max_strings = n }
+            }
+            "max_source_bytes" | "max_heap_bytes" | "max_output_bytes" | "max_steps" | "max_result_bytes" => {
+                if n > 9007199254740991 { fail option_error(key) }
+                match key {
+                    "max_source_bytes" => opts.max_source_bytes = n
+                    "max_heap_bytes" => opts.max_heap_bytes = n
+                    "max_output_bytes" => opts.max_output_bytes = n
+                    "max_steps" => opts.max_steps = n
+                    _ => opts.max_result_bytes = n
+                }
+            }
+            _ => {}
         }
     }
     opts
@@ -34,24 +149,23 @@ pub fn options(source: str, default_tokens: u64 = 10000) -> Options fails { pi.c
 pub fn identifier(name: str) -> str {
     let out = ""
     let i: u64 = 0
+    let first = true
     while i < name.len {
-        let c = name.byte(i)
-        if (i > 0 && std.text.is_ascii_digit(c)) || std.text.is_ascii_alpha(c) || c == 95 || c == 36 {
-            out.push(name[i..i + 1].clone())
-        } else { out.push("_") }
-        i += std.text.scalar_len(c)
+        let c = std.text.scalar_at(name, i)
+        let size = std.text.scalar_len(name.byte(i))
+        let ok = if c < 128 {
+            let b = c.to_u8()
+            if first { std.text.is_ascii_alpha(b) || b == 95 || b == 36 }
+            else { std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == 95 || b == 36 }
+        } else { false }
+        if ok { out.push(name[i..i + size].clone()) } else { out.push("_") }
+        i += size
+        first = false
     }
     if out.is_empty() { "_" } else { out }
 }
 
-priv fn folded(name: str) -> str {
-    let out = ""
-    for i in 0..name.len {
-        let c = name.byte(i)
-        if std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) { out.push(name[i..i + 1].clone()) }
-    }
-    std.text.ascii_lower_str(out)
-}
+priv fn folded(name: str) -> str { comparable_name(name) }
 
 pub fn resolve(tools: Vec<std.json.Value>, query: str) -> str fails { pi.core.Error } {
     let key = folded(query)
@@ -67,6 +181,34 @@ pub fn resolve(tools: Vec<std.json.Value>, query: str) -> str fails { pi.core.Er
     hit
 }
 
+priv fn reserved_global(name: str) -> bool {
+    match name {
+        "tools" | "ALL_TOOLS" | "console" | "text" | "image" | "exit" | "globalThis" | "store" | "load" => true
+        _ => false
+    }
+}
+
+/// Check configured global names before they reach the guest prelude.
+pub fn validate_globals(globals: Vec<std.json.Value>) fails { pi.core.Error } {
+    let names = Set.new<str>()
+    let namespaces = Set.new<str>()
+    for global in globals {
+        let name = pi.text(global, "name")
+        let parts = name.split(".")
+        let valid = parts.len() >= 1 && parts.len() <= 2
+        if valid { for part in parts { if !is_identifier(part) { valid = false } } }
+        if !valid || reserved_global(parts[0]) {
+            fail pi.tools.failure("Invalid global name \"$name\"")
+        }
+        if names.contains(name) { fail pi.tools.failure("Global \"$name\" is already registered") }
+        if parts.len() == 2 { namespaces.insert(parts[0].clone()) }
+        names.insert(name)
+    }
+    for name in namespaces.items_view() {
+        if names.contains(name) { fail pi.tools.failure("Global \"$name\" conflicts with the namespace \"$name\"") }
+    }
+}
+
 priv fn catalog(tools: Vec<std.json.Value>) -> std.json.Value {
     let list = Vec.new<std.json.Value>()
     for tool in tools {
@@ -74,27 +216,6 @@ priv fn catalog(tools: Vec<std.json.Value>) -> std.json.Value {
         if name != "codemode" && !pi.flag(tool, "modelMethod") { list.push(pi.obj([("name", .Str(identifier(name))), ("description", pi.field(tool, "description"))])) }
     }
     pi.array(move list)
-}
-
-priv fn ts(schema: std.json.Value) -> str {
-    match pi.text(schema, "type") {
-        "integer" | "number" => "number"
-        "string" => "string"
-        "boolean" => "boolean"
-        "null" => "null"
-        "array" => "Array<${ts(pi.field(schema, "items"))}>"
-        "object" => {
-            let props = pi.field(schema, "properties")
-            let required = pi.string_list(pi.field(schema, "required"))
-            let parts = Vec.new<str>()
-            for name in pi.keys(props) {
-                let opt = if required.contains(name) { "" } else { "?" }
-                parts.push("$name$opt: ${ts(pi.field(props, name))}")
-            }
-            "{ ${std.text.join(parts, ", ")} }"
-        }
-        _ => "unknown"
-    }
 }
 
 pub fn signature(tool: std.json.Value) -> str {
@@ -108,9 +229,7 @@ pub fn signature(tool: std.json.Value) -> str {
             _ => method.clone()
         }
     }
-    let name = identifier(pi.text(tool, "name"))
-    let params = ts(pi.field(tool, "parameters"))
-    "tools.$name(args: $params): Promise<unknown>"
+    render_tool_signature(tool)
 }
 
 pub fn describe(tools: Vec<std.json.Value>, query: str) -> std.json.Value {
@@ -177,11 +296,83 @@ pub fn api(tools: Vec<std.json.Value>, queries: std.json.Value, namespaces: Vec<
     std.text.join(out, "\n")
 }
 
+priv fn limit_field(value: std.json.Value, snake: str, camel: str, fallback: u64) -> u64 {
+    let direct = pi.count(value, snake, 0)
+    if direct != 0 { return direct }
+    pi.count(value, camel, fallback)
+}
+
+/// Parse a JSON limits object, accepting the snake_case and camelCase spellings.
+pub fn limits_from(value: std.json.Value) -> Limits {
+    let out = limits_default()
+    if !value.is_object() { return out }
+    out.timeout_ms = limit_field(value, "timeout_ms", "timeoutMs", out.timeout_ms)
+    out.slice_ms = limit_field(value, "slice_ms", "sliceMs", out.slice_ms)
+    out.max_array_length = limit_field(value, "max_array_length", "maxArrayLength", out.max_array_length)
+    out.max_source_bytes = limit_field(value, "max_source_bytes", "maxSourceBytes", out.max_source_bytes)
+    out.max_value_depth = limit_field(value, "max_value_depth", "maxValueDepth", out.max_value_depth)
+    out.max_heap_bytes = limit_field(value, "max_heap_bytes", "maxHeapBytes", out.max_heap_bytes)
+    out.max_output_bytes = limit_field(value, "max_output_bytes", "maxOutputBytes", out.max_output_bytes)
+    out.max_steps = limit_field(value, "max_steps", "maxSteps", out.max_steps)
+    out.max_objects = limit_field(value, "max_objects", "maxObjects", out.max_objects)
+    out.max_strings = limit_field(value, "max_strings", "maxStrings", out.max_strings)
+    out.max_result_bytes = limit_field(value, "max_result_bytes", "maxResultBytes", out.max_result_bytes)
+    out
+}
+
+/// Combine per-script options with caller defaults; per-script options win.
+pub fn limits_of(options: Options, defaults: Limits = Limits {}) -> Limits {
+    let out = defaults
+    if options.timeout_ms > 0 { out.timeout_ms = options.timeout_ms }
+    if options.slice_ms > 0 { out.slice_ms = options.slice_ms }
+    if options.max_array_length > 0 { out.max_array_length = options.max_array_length }
+    if options.max_source_bytes > 0 { out.max_source_bytes = options.max_source_bytes }
+    if options.max_value_depth > 0 { out.max_value_depth = options.max_value_depth }
+    if options.max_heap_bytes > 0 { out.max_heap_bytes = options.max_heap_bytes }
+    if options.max_output_bytes > 0 { out.max_output_bytes = options.max_output_bytes }
+    if options.max_steps > 0 { out.max_steps = options.max_steps }
+    if options.max_objects > 0 { out.max_objects = options.max_objects }
+    if options.max_strings > 0 { out.max_strings = options.max_strings }
+    if options.max_result_bytes > 0 { out.max_result_bytes = options.max_result_bytes }
+    out
+}
+
+/// The worker's `limits` payload; zero optional limits are omitted.
+pub fn limits_json(limits: Limits) -> std.json.Value {
+    let fields = Vec.new<(str, std.json.Value)>()
+    if limits.timeout_ms > 0 { fields.push(("timeout_ms", pi.number(limits.timeout_ms))) }
+    if limits.slice_ms > 0 { fields.push(("slice_ms", pi.number(limits.slice_ms))) }
+    if limits.max_array_length > 0 { fields.push(("max_array_length", pi.number(limits.max_array_length))) }
+    if limits.max_source_bytes > 0 { fields.push(("max_source_bytes", pi.number(limits.max_source_bytes))) }
+    if limits.max_value_depth > 0 { fields.push(("max_value_depth", pi.number(limits.max_value_depth))) }
+    if limits.max_heap_bytes > 0 { fields.push(("max_heap_bytes", pi.number(limits.max_heap_bytes))) }
+    if limits.max_output_bytes > 0 { fields.push(("max_output_bytes", pi.number(limits.max_output_bytes))) }
+    if limits.max_steps > 0 { fields.push(("max_steps", pi.number(limits.max_steps))) }
+    if limits.max_objects > 0 { fields.push(("max_objects", pi.number(limits.max_objects))) }
+    if limits.max_strings > 0 { fields.push(("max_strings", pi.number(limits.max_strings))) }
+    if limits.max_result_bytes > 0 { fields.push(("max_result_bytes", pi.number(limits.max_result_bytes))) }
+    pi.obj(move fields)
+}
+
+priv fn namespace_js(space: str, members: Vec<(str, bool)>) -> str {
+    let out = "const $space = Object.create(null)\n"
+    for pair in members {
+        let member = pair.0
+        let full = "$space.$member"
+        let member_key = std.json.Value.Str(member.clone()).encode()
+        let flag = if pair.1 { "true" } else { "false" }
+        out.push("$space[$member_key] = __globalCall(${std.json.Value.Str(full).encode()}, $flag)\n")
+    }
+    out.push("Object.freeze($space)\n")
+    out.push("globalThis[${std.json.Value.Str(space.clone()).encode()}] = $space\n")
+    out
+}
+
 // All authority lives in the Blood parent. Methods in this guest prelude forward plain JSON
 // and yield between starting a tool and joining it, so Promise.all can overlap subprocesses.
-priv fn source(code: str, tools: Vec<std.json.Value>) -> str {
+priv fn source(code: str, tools: Vec<std.json.Value>, globals: Vec<std.json.Value>) -> str {
     let names = catalog(tools).encode()
-    let bridge = r#"
+    let bridge = r##"
 const __call = request => {
   const reply = JSON.parse(__pi(JSON.stringify(request)))
   if (reply.error) throw new Error(reply.error)
@@ -197,13 +388,13 @@ const image = value => __call({op:"image", value})
 const store = (key, value) => __call({op:"store", key, value})
 const load = key => __call({op:"load", key})
 const exit = () => __call({op:"exit"})
-const api = async (...queries) => __call({op:"api", queries: queries.flat()})
-const searchTools = async (query, options={}) => __call({op:"search", query, options})
-const describeTool = async name => __call({op:"describe", name})
-const describeNamespace = async name => __call({op:"namespace", name})
 const tools = Object.create(null)
-// Methods are installed only for operations the parent exposed in this conversation.
-const models = Object.create(null)
+const __globalCall = (name, spread) => (...args) => new Promise((resolve, reject) => {
+  const value = spread ? args : args[0]
+  const request = {op: "global", name, spread}
+  if (value !== undefined) request.args = value
+  try { resolve(__call(request)) } catch (error) { reject(error) }
+})
 const __modelOps = {
   getModelsOfType: (type,provider) => __run("models.getModelsOfType",{type,provider}),
   getAvailableOfType: (type,provider) => __run("models.getAvailableOfType",{type,provider}),
@@ -211,14 +402,58 @@ const __modelOps = {
   classify: (m,ctx) => __run("models.classify",{provider:m?.provider,model:m?.id,state:ctx?.state,images:ctx?.images,questions:ctx?.questions}),
   generateImages: (m,ctx,o) => __run("models.generateImages",{provider:m?.provider,model:m?.id,input:ctx?.input,aspectRatio:o?.aspectRatio,size:o?.size})
 }
-"#
+"##
+    let model_members = Vec.new<(str, bool)>()
+    let model_methods = Vec.new<str>()
+    let namespace_names = Vec.new<str>()
+    let namespace_members = Vec.new<Vec<(str, bool)>>()
+    let top_names = Vec.new<str>()
+    let top_globals = Vec.new<(str, bool)>()
+    for global in globals {
+        let name = pi.text(global, "name")
+        let spread = pi.flag(global, "spread")
+        if (try std.text.find(name, ".")) is .Ok(dot) {
+            let space = name[0..dot].clone()
+            let member = name[dot + 1..name.len].clone()
+            if space == "models" {
+                model_members.push((member, spread))
+                continue
+            }
+            let at = namespace_names.len()
+            for i in 0..namespace_names.len() {
+                if namespace_names[i] == space { at = i; break }
+            }
+            if at == namespace_names.len() {
+                namespace_names.push(space.clone())
+                namespace_members.push(Vec.new<(str, bool)>())
+            }
+            namespace_members[at].push((member, spread))
+        } else {
+            top_names.push(name.clone())
+            top_globals.push((name, spread))
+        }
+    }
     let out = "const ALL_TOOLS = $names\n$bridge"
+    if !top_names.contains("api") { out.push("const api = async (...queries) => __call({op:\"api\", queries: queries.flat()})\n") }
+    if !top_names.contains("searchTools") { out.push("const searchTools = async (query, options={}) => __call({op:\"search\", query, options})\n") }
+    if !top_names.contains("describeTool") { out.push("const describeTool = async name => __call({op:\"describe\", name})\n") }
+    if !top_names.contains("describeNamespace") { out.push("const describeNamespace = async name => __call({op:\"namespace\", name})\n") }
+    for pair in top_globals {
+        let name = pair.0
+        let key = std.json.Value.Str(name.clone()).encode()
+        let flag = if pair.1 { "true" } else { "false" }
+        out.push("const $name = __globalCall($key, $flag)\n")
+        out.push("globalThis[$key] = $name\n")
+    }
+    for i in 0..namespace_names.len() {
+        out.push(namespace_js(namespace_names[i], namespace_members[i]))
+    }
     for tool in tools {
         let name = pi.text(tool, "name")
         if name == "codemode" { continue }
         if pi.flag(tool, "modelMethod") && name.starts_with("models.") {
-            let method = std.json.Value.Str(name[7..name.len].clone()).encode()
-            out.push("models[$method] = __modelOps[$method]\n")
+            let method = name[7..name.len].clone()
+            if !model_methods.contains(method) { model_methods.push(method.clone()) }
             continue
         }
         let key = std.json.Value.Str(name.clone()).encode()
@@ -230,17 +465,101 @@ const __modelOps = {
             out.push("tools[${std.json.Value.Str(title).encode()}] = tools[$key]\n")
         }
     }
+    if !model_members.is_empty() || !model_methods.is_empty() {
+        out.push("const models = Object.create(null)\n")
+        for pair in model_members {
+            let member_key = std.json.Value.Str(pair.0.clone()).encode()
+            let full = "models.${pair.0}"
+            let flag = if pair.1 { "true" } else { "false" }
+            out.push("models[$member_key] = __globalCall(${std.json.Value.Str(full).encode()}, $flag)\n")
+        }
+        for method in model_methods.clone() {
+            let method_key = std.json.Value.Str(method.clone()).encode()
+            out.push("models[$method_key] = __modelOps[$method_key]\n")
+        }
+        out.push("Object.freeze(models)\n")
+        out.push("globalThis[\"models\"] = models\n")
+    } else if !top_names.contains("models") {
+        out.push("const models = Object.create(null)\n")
+        out.push("globalThis[\"models\"] = models\n")
+    }
     out.push("return await (async () => {\n$code\n})()")
     out
 }
 
-test "codemode validates options and hides itself" {
-    let opts = options("// @options: {\"timeout_ms\":60}\nreturn 1")?
-    assert opts.timeout_ms == 60
+test "codemode validates options, limits and hides itself" {
+    let opts = options("// @options: {\"timeout_ms\":60,\"max_heap_bytes\":1000}\nreturn 1")?
+    assert opts.timeout_ms == 60 && opts.max_heap_bytes == 1000
+    let zero = options("// @options: {\"max_output_tokens\":0}\nreturn 1")?
+    assert zero.tokens == 0
     assert (try options("return 1\n// @options: {}")).is_err()
+    assert (try options("  \n")).is_err()
+    assert (try options("// @options: {\"yield\": 1}\ntext(1)")).is_err()
+    assert (try options("// @options: {\"timeout_ms\": 0}\ntext(1)")).is_err()
+    let limits = limits_of(opts, limits_default())
+    assert limits.timeout_ms == 60 && limits.max_heap_bytes == 1000
+    assert pi.count(limits_json(limits), "timeout_ms") == 60
     let tools: Vec<std.json.Value> = [definition(), pi.tools.builtins()[0].clone()]
     assert pi.items(catalog(tools)).len == 1
     assert resolve(tools, "Read")? == "read"
     assert (try resolve(tools, "codemode")).is_err()
-    assert signature(tools[1]).contains("path: string")
+    assert signature(tools[1]).contains("path: string") && signature(tools[1]).ends_with(";")
+}
+
+test "configured globals validate names and reject conflicts" {
+    let ok: Vec<std.json.Value> = [
+        std.json.Value.parse(r#"{"name":"attach"}"#)?,
+        std.json.Value.parse(r#"{"name":"models.list","spread":true}"#)?,
+    ]
+    validate_globals(ok)?
+    let invalid = [
+        r#"{"name":"a.b.c"}"#, r#"{"name":"a."}"#, r#"{"name":".a"}"#,
+        r#"{"name":"tools.x"}"#, r#"{"name":"store.x"}"#, r#"{"name":"a.not-valid"}"#,
+        r#"{"name":"not-valid"}"#, r#"{"name":"tools"}"#, r#"{"name":"console"}"#,
+    ]
+    for raw in invalid {
+        let list: Vec<std.json.Value> = [std.json.Value.parse(raw)?]
+        assert (try validate_globals(list)).is_err()
+    }
+    let duplicate: Vec<std.json.Value> = [std.json.Value.parse(r#"{"name":"x"}"#)?, std.json.Value.parse(r#"{"name":"x"}"#)?]
+    assert (try validate_globals(duplicate)).is_err()
+    let conflict: Vec<std.json.Value> = [std.json.Value.parse(r#"{"name":"models"}"#)?, std.json.Value.parse(r#"{"name":"models.list"}"#)?]
+    assert (try validate_globals(conflict)).is_err()
+}
+
+test "source prelude installs configured globals safely" {
+    let globals: Vec<std.json.Value> = [
+        std.json.Value.parse(r#"{"name":"attach","spread":true}"#)?,
+        std.json.Value.parse(r#"{"name":"models.list"}"#)?,
+    ]
+    let text = source("return attach(1)", [], globals)
+    assert text.contains("const attach = __globalCall(\"attach\", true)")
+    assert text.contains("models[\"list\"] = __globalCall(\"models.list\", false)")
+    assert text.contains("Object.freeze(models)")
+}
+
+
+test "options match the reference source grammar and errors" {
+    let plain = options("text(1)")?
+    assert plain.tokens == 10000 && plain.timeout_ms == 0
+    let parsed = options("  // @options:{\"max_output_tokens\":0,\"timeout_ms\":1500}\r\ntext(1)")?
+    assert parsed.tokens == 0 && parsed.timeout_ms == 1500
+    let empty = options("// @options: {}\ntext(1)")?
+    assert empty.tokens == 10000
+    assert source_grammar().contains("options_source: OPTIONS_LINE NEWLINE SOURCE")
+    let cases = [
+        "", "  \n", "// @options:\ntext(1)", "// @options: {timeout_ms: 1}\ntext(1)",
+        "// @options: [1]\ntext(1)", "// @options: {\"yield\": 1}\ntext(1)",
+        "// @options: {\"max_output_tokens\": 1.5}\ntext(1)", "// @options: {\"timeout_ms\": 0}\ntext(1)",
+        "// @options: {\"timeout_ms\": 1}", "// @options: {\"timeout_ms\": 1}\n  \n",
+        "// count things\n// @options: {\"timeout_ms\": 1000}\nwhile (true) {}",
+        "\n  // @options: {\"timeout_ms\": 1000}\nwhile (true) {}",
+        "text(1)\r\n// @options: {\"timeout_ms\": 1}",
+        "// @options: {\"timeout_ms\": 1}\ntext(1)\n// @options: {\"timeout_ms\": 2}",
+        "// @options: {\"timeout_ms\": 2147483648}\ntext(1)",
+        "// @options: {\"max_value_depth\": 257}\ntext(1)",
+    ]
+    for input in cases { assert (try options(input)).is_err() }
+    assert identifier("my-tool") == "my_tool" && identifier("23") == "_3" && identifier("") == "_"
+    assert identifier("é") == "_"
 }

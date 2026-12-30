@@ -75,6 +75,171 @@ priv fn json(v: ps.Value) -> std.json.Value {
     }
 }
 
+priv fn identifier(name: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let first = true
+    while i < name.len {
+        let c = std.text.scalar_at(name, i)
+        let size = std.text.scalar_len(name.byte(i))
+        let ok = if c < 128 {
+            let b = c.to_u8()
+            if first { std.text.is_ascii_alpha(b) || b == 95 || b == 36 }
+            else { std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == 95 || b == 36 }
+        } else { false }
+        if ok { out.push(name[i..i + size].clone()) } else { out.push("_") }
+        i += size
+        first = false
+    }
+    if out.is_empty() { "_" } else { out }
+}
+
+priv fn reserved_global(name: str) -> bool {
+    match name {
+        "tools" | "ALL_TOOLS" | "console" | "text" | "image" | "exit" | "globalThis" | "store" | "load" => true
+        _ => false
+    }
+}
+
+priv fn valid_global_name(name: str) -> bool {
+    let parts = name.split(".")
+    if parts.len() < 1 || parts.len() > 2 { return false }
+    if reserved_global(parts[0]) { return false }
+    for part in parts { if part.is_empty() { return false } }
+    for part in parts {
+        let i: u64 = 0
+        let first = true
+        while i < part.len {
+            let c = std.text.scalar_at(part, i)
+            let size = std.text.scalar_len(part.byte(i))
+            let ok = if c < 128 {
+                let b = c.to_u8()
+                if first { std.text.is_ascii_alpha(b) || b == 95 || b == 36 }
+                else { std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == 95 || b == 36 }
+            } else { false }
+            if !ok { return false }
+            i += size
+            first = false
+        }
+    }
+    true
+}
+
+priv fn global_script(globals: std.json.Value) -> (str, str) {
+    if globals.is_null() { return ("", "") }
+    if !globals.is_array() { return ("", "globals must be an array") }
+    let names = Vec.new<str>()
+    let spaces = Vec.new<str>()
+    let top = Vec.new<std.json.Value>()
+    let groups = Vec.new<Vec<std.json.Value>>()
+    let total = globals.len()
+    for index in 0..total {
+        let .Some(entry_view) = globals.at_view(index) else { continue }
+        let entry = entry_view.to_owned()
+        let name = if entry.get_view("name") is .Some(v) { v.as_str() ?? "" } else { "" }
+        if !valid_global_name(name) {
+            return ("", "Invalid global name \"$name\"")
+        }
+        if names.contains(name) {
+            return ("", "Global \"$name\" is already registered")
+        }
+        names.push(name.clone())
+        if (try std.text.find(name, ".")) is .Ok(dot) {
+            let space = name[0..dot].clone()
+            if names.contains(space) {
+                return ("", "Global \"$space\" conflicts with the namespace \"$space\"")
+            }
+            let at = spaces.len()
+            let found = spaces.len()
+            for i in 0..spaces.len() { if spaces[i] == space { found = i; break } }
+            if found == at {
+                spaces.push(space.clone())
+                groups.push(Vec.new<std.json.Value>())
+            }
+            groups[found].push(entry.clone())
+        } else {
+            top.push(entry.clone())
+        }
+    }
+    for space in spaces {
+        if names.contains(space) {
+            return ("", "Global \"$space\" conflicts with the namespace \"$space\"")
+        }
+    }
+    if top.is_empty() && spaces.is_empty() { return ("", "") }
+    let out = r#"
+const __piConfiguredCall = request => {
+  const reply = JSON.parse(__pi(JSON.stringify(request)))
+  if (reply.error) throw new Error(reply.error)
+  return reply.value
+}
+const __piConfiguredGlobal = (name, spread) => (...args) => new Promise((resolve, reject) => {
+  const value = spread ? args : args[0]
+  const request = {op: "global", name, spread}
+  if (value !== undefined) request.args = value
+  try { resolve(__piConfiguredCall(request)) } catch (error) { reject(error) }
+})
+"#
+    let script = out
+    for entry in top {
+        let name = if entry.get_view("name") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let spread = if entry.get_view("spread") is .Some(v) { v.as_bool() ?? false } else { false }
+        let key = string(name)
+        let flag = if spread { "true" } else { "false" }
+        script.push("const $name = __piConfiguredGlobal($key, $flag)\n")
+        script.push("globalThis[$key] = $name\n")
+    }
+    for gi in 0..spaces.len() {
+        let space = spaces[gi]
+        script.push("const $space = Object.create(null)\n")
+        for entry in groups[gi] {
+            let full = if entry.get_view("name") is .Some(v) { v.as_str() ?? "" } else { "" }
+            let .Ok(dot) = try std.text.find(full, ".") else { continue }
+            let member = full[dot + 1..full.len].clone()
+            let spread = if entry.get_view("spread") is .Some(v) { v.as_bool() ?? false } else { false }
+            let key = string(full)
+            let member_key = string(member)
+            let flag = if spread { "true" } else { "false" }
+            script.push("$space[$member_key] = __piConfiguredGlobal($key, $flag)\n")
+        }
+        script.push("Object.freeze($space)\n")
+        script.push("globalThis[${string(space)}] = $space\n")
+    }
+    (script, "")
+}
+
+priv fn limit_value(value: std.json.Value, snake: str, camel: str) -> Option<u64> {
+    if value.get_view(snake) is .Some(v) { return v.as_u64() }
+    if value.get_view(camel) is .Some(v) { return v.as_u64() }
+    .None
+}
+
+priv fn apply_limits(mut spec: ps.RunSpec, msg: std.json.Value) {
+    if msg.get_view("limits") is .Some(v) {
+        let limits = v.to_owned()
+        if limits.is_object() {
+            if limit_value(limits, "timeout_ms", "timeoutMs") is .Some(n) { spec.limits.timeout_ms = .Some(n) }
+            if limit_value(limits, "slice_ms", "sliceMs") is .Some(n) { spec.limits.slice_ms = .Some(n) }
+            if limit_value(limits, "max_array_length", "maxArrayLength") is .Some(n) { spec.limits.max_array_length = .Some(n) }
+            if limit_value(limits, "max_source_bytes", "maxSourceBytes") is .Some(n) { spec.limits.max_source_bytes = .Some(n) }
+            if limit_value(limits, "max_value_depth", "maxValueDepth") is .Some(n) { spec.limits.max_value_depth = .Some(n) }
+            if limit_value(limits, "max_heap_bytes", "maxHeapBytes") is .Some(n) { spec.limits.max_heap_bytes = .Some(n) }
+            if limit_value(limits, "max_output_bytes", "maxOutputBytes") is .Some(n) { spec.limits.max_output_bytes = .Some(n) }
+            if limit_value(limits, "max_steps", "maxSteps") is .Some(n) { spec.limits.max_steps = .Some(n) }
+            if limit_value(limits, "max_objects", "maxObjects") is .Some(n) { spec.limits.max_objects = .Some(n) }
+            if limit_value(limits, "max_strings", "maxStrings") is .Some(n) { spec.limits.max_strings = .Some(n) }
+            if limit_value(limits, "max_result_bytes", "maxResultBytes") is .Some(n) { spec.limits.max_result_bytes = .Some(n) }
+        }
+    }
+    if msg.get_view("timeout_ms") is .Some(ms) {
+        if ms.as_u64() is .Some(n) && n > 0 { spec.limits.timeout_ms = .Some(n) }
+    }
+}
+
+priv fn failure(kind: str, message: str) -> str {
+    "{\"ok\":false,\"error\":{\"kind\":${string(kind)},\"message\":${string(message)}},\"logs\":[]}"
+}
+
 priv fn execute(msg: std.json.Value) -> str needs { std.sys.Stdio, std.sys.Clock } {
     let spec = ps.run_spec_default()
     spec.globals = [.HostFn { name: "__pi" }]
@@ -83,10 +248,15 @@ priv fn execute(msg: std.json.Value) -> str needs { std.sys.Stdio, std.sys.Clock
     spec.limits.max_result_bytes = .Some(16777216)
     spec.limits.max_output_bytes = .Some(16777216)
     spec.limits.max_array_length = .Some(16777216)
-    if msg.get_view("timeout_ms") is .Some(ms) { spec.limits.timeout_ms = ms.as_u64() }
+    apply_limits(mut spec, msg)
+    let globals = if msg.get_view("globals") is .Some(v) { v.to_owned() } else { std.json.Value.Null }
+    let (snippet, problem) = global_script(globals)
+    if !problem.is_empty() { return failure("InvalidGlobal", problem) }
     let code = if msg.get_view("code") is .Some(c) { c.as_str() ?? "" } else { "" }
+    let combined = snippet
+    combined.push(code)
     let result = provide { Bridge, ps.InternalSecrets } {
-        ps.run_pure(spec, ps.Script { name: "codemode.js", code })
+        ps.run_pure(spec, ps.Script { name: "codemode.js", code: combined })
     }
     let logs = Vec.new<str>()
     for line in result.logs { logs.push(string(line)) }
