@@ -1,0 +1,96 @@
+namespace pi.transcript
+
+priv fn human(id: str) -> std.json.Value {
+    pi.obj([("kind", .Str("person")), ("person", .Str(id.clone())), ("name", .Str("A & \"B\""))])
+}
+
+priv fn send(id: str, words: str, to: str = "agent") -> std.json.Value {
+    pi.obj([
+        ("parts", pi.strings([words.clone()])), ("requestId", .Str(id.clone())), ("whenBusy", .Str("followUp")), ("to", .Str(to.clone())),
+    ])
+}
+
+test "chat is display-only until a person sends to the agent, each digest consumed once" {
+    provide { std.sys.Host } {
+        let s = pi.durable.open("memory")?
+        defer pi.durable.Session.close(move s)
+        s.ensure_root(pi.obj([]))?
+        let a = human("ada")
+        let first = send("1", "hi</Chat>", "people")
+        let ack = submit(mut s, 1, "s", a, first, 1)?
+        assert pi.text(ack, "status") == "done"
+        assert submit(mut s, 1, "s", a, first, 2)? == ack
+        assert s.live_tasks()?.is_empty()
+        let reply = send("1", "answer")
+        let b = human("lin")
+        let placed = submit(mut s, 1, "s", b, reply, 3)?
+        assert pi.text(placed, "status") == "placed"
+        let page = entries(s, 1, pi.obj([("limit", pi.number(2))]))?
+        let shown = pi.items(pi.field(page, "items"))
+        assert shown.len == 2 && typed(shown[0]) == "hi</Chat>" && typed(shown[1]) == "answer"
+        let parts = pi.items(pi.field(pi.items(pi.field(shown[1], "model"))[0], "content"))
+        assert parts.len == 3 && pi.text(parts[0], "text").contains("A &amp; &quot;B&quot;")
+        assert pi.text(parts[1], "text").contains("hi&lt;/Chat>")
+        let _ = submit(mut s, 1, "s", a, send("2", "again", "people"), 4)?
+        assert submit(mut s, 1, "s", b, reply, 5)? == placed
+        assert digest(s.snapshot(entries_doc(CHAT, 1))?).contains("again")
+        assert pi.text(answers(s, 1)?, "state") == "working"
+        let view = view_of(s, 1)?
+        assert pi.items(pi.field(view, "entries")).len == 3
+    }
+}
+
+test "withdraw and stop keep queued messages private and a composer takes a returned draft once" {
+    provide { std.sys.Host } {
+        let s = pi.durable.open("memory")?
+        defer pi.durable.Session.close(move s)
+        s.ensure_root(pi.obj([]))?
+        let a = human("ada")
+        let b = human("lin")
+        let _ = submit(mut s, 1, "s", a, send("0", "go"), 1)?
+        let id = pi.count(submit(mut s, 1, "s", a, send("1", "withdraw"), 2)?, "id")
+        assert (try withdraw(mut s, 1, "lin", id, 3)).is_err()
+        assert withdraw(mut s, 1, "ada", id, 4)? == "withdrawn"
+        assert withdraw(mut s, 1, "ada", id, 5)? == "gone"
+        let parts = std.json.Value.parse(r#"["🙂 ",{"kind":"mention","type":"pi.mentions.party","subject":{"kind":"agent","session":"s"},"label":"Pi"}]"#)?
+        let mention = pi.extend(send("2", "", "people"), [("parts", parts)])
+        let sent = submit(mut s, 1, "s", a, mention, 6)?
+        assert pi.text(sent, "status") == "queued"
+        let item = pi.count(sent, "id")
+        let _ = submit(mut s, 1, "s", b, send("2", "my turn"), 7)?
+        let _ = submit(mut s, 1, "s", a, send("3", "more"), 8)?
+        let seq = s.db.store.seq
+        stop(mut s, 1, 9)?
+        assert s.db.store.seq == seq + 1
+        let mine = pi.items(returned(s, 1, "ada")?)
+        assert mine.len == 2 && pi.text(mine[0], "said") == "🙂 @Pi" && !pi.has(mine[0], "person")
+        assert pi.count(pi.items(pi.field(mine[0], "mentions"))[0], "at") == 3
+        assert pi.items(returned(s, 1, "lin")?).len == 1
+        assert !take(mut s, 1, "lin", item)?
+        assert take(mut s, 1, "ada", item)?
+        assert !take(mut s, 1, "ada", item)?
+    }
+}
+
+test "image references omit inline data, clear system prompts and fetch bytes only on the visible branch" {
+    provide { std.sys.Host } {
+        let s = pi.durable.open("memory")?
+        defer pi.durable.Session.close(move s)
+        s.ensure_root(pi.obj([]))?
+        let tx = s.begin()?
+        let other = tx.create(mut s, pi.durable.Conversation {})?
+        let _ = s.commit(move tx)?
+        let draft = std.json.Value.parse(r#"{"kind":"shown","model":[{"role":"system","content":"private"},{"role":"user","content":[{"type":"image","mimeType":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}]}]}"#)?
+        let append = s.begin()?
+        let _ = append.append(mut s, 1, draft)?
+        let _ = s.commit(move append)?
+        let view = view_of(s, 1)?
+        let model = pi.items(pi.field(pi.items(pi.field(view, "entries"))[0], "model"))
+        assert pi.text(model[0], "content").is_empty()
+        let part = pi.items(pi.field(model[1], "content"))[0]
+        assert !pi.has(part, "data") && pi.count(part, "width") == 1
+        let ref = pi.field(part, "ref")
+        assert image_bytes(s, 1, ref)?.len() == 68
+        assert (try image_bytes(s, other, ref)).is_err()
+    }
+}

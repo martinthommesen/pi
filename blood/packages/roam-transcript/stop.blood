@@ -1,0 +1,120 @@
+namespace pi.transcript
+
+priv const RETURNS: str = "pi.sessions.returns"
+priv const STOPS: str = "pi.sessions.stops"
+
+priv fn author(entry: std.json.Value) -> std.json.Value {
+    let data = pi.field(entry, "data")
+    if pi.text(entry, "kind") == INPUT || pi.text(data, "harness") == "drawn" { return pi.field(data, "author") }
+    .Null
+}
+
+priv fn blocks(entry: std.json.Value) -> u64 {
+    let n = 0u64
+    if pi.text(entry, "kind") == INPUT {
+        for m in pi.items(pi.field(pi.field(entry, "data"), "mentions")) { n += pi.count(m, "blocks") }
+    }
+    n
+}
+
+priv fn said(content: std.json.Value, entry: std.json.Value) -> str {
+    if content.as_str() is .Some(s) { return s }
+    let parts = pi.items(content)
+    let from = if pi.has(pi.field(entry, "data"), "chat") { 2u64 } else { 1u64 }
+    let to = parts.len - pi.min(parts.len, blocks(entry))
+    let text = Vec.new<str>()
+    for i in pi.min(from, to)..to {
+        if pi.text(parts[i], "type") == "text" { text.push(pi.text(parts[i], "text")) }
+    }
+    std.text.join(text, "\n\n")
+}
+
+/// Only typed input and chat messages can name a new session.
+pub fn typed(entry: std.json.Value) -> str {
+    let kind = pi.text(entry, "kind")
+    if kind == CHAT { return pi.text(pi.field(entry, "data"), "said") }
+    if kind != INPUT || pi.text(author(entry), "kind") != "person" { return "" }
+    let messages = pi.items(pi.field(entry, "model"))
+    if messages.is_empty() { return "" }
+    said(pi.field(messages[0], "content"), entry)
+}
+
+priv fn queued(s: pi.durable.Session, c: u64, item: u64) -> std.json.Value fails { pi.core.Error } {
+    let inbox = s.snapshot(pi.durable.builtin("pi.inbox", c))?
+    for row in pi.items(pi.field(inbox, "items")) {
+        if pi.count(row, "id") == item { return row.clone() }
+    }
+    .Null
+}
+
+pub fn withdraw(mut s: pi.durable.Session, c: u64, person: str, item: u64, now: u64)
+    -> str needs { std.sys.Fs } fails { pi.core.Error }
+{
+    if person.is_empty() { fail denied() }
+    let row = queued(s, c, item)?
+    if row.is_null() { return "gone" }
+    let who = author(pi.field(row, "entry"))
+    if pi.text(row, "mode") == "write" || pi.text(who, "kind") != "person" || pi.text(who, "person") != person { fail denied() }
+    if s.withdraw(item, now)? == "aborted" { "withdrawn" } else { "gone" }
+}
+
+pub fn returned(s: pi.durable.Session, c: u64, person: str) -> std.json.Value fails { pi.core.Error } {
+    let own = Vec.new<std.json.Value>()
+    let doc = s.snapshot(entries_doc(RETURNS, c))?
+    for row in pi.items(pi.field(doc, "items")) {
+        if !person.is_empty() && pi.text(row, "person") == person { own.push(pi.without(row, ["person"])) }
+    }
+    pi.array(move own)
+}
+
+pub fn take(mut s: pi.durable.Session, c: u64, person: str, item: u64) -> bool needs { std.sys.Fs } fails { pi.core.Error } {
+    if person.is_empty() { fail denied() }
+    let doc = entries_doc(RETURNS, c)
+    let tx = s.begin()?
+    let kept = pi.items(pi.field(tx.doc(mut s, doc)?, "items")).to_vec()
+    for i in 0..kept.len() {
+        if pi.count(kept[i], "item") != item || pi.text(kept[i], "person") != person { continue }
+        let _ = kept.try_remove(i)
+        tx.set_doc(mut s, doc, pi.obj([("items", pi.array(move kept))]))?
+        let _ = s.commit(move tx)?
+        return true
+    }
+    false
+}
+
+priv fn count_stop(mut tx: pi.durable.Tx, mut s: pi.durable.Session, c: u64) fails { pi.core.Error } {
+    let live = tx.doc(mut s, pi.durable.builtin("pi.live", c))?
+    let run = pi.field(live, if pi.has(live, "run") { "run" } else { "runFailure" })
+    let stops = entries_doc(STOPS, c)
+    let n = pi.count(tx.doc(mut s, stops)?, "count")
+    let next = pi.obj([("count", pi.number(n + 1))])
+    if !run.is_null() {
+        let inputs = pi.items(pi.field(run, "inputs"))
+        let mark = if inputs.is_empty() { pi.extend(one("kind", "task"), [("id", pi.field(run, "taskId"))]) }
+            else { pi.extend(one("kind", "submission"), [("id", inputs[0].clone())]) }
+        next = pi.extend(move next, [("run", mark)])
+    }
+    tx.set_doc(mut s, stops, move next)?
+}
+
+/// Record the stop, abort work and return queued messages to their own authors atomically.
+pub fn stop(mut s: pi.durable.Session, c: u64, now: u64) needs { std.sys.Fs } fails { pi.core.Error } {
+    let tx = s.begin()?
+    count_stop(mut tx, mut s, c)?
+    let rows = tx.abort_conversation(mut s, c, now)?
+    for item in rows {
+        let entry = pi.field(item, "entry")
+        let who = author(entry)
+        if pi.text(who, "kind") != "person" || pi.text(entry, "kind") != INPUT { continue }
+        let content = said(pi.field(item, "content"), entry)
+        let mentions = pi.items(pi.field(pi.field(entry, "data"), "mentions")).to_vec()
+        let doc = entries_doc(RETURNS, pi.count(item, "conversationId", c))
+        let kept = pi.items(pi.field(tx.doc(mut s, doc)?, "items")).to_vec()
+        kept.push(pi.obj([
+            ("person", pi.field(who, "person")), ("item", pi.field(item, "id")),
+            ("said", .Str(content)), ("mentions", pi.array(move mentions)),
+        ]))
+        tx.set_doc(mut s, doc, pi.obj([("items", pi.array(move kept))]))?
+    }
+    let _ = s.commit(move tx)?
+}

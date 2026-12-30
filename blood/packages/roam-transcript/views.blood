@@ -1,0 +1,115 @@
+// A transcript carries image references and context sizes. Fetching a referenced image checks conversation visibility again.
+namespace pi.transcript
+
+priv fn image_ref(part: std.json.Value, reference: std.json.Value, index: u64) -> std.json.Value {
+    let width: std.json.Value = .Null
+    let height: std.json.Value = .Null
+    let data = pi.text(part, "data")
+    if (try std.enc.base64_decode_vec(data, .Standard)) is .Ok(bytes) &&
+        image.probe(bytes.view_of(), image.Caps {}) is .Some(header) {
+        width = pi.number(header.w.to_u64())
+        height = pi.number(header.h.to_u64())
+    }
+    pi.obj([
+        ("type", .Str("image")), ("mimeType", pi.field(part, "mimeType")), ("width", width), ("height", height),
+        ("ref", pi.extend(reference.clone(), [("part", pi.number(index))])),
+    ])
+}
+
+priv fn emptied(s: str) -> std.json.Value { pi.obj([("type", .Str("text")), ("chars", pi.number(units(s)))]) }
+
+priv fn shown_parts(content: std.json.Value, reference: std.json.Value, hidden: u64) -> std.json.Value {
+    if !content.is_array() { return content.clone() }
+    let parts = pi.items(content)
+    let from = parts.len - pi.min(parts.len, hidden)
+    let shown = Vec.new<std.json.Value>()
+    for i in 0..parts.len {
+        let part = parts[i]
+        let img = pi.text(part, "type") == "image"
+        if i >= from {
+            let info = if img { one("type", "image") } else { emptied(pi.text(part, "text")) }
+            shown.push(pi.extend(text_part(""), [("emptied", info)]))
+        } else if img { shown.push(image_ref(part, reference, i)) }
+        else { shown.push(part.clone()) }
+    }
+    pi.array(move shown)
+}
+
+priv fn shown_entry(entry: std.json.Value) -> std.json.Value {
+    let result = pi.without(entry, ["edits"])
+    if !pi.has(entry, "model") { return result }
+    let model = Vec.new<std.json.Value>()
+    let messages = pi.items(pi.field(entry, "model"))
+    for index in 0..messages.len {
+        let msg = messages[index]
+        if pi.text(msg, "role") == "system" {
+            let empty = pi.without(msg, ["sections", "content"])
+            model.push(pi.extend(move empty, [("content", .Str("")), ("emptied", emptied(pi.text(msg, "content")))]))
+        } else {
+            let ref = pi.obj([("kind", .Str("entry")), ("entry", pi.field(entry, "id")), ("message", pi.number(index))])
+            let content = shown_parts(pi.field(msg, "content"), ref, if index == 0 { blocks(entry) } else { 0 })
+            model.push(pi.extend(msg.clone(), [("content", content)]))
+        }
+    }
+    pi.extend(move result, [("model", pi.array(move model))])
+}
+
+priv fn shown_inbox(inbox: std.json.Value) -> std.json.Value {
+    let items = Vec.new<std.json.Value>()
+    for item in pi.items(pi.field(inbox, "items")) {
+        if pi.text(item, "mode") == "write" {
+            items.push(pi.obj([("mode", .Str("write")), ("id", pi.field(item, "id"))]))
+        } else {
+            let ref = pi.obj([("kind", .Str("queued")), ("item", pi.field(item, "id"))])
+            let content = shown_parts(pi.field(item, "content"), ref, blocks(pi.field(item, "entry")))
+            items.push(pi.extend(item.clone(), [("content", content)]))
+        }
+    }
+    pi.extend(inbox.clone(), [("items", pi.array(move items))])
+}
+
+pub fn view_of(s: pi.durable.Session, c: u64, window: pi.durable.Window = pi.durable.Window {})
+    -> std.json.Value fails { pi.core.Error }
+{
+    let value = s.view_conversation(c, window)?
+    let entries = Vec.new<std.json.Value>()
+    for e in pi.items(pi.field(value, "entries")) { entries.push(shown_entry(e)) }
+    let docs = pi.field(value, "docs")
+    if docs.get_view("pi.inbox") is .Some(inbox) { docs = pi.extend(docs.clone(), [("pi.inbox", shown_inbox(inbox))]) }
+    pi.extend(move value, [("entries", pi.array(move entries)), ("docs", docs)])
+}
+
+pub fn entries(s: pi.durable.Session, c: u64, args: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    let order = pi.text(args, "order", "descending")
+    let query = pi.obj([
+        ("conversationId", pi.number(c)), ("minEntryId", pi.number(pi.count(args, "minEntry"))),
+        ("maxEntryId", pi.number(pi.count(args, "maxEntry", pi.storage.MAX_ID))), ("order", .Str(order.clone())),
+    ])
+    let limit = pi.count(args, "limit")
+    if limit == 0 || limit > 100 { fail invalid("Invalid page limit") }
+    let page = s.db.store.scan("entry", query, limit)?
+    let items = Vec.new<std.json.Value>()
+    for entry in pi.items(pi.field(page, "items")) { items.push(shown_entry(entry)) }
+    if order == "descending" { items.reverse() }
+    pi.obj([("items", pi.array(move items)), ("more", .Bool(pi.has(page, "next")))])
+}
+
+pub fn image_bytes(s: pi.durable.Session, c: u64, args: std.json.Value) -> Vec<u8> fails { pi.core.Error } {
+    if c == 0 { fail invalid("Invalid conversation") }
+    let content = if pi.text(args, "kind") == "entry" {
+        let entry = pi.field(s.db.store.entry(pi.count(args, "entry"), c)?, "entry")
+        let messages = pi.items(pi.field(entry, "model"))
+        let index = pi.count(args, "message")
+        if index >= messages.len || pi.text(messages[index], "role") == "system" { fail invalid("No image there") }
+        pi.field(messages[index], "content")
+    } else {
+        let row = queued(s, c, pi.count(args, "item"))?
+        if pi.text(row, "mode") == "write" { fail invalid("No image there") }
+        pi.field(row, "content")
+    }
+    let parts = pi.items(content)
+    let i = pi.count(args, "part")
+    if i >= parts.len || pi.text(parts[i], "type") != "image" { fail invalid("No image there") }
+    let .Ok(raw) = try std.enc.base64_decode_vec(pi.text(parts[i], "data"), .Standard) else { fail invalid("Invalid image data") }
+    raw
+}

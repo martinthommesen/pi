@@ -88,6 +88,16 @@ pub fn Session.abort(mut s: Session, conversation: u64, now: u64, background: bo
     -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
 {
     let tx = s.begin()?
+    let withdrawn = tx.abort_conversation(mut s, conversation, now, background)?
+    let _ = s.commit(move tx)?
+    pi.obj([("withdrawn", pi.array(move withdrawn))])
+}
+
+/// Stage a stop so callers can preserve withdrawn messages in their own documents in the same commit.
+pub fn Tx.abort_conversation(mut tx: Tx, mut s: Session, conversation: u64, now: u64, background: bool = false)
+    -> Vec<std.json.Value> fails { pi.core.Error }
+{
+    if tx.owner != s.owner { fail problem("Transaction belongs to a different session") }
     let _ = require(tx, s, "conversation", conversation)?
     let withdrawn = withdraw_inputs(mut tx, mut s, conversation, "aborted", now)?
     let seen = Set.new<u64>()
@@ -103,7 +113,6 @@ pub fn Session.abort(mut s: Session, conversation: u64, now: u64, background: bo
         mark(mut tx, task, false)
     }
     reconcile(mut tx, s, now)?
-    let _ = s.commit(move tx)?
     withdrawn.sort_by { a, b => pi.count(a, "id").cmp(pi.count(b, "id")) }
-    pi.obj([("withdrawn", pi.array(move withdrawn))])
+    withdrawn
 }

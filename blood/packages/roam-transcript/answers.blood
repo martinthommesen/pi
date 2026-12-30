@@ -1,0 +1,42 @@
+namespace pi.transcript
+
+/// Find completed answers and attribute each one to its preceding input, even beyond the requested page.
+pub fn answers(s: pi.durable.Session, c: u64, limit: u64 = 1) -> std.json.Value fails { pi.core.Error } {
+    if limit == 0 || limit > 100 || s.db.store.lookup("conversation", c)?.is_null() { fail invalid("Invalid answer query") }
+    let live = s.snapshot(pi.durable.builtin("pi.live", c))?
+    let state = if pi.has(live, "run") { "working" } else { "idle" }
+    let query = pi.obj([("conversationId", pi.number(c))])
+    let page = s.db.store.scan("entry", query, limit)?
+    let first = true
+    let result = Vec.new<std.json.Value>()
+    let waiting = 0u64
+    loop {
+        for entry in pi.items(pi.field(page, "items")) {
+            let who = author(entry)
+            let messages = pi.items(pi.field(entry, "model"))
+            let user = !messages.is_empty() && pi.text(messages[0], "role") == "user" && pi.text(entry, "kind") != "pi.reset"
+            if !who.is_null() || user {
+                for i in waiting..result.len() { result[i] = pi.extend(result[i].clone(), [("author", who.clone())]) }
+                waiting = result.len()
+                if !first { break }
+                continue
+            }
+            if !first || pi.text(entry, "kind") != "pi.assistant" || messages.is_empty() { continue }
+            let msg = messages[0]
+            if pi.text(msg, "role") != "assistant" || pi.text(msg, "stopReason") != "stop" { continue }
+            let words = Vec.new<str>()
+            for part in pi.items(pi.field(msg, "content")) {
+                if pi.text(part, "type") == "text" { words.push(pi.text(part, "text")) }
+            }
+            let text = std.text.join(words, "")
+            if !text.trim().is_empty() {
+                result.push(pi.obj([("text", .Str(text)), ("at", pi.number(pi.count(msg, "timestamp"))), ("author", .Null)]))
+            }
+        }
+        if waiting == result.len() || !pi.has(page, "next") { break }
+        page = s.db.store.scan("entry", query, 50, pi.field(page, "next"))?
+        first = false
+    }
+    result.reverse()
+    pi.obj([("state", .Str(state)), ("answers", pi.array(move result))])
+}

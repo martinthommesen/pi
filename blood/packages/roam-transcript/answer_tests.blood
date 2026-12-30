@@ -1,0 +1,28 @@
+namespace pi.transcript
+
+test "control scopes request IDs by author and reads the matching sender across entry pages" {
+    provide { std.sys.Host } {
+        let s = pi.durable.open("memory")?
+        defer pi.durable.Session.close(move s)
+        s.ensure_root(pi.obj([]))?
+        let plugin = pi.obj([("kind", .Str("plugin")), ("plugin", .Str("notes")), ("name", .Str("Notes"))])
+        let args = pi.obj([("requestId", .Str("one")), ("author", plugin.clone()), ("text", .Str("explain"))])
+        let draft = control(args)
+        assert pi.text(draft, "requestId") == "inputs:plugin:notes:one"
+        let _ = s.submit(1, draft, 1)?
+        let id = pi.count(pi.field(s.snapshot(pi.durable.builtin("pi.live", 1))?, "run"), "taskId")
+        let _ = s.reserve(id, 2)?
+        let tx = s.begin(id)?
+        for _ in 0..55 { let _ = tx.append(mut s, 1, one("kind", "note"))? }
+        let message = std.json.Value.parse(r#"{"role":"assistant","timestamp":3,"stopReason":"stop","content":[{"type":"text","text":"Finished"}]}"#)?
+        let entry = tx.append(mut s, 1, pi.durable.entry("pi.assistant", move message))?
+        tx.end_run(mut s, id, .Answer(pi.count(entry, "id")), 4)?
+        let _ = s.commit(move tx)?
+        let response = answers(s, 1)?
+        assert pi.text(response, "state") == "idle"
+        let found = pi.items(pi.field(response, "answers"))
+        assert found.len == 1 && pi.text(found[0], "text") == "Finished" && pi.field(found[0], "author") == plugin
+        let page = entries(s, 1, pi.obj([("limit", pi.number(2)), ("order", .Str("ascending"))]))?
+        assert pi.flag(page, "more") && pi.text(pi.items(pi.field(page, "items"))[0], "kind") == INPUT
+    }
+}

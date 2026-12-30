@@ -1,0 +1,196 @@
+// Map Roam's typed messages to Durable drafts. The authenticated author is provided separately from the wire parts.
+namespace pi.transcript
+
+pub const INPUT: str = "pi.harness.input"
+pub const CHAT: str = "pi.sessions.chat"
+priv const PARTY: str = "pi.mentions.party"
+priv const MAX_TEXT: u64 = 1000000
+priv const MAX_MENTIONS: u64 = 100
+priv const MAX_DIGEST: u64 = 100
+
+priv fn invalid(message: str) -> pi.core.Error { pi.core.Error { code: "invalid/args", message: "sessions: $message" } }
+priv fn denied() -> pi.core.Error { pi.core.Error { code: "forbidden", message: "Only the sender can do that" } }
+priv fn one(k: str, s: str) -> std.json.Value { pi.obj([(k.clone(), .Str(s.clone()))]) }
+priv fn text_part(s: str) -> std.json.Value { pi.obj([("type", .Str("text")), ("text", .Str(s.clone()))]) }
+priv fn entries_doc(kind: str, c: u64) -> pi.durable.Doc {
+    pi.durable.Doc { kind: kind.clone(), scope: .Conversation { id: c }, initial: pi.obj([("items", pi.array([]))]) }
+}
+
+priv fn units(s: str) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < s.len {
+        let step = std.text.scalar_len(s.byte(i))
+        n += if step == 4 { 2u64 } else { 1u64 }
+        i += step
+    }
+    n
+}
+
+priv fn attribute(s: str) -> str {
+    let value = std.text.replace(std.text.replace(s, "&", "&amp;"), "\"", "&quot;")
+    std.text.replace(std.text.replace(value, "<", "&lt;"), ">", "&gt;")
+}
+
+priv fn sender(author: std.json.Value) -> str {
+    let result = "<sender"
+    for k in ["kind", "person", "session", "conversation", "plugin", "name", "outcome"] {
+        if pi.has(author, k) { result = "$result $k=\"${attribute(pi.text(author, k))}\"" }
+    }
+    "$result/>"
+}
+
+priv struct Message {
+    said: str,
+    mentions: Vec<std.json.Value>,
+    to_agent: bool,
+}
+
+priv fn parse(session: str, args: std.json.Value) -> Message fails { pi.core.Error } {
+    let out = std.bytes.Bytes.new()
+    let at = 0u64
+    let mentions = Vec.new<std.json.Value>()
+    let agent = pi.text(args, "to") != "people"
+    for part in pi.items(pi.field(args, "parts")) {
+        if part.as_str() is .Some(s) {
+            out.push_bytes(s)
+            at += units(s)
+        } else {
+            if mentions.len() == MAX_MENTIONS { fail invalid("Too many mentions") }
+            let words = "@${pi.text(part, "label")}"
+            let end = at + units(words)
+            let subject = pi.field(part, "subject")
+            if pi.text(part, "type") == PARTY && pi.text(subject, "kind") == "agent" &&
+                pi.text(subject, "session") == session && pi.keys(subject).len == 2 { agent = true }
+            mentions.push(pi.extend(pi.without(part, ["kind"]), [("at", pi.number(at)), ("end", pi.number(end))]))
+            out.push_bytes(words)
+            at = end
+        }
+        if at > MAX_TEXT { fail invalid("Message too long") }
+    }
+    let text = std.text.from_utf8_slice(out.view_of()) ?? ""
+    if text.trim().is_empty() { fail invalid("Empty message") }
+    Message { said: text.clone(), mentions, to_agent: agent }
+}
+
+priv fn safe_chat(text: str) -> str {
+    let lower = std.text.ascii_lower_str(text)
+    if !lower.contains("</chat") { return text.clone() }
+    let result = std.bytes.Bytes.new()
+    let start = 0u64
+    for i in 0..text.len {
+        if text.byte(i) == 60 && i + 6 <= text.len && lower[i..i + 6] == "</chat" {
+            result.push_bytes(text[start..i])
+            result.push_bytes("&lt;")
+            start = i + 1
+        }
+    }
+    result.push_bytes(text[start..text.len])
+    std.text.from_utf8_slice(result.view_of()) ?? ""
+}
+
+priv fn digest(doc: std.json.Value) -> str {
+    let items = pi.items(pi.field(doc, "items"))
+    if items.is_empty() { return "" }
+    let lines: Vec<str> = [
+        "<chat>", "People in this session talked to each other since you last heard (chat mode). They did not address you:",
+    ]
+    let heard = pi.count(doc, "heard")
+    let first = pi.count(items[0], "seq")
+    if first > heard + 1 { lines.push("(${first - heard - 1} earlier messages left out)") }
+    for item in items {
+        let name = safe_chat(pi.text(item, "name"))
+        lines.push("$name: ${safe_chat(pi.text(item, "said"))}")
+    }
+    lines.push("</chat>")
+    std.text.join(lines, "\n")
+}
+
+priv fn chat_next(doc: std.json.Value, author: std.json.Value, msg: Message) -> std.json.Value {
+    let items = pi.items(pi.field(doc, "items")).to_vec()
+    let n = pi.count(doc, "next", 1)
+    if items.len() >= MAX_DIGEST { let _ = items.try_remove(0) }
+    items.push(pi.obj([("seq", pi.number(n)), ("name", pi.field(author, "name")), ("said", .Str(msg.said.clone()))]))
+    pi.obj([("next", pi.number(n + 1)), ("heard", pi.number(pi.count(doc, "heard"))), ("items", pi.array(move items))])
+}
+
+priv fn chat_draft(author: std.json.Value, msg: Message, now: u64) -> std.json.Value {
+    let data = pi.obj([
+        ("author", author.clone()), ("said", .Str(msg.said.clone())), ("mentions", pi.array(msg.mentions.clone())), ("sentAt", pi.number(now)),
+    ])
+    let entry = pi.obj([("kind", .Str(CHAT)), ("data", data)])
+    pi.obj([("type", .Str("write")), ("entry", entry)])
+}
+
+priv fn input(author: std.json.Value, msg: Message, chat: std.json.Value, when_busy: str, drawn: std.json.Value = .Null)
+    -> std.json.Value
+{
+    let data = pi.obj([("author", author.clone())])
+    let content: Vec<std.json.Value> = [text_part(sender(author))]
+    let kind = INPUT
+    if !drawn.is_null() {
+        kind = pi.text(drawn, "kind")
+        data = pi.extend(move data, [("harness", .Str("drawn")), ("drawn", pi.field(drawn, "data"))])
+    } else {
+        let count = pi.items(pi.field(chat, "items")).len
+        if count > 0 {
+            data = pi.extend(move data, [("chat", pi.obj([("messages", pi.number(count))]))])
+            content.push(text_part(digest(chat)))
+        }
+        if !msg.mentions.is_empty() {
+            let mentions = Vec.new<std.json.Value>()
+            for part in msg.mentions {
+                mentions.push(pi.extend(part.clone(), [("blocks", pi.number(0)), ("outcome", .Str("unavailable"))]))
+            }
+            data = pi.extend(move data, [("mentions", pi.array(move mentions))])
+        }
+    }
+    content.push(text_part(msg.said))
+    let entry = pi.obj([("kind", .Str(kind)), ("data", data)])
+    let draft = pi.obj([
+        ("type", .Str("input")), ("entry", entry), ("content", pi.array(move content)), ("whenBusy", .Str(when_busy.clone())),
+    ])
+    let who = pi.text(author, "kind")
+    if who == "agent" || (who == "person" && drawn.is_null()) { return draft }
+    pi.extend(move draft, [("onAbort", .Str("keep"))])
+}
+
+/// Place the message and the corresponding digest update as one admission. Retries cannot consume a newer digest.
+pub fn submit(mut s: pi.durable.Session, c: u64, session: str, author: std.json.Value, args: std.json.Value,
+    now: u64, settings: std.json.Value = .Null) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let who = pi.text(author, "person")
+    if pi.text(author, "kind") != "person" || who.is_empty() { fail denied() }
+    let msg = parse(session, args)?
+    let request = "sessions:$who:${pi.text(args, "requestId")}"
+    let prev = s.db.store.by_request(c, request)?
+    if !prev.is_null() { return prev }
+    let doc = entries_doc(CHAT, c)
+    let chat = s.snapshot(doc)?
+    let draft = if msg.to_agent { input(author, msg, chat, pi.text(args, "whenBusy")) } else { chat_draft(author, msg, now) }
+    draft = pi.extend(move draft, [("requestId", .Str(request))])
+    let tx = s.begin()?
+    let id = tx.admit(mut s, c, draft, now, settings)?
+    if !msg.to_agent {
+        tx.set_doc(mut s, doc, chat_next(chat, author, msg))?
+    } else if !pi.items(pi.field(chat, "items")).is_empty() {
+        let next = pi.count(chat, "next", 1)
+        tx.set_doc(mut s, doc, pi.obj([("next", pi.number(next)), ("heard", pi.number(next - 1)), ("items", pi.array([]))]))?
+    }
+    let _ = s.commit(move tx)?
+    s.db.store.lookup("submission", id)?
+}
+
+/// Trusted server sends carry the server's chosen author and optional plugin entry.
+pub fn control(args: std.json.Value) -> std.json.Value {
+    let msg = Message { said: pi.text(args, "text"), mentions: [], to_agent: true }
+    let draft = input(pi.field(args, "author"), msg, .Null, pi.text(args, "whenBusy", "followUp"), pi.field(args, "entry"))
+    let who = pi.field(args, "author")
+    let key = match pi.text(who, "kind") {
+        "person" => "person:${pi.text(who, "person")}"
+        "agent" => "agent:${pi.text(who, "session")}"
+        "plugin" => "plugin:${pi.text(who, "plugin")}"
+        _ => "conversation:${pi.text(who, "conversation")}"
+    }
+    pi.extend(move draft, [("requestId", .Str("inputs:$key:${pi.text(args, "requestId")}"))])
+}

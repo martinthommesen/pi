@@ -1,0 +1,9 @@
+Package {
+    name: "pi.transcript"
+    deps: [
+        Dep { name: "pi.core" }
+        Dep { name: "pi.storage" }
+        Dep { name: "pi.durable", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Stdio] }
+        Dep { name: "image", source: .Blood }
+    ]
+}
