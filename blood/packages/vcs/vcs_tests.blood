@@ -2,6 +2,24 @@ namespace pi.vcs
 
 priv fn cleanup(path: str) needs { std.sys.Fs } { if (try std.sys.Fs.remove_tree(path)).is_err() { assert false } }
 
+priv fn numbered(prefix: str, count: u64) -> str {
+    let out = ""
+    for i in 0..count { out = "${out}${prefix}${i}\n" }
+    out
+}
+
+priv fn row_for(rows: [std.json.Value], path: str) -> std.json.Value {
+    for row in rows { if pi.text(row, "path") == path { return row.clone() } }
+    pi.obj([])
+}
+
+priv fn row_for_status(rows: [std.json.Value], path: str, status: str) -> std.json.Value {
+    for row in rows {
+        if pi.text(row, "path") == path && pi.text(row, "status") == status { return row.clone() }
+    }
+    pi.obj([])
+}
+
 priv fn git(dir: str, argv: Vec<str>) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { pi.core.Error }
 {
@@ -292,5 +310,400 @@ test "git backend handles commit ranges, root commits, untracked files, new fold
         assert inner_files.len() == 1 && pi.text(inner_files[0], "path") == "out/README.md"
         let inner_folders = pi.items(pi.field(inner, "folders"))
         assert inner_folders.len() == 1 && pi.text(inner_folders[0], "path") == "out/run" && pi.count(inner_folders[0], "files") == NEW_FOLDER_FILES
+    }
+}
+
+test "git backend detects modified renames at git's 50 percent threshold with counts and patches" {
+    provide { std.sys.Host } {
+        let base = pi.env.join(std.sys.temp_dir(), "pi-vcs-rename-${pi.uuid()?}")
+        std.sys.Fs.create_dir(base)?
+        defer cleanup(base)
+        let dir = pi.env.join(base, "repo")
+        std.sys.Fs.create_dir(dir)?
+        dir = std.sys.Fs.resolve(dir)?
+        let _ = git(dir, ["git", "init", "-q", "-b", "main"])?
+        pi.env.write_file(pi.env.join(dir, "before/high.txt"), "k1\nk2\nk3\nk4\nk5\no1\no2\no3\no4\no5\n")?
+        pi.env.write_file(pi.env.join(dir, "before/low.txt"), "k1\nk2\nk3\nk4\no1\no2\no3\no4\no5\no6\n")?
+        let _ = git(dir, ["git", "add", "-A"])?
+        let _ = git(dir, ["git", "commit", "-qm", "Base"])?
+        std.sys.Fs.create_dir(pi.env.join(dir, "after"))?
+        let _ = git(dir, ["git", "mv", "before/high.txt", "after/high.txt"])?
+        let _ = git(dir, ["git", "mv", "before/low.txt", "after/low.txt"])?
+        pi.env.write_file(pi.env.join(dir, "after/high.txt"), "k1\nk2\nk3\nk4\nk5\nn1\nn2\nn3\nn4\nn5\n")?
+        pi.env.write_file(pi.env.join(dir, "after/low.txt"), "k1\nk2\nk3\nk4\nn1\nn2\nn3\nn4\nn5\nn6\n")?
+        let _ = git(dir, ["git", "add", "-A"])?
+        let _ = git(dir, ["git", "commit", "-qm", "Rename"])?
+        let rev = git(dir, ["git", "rev-parse", "HEAD"])?.trim()
+        let parent = git(dir, ["git", "rev-parse", "HEAD^"])?.trim()
+        let reference = git(dir, ["git", "diff", "-M", "--name-status", parent, rev.clone()])?
+        assert reference.contains("R050\tbefore/high.txt\tafter/high.txt\n")
+        assert reference.contains("A\tafter/low.txt\n")
+        assert reference.contains("D\tbefore/low.txt\n")
+        let range = pi.obj([("from", .Str(rev.clone())), ("to", .Str(rev))])
+        let files = pi.items(pi.field(git_files(dir, range, "")?, "files"))
+        assert files.len() == 3
+        let high = row_for(files, "after/high.txt")
+        assert pi.text(high, "status") == "renamed" && pi.text(high, "previous") == "before/high.txt"
+        assert pi.count(high, "additions") == 5 && pi.count(high, "deletions") == 5 && !pi.flag(high, "binary")
+        let low = row_for(files, "after/low.txt")
+        assert pi.text(low, "status") == "added" && pi.count(low, "additions") == 10 && pi.count(low, "deletions") == 0
+        let gone = row_for(files, "before/low.txt")
+        assert pi.text(gone, "status") == "deleted" && pi.count(gone, "additions") == 0 && pi.count(gone, "deletions") == 10
+        let patch = pi.text(git_patch(dir, range, "after/high.txt", "before/high.txt", false)?, "text")
+        assert patch.contains("diff --git a/before/high.txt b/after/high.txt\n")
+        assert patch.contains("similarity index 50%\nrename from before/high.txt\nrename to after/high.txt\n")
+        assert patch.contains("--- a/before/high.txt\n+++ b/after/high.txt\n")
+        assert patch.contains("-o1\n") && patch.contains("+n1\n")
+        let scoped = pi.items(pi.field(git_files(dir, range, "after")?, "files"))
+        assert scoped.len() == 2
+        let scoped_high = row_for(scoped, "after/high.txt")
+        assert pi.text(scoped_high, "status") == "added" && pi.count(scoped_high, "additions") == 10
+    }
+}
+
+test "git backend follows git's competing rename choices, exact ties and basename pass" {
+    provide { std.sys.Host } {
+        let base = pi.env.join(std.sys.temp_dir(), "pi-vcs-compete-${pi.uuid()?}")
+        std.sys.Fs.create_dir(base)?
+        defer cleanup(base)
+        let dir = pi.env.join(base, "repo")
+        std.sys.Fs.create_dir(dir)?
+        dir = std.sys.Fs.resolve(dir)?
+        let _ = git(dir, ["git", "init", "-q", "-b", "main"])?
+        pi.env.write_file(pi.env.join(dir, "a/same.txt"), "same\n")?
+        pi.env.write_file(pi.env.join(dir, "b/same.txt"), "same\n")?
+        pi.env.write_file(pi.env.join(dir, "old/one.txt"), numbered("C", 10))?
+        pi.env.write_file(pi.env.join(dir, "old/two.txt"), numbered("D", 10))?
+        pi.env.write_file(pi.env.join(dir, "x/alpha.txt"), "${numbered("A", 8)}X0\nX1\n")?
+        pi.env.write_file(pi.env.join(dir, "y/beta.txt"), "${numbered("A", 9)}Y1\n")?
+        let _ = git(dir, ["git", "add", "-A"])?
+        let _ = git(dir, ["git", "commit", "-qm", "Base"])?
+        for folder in ["c", "d", "new"] { std.sys.Fs.create_dir(pi.env.join(dir, folder))? }
+        let _ = git(dir, ["git", "mv", "a/same.txt", "c/same.txt"])?
+        let _ = git(dir, ["git", "mv", "b/same.txt", "d/same.txt"])?
+        let _ = git(dir, ["git", "mv", "old/one.txt", "new/first.txt"])?
+        let _ = git(dir, ["git", "mv", "old/two.txt", "new/second.txt"])?
+        let _ = git(dir, ["git", "mv", "x/alpha.txt", "new/alpha.txt"])?
+        let _ = git(dir, ["git", "rm", "-q", "y/beta.txt"])?
+        pi.env.write_file(pi.env.join(dir, "new/first.txt"), "${numbered("C", 6)}${numbered("D", 4)}")?
+        pi.env.write_file(pi.env.join(dir, "new/second.txt"), "${numbered("C", 5)}${numbered("D", 5)}")?
+        pi.env.write_file(pi.env.join(dir, "new/alpha.txt"), "${numbered("A", 8)}Y0\nY1\n")?
+        let _ = git(dir, ["git", "add", "-A"])?
+        let _ = git(dir, ["git", "commit", "-qm", "Move"])?
+        let rev = git(dir, ["git", "rev-parse", "HEAD"])?.trim()
+        let parent = git(dir, ["git", "rev-parse", "HEAD^"])?.trim()
+        let reference = git(dir, ["git", "diff", "-M", "--name-status", parent, rev.clone()])?
+        assert reference.contains("R100\ta/same.txt\tc/same.txt\n")
+        assert reference.contains("R100\tb/same.txt\td/same.txt\n")
+        assert reference.contains("R060\told/one.txt\tnew/first.txt\n")
+        assert reference.contains("R050\told/two.txt\tnew/second.txt\n")
+        assert reference.contains("R080\tx/alpha.txt\tnew/alpha.txt\n")
+        assert reference.contains("D\ty/beta.txt\n")
+        let range = pi.obj([("from", .Str(rev.clone())), ("to", .Str(rev))])
+        let files = pi.items(pi.field(git_files(dir, range, "")?, "files"))
+        assert files.len() == 6
+        assert pi.text(row_for(files, "c/same.txt"), "previous") == "a/same.txt"
+        assert pi.text(row_for(files, "d/same.txt"), "previous") == "b/same.txt"
+        assert pi.text(row_for(files, "new/first.txt"), "previous") == "old/one.txt"
+        assert pi.text(row_for(files, "new/second.txt"), "previous") == "old/two.txt"
+        assert pi.text(row_for(files, "new/alpha.txt"), "previous") == "x/alpha.txt"
+        assert pi.text(row_for(files, "y/beta.txt"), "status") == "deleted"
+    }
+}
+
+test "git backend detects working binary renames and keeps renamed paths out of new-folder groups" {
+    provide { std.sys.Host } {
+        let base = pi.env.join(std.sys.temp_dir(), "pi-vcs-work-${pi.uuid()?}")
+        std.sys.Fs.create_dir(base)?
+        defer cleanup(base)
+        let dir = pi.env.join(base, "repo")
+        std.sys.Fs.create_dir(dir)?
+        dir = std.sys.Fs.resolve(dir)?
+        let _ = git(dir, ["git", "init", "-q", "-b", "main"])?
+        pi.env.write_file(pi.env.join(dir, "src/a.ts"), "one\n")?
+        pi.env.write_file(pi.env.join(dir, "old.bin"), "abc\x00def\nghi\n")?
+        let _ = git(dir, ["git", "add", "-A"])?
+        let _ = git(dir, ["git", "commit", "-qm", "Base"])?
+        std.sys.Fs.create_dir(pi.env.join(dir, "out"))?
+        std.sys.Fs.create_dir(pi.env.join(dir, "out/run"))?
+        let _ = git(dir, ["git", "mv", "src/a.ts", "out/run/moved.ts"])?
+        pi.env.write_file(pi.env.join(dir, "out/run/moved.ts"), "one\ntwo\n")?
+        let _ = git(dir, ["git", "add", "out/run/moved.ts"])?
+        let _ = git(dir, ["git", "mv", "old.bin", "new.bin"])?
+        pi.env.write_file(pi.env.join(dir, "new.bin"), "abc\x00def\nghi\nmore\n")?
+        let _ = git(dir, ["git", "add", "new.bin"])?
+        std.sys.Fs.create_dir(pi.env.join(dir, "gen"))?
+        std.sys.Fs.create_dir(pi.env.join(dir, "gen/run"))?
+        for i in 0..NEW_FOLDER_FILES {
+            pi.env.write_file(pi.env.join(dir, "gen/run/${i}.json"), "{}\n")?
+            pi.env.write_file(pi.env.join(dir, "out/run/u${i}.json"), "{}\n")?
+        }
+        let reference = git(dir, ["git", "diff", "-M", "--name-status", "HEAD"])?
+        assert reference.contains("R070\told.bin\tnew.bin\n")
+        assert reference.contains("R050\tsrc/a.ts\tout/run/moved.ts\n")
+        let working = pi.obj([("from", .Str(WORKING)), ("to", .Str(WORKING))])
+        let listed = git_files(dir, working, "")?
+        let files = pi.items(pi.field(listed, "files"))
+        assert files.len() == 2 + NEW_FOLDER_FILES
+        let binary = row_for(files, "new.bin")
+        assert pi.text(binary, "status") == "renamed" && pi.text(binary, "previous") == "old.bin"
+        assert pi.flag(binary, "binary") && pi.count(binary, "additions") == 0 && pi.count(binary, "deletions") == 0
+        let moved = row_for(files, "out/run/moved.ts")
+        assert pi.text(moved, "status") == "renamed" && pi.text(moved, "previous") == "src/a.ts"
+        assert pi.count(moved, "additions") == 1 && pi.count(moved, "deletions") == 0 && !pi.flag(moved, "binary")
+        let folders = pi.items(pi.field(listed, "folders"))
+        assert folders.len() == 1 && pi.text(folders[0], "path") == "gen/run" && pi.count(folders[0], "files") == NEW_FOLDER_FILES
+        let binary_patch = pi.text(git_patch(dir, working, "new.bin", "old.bin", false)?, "text")
+        assert binary_patch.contains("diff --git a/old.bin b/new.bin\nsimilarity index 70%\nrename from old.bin\nrename to new.bin\n")
+        assert binary_patch.contains("Binary files a/old.bin and b/new.bin differ\n")
+        let moved_patch = pi.text(git_patch(dir, working, "out/run/moved.ts", "src/a.ts", false)?, "text")
+        assert moved_patch.contains("diff --git a/src/a.ts b/out/run/moved.ts\nsimilarity index 50%\nrename from src/a.ts\nrename to out/run/moved.ts\n")
+        assert moved_patch.contains("--- a/src/a.ts\n+++ b/out/run/moved.ts\n") && moved_patch.contains("+two\n")
+    }
+}
+
+test "git backend reads working symlink targets and renames without mode regressions" {
+    provide { std.sys.Host } {
+        if std.os.target() is .Windows { return }
+        let base = pi.env.join(std.sys.temp_dir(), "pi-vcs-link-${pi.uuid()?}")
+        std.sys.Fs.create_dir(base)?
+        defer cleanup(base)
+        let dir = pi.env.join(base, "repo")
+        std.sys.Fs.create_dir(dir)?
+        dir = std.sys.Fs.resolve(dir)?
+        let _ = git(dir, ["git", "init", "-q", "-b", "main"])?
+        pi.env.write_file(pi.env.join(dir, "a.txt"), "a\n")?
+        pi.env.write_file(pi.env.join(dir, "b.txt"), "b\n")?
+        std.sys.Fs.symlink("a.txt", pi.env.join(dir, "link"))?
+        let _ = git(dir, ["git", "add", "-A"])?
+        let _ = git(dir, ["git", "commit", "-qm", "Base"])?
+        std.sys.Fs.remove(pi.env.join(dir, "link"))?
+        std.sys.Fs.symlink("b.txt", pi.env.join(dir, "link"))?
+        let reference = git(dir, ["git", "diff", "-M", "--name-status", "HEAD"])?
+        assert reference.contains("M\tlink\n")
+        let working = pi.obj([("from", .Str(WORKING)), ("to", .Str(WORKING))])
+        let files = pi.items(pi.field(git_files(dir, working, "")?, "files"))
+        let link = row_for(files, "link")
+        assert pi.text(link, "status") == "modified" && pi.count(link, "additions") == 1
+        assert pi.count(link, "deletions") == 1 && !pi.flag(link, "binary")
+        let patch = pi.text(git_patch(dir, working, "link", "", false)?, "text")
+        assert patch.contains("diff --git a/link b/link\n") && patch.contains("--- a/link\n+++ b/link\n")
+        assert patch.contains("-a.txt\n") && patch.contains("+b.txt\n")
+        let _ = git(dir, ["git", "mv", "link", "newlink"])?
+        std.sys.Fs.remove(pi.env.join(dir, "newlink"))?
+        std.sys.Fs.symlink("a.txt", pi.env.join(dir, "newlink"))?
+        let _ = git(dir, ["git", "add", "newlink"])?
+        let ref2 = git(dir, ["git", "diff", "-M", "--name-status", "HEAD"])?
+        assert ref2.contains("R100\tlink\tnewlink\n")
+        let files2 = pi.items(pi.field(git_files(dir, working, "")?, "files"))
+        let moved = row_for(files2, "newlink")
+        assert pi.text(moved, "status") == "renamed" && pi.text(moved, "previous") == "link"
+        let moved_patch = pi.text(git_patch(dir, working, "newlink", "link", false)?, "text")
+        assert moved_patch.contains("similarity index 100%\nrename from link\nrename to newlink\n")
+        assert !moved_patch.contains("new file mode") && !moved_patch.contains("old mode")
+    }
+}
+
+test "git backend reports staged deletion and recreated untracked file separately" {
+    provide { std.sys.Host } {
+        let base = pi.env.join(std.sys.temp_dir(), "pi-vcs-recreate-${pi.uuid()?}")
+        std.sys.Fs.create_dir(base)?
+        defer cleanup(base)
+        let dir = pi.env.join(base, "repo")
+        std.sys.Fs.create_dir(dir)?
+        dir = std.sys.Fs.resolve(dir)?
+        let _ = git(dir, ["git", "init", "-q", "-b", "main"])?
+        pi.env.write_file(pi.env.join(dir, "x"), "old\n")?
+        let _ = git(dir, ["git", "add", "-A"])?
+        let _ = git(dir, ["git", "commit", "-qm", "Base"])?
+        let _ = git(dir, ["git", "rm", "-q", "--cached", "x"])?
+        pi.env.write_file(pi.env.join(dir, "x"), "new\n")?
+        let reference = git(dir, ["git", "diff", "-M", "--name-status", "HEAD"])?
+        assert reference.contains("D\tx\n")
+        let others = git(dir, ["git", "ls-files", "--others", "--exclude-standard", "--", "x"])?
+        assert others.trim() == "x"
+        let working = pi.obj([("from", .Str(WORKING)), ("to", .Str(WORKING))])
+        let files = pi.items(pi.field(git_files(dir, working, "")?, "files"))
+        let gone = row_for_status(files, "x", "deleted")
+        assert pi.count(gone, "additions") == 0 && pi.count(gone, "deletions") == 1
+        let fresh = row_for_status(files, "x", "added")
+        assert pi.count(fresh, "additions") == 1 && pi.count(fresh, "deletions") == 0
+        let patch = pi.text(git_patch(dir, working, "x", "", false)?, "text")
+        assert patch.contains("new file mode 100644\n") && patch.contains("+new\n") && !patch.contains("-old\n")
+    }
+}
+
+test "git backend caps untracked file counting at 200 files and 1 MiB" {
+    provide { std.sys.Host } {
+        let base = pi.env.join(std.sys.temp_dir(), "pi-vcs-untracked-${pi.uuid()?}")
+        std.sys.Fs.create_dir(base)?
+        defer cleanup(base)
+        let dir = pi.env.join(base, "repo")
+        std.sys.Fs.create_dir(dir)?
+        dir = std.sys.Fs.resolve(dir)?
+        let _ = git(dir, ["git", "init", "-q", "-b", "main"])?
+        for i in 0..200 { pi.env.write_file(pi.env.join(dir, "s${i}"), "x\n")? }
+        pi.env.write_file(pi.env.join(dir, "z_late.txt"), "late\n")?
+        let working = pi.obj([("from", .Str(WORKING)), ("to", .Str(WORKING))])
+        let files = pi.items(pi.field(git_files(dir, working, "")?, "files"))
+        assert files.len() == 201
+        let first = row_for(files, "s0")
+        assert pi.count(first, "additions") == 1 && pi.count(first, "deletions") == 0
+        let late = row_for(files, "z_late.txt")
+        assert pi.count(late, "additions") == 0 && !pi.flag(late, "binary")
+
+        let big_dir = pi.env.join(base, "big")
+        std.sys.Fs.create_dir(big_dir)?
+        big_dir = std.sys.Fs.resolve(big_dir)?
+        let _ = git(big_dir, ["git", "init", "-q", "-b", "main"])?
+        pi.env.write_file(pi.env.join(big_dir, "big.txt"), std.text.repeat("x", 1048577))?
+        pi.env.write_file(pi.env.join(big_dir, "small.txt"), "one\ntwo")?
+        let big_files = pi.items(pi.field(git_files(big_dir, working, "")?, "files"))
+        let big = row_for(big_files, "big.txt")
+        assert pi.count(big, "additions") == 0 && !pi.flag(big, "binary")
+        let small = row_for(big_files, "small.txt")
+        assert pi.count(small, "additions") == 2 && pi.count(small, "deletions") == 0
+    }
+}
+
+test "git backend honors core.autocrlf for worktree text" {
+    provide { std.sys.Host } {
+        let base = pi.env.join(std.sys.temp_dir(), "pi-vcs-eol-${pi.uuid()?}")
+        std.sys.Fs.create_dir(base)?
+        defer cleanup(base)
+        let dir = pi.env.join(base, "repo")
+        std.sys.Fs.create_dir(dir)?
+        dir = std.sys.Fs.resolve(dir)?
+        let _ = git(dir, ["git", "init", "-q", "-b", "main"])?
+        let _ = git(dir, ["git", "config", "core.autocrlf", "true"])?
+        pi.env.write_file(pi.env.join(dir, "a.txt"), "one\ntwo\n")?
+        let _ = git(dir, ["git", "add", "-A"])?
+        let _ = git(dir, ["git", "commit", "-qm", "Base"])?
+        pi.env.write_file(pi.env.join(dir, "a.txt"), "one\r\ntwo\r\n")?
+        let clean_ref = git(dir, ["git", "diff", "-M", "--name-status", "HEAD"])?
+        assert clean_ref.trim().is_empty()
+        let working = pi.obj([("from", .Str(WORKING)), ("to", .Str(WORKING))])
+        let clean = pi.items(pi.field(git_files(dir, working, "")?, "files"))
+        assert clean.is_empty()
+        assert pi.text(git_patch(dir, working, "a.txt", "", false)?, "text").is_empty()
+        pi.env.write_file(pi.env.join(dir, "a.txt"), "one\r\nthree\r\n")?
+        let changed_ref = git(dir, ["git", "diff", "-M", "--name-status", "HEAD"])?
+        assert changed_ref.contains("M\ta.txt\n")
+        let files = pi.items(pi.field(git_files(dir, working, "")?, "files"))
+        let row = row_for(files, "a.txt")
+        assert pi.count(row, "additions") == 1 && pi.count(row, "deletions") == 1 && !pi.flag(row, "binary")
+        let patch = pi.text(git_patch(dir, working, "a.txt", "", false)?, "text")
+        assert patch.contains("-two\n") && patch.contains("+three\n") && !patch.contains("\r")
+    }
+}
+
+test "git backend honors core.filemode for worktree mode changes" {
+    provide { std.sys.Host } {
+        if std.os.target() is .Windows { return }
+        let base = pi.env.join(std.sys.temp_dir(), "pi-vcs-mode-${pi.uuid()?}")
+        std.sys.Fs.create_dir(base)?
+        defer cleanup(base)
+        let dir = pi.env.join(base, "repo")
+        std.sys.Fs.create_dir(dir)?
+        dir = std.sys.Fs.resolve(dir)?
+        let _ = git(dir, ["git", "init", "-q", "-b", "main"])?
+        pi.env.write_file(pi.env.join(dir, "a.txt"), "one\n")?
+        let _ = git(dir, ["git", "add", "-A"])?
+        let _ = git(dir, ["git", "commit", "-qm", "Base"])?
+        let _ = git(dir, ["chmod", "+x", "a.txt"])?
+        let _ = git(dir, ["git", "config", "core.filemode", "false"])?
+        assert git(dir, ["git", "diff", "-M", "--name-status", "HEAD"])?.trim().is_empty()
+        let working = pi.obj([("from", .Str(WORKING)), ("to", .Str(WORKING))])
+        assert pi.items(pi.field(git_files(dir, working, "")?, "files")).is_empty()
+        let _ = git(dir, ["git", "config", "core.filemode", "true"])?
+        assert git(dir, ["git", "diff", "-M", "--name-status", "HEAD"])?.contains("M\ta.txt\n")
+        let files = pi.items(pi.field(git_files(dir, working, "")?, "files"))
+        assert pi.text(row_for(files, "a.txt"), "status") == "modified"
+        let patch = pi.text(git_patch(dir, working, "a.txt", "", false)?, "text")
+        assert patch.contains("old mode 100644\nnew mode 100755\n")
+    }
+}
+
+test "git backend quotes non-ASCII and control characters in patch headers" {
+    provide { std.sys.Host } {
+        let base = pi.env.join(std.sys.temp_dir(), "pi-vcs-quote-${pi.uuid()?}")
+        std.sys.Fs.create_dir(base)?
+        defer cleanup(base)
+        let dir = pi.env.join(base, "repo")
+        std.sys.Fs.create_dir(dir)?
+        dir = std.sys.Fs.resolve(dir)?
+        let _ = git(dir, ["git", "init", "-q", "-b", "main"])?
+        let accent = "é.txt"
+        let tabbed = "tab\tname.txt"
+        pi.env.write_file(pi.env.join(dir, accent), "one\n")?
+        if !(std.os.target() is .Windows) { pi.env.write_file(pi.env.join(dir, tabbed), "a\n")? }
+        let _ = git(dir, ["git", "add", "-A"])?
+        let _ = git(dir, ["git", "commit", "-qm", "Base"])?
+        pi.env.write_file(pi.env.join(dir, accent), "two\n")?
+        if !(std.os.target() is .Windows) { pi.env.write_file(pi.env.join(dir, tabbed), "b\n")? }
+        let working = pi.obj([("from", .Str(WORKING)), ("to", .Str(WORKING))])
+        let accent_patch = pi.text(git_patch(dir, working, accent, "", false)?, "text")
+        assert accent_patch.contains("diff --git \"a/\\303\\251.txt\" \"b/\\303\\251.txt\"\n")
+        assert accent_patch.contains("--- \"a/\\303\\251.txt\"\n+++ \"b/\\303\\251.txt\"\n")
+        if !(std.os.target() is .Windows) {
+            let tab_patch = pi.text(git_patch(dir, working, tabbed, "", false)?, "text")
+            assert tab_patch.contains("diff --git \"a/tab\\tname.txt\" \"b/tab\\tname.txt\"\n")
+            assert tab_patch.contains("--- \"a/tab\\tname.txt\"\n+++ \"b/tab\\tname.txt\"\n")
+        }
+        pi.env.write_file(pi.env.join(dir, accent), "one\n")?
+        let _ = git(dir, ["git", "mv", accent.clone(), "accent2.txt"])?
+        let rename_patch = pi.text(git_patch(dir, working, "accent2.txt", accent, false)?, "text")
+        assert rename_patch.contains("diff --git \"a/\\303\\251.txt\" b/accent2.txt\n")
+        assert rename_patch.contains("rename from \"\\303\\251.txt\"\nrename to accent2.txt\n")
+        let _ = git(dir, ["git", "config", "core.quotePath", "false"])?
+        let unquoted = pi.text(git_patch(dir, working, "accent2.txt", accent, false)?, "text")
+        assert unquoted == git(dir, ["git", "diff", "-M", "HEAD", "--", accent, "accent2.txt"])?
+    }
+}
+
+test "git backend does not label a stale previous path as a rename" {
+    provide { std.sys.Host } {
+        let base = pi.env.join(std.sys.temp_dir(), "pi-vcs-stale-${pi.uuid()?}")
+        std.sys.Fs.create_dir(base)?
+        defer cleanup(base)
+        let dir = pi.env.join(base, "repo")
+        std.sys.Fs.create_dir(dir)?
+        dir = std.sys.Fs.resolve(dir)?
+        let _ = git(dir, ["git", "init", "-q", "-b", "main"])?
+        pi.env.write_file(pi.env.join(dir, "old.txt"), numbered("O", 10))?
+        let _ = git(dir, ["git", "add", "-A"])?
+        let _ = git(dir, ["git", "commit", "-qm", "Base"])?
+        std.sys.Fs.remove(pi.env.join(dir, "old.txt"))?
+        pi.env.write_file(pi.env.join(dir, "new.txt"), numbered("N", 10))?
+        let _ = git(dir, ["git", "add", "-A"])?
+        let _ = git(dir, ["git", "commit", "-qm", "Move"])?
+        let rev = git(dir, ["git", "rev-parse", "HEAD"])?.trim()
+        let range = pi.obj([("from", .Str(rev.clone())), ("to", .Str(rev))])
+        let files = pi.items(pi.field(git_files(dir, range, "")?, "files"))
+        assert pi.text(row_for(files, "new.txt"), "status") == "added"
+        let patch = pi.text(git_patch(dir, range, "new.txt", "old.txt", false)?, "text")
+        assert !patch.contains("rename from") && !patch.contains("similarity index")
+        assert patch.contains("new file mode 100644\n") && patch.contains("+N0\n")
+        assert patch == git(dir, ["git", "diff", "-M", "HEAD^", "HEAD", "--", "old.txt", "new.txt"])?
+    }
+}
+
+test "git backend trims a tracked patch at the last complete line within the byte budget" {
+    provide { std.sys.Host } {
+        let dir = pi.env.join(std.sys.temp_dir(), "pi-vcs-cut-${pi.uuid()?}")
+        std.sys.Fs.create_dir(dir)?
+        defer cleanup(dir)
+        dir = std.sys.Fs.resolve(dir)?
+        let _ = git(dir, ["git", "init", "-q", "-b", "main"])?
+        let line = "${std.text.repeat("x", 1000)}\n"
+        pi.env.write_file(pi.env.join(dir, "large.txt"), std.text.repeat(line, 1050))?
+        let range = pi.obj([("from", .Str(WORKING)), ("to", .Str(WORKING))])
+        let fresh = git_patch(dir, range, "large.txt", "", false)?
+        assert pi.flag(fresh, "cut") && pi.text(fresh, "text").len == PATCH_MAX
+        let _ = git(dir, ["git", "add", "large.txt"])?
+        let tracked = git_patch(dir, range, "large.txt", "", false)?
+        let text = pi.text(tracked, "text")
+        assert pi.flag(tracked, "cut") && text.len <= PATCH_MAX && text.len + line.len + 1 > PATCH_MAX
+        assert text.ends_with("+${line}")
     }
 }

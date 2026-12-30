@@ -6,6 +6,10 @@ pub const STACK_MAX: u64 = 200
 pub const FILES_MAX: u64 = 3000
 pub const PATCH_MAX: u64 = 1048576
 pub const NEW_FOLDER_FILES: u64 = 100
+priv const WORKTREE_MAX_BYTES: u64 = 67108864
+priv const UNTRACKED_COUNTED_MAX: u64 = 200
+priv const UNTRACKED_COUNTED_BYTES: u64 = 1048576
+priv const CONFIG_MAX_BYTES: u64 = 1048576
 
 priv fn git_invalid(message: str) -> pi.core.Error { pi.host.error("invalid/args", "vcs: $message") }
 priv fn git_failed() -> pi.core.Error { git_invalid("git: the repository could not be read") }
@@ -112,29 +116,125 @@ priv fn tree_has_dir(mut store: git.object.Store, tree: Option<git.Oid>, path: s
     }
 }
 
-priv fn worktree_file(root: str, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+// Reads a worktree file or symlink target; presence and mode come from Git's index/worktree diff.
+priv fn worktree_content(root: str, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     let full = pi.env.join(root, path)
-    match try std.sys.Fs.read_regular_bounded(full, 67108864) {
-        .Ok(bytes) => Option.Some(bytes.view_of().to_vec())
-        .Err(_) => Option.None
+    let st = match try std.sys.Fs.lstat(full) {
+        .Ok(value) => value,
+        .Err(_) => return Option.None,
+    }
+    match st.kind {
+        .Symlink => match try std.sys.Fs.read_link(full) {
+            .Ok(target) => Option.Some(std.bytes.of_str(target).view_of().to_vec()),
+            .Err(_) => Option.None,
+        },
+        .File => match try std.sys.Fs.read_regular_bounded_nofollow(full, WORKTREE_MAX_BYTES) {
+            .Ok(bytes) => Option.Some(bytes.view_of().to_vec()),
+            .Err(_) => Option.None,
+        },
+        _ => Option.None,
     }
 }
 
-priv fn status_of_file(entry: git.status.Entry) -> str {
-    if entry.worktree is .Untracked { return "added" }
-    if !(entry.conflict is .None) { return "modified" }
-    match entry.index {
-        .Added => if entry.worktree is .Deleted { "deleted" } else { "added" }
-        .Deleted => if entry.worktree is .Untracked || entry.worktree is .Added { "modified" } else { "deleted" }
-        .TypeChanged => "typechange"
-        .Modified => if entry.worktree is .Deleted { "deleted" } else { "modified" }
-        .Unchanged => match entry.worktree {
-            .Added | .Untracked => "added"
-            .Deleted => "deleted"
-            .TypeChanged => "typechange"
-            _ => "modified"
+// Applies Git's checkin CRLF->LF conversion to text worktree bytes.
+priv fn normalize_crlf(data: Vec<u8>) -> Vec<u8> {
+    let raw = data.view_of()
+    if looks_binary(raw) { return data.clone() }
+    let out = Vec.new<u8>()
+    let i = 0u64
+    while i < raw.len {
+        let b = raw[i]
+        if b == 13u8 && i + 1u64 < raw.len && raw[i + 1u64] == 10u8 {
+            i += 1u64
+            continue
         }
+        out.push(b)
+        i += 1u64
     }
+    out
+}
+
+// Mode for an untracked worktree entry; Windows has no executable mode bit.
+priv fn untracked_mode(root: str, path: str) -> u32 needs { std.sys.Fs } {
+    let full = pi.env.join(root, path)
+    match try std.sys.Fs.lstat(full) {
+        .Ok(st) => match st.kind {
+            .Symlink => 0o120000u32
+            .File => if std.os.target() is .Windows { 0o100644u32 }
+                else if (st.mode & 0o111u16) != 0u16 { 0o100755u32 } else { 0o100644u32 }
+            _ => 0u32
+        },
+        .Err(_) => 0u32
+    }
+}
+
+// Git's line count for a small text file: newlines plus a final unterminated line.
+priv fn line_count(data: [u8]) -> u64 {
+    if data.len == 0u64 { return 0u64 }
+    let count = 0u64
+    for i in 0..data.len { if data[i] == 10u8 { count += 1u64 } }
+    if data[data.len - 1u64] == 10u8 { count } else { count + 1u64 }
+}
+
+// Counts one untracked regular file up to 1 MiB, matching the original backend's cap.
+priv fn untracked_counts(root: str, path: str) -> (u64, bool) needs { std.sys.Fs } {
+    let full = pi.env.join(root, path)
+    let st = match try std.sys.Fs.lstat(full) {
+        .Ok(value) => value,
+        .Err(_) => return (0u64, false),
+    }
+    if !(st.kind is .File) || st.len > UNTRACKED_COUNTED_BYTES { return (0u64, false) }
+    let bytes = match try std.sys.Fs.read_regular_bounded_nofollow(full, UNTRACKED_COUNTED_BYTES) {
+        .Ok(value) => value,
+        .Err(_) => return (0u64, false),
+    }
+    let data = bytes.view_of()
+    if std.bytes.find_byte(data, 0u64, data.len, 0u8) < data.len { return (0u64, true) }
+    (line_count(data), false)
+}
+
+@derive(Copy)
+priv struct DiffConfig {
+    crlf_to_lf: bool = false,
+    quote_path: bool = true,
+}
+
+// Read the same repository-local config as git.Repo, including bare booleans and quoted values.
+priv fn diff_config(data: [u8]) -> DiffConfig fails { std.Malformed } {
+    let in_core = false
+    let config = DiffConfig {}
+    let at = 0u64
+    let buffer = Vec.new<u8>()
+    loop {
+        let .Some(item) = git.config.next_item(data, mut at)? else { break }
+        let (from, to, bare) = match item {
+            .Section(sec) => {
+                in_core = !sec.has_subsection && std.bytes.eq_ignore_ascii_case(data, sec.from, sec.to, "core")
+                continue
+            }
+            .Key { from, to } => (from, to, false)
+            .BareKey { from, to } => (from, to, true)
+        }
+        let eol = in_core && std.bytes.eq_ignore_ascii_case(data, from, to, "autocrlf")
+        let quote = in_core && std.bytes.eq_ignore_ascii_case(data, from, to, "quotepath")
+        if !eol && !quote {
+            if !bare { git.config.skip_value(data, mut at)? }
+            continue
+        }
+        let enabled = true
+        if !bare {
+            git.config.scan_value_into(data, mut at, mut buffer)?
+            let value = std.text.ascii_lower_str(std.text.from_utf8_lossy(buffer.view_of()))
+            enabled = match value {
+                "true" | "yes" | "on" => true
+                "false" | "no" | "off" | "" => false
+                "input" => eol
+                _ => (std.num.parse_i64(value) ?? fail std.Malformed { at }) != 0
+            }
+        }
+        if eol { config.crlf_to_lf = enabled } else { config.quote_path = enabled }
+    }
+    config
 }
 
 priv fn base_of(repo: git.Repo, mut store: git.object.Store, branch: str, head: git.Oid)
@@ -244,16 +344,16 @@ priv struct Change {
     new_oid: Option<git.Oid> = .None,
     old_mode: u32 = 0,
     new_mode: u32 = 0,
-    old_tree: Option<git.Oid> = .None,
-    new_tree: Option<git.Oid> = .None,
     worktree: bool = false,
+    untracked: bool = false,
+    from_index: bool = false,
 }
 
 priv struct Ends {
     before: Option<git.Oid>,
     after: Option<git.Oid>,
     worktree: bool,
-    head: Option<git.Oid>,
+    config: DiffConfig,
 }
 
 priv fn ends_of(repo: git.Repo, mut store: git.object.Store, range: std.json.Value) -> Ends
@@ -269,88 +369,216 @@ priv fn ends_of(repo: git.Repo, mut store: git.object.Store, range: std.json.Val
         let oid = resolve_rev(repo, mut store, from)?
         parent_tree(mut store, oid)?
     }
-    if to == WORKING {
-        return Ends { before, after: Option.None, worktree: true, head: head_tree }
+    let path = pi.env.join(repo.common_dir, "config")
+    let config = match try std.sys.Fs.read_regular_bounded(path, CONFIG_MAX_BYTES) {
+        .Ok(raw) => diff_config(raw.view_of()) ?? fail git_failed()
+        .Err(_) => DiffConfig {}
     }
+    if to == WORKING { return Ends { before, after: Option.None, worktree: true, config } }
     let to_oid = resolve_rev(repo, mut store, to)?
-    Ends { before, after: Option.Some(tree_of(mut store, to_oid)?), worktree: false, head: head_tree }
+    Ends { before, after: Option.Some(tree_of(mut store, to_oid)?), worktree: false, config }
 }
 
-priv fn changes_for(repo: git.Repo, mut store: git.object.Store, root: str, ends: Ends) -> Vec<Change>
+priv fn with_renames(
+    mut store: git.object.Store, root: str, ends: Ends, move out: Vec<Change>,
+    mut deleted: Vec<Change>, mut added: Vec<Change>,
+) -> Vec<Change> needs { std.sys.Fs } fails { pi.core.Error } {
+    deleted.sort_by { a, b => a.path.cmp(b.path) }
+    added.sort_by { a, b => a.path.cmp(b.path) }
+    if deleted.is_empty() || added.is_empty() {
+        out.append_cloned(added)
+        out.append_cloned(deleted)
+        return out
+    }
+    let sources = Vec.new<RenameFile>()
+    for change in deleted {
+        sources.push(RenameFile {
+            path: change.path.clone(), mode: change.old_mode, data: old_bytes(mut store, change, ends)?,
+        })
+    }
+    let dests = Vec.new<RenameFile>()
+    for change in added {
+        dests.push(RenameFile {
+            path: change.path.clone(), mode: change.new_mode, data: new_bytes(mut store, root, change, ends)?,
+        })
+    }
+    let pairs = match_renames(sources, dests)
+    let src_for_dst = Vec.new<Option<u64>>()
+    for _ in 0..dests.len() { src_for_dst.push(Option.None) }
+    let dst_for_src = Vec.new<Option<u64>>()
+    for _ in 0..sources.len() { dst_for_src.push(Option.None) }
+    for pair in pairs {
+        src_for_dst[pair.dst] = Option.Some(pair.src)
+        dst_for_src[pair.src] = Option.Some(pair.dst)
+    }
+    for d in 0..dests.len() {
+        let dest = added[d]
+        if src_for_dst[d] is .Some(si) {
+            let source = deleted[si]
+            out.push(Change {
+                path: dest.path.clone(), previous: source.path.clone(), status: "renamed",
+                old_oid: source.old_oid, new_oid: dest.new_oid,
+                old_mode: source.old_mode, new_mode: dest.new_mode, worktree: ends.worktree, from_index: dest.from_index,
+            })
+        } else {
+            out.push(dest.clone())
+        }
+    }
+    for s in 0..sources.len() {
+        if dst_for_src[s] is .None { out.push(deleted[s].clone()) }
+    }
+    out
+}
+
+priv fn changes_for(repo: git.Repo, mut store: git.object.Store, root: str, ends: Ends, folder: str) -> Vec<Change>
     needs { std.sys.Fs } fails { pi.core.Error }
 {
     let out = Vec.new<Change>()
+    let deleted = Vec.new<Change>()
+    let added = Vec.new<Change>()
     if !ends.worktree {
         let diff_result: Result<Vec<git.diff.FileDiff>, pi.core.Error> = try { .Ok(git.diff.diff_trees(mut store, ends.before, ends.after, git.diff.TreeDiffOptions.default())?) } catch { e => .Err(git_failed()) }
         let diffs = match diff_result {
             .Ok(value) => value
             .Err(_) => fail git_failed()
         }
-        let deleted = Vec.new<git.diff.FileDiff>()
-        for d in diffs { if d.kind is .Deleted { deleted.push(d.clone()) } }
-        let used = Set.new<str>()
         for d in diffs {
-            if d.kind is .Deleted { continue }
-            if d.kind is .Added {
-                let paired = for old in deleted {
-                    if !used.contains(old.path) && old.old_oid is .Some(o) && d.new_oid is .Some(n) && o == n {
-                        used.insert(old.path.clone())
-                        out.push(Change {
-                            path: d.path.clone(), previous: old.path.clone(), status: "renamed",
-                            old_oid: old.old_oid, new_oid: d.new_oid, old_mode: old.old_mode, new_mode: d.new_mode,
-                        })
-                        break true
-                    }
-                } else { false }
-                if paired { continue }
+            if !under(d.path, folder) { continue }
+            match d.kind {
+                .Added => added.push(Change {
+                    path: d.path.clone(), status: "added", new_oid: d.new_oid, new_mode: d.new_mode,
+                })
+                .Deleted => deleted.push(Change {
+                    path: d.path.clone(), status: "deleted", old_oid: d.old_oid, old_mode: d.old_mode,
+                })
+                .TypeChanged => out.push(Change {
+                    path: d.path.clone(), status: "typechange", old_oid: d.old_oid, new_oid: d.new_oid,
+                    old_mode: d.old_mode, new_mode: d.new_mode,
+                })
+                .Modified => out.push(Change {
+                    path: d.path.clone(), status: "modified", old_oid: d.old_oid, new_oid: d.new_oid,
+                    old_mode: d.old_mode, new_mode: d.new_mode,
+                })
             }
-            let status = match d.kind {
-                .Added => "added"
-                .Deleted => "deleted"
-                .TypeChanged => "typechange"
-                .Modified => "modified"
-            }
-            out.push(Change {
-                path: d.path.clone(), status, old_oid: d.old_oid, new_oid: d.new_oid,
-                old_mode: d.old_mode, new_mode: d.new_mode,
-            })
         }
-        for old in deleted {
-            if used.contains(old.path) { continue }
-            out.push(Change {
-                path: old.path.clone(), status: "deleted", old_oid: old.old_oid, new_oid: old.new_oid,
-                old_mode: old.old_mode, new_mode: old.new_mode,
-            })
-        }
-        return out
+        return with_renames(mut store, root, ends, move out, mut deleted, mut added)?
     }
-    let seen = Set.new<str>()
-    let head_result: Result<Vec<git.diff.FileDiff>, pi.core.Error> = try { .Ok(git.diff.diff_trees(mut store, ends.before, ends.head, git.diff.TreeDiffOptions.default())?) } catch { e => .Err(git_failed()) }
-    let head_changes = match head_result {
+    let ix_result: Result<git.index.Index, pi.core.Error> = try { .Ok(git.index.read_with(repo.git_dir, git.index.Options.with_oids())?) } catch { e => .Err(git_failed()) }
+    let ix = match ix_result {
         .Ok(value) => value
         .Err(_) => fail git_failed()
     }
-    for d in head_changes { if seen.insert(d.path.clone()) {
-        out.push(Change { path: d.path.clone(), status: "modified", worktree: true })
-    } }
+    let staged_result: Result<Vec<git.diff.FileDiff>, pi.core.Error> = try { .Ok(git.diff.diff_tree_to_index(mut store, ends.before, ix, git.diff.TreeDiffOptions.default())?) } catch { e => .Err(git_failed()) }
+    let staged = match staged_result {
+        .Ok(value) => value
+        .Err(_) => fail git_failed()
+    }
+    let wt_result: Result<Vec<git.diff.FileDiff>, pi.core.Error> = try { .Ok(git.diff.diff_index_to_worktree(repo, ix, git.diff.TreeDiffOptions.default())?) } catch { e => .Err(git_failed()) }
+    let wt = match wt_result {
+        .Ok(value) => value
+        .Err(_) => fail git_failed()
+    }
+    let staged_map = Map.new<str, git.diff.FileDiff>()
+    for d in staged { if under(d.path, folder) { staged_map.insert(d.path.clone(), d.clone()) } }
+    let wt_map = Map.new<str, git.diff.FileDiff>()
+    for d in wt { if under(d.path, folder) { wt_map.insert(d.path.clone(), d.clone()) } }
+    let paths = Set.new<str>()
+    for path in staged_map.keys() { paths.insert(path.clone()) }
+    for path in wt_map.keys() { paths.insert(path.clone()) }
+    let untracked = Vec.new<str>()
+    let conflicts = Set.new<str>()
     let status_result: Result<Vec<git.status.Entry>, pi.core.Error> = try { .Ok(git.status.status(repo, git.status.Options.default())?) } catch { e => .Err(git_failed()) }
     let statuses = match status_result {
         .Ok(value) => value
         .Err(_) => fail git_failed()
     }
     for entry in statuses {
-        if entry.worktree is .Ignored { continue }
-        let path = entry.path.clone()
-        if seen.insert(path.clone()) {
-            out.push(Change { path, status: status_of_file(entry), worktree: true })
+        if entry.worktree is .Ignored || !under(entry.path, folder) { continue }
+        if entry.worktree is .Untracked && entry.index is .Unchanged {
+            untracked.push(entry.path.clone())
+            continue
+        }
+        if !(entry.conflict is .None) { conflicts.insert(entry.path.clone()) }
+    }
+    for path in paths.items_view() {
+        if conflicts.contains(path.clone()) { continue }
+        let old_entry = tree_entry(mut store, ends.before, path)
+        let wt_fd = wt_map.lookup(path.clone())
+        let staged_fd = staged_map.lookup(path.clone())
+        let present = false
+        let new_mode = 0u32
+        let new_oid: Option<git.Oid> = Option.None
+        let from_index = false
+        if wt_fd is .Some(wf) {
+            if !(wf.kind is .Deleted) {
+                present = true
+                new_mode = wf.new_mode
+                new_oid = wf.new_oid
+            }
+        } else if staged_fd is .Some(sf) {
+            if !(sf.kind is .Deleted) {
+                present = true
+                new_mode = sf.new_mode
+                new_oid = sf.new_oid
+                from_index = true
+            }
+        }
+        if old_entry is .Some(oe) {
+            if present {
+                let status = if (oe.mode & 0xF000u32) != (new_mode & 0xF000u32) { "typechange" } else { "modified" }
+                out.push(Change {
+                    path: path.clone(), status, old_oid: Option.Some(oe.oid), new_oid,
+                    old_mode: oe.mode, new_mode, worktree: true, from_index,
+                })
+            } else {
+                deleted.push(Change {
+                    path: path.clone(), status: "deleted", old_oid: Option.Some(oe.oid),
+                    old_mode: oe.mode, worktree: true,
+                })
+            }
+        } else if present {
+            added.push(Change {
+                path: path.clone(), status: "added", new_oid, new_mode, worktree: true, from_index,
+            })
         }
     }
-    out
+    for path in conflicts.items_view() {
+        let old_entry = tree_entry(mut store, ends.before, path)
+        let present = worktree_content(root, path).is_some()
+        let mode = untracked_mode(root, path)
+        if old_entry is .Some(oe) {
+            if present {
+                out.push(Change {
+                    path: path.clone(), status: "modified", old_oid: Option.Some(oe.oid),
+                    old_mode: oe.mode, new_mode: mode, worktree: true,
+                })
+            } else {
+                deleted.push(Change {
+                    path: path.clone(), status: "deleted", old_oid: Option.Some(oe.oid),
+                    old_mode: oe.mode, worktree: true,
+                })
+            }
+        } else if present {
+            added.push(Change {
+                path: path.clone(), status: "added", new_mode: mode, worktree: true,
+            })
+        }
+    }
+    let merged = with_renames(mut store, root, ends, move out, mut deleted, mut added)?
+    for path in untracked {
+        let mode = untracked_mode(root, path)
+        merged.push(Change {
+            path: path.clone(), status: "added", new_mode: mode,
+            worktree: true, untracked: true,
+        })
+    }
+    merged
 }
 
 priv fn old_bytes(mut store: git.object.Store, change: Change, ends: Ends) -> Vec<u8>
     needs { std.sys.Fs } fails { pi.core.Error }
 {
+    if change.untracked { return Vec.new<u8>() }
     let path = if change.previous.is_empty() { change.path.clone() } else { change.previous.clone() }
     if tree_entry(mut store, ends.before, path) is .Some(entry) { return read_blob(mut store, entry.oid)? }
     if change.old_oid is .Some(oid) { return read_blob(mut store, oid)? }
@@ -361,7 +589,18 @@ priv fn new_bytes(mut store: git.object.Store, root: str, change: Change, ends: 
     needs { std.sys.Fs } fails { pi.core.Error }
 {
     if ends.worktree {
-        if worktree_file(root, change.path) is .Some(bytes) { return bytes }
+        if change.status == "deleted" { return Vec.new<u8>() }
+        if change.from_index {
+            if change.new_oid is .Some(oid) { return read_blob(mut store, oid)? }
+            return Vec.new<u8>()
+        }
+        if worktree_content(root, change.path) is .Some(bytes) {
+            if change.untracked { return bytes }
+            if ends.config.crlf_to_lf && (change.new_mode & 0xF000u32) == 0x8000u32 {
+                return normalize_crlf(bytes)
+            }
+            return bytes
+        }
         return Vec.new<u8>()
     }
     if tree_entry(mut store, ends.after, change.path) is .Some(entry) { return read_blob(mut store, entry.oid)? }
@@ -450,26 +689,54 @@ pub fn git_files(root: str, range: std.json.Value, folder: str) -> std.json.Valu
     let repo = open_repo(root)?
     let store = open_store(repo)?
     let ends = ends_of(repo, mut store, range)?
-    let changes = changes_for(repo, mut store, root, ends)?
+    let changes = changes_for(repo, mut store, root, ends, folder)?
     let grouped = new_folders(mut store, ends.before, changes, folder)
+    let untracked_paths = Vec.new<str>()
+    for change in changes {
+        if change.untracked && under(change.path, folder) && !under_any(change.path, grouped) {
+            untracked_paths.push(change.path.clone())
+        }
+    }
+    untracked_paths.sort_by { a, b => a.cmp(b) }
+    let counted_untracked = Set.new<str>()
+    for i in 0..pi.min(untracked_paths.len(), UNTRACKED_COUNTED_MAX) {
+        counted_untracked.insert(untracked_paths[i].clone())
+    }
     let rows = Vec.new<std.json.Value>()
     for change in changes {
         if !under(change.path, folder) { continue }
         if under_any(change.path, grouped) { continue }
+        if change.untracked {
+            let additions = 0u64
+            let binary = false
+            if counted_untracked.contains(change.path.clone()) {
+                let counts = untracked_counts(root, change.path)
+                additions = counts.0
+                binary = counts.1
+            }
+            rows.push(pi.obj([
+                ("path", .Str(change.path.clone())), ("status", .Str("added")),
+                ("additions", pi.number(additions)), ("deletions", pi.number(0u64)),
+                ("binary", .Bool(binary)),
+            ]))
+            continue
+        }
         let old = old_bytes(mut store, change, ends)?
         let new = new_bytes(mut store, root, change, ends)?
         let same = std.bytes.eq(old.view_of(), new.view_of())
-        if same && change.status == "modified" { continue }
+        if same && change.status == "modified" && change.old_mode == change.new_mode { continue }
         let blob = git.diff.diff_blobs(old.view_of(), new.view_of(), 3)
+        let binary = looks_binary(old.view_of()) || looks_binary(new.view_of())
         let status = if change.status == "renamed" { "renamed" }
             else if change.status == "copied" { "copied" }
-            else if old.is_empty() && !new.is_empty() { "added" }
-            else if !old.is_empty() && new.is_empty() { "deleted" }
+            else if change.status == "added" { "added" }
+            else if change.status == "deleted" { "deleted" }
             else if change.status == "typechange" { "typechange" } else { "modified" }
         let row = pi.obj([
             ("path", .Str(change.path.clone())), ("status", .Str(status)),
-            ("additions", pi.number(blob.stats.added)), ("deletions", pi.number(blob.stats.deleted)),
-            ("binary", .Bool(blob.is_binary)),
+            ("additions", pi.number(if binary { 0u64 } else { blob.stats.added })),
+            ("deletions", pi.number(if binary { 0u64 } else { blob.stats.deleted })),
+            ("binary", .Bool(binary)),
         ])
         rows.push(if change.previous.is_empty() { row } else {
             pi.extend(move row, [("previous", .Str(change.previous.clone()))])
@@ -489,27 +756,204 @@ pub fn git_files(root: str, range: std.json.Value, folder: str) -> std.json.Valu
     ])
 }
 
+// Only split multibyte text into individual octal escapes when core.quotePath is on.
+priv fn quoted_path(path: str, config: DiffConfig) -> str {
+    let out = ""
+    let start = 0u64
+    for i in 0..path.len {
+        let b = path.byte(i)
+        if b >= 32 && b != 127 && b != 34 && b != 92 && (b < 128 || !config.quote_path) { continue }
+        if start == 0 { out.push("\"") }
+        if start < i { out.push(path[start..i]) }
+        start = i + 1
+        match b {
+            7u8 => std.text.push(mut out, "\\a"),
+            8u8 => std.text.push(mut out, "\\b"),
+            9u8 => std.text.push(mut out, "\\t"),
+            10u8 => std.text.push(mut out, "\\n"),
+            11u8 => std.text.push(mut out, "\\v"),
+            12u8 => std.text.push(mut out, "\\f"),
+            13u8 => std.text.push(mut out, "\\r"),
+            34u8 => std.text.push(mut out, "\\\""),
+            92u8 => std.text.push(mut out, "\\\\"),
+            _ => {
+                std.text.push_byte(mut out, 92u8)
+                std.text.push_byte(mut out, 48u8 + ((b >> 6u8) & 7u8))
+                std.text.push_byte(mut out, 48u8 + ((b >> 3u8) & 7u8))
+                std.text.push_byte(mut out, 48u8 + (b & 7u8))
+            }
+        }
+    }
+    if start == 0 { return path.clone() }
+    if start < path.len { out.push(path[start..path.len]) }
+    out.push("\"")
+    out
+}
+
+priv fn format_patch(
+    old_path: str, path: str, old_mode: u32, new_mode: u32, old_oid: git.Oid, new_oid: git.Oid,
+    old: [u8], new: [u8], context: u64, score: u64, config: DiffConfig,
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if score == 0 && old_mode == new_mode && old_oid == new_oid { return out }
+    let a = quoted_path("a/${old_path}", config)
+    let b = quoted_path("b/${path}", config)
+    out.push_str("diff --git $a $b\n")
+    if old_mode == 0u32 && new_mode != 0u32 {
+        out.push_str("new file mode ${git.diff.format_octal_mode(new_mode)}\n")
+    } else if new_mode == 0u32 && old_mode != 0u32 {
+        out.push_str("deleted file mode ${git.diff.format_octal_mode(old_mode)}\n")
+    } else if old_mode != new_mode {
+        out.push_str("old mode ${git.diff.format_octal_mode(old_mode)}\n")
+        out.push_str("new mode ${git.diff.format_octal_mode(new_mode)}\n")
+    }
+    if score > 0 {
+        let percent = score * 100u64 / RENAME_SCORE_MAX
+        out.push_str("similarity index ${percent}%\n")
+        out.push_str("rename from ${quoted_path(old_path, config)}\n")
+        out.push_str("rename to ${quoted_path(path, config)}\n")
+    }
+    if old_oid != new_oid {
+        out.push_str("index ${old_oid.short_hex(7)}..${new_oid.short_hex(7)}")
+        if old_mode == new_mode { out.push_str(" ${git.diff.format_octal_mode(new_mode)}") }
+        out.push_str("\n")
+    }
+    if !std.bytes.eq(old, new) {
+        let old_label = if old_mode == 0u32 { "/dev/null" } else { a }
+        let new_label = if new_mode == 0u32 { "/dev/null" } else { b }
+        if looks_binary(old) || looks_binary(new) {
+            out.push_str("Binary files ${old_label} and ${new_label} differ\n")
+        } else {
+            let left = if old_label.contains(" ") { "${old_label}\t" } else { old_label }
+            let right = if new_label.contains(" ") { "${new_label}\t" } else { new_label }
+            let body = diff.format_unified(old, new, left, right, context)
+            out.push_bytes(body.view_of())
+        }
+    }
+    out
+}
+
+priv fn worktree_is_untracked(repo: git.Repo, path: str) -> bool needs { std.sys.Fs } fails { pi.core.Error } {
+    let status_result: Result<Vec<git.status.Entry>, pi.core.Error> = try { .Ok(git.status.status(repo, git.status.Options.default())?) } catch { e => .Err(git_failed()) }
+    let statuses = match status_result {
+        .Ok(value) => value
+        .Err(_) => fail git_failed()
+    }
+    for entry in statuses {
+        if entry.path == path && entry.worktree is .Untracked && entry.index is .Unchanged { return true }
+    }
+    false
+}
+
+// The worktree mode and index-backed state for one tracked path.
+priv fn worktree_patch_state(repo: git.Repo, ix: git.index.Index, path: str)
+    -> (u32, Option<git.Oid>, bool) needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let wt_result: Result<Vec<git.diff.FileDiff>, pi.core.Error> = try { .Ok(git.diff.diff_index_to_worktree(repo, ix, git.diff.TreeDiffOptions { prefix: path.clone() })?) } catch { e => .Err(git_failed()) }
+    let wt = match wt_result {
+        .Ok(value) => value
+        .Err(_) => fail git_failed()
+    }
+    for fd in wt {
+        if fd.path == path {
+            if fd.kind is .Deleted { return (0u32, Option.None, false) }
+            return (fd.new_mode, fd.new_oid, false)
+        }
+    }
+    let key = std.bytes.of_str(path)
+    if ix.find(key.view_of()) is .Some(i) {
+        if ix.entry(i) is .Some(entry) { return (entry.mode, ix.entry_oid(i), true) }
+    }
+    (0u32, Option.None, false)
+}
+
+priv struct PatchFile {
+    path: str,
+    old_mode: u32 = 0,
+    new_mode: u32 = 0,
+    old: Vec<u8> = [],
+    new: Vec<u8> = [],
+    old_oid: git.Oid,
+    new_oid: git.Oid,
+}
+
+priv fn patch_file(
+    repo: git.Repo, mut store: git.object.Store, index: Option<git.index.Index>,
+    ends: Ends, path: str, untracked: bool,
+) -> PatchFile needs { std.sys.Fs } fails { pi.core.Error } {
+    let zero = git.Oid.zero(store.format)
+    let file = PatchFile { path: path.clone(), old_oid: zero, new_oid: zero }
+    if !untracked {
+        if tree_entry(mut store, ends.before, path) is .Some(entry) {
+            file.old_mode = entry.mode
+            file.old_oid = entry.oid
+            file.old = read_blob(mut store, entry.oid)?
+        }
+    }
+    if untracked {
+        file.new_mode = untracked_mode(repo.root, path)
+        if worktree_content(repo.root, path) is .Some(bytes) { file.new = bytes }
+    } else if index is .Some(ix) {
+        let (mode, oid, from_index) = worktree_patch_state(repo, ix, path)?
+        file.new_mode = mode
+        if mode != 0 {
+            let change = Change {
+                path: path.clone(), status: "modified", new_mode: mode, new_oid: oid, from_index,
+            }
+            file.new = new_bytes(mut store, repo.root, change, ends)?
+        }
+    } else if tree_entry(mut store, ends.after, path) is .Some(entry) {
+        file.new_mode = entry.mode
+        file.new_oid = entry.oid
+        file.new = read_blob(mut store, entry.oid)?
+    }
+    if ends.worktree && file.new_mode != 0 {
+        file.new_oid = git.Oid.hash_object(store.format, .Blob, file.new.view_of())
+    }
+    file
+}
+
+priv fn patch_between(before: PatchFile, after: PatchFile, context: u64, score: u64, config: DiffConfig) -> std.bytes.Bytes {
+    format_patch(
+        before.path, after.path, before.old_mode, after.new_mode, before.old_oid, after.new_oid,
+        before.old.view_of(), after.new.view_of(), context, score, config,
+    )
+}
+
 pub fn git_patch(root: str, range: std.json.Value, path: str, previous: str, full: bool) -> std.json.Value
     needs { std.sys.Fs } fails { pi.core.Error }
 {
     let repo = open_repo(root)?
     let store = open_store(repo)?
     let ends = ends_of(repo, mut store, range)?
-    let change = Change { path: path.clone(), previous: previous.clone(), status: "modified", worktree: ends.worktree }
-    let old = old_bytes(mut store, change, ends)?
-    let new = new_bytes(mut store, root, change, ends)?
-    let old_mode = if tree_entry(mut store, ends.before, if previous.is_empty() { path.clone() } else { previous.clone() }) is .Some(e) { e.mode } else if old.is_empty() { 0u32 } else { 0o100644u32 }
-    let new_mode = if ends.worktree {
-        if new.is_empty() { 0u32 } else { 0o100644u32 }
-    } else if tree_entry(mut store, ends.after, path) is .Some(e) { e.mode } else if new.is_empty() { 0u32 } else { 0o100644u32 }
+    let untracked = ends.worktree && worktree_is_untracked(repo, path)?
+    let index: Option<git.index.Index> = if ends.worktree && !untracked {
+        .Some(git.index.read_with(repo.git_dir, git.index.Options.with_oids()) ?? fail git_failed())
+    } else { .None }
+    let file = patch_file(repo, mut store, index, ends, path, untracked)?
     let context = if full { 1000000000u64 } else { 3u64 }
-    let bytes = git.diff.format_file_patch(path, old_mode, new_mode, Option.None, Option.None, old.view_of(), new.view_of(), context)
+    let bytes = if untracked || previous.is_empty() || previous == path {
+        patch_between(file, file, context, 0, ends.config)
+    } else {
+        // The two names are path filters. A stale pair can now be two unrelated diffs.
+        let prior = patch_file(repo, mut store, index, ends, previous, false)?
+        let score = if prior.old_mode != 0 && prior.new_mode == 0 && file.old_mode == 0 && file.new_mode != 0 {
+            rename_score(prior.old.view_of(), file.new.view_of(), prior.old_mode, file.new_mode) ?? 0
+        } else { 0u64 }
+        if score > 0 {
+            patch_between(prior, file, context, score, ends.config)
+        } else {
+            let first = patch_between(prior, prior, context, 0, ends.config)
+            let second = patch_between(file, file, context, 0, ends.config)
+            if previous < path { first.push_bytes(second.view_of()); first }
+            else { second.push_bytes(first.view_of()); second }
+        }
+    }
     let raw = bytes.view_of()
     let cut = raw.len > PATCH_MAX
-    let end = if cut {
-        let limit = PATCH_MAX
-        let found = std.bytes.find_byte(raw, 0, limit, 10)
-        if found < limit { found + 1 } else { limit }
-    } else { raw.len }
+    let end = pi.min(raw.len, PATCH_MAX)
+    if cut && !untracked {
+        while end > 0 && raw[end - 1] != 10 { end -= 1 }
+    }
     pi.obj([("text", .Str(std.text.from_utf8_lossy(raw[0..end]))), ("cut", .Bool(cut))])
 }

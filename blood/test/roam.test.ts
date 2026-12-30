@@ -2179,6 +2179,8 @@ it("reads a git stack and delivers review comments through the original contract
 					},
 				});
 			git("init", "-q", "-b", "main");
+			// The fixture also keeps its live server and model settings under this directory.
+			writeFileSync(join(dir, ".git", "info", "exclude"), "/blood/\n/agent/\n");
 			writeFileSync(join(dir, "a.txt"), "one\ntwo\n");
 			git("add", "-A");
 			git("commit", "-qm", "Base");
@@ -2249,6 +2251,22 @@ it("reads a git stack and delivers review comments through the original contract
 				() => review.comments.value,
 			);
 			await assert.rejects(review.send({ requestId: "r2" }, context));
+			git("commit", "-qam", "Four lines");
+			git("mv", "a.txt", "renamed file.txt");
+			writeFileSync(join(dir, "renamed file.txt"), "one\n2\nthree\nfive\n");
+			const working = { from: range.to, to: range.to };
+			const moved = await review.files({ at, range: working }, context);
+			assert.deepEqual(
+				moved.files.map((f) => [f.status, f.previous, f.path, f.additions, f.deletions]),
+				[["renamed", "a.txt", "renamed file.txt", 1, 1]],
+			);
+			const { path, previous } = moved.files[0]!;
+			const rename = await review.patch({ at, range: working, path, previous }, context);
+			assert.equal(rename.cut, false);
+			assert.equal(
+				rename.text,
+				git("diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", "--unified=3", "HEAD", "--", previous!, path).toString(),
+			);
 			chat.release();
 			review.release();
 			holder.release();
