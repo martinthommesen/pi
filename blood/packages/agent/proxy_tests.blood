@@ -840,3 +840,162 @@ test "Client does not retry permanent proxy stream errors" {
         assert first_event(events, "auto_retry_start") == .Null
     }
 }
+
+priv fn p_prepare_request(input: std.json.Value) -> std.json.Value {
+    let model = pi.extend(pi.field(input, "model"), [("id", .Str("prepared-model")), ("name", .Str("prepared-model"))])
+    pi.obj([
+        ("context", pi.obj([("messages", pi.array([pi.ai.user(.Str("prepared"), 9)]))])),
+        ("model", model),
+    ])
+}
+
+test "Client.poll applies prepareRequest before sending a proxied request" {
+    provide { std.sys.Host } {
+        let Fixture { listener, port } = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let agent = Agent.new(fixture_model(), fixture_context())
+        agent.hooks.prepare_request = .Some(p_prepare_request)
+        agent.prompt([pi.ai.user(.Str("hi"), 1)])?
+        let client = Client.new()
+        defer close_client(move client)
+        client.use_proxy(ProxyConfig {
+            auth_token: "proxy-token", proxy_url: "http://127.0.0.1:$port",
+        })
+        client.poll(mut agent, pi.ai.Credentials {}, 0)
+        let server = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        let request = read_request(server)?
+        let payload = std.json.Value.parse(request_body(request))?
+        assert pi.text(pi.field(payload, "model"), "id") == "prepared-model"
+        let messages = pi.items(pi.field(pi.field(payload, "context"), "messages"))
+        assert messages.len() == 1 && pi.text(messages[0], "content") == "prepared"
+        send_response(server, 200, "OK", event_body([
+            pi.obj([("type", .Str("start"))]),
+            pi.obj([("type", .Str("text_start")), ("contentIndex", pi.number(0))]),
+            pi.obj([("type", .Str("text_delta")), ("contentIndex", pi.number(0)), ("delta", .Str("ok"))]),
+            pi.obj([("type", .Str("text_end")), ("contentIndex", pi.number(0))]),
+            pi.obj([("type", .Str("done")), ("reason", .Str("stop")), ("usage", fixture_usage())]),
+        ]))?
+        let deadline = std.sys.Clock.now() + 5_000_000_000
+        while !agent.idle() && std.sys.Clock.now() < deadline {
+            client.poll(mut agent, pi.ai.Credentials {}, 1_000_000)
+        }
+        assert agent.idle()
+        assert pi.ai.message_text(agent.last) == "ok"
+    }
+}
+
+priv fn p_finish_retry(input: std.json.Value) -> std.json.Value {
+    let message = pi.field(input, "message")
+    if pi.text(message, "stopReason") != "error" { return .Null }
+    assert pi.text(message, "errorMessage") == "Overloaded"
+    let messages = pi.items(pi.field(pi.field(input, "context"), "messages"))
+    assert messages.len() == 2
+    assert pi.text(messages[0], "role") == "user"
+    assert pi.text(messages[1], "role") == "assistant" && pi.text(messages[1], "stopReason") == "error"
+    assert pi.text(messages[1], "errorMessage") == "Overloaded"
+    assert pi.items(pi.field(input, "toolResults")).len == 0
+    let new_messages = pi.items(pi.field(input, "newMessages"))
+    assert new_messages.len() == 2
+    assert pi.text(new_messages[1], "role") == "assistant" && pi.text(new_messages[1], "stopReason") == "error"
+    pi.obj([("action", .Str("end"))])
+}
+
+test "retryable failures run finishTurn before turn_end, keep the failed assistant in context and deliver it once" {
+    provide { std.sys.Host } {
+        let Fixture { listener, port } = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let agent = Agent.new(fixture_model(), fixture_context())
+        agent.max_retries = 1
+        agent.retry_base_ms = 0
+        agent.retry_limit_ms = 0
+        agent.hooks.finish_turn = .Some(p_finish_retry)
+        agent.prompt([pi.ai.user(.Str("hi"), 1)])?
+        let client = Client.new()
+        defer close_client(move client)
+        client.use_proxy(ProxyConfig {
+            auth_token: "proxy-token", proxy_url: "http://127.0.0.1:$port",
+        })
+        client.poll(mut agent, pi.ai.Credentials {}, 0)
+        let first = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move first)
+        let _ = read_request(first)?
+        send_response(first, 200, "OK", event_body([
+            pi.obj([("type", .Str("start"))]),
+            pi.obj([
+                ("type", .Str("error")), ("reason", .Str("error")),
+                ("errorMessage", .Str("Overloaded")),
+            ]),
+        ]))?
+        let deadline = std.sys.Clock.now() + 5_000_000_000
+        while agent.phase != .Retry && std.sys.Clock.now() < deadline {
+            client.poll(mut agent, pi.ai.Credentials {}, 1_000_000)
+        }
+        assert agent.phase == .Retry
+        assert agent.context.messages.len() == 2
+        assert pi.text(agent.context.messages[1], "role") == "assistant"
+        assert pi.text(agent.context.messages[1], "stopReason") == "error"
+        let first_events = agent.take_events()
+        let message_end_index = first_event_index(first_events, "message_end", "assistant")
+        let turn_end_index = first_event_index(first_events, "turn_end", "")
+        let agent_end_index = first_event_index(first_events, "agent_end", "")
+        let retry_index = first_event_index(first_events, "auto_retry_start", "")
+        assert message_end_index != 18446744073709551615 && turn_end_index > message_end_index
+        assert agent_end_index > turn_end_index && retry_index > agent_end_index
+        assert pi.flag(first_events[agent_end_index], "willRetry")
+        let failed_message = pi.field(first_events[message_end_index], "message")
+        assert pi.text(failed_message, "stopReason") == "error"
+
+        client.poll(mut agent, pi.ai.Credentials {}, 0)
+        assert agent.phase == .Streaming
+        let second = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move second)
+        let request = read_request(second)?
+        let payload = std.json.Value.parse(request_body(request))?
+        let request_messages = pi.items(pi.field(pi.field(payload, "context"), "messages"))
+        assert request_messages.len() == 2
+        assert pi.text(request_messages[0], "role") == "user"
+        assert pi.text(request_messages[1], "role") == "assistant"
+        assert pi.text(request_messages[1], "stopReason") == "error"
+        send_response(second, 200, "OK", event_body([
+            pi.obj([("type", .Str("start"))]),
+            pi.obj([("type", .Str("text_start")), ("contentIndex", pi.number(0))]),
+            pi.obj([("type", .Str("text_delta")), ("contentIndex", pi.number(0)), ("delta", .Str("recovered"))]),
+            pi.obj([("type", .Str("text_end")), ("contentIndex", pi.number(0))]),
+            pi.obj([("type", .Str("done")), ("reason", .Str("stop")), ("usage", fixture_usage())]),
+        ]))?
+        while !agent.idle() && std.sys.Clock.now() < deadline {
+            client.poll(mut agent, pi.ai.Credentials {}, 1_000_000)
+        }
+        assert agent.idle()
+        assert agent.context.messages.len() == 3
+        assert pi.text(agent.context.messages[2], "role") == "assistant"
+        assert pi.ai.message_text(agent.context.messages[2]) == "recovered"
+        let failed_count = 0u64
+        for m in agent.context.messages {
+            if pi.text(m, "role") == "assistant" && pi.text(m, "stopReason") == "error" { failed_count += 1 }
+        }
+        assert failed_count == 1
+        let retry_events = agent.take_events()
+        let ended = first_event(retry_events, "auto_retry_end")
+        assert pi.flag(ended, "success")
+        let failed_ends = 0u64
+        for e in retry_events {
+            if pi.text(e, "type") == "message_end" && pi.text(pi.field(e, "message"), "role") == "assistant" &&
+                pi.text(pi.field(e, "message"), "stopReason") == "error" { failed_ends += 1 }
+        }
+        assert failed_ends == 0
+    }
+}
+
+priv fn first_event_index(events: Vec<std.json.Value>, kind: str, role: str) -> u64 {
+    let i: u64 = 0
+    while i < events.len() {
+        let e = events[i]
+        if pi.text(e, "type") == kind {
+            if role.is_empty() || pi.text(pi.field(e, "message"), "role") == role { return i }
+        }
+        i += 1
+    }
+    18446744073709551615
+}

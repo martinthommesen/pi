@@ -1,0 +1,518 @@
+namespace pi.agent
+
+priv fn s_echo_tool(name: str, mode: str = "") -> std.json.Value {
+    let def = pi.obj([
+        ("name", .Str(name.clone())),
+        ("parameters", pi.obj([
+            ("type", .Str("object")),
+            ("properties", pi.obj([("value", pi.obj([("type", .Str("string"))]))])),
+            ("required", pi.strings(["value"])),
+        ])),
+    ])
+    if mode.is_empty() { return def }
+    pi.extend(move def, [("executionMode", .Str(mode.clone()))])
+}
+
+priv fn s_fixture(tools: Vec<std.json.Value> = []) -> Agent {
+    let a = Agent.new(pi.ai.Model { provider: "local", id: "demo", api: "openai-completions", base_url: "http://localhost" })
+    a.context.tools = tools.clone()
+    a
+}
+
+priv fn s_call(id: str, name: str, value: std.json.Value) -> std.json.Value {
+    pi.obj([
+        ("type", .Str("toolCall")), ("id", .Str(id.clone())), ("name", .Str(name.clone())),
+        ("arguments", pi.obj([("value", value.clone())])),
+    ])
+}
+
+priv fn s_assistant_calls(calls: Vec<std.json.Value>) -> std.json.Value {
+    pi.obj([
+        ("role", .Str("assistant")), ("stopReason", .Str("toolUse")), ("content", pi.array(calls.clone())),
+    ])
+}
+
+priv fn s_types(events: Vec<std.json.Value>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for e in events { out.push(pi.text(e, "type")) }
+    out
+}
+
+priv fn s_result_messages(a: Agent) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    for m in a.context.messages { if pi.text(m, "role") == "toolResult" { out.push(m.clone()) } }
+    out
+}
+
+priv fn s_block_terminate(_input: std.json.Value) -> std.json.Value {
+    pi.obj([("block", .Bool(true)), ("reason", .Str("Blocked by policy")), ("terminate", .Bool(true))])
+}
+
+priv fn s_after_terminate(_input: std.json.Value) -> std.json.Value {
+    pi.obj([("terminate", .Bool(true))])
+}
+
+priv fn s_never_called(_input: std.json.Value) -> std.json.Value {
+    assert false
+    .Null
+}
+
+test "parallel dispatch keeps calls inflight together, emits ends on completion and messages in source order" {
+    let a = s_fixture([s_echo_tool("echo")])
+    a.prompt([pi.ai.user(.Str("run"), 1)])?
+    a.respond(s_assistant_calls([
+        s_call("tool-1", "echo", .Str("first")), s_call("tool-2", "echo", .Str("second")),
+    ]))
+    let _ = a.take_events()
+    let .Some(first) = a.dispatch(10) else { assert false; return }
+    let .Some(second) = a.dispatch(10) else { assert false; return }
+    assert first.id() == "tool-1" && second.id() == "tool-2"
+    assert first.error.is_empty() && second.error.is_empty()
+    assert a.phase == .Executing
+    assert a.dispatch(10).is_none()
+    let starts = a.take_events()
+    assert s_types(starts) == ["tool_execution_start", "tool_execution_start"]
+    assert pi.text(starts[0], "toolCallId") == "tool-1" && pi.text(starts[1], "toolCallId") == "tool-2"
+    assert pi.text(pi.field(starts[0], "args"), "value") == "first"
+
+    a.progress_call("tool-2", result("working"))
+    let updates = a.take_events()
+    assert s_types(updates) == ["tool_execution_update"]
+    assert pi.text(updates[0], "toolCallId") == "tool-2"
+    assert pi.ai.message_text(pi.field(updates[0], "partialResult")) == "working"
+
+    a.report_call("tool-2", result("second"), false, 20)
+    let after_second = a.take_events()
+    assert s_types(after_second) == ["tool_execution_end"]
+    assert pi.text(after_second[0], "toolCallId") == "tool-2"
+    assert pi.count(after_second[0], "durationMs") == 10
+    assert s_result_messages(a).len() == 0
+    a.progress_call("tool-2", result("late"))
+    assert a.take_events().len() == 0
+
+    a.report_call("tool-1", result("first"), false, 25)
+    let rest = a.take_events()
+    assert s_types(rest) == [
+        "tool_execution_end", "message_start", "message_end", "message_start", "message_end", "turn_end", "turn_start",
+    ]
+    assert pi.text(rest[0], "toolCallId") == "tool-1" && pi.count(rest[0], "durationMs") == 15
+    assert pi.text(pi.field(rest[2], "message"), "toolCallId") == "tool-1"
+    assert pi.text(pi.field(rest[4], "message"), "toolCallId") == "tool-2"
+    let turn_end = rest[5]
+    let turn_results = pi.items(pi.field(turn_end, "toolResults"))
+    assert turn_results.len() == 2
+    assert pi.text(turn_results[0], "toolCallId") == "tool-1" && pi.text(turn_results[1], "toolCallId") == "tool-2"
+    assert a.phase == .Request && a.turns == 2
+    let messages = s_result_messages(a)
+    assert messages.len() == 2
+    assert pi.text(messages[0], "toolCallId") == "tool-1" && pi.ai.message_text(messages[0]) == "first"
+    assert pi.text(messages[1], "toolCallId") == "tool-2" && pi.ai.message_text(messages[1]) == "second"
+}
+
+test "tool executionMode sequential or config sequential prevents overlapping starts" {
+    let a = s_fixture([s_echo_tool("echo", "sequential")])
+    a.prompt([pi.ai.user(.Str("run"), 1)])?
+    a.respond(s_assistant_calls([
+        s_call("tool-1", "echo", .Str("first")), s_call("tool-2", "echo", .Str("second")),
+    ]))
+    let _ = a.take_events()
+    let .Some(first) = a.dispatch(10) else { assert false; return }
+    assert first.id() == "tool-1"
+    assert a.dispatch(10).is_none()
+    let _ = a.take_events()
+    a.report_call("tool-1", result("one"), false, 15)
+    let after_first = a.take_events()
+    assert s_types(after_first) == ["tool_execution_end", "message_start", "message_end"]
+    assert a.phase == .Tools && a.has_pending_tools()
+    let .Some(second) = a.dispatch(20) else { assert false; return }
+    assert second.id() == "tool-2"
+    let starts = a.take_events()
+    assert s_types(starts) == ["tool_execution_start"]
+    a.report_call("tool-2", result("two"), false, 25)
+    assert a.phase == .Request && a.turns == 2
+
+    let b = s_fixture([s_echo_tool("slow", "sequential"), s_echo_tool("fast")])
+    b.tool_execution = "parallel"
+    b.prompt([pi.ai.user(.Str("run"), 1)])?
+    b.respond(s_assistant_calls([
+        s_call("tool-1", "fast", .Str("first")), s_call("tool-2", "slow", .Str("second")),
+    ]))
+    let .Some(first) = b.dispatch(10) else { assert false; return }
+    assert first.id() == "tool-1"
+    assert b.dispatch(10).is_none()
+
+    let c = s_fixture([s_echo_tool("echo")])
+    c.tool_execution = "sequential"
+    c.prompt([pi.ai.user(.Str("run"), 1)])?
+    c.respond(s_assistant_calls([
+        s_call("tool-1", "echo", .Str("first")), s_call("tool-2", "echo", .Str("second")),
+    ]))
+    let .Some(first) = c.dispatch(10) else { assert false; return }
+    assert first.id() == "tool-1"
+    assert c.dispatch(10).is_none()
+}
+
+test "a tool batch terminates only when every finalized result terminates" {
+    let a = s_fixture([s_echo_tool("echo")])
+    a.prompt([pi.ai.user(.Str("run"), 1)])?
+    a.respond(s_assistant_calls([
+        s_call("tool-1", "echo", .Str("first")), s_call("tool-2", "echo", .Str("second")),
+    ]))
+    let .Some(_) = a.dispatch(10) else { assert false; return }
+    let .Some(_) = a.dispatch(10) else { assert false; return }
+    let stopping = pi.extend(result("one"), [("terminate", .Bool(true))])
+    a.report_call("tool-1", stopping, false, 20)
+    let normal = pi.extend(result("two"), [("terminate", .Bool(false))])
+    a.report_call("tool-2", normal, false, 21)
+    assert a.phase == .Request && a.turns == 2
+
+    let b = s_fixture([s_echo_tool("echo")])
+    b.prompt([pi.ai.user(.Str("run"), 1)])?
+    b.respond(s_assistant_calls([
+        s_call("tool-1", "echo", .Str("first")), s_call("tool-2", "echo", .Str("second")),
+    ]))
+    let .Some(_) = b.dispatch(10) else { assert false; return }
+    let .Some(_) = b.dispatch(10) else { assert false; return }
+    b.report_call("tool-1", pi.extend(result("one"), [("terminate", .Bool(true))]), false, 20)
+    b.report_call("tool-2", pi.extend(result("two"), [("terminate", .Bool(true))]), false, 21)
+    assert b.idle() && b.turns == 1
+
+    let c = s_fixture([s_echo_tool("echo")])
+    c.hooks.before_tool = .Some(s_block_terminate)
+    c.hooks.after_tool = .Some(s_never_called)
+    c.prompt([pi.ai.user(.Str("run"), 1)])?
+    c.respond(s_assistant_calls([s_call("tool-1", "echo", .Str("first"))]))
+    let _ = c.take_events()
+    assert c.dispatch(10).is_none()
+    assert c.idle() && c.turns == 1
+    let blocked = s_result_messages(c)
+    assert blocked.len() == 1 && pi.flag(blocked[0], "isError")
+    assert pi.ai.message_text(blocked[0]) == "Blocked by policy"
+    assert pi.field(blocked[0], "details").is_object()
+    let ends = c.take_events()
+    assert s_types(ends) == [
+        "tool_execution_start", "tool_execution_end", "message_start", "message_end", "turn_end", "agent_end",
+    ]
+    let end = ends[1]
+    assert pi.flag(end, "isError") && pi.flag(pi.field(end, "result"), "terminate")
+    assert !pi.has(end, "durationMs")
+
+    let d = s_fixture([s_echo_tool("echo")])
+    d.hooks.after_tool = .Some(s_after_terminate)
+    d.prompt([pi.ai.user(.Str("run"), 1)])?
+    d.respond(s_assistant_calls([s_call("tool-1", "echo", .Str("first"))]))
+    let .Some(_) = d.dispatch(10) else { assert false; return }
+    d.report_call("tool-1", result("one"), false, 20)
+    assert d.idle() && d.turns == 1
+}
+
+test "abort answers every running and pending s_call in source order without calling hooks for skipped calls" {
+    let a = s_fixture([s_echo_tool("echo")])
+    a.prompt([pi.ai.user(.Str("run"), 1)])?
+    a.respond(s_assistant_calls([
+        s_call("tool-1", "echo", .Str("first")), s_call("tool-2", "echo", .Str("second")),
+        s_call("tool-3", "echo", .Str("third")),
+    ]))
+    let .Some(_) = a.dispatch(10) else { assert false; return }
+    let .Some(_) = a.dispatch(10) else { assert false; return }
+    a.abort_turn(30)
+    assert a.aborted && a.idle()
+    let messages = s_result_messages(a)
+    assert messages.len() == 3
+    assert pi.text(messages[0], "toolCallId") == "tool-1" && pi.ai.message_text(messages[0]) == "Tool execution aborted"
+    assert pi.text(messages[1], "toolCallId") == "tool-2" && pi.ai.message_text(messages[1]) == "Tool execution aborted"
+    assert pi.text(messages[2], "toolCallId") == "tool-3" && pi.ai.message_text(messages[2]) == "Operation aborted"
+    for m in messages { assert pi.flag(m, "isError") }
+    let events = a.take_events()
+    let starts = Vec.new<str>()
+    let ends = Vec.new<str>()
+    for e in events {
+        if pi.text(e, "type") == "tool_execution_start" { starts.push(pi.text(e, "toolCallId")) }
+        if pi.text(e, "type") == "tool_execution_end" { ends.push(pi.text(e, "toolCallId")) }
+    }
+    assert starts == ["tool-1", "tool-2", "tool-3"]
+    assert ends == ["tool-1", "tool-2", "tool-3"]
+
+    let b = s_fixture([s_echo_tool("echo")])
+    b.hooks.before_tool = .Some(s_never_called)
+    b.prompt([pi.ai.user(.Str("run"), 1)])?
+    b.respond(s_assistant_calls([
+        s_call("tool-1", "echo", .Str("first")), s_call("tool-2", "echo", .Str("second")),
+    ]))
+    b.abort_turn(30)
+    assert b.aborted && b.idle()
+    let skipped = s_result_messages(b)
+    assert skipped.len() == 2
+    assert pi.ai.message_text(skipped[0]) == "Operation aborted" && pi.ai.message_text(skipped[1]) == "Operation aborted"
+}
+
+test "legacy next_tool and report stay sequential and run hooks" {
+    let a = s_fixture([s_echo_tool("echo")])
+    a.tool_execution = "parallel"
+    a.hooks.before_tool = .Some(s_block_terminate)
+    a.prompt([pi.ai.user(.Str("run"), 1)])?
+    a.respond(s_assistant_calls([
+        s_call("tool-1", "echo", .Str("first")), s_call("tool-2", "echo", .Str("second")),
+    ]))
+    let .Some(first) = a.next_tool(10) else { assert false; return }
+    assert first.id() == "tool-1" && first.error == "Blocked by policy"
+    assert a.phase == .Executing
+    assert a.next_tool(10).is_none()
+    let _ = a.take_events()
+    a.report(result(first.error), true, 12)
+    let after_first = s_result_messages(a)
+    assert after_first.len() == 1
+    assert pi.text(after_first[0], "toolCallId") == "tool-1"
+    assert pi.ai.message_text(after_first[0]) == "Blocked by policy" && pi.flag(after_first[0], "isError")
+    let first_events = a.take_events()
+    assert s_types(first_events) == ["tool_execution_end", "message_start", "message_end"]
+    assert pi.text(pi.field(first_events[2], "message"), "toolCallId") == "tool-1"
+    assert a.phase == .Tools
+    let .Some(second) = a.next_tool(13) else { assert false; return }
+    assert second.id() == "tool-2"
+    a.report(result(second.error), true, 14)
+    let messages = s_result_messages(a)
+    assert messages.len() == 2
+    assert pi.text(messages[0], "toolCallId") == "tool-1" && pi.ai.message_text(messages[0]) == "Blocked by policy"
+    assert pi.text(messages[1], "toolCallId") == "tool-2"
+    assert a.idle() && a.turns == 1
+}
+
+priv fn s_no_early_results(input: std.json.Value) -> std.json.Value {
+    let context = pi.field(input, "context")
+    for m in pi.items(pi.field(context, "messages")) {
+        assert pi.text(m, "role") != "toolResult"
+    }
+    .Null
+}
+
+test "abort before first dispatch uses parallel or sequential event ordering from tools and tool_execution" {
+    let a = s_fixture([s_echo_tool("echo")])
+    a.prompt([pi.ai.user(.Str("run"), 1)])?
+    a.respond(s_assistant_calls([
+        s_call("tool-1", "echo", .Str("first")), s_call("tool-2", "echo", .Str("second")),
+    ]))
+    let _ = a.take_events()
+    a.abort_turn(30)
+    let parallel = a.take_events()
+    assert s_types(parallel) == [
+        "tool_execution_start", "tool_execution_end", "tool_execution_start", "tool_execution_end",
+        "message_start", "message_end", "message_start", "message_end", "turn_end", "agent_end",
+    ]
+    assert pi.text(pi.field(parallel[4], "message"), "toolCallId") == "tool-1"
+    assert pi.text(pi.field(parallel[6], "message"), "toolCallId") == "tool-2"
+    assert s_result_messages(a).len() == 2
+
+    let b = s_fixture([s_echo_tool("echo")])
+    b.tool_execution = "sequential"
+    b.prompt([pi.ai.user(.Str("run"), 1)])?
+    b.respond(s_assistant_calls([
+        s_call("tool-1", "echo", .Str("first")), s_call("tool-2", "echo", .Str("second")),
+    ]))
+    let _ = b.take_events()
+    b.abort_turn(30)
+    assert s_types(b.take_events()) == [
+        "tool_execution_start", "tool_execution_end", "message_start", "message_end",
+        "tool_execution_start", "tool_execution_end", "message_start", "message_end", "turn_end", "agent_end",
+    ]
+
+    let c = s_fixture([s_echo_tool("echo", "sequential")])
+    c.prompt([pi.ai.user(.Str("run"), 1)])?
+    c.respond(s_assistant_calls([
+        s_call("tool-1", "echo", .Str("first")), s_call("tool-2", "echo", .Str("second")),
+    ]))
+    let _ = c.take_events()
+    c.abort_turn(30)
+    assert s_types(c.take_events()) == [
+        "tool_execution_start", "tool_execution_end", "message_start", "message_end",
+        "tool_execution_start", "tool_execution_end", "message_start", "message_end", "turn_end", "agent_end",
+    ]
+}
+
+test "length-stop tool errors emit sequential events regardless of parallel config and skip hooks" {
+    let a = s_fixture([s_echo_tool("echo")])
+    a.hooks.before_tool = .Some(s_never_called)
+    a.hooks.after_tool = .Some(s_never_called)
+    a.prompt([pi.ai.user(.Str("run"), 1)])?
+    a.respond(pi.obj([
+        ("role", .Str("assistant")), ("stopReason", .Str("length")),
+        ("content", pi.array([
+            s_call("tool-1", "echo", .Str("first")), s_call("tool-2", "echo", .Str("second")),
+        ])),
+    ]))
+    let _ = a.take_events()
+    assert a.dispatch(10).is_none()
+    let events = a.take_events()
+    assert s_types(events) == [
+        "tool_execution_start", "tool_execution_end", "message_start", "message_end",
+        "tool_execution_start", "tool_execution_end", "message_start", "message_end", "turn_end", "turn_start",
+    ]
+    assert pi.text(events[1], "toolCallId") == "tool-1" && !pi.has(events[1], "durationMs")
+    assert pi.text(events[5], "toolCallId") == "tool-2" && !pi.has(events[5], "durationMs")
+    let messages = s_result_messages(a)
+    assert messages.len() == 2
+    assert pi.text(messages[0], "toolCallId") == "tool-1" && pi.flag(messages[0], "isError")
+    assert pi.text(messages[1], "toolCallId") == "tool-2" && pi.flag(messages[1], "isError")
+    assert pi.ai.message_text(messages[0]).contains("output token limit")
+    assert pi.ai.message_text(messages[0]).contains("truncated")
+    assert a.phase == .Request && a.turns == 2
+}
+
+test "sequential hooks do not see earlier same-batch tool results until all calls settle" {
+    let a = s_fixture([s_echo_tool("echo")])
+    a.tool_execution = "sequential"
+    a.hooks.before_tool = .Some(s_no_early_results)
+    a.hooks.after_tool = .Some(s_no_early_results)
+    a.prompt([pi.ai.user(.Str("run"), 1)])?
+    a.respond(s_assistant_calls([
+        s_call("tool-1", "echo", .Str("first")), s_call("tool-2", "echo", .Str("second")),
+    ]))
+    let _ = a.take_events()
+    assert a.hook_context.is_null()
+    let .Some(_) = a.dispatch(10) else { assert false; return }
+    assert !a.hook_context.is_null()
+    a.report_call("tool-1", result("one"), false, 15)
+    let after_first = s_result_messages(a)
+    assert after_first.len() == 1 && pi.text(after_first[0], "toolCallId") == "tool-1"
+    let first_events = a.take_events()
+    assert s_types(first_events) == ["tool_execution_start", "tool_execution_end", "message_start", "message_end"]
+    assert a.phase == .Tools
+    let .Some(_) = a.dispatch(20) else { assert false; return }
+    a.report_call("tool-2", result("two"), false, 25)
+    let messages = s_result_messages(a)
+    assert messages.len() == 2
+    assert pi.text(messages[0], "toolCallId") == "tool-1" && pi.ai.message_text(messages[0]) == "one"
+    assert pi.text(messages[1], "toolCallId") == "tool-2" && pi.ai.message_text(messages[1]) == "two"
+    assert a.phase == .Request && a.turns == 2
+}
+
+test "legacy report updates the state transcript immediately while hooks keep pre-batch context" {
+    let a = s_fixture([s_echo_tool("echo")])
+    a.hooks.before_tool = .Some(s_no_early_results)
+    a.hooks.after_tool = .Some(s_no_early_results)
+    a.prompt([pi.ai.user(.Str("run"), 1)])?
+    a.respond(s_assistant_calls([
+        s_call("tool-1", "echo", .Str("first")), s_call("tool-2", "echo", .Str("second")),
+    ]))
+    assert a.hook_context.is_null()
+    let .Some(_) = a.next_tool(10) else { assert false; return }
+    assert !a.hook_context.is_null()
+    a.report(result("one"), false, 15)
+    let after_first = s_result_messages(a)
+    assert after_first.len() == 1 && pi.text(after_first[0], "toolCallId") == "tool-1"
+    assert a.context.messages.len() == 3
+    assert pi.text(a.context.messages[2], "role") == "toolResult"
+    let .Some(_) = a.next_tool(20) else { assert false; return }
+    a.report(result("two"), false, 25)
+    let final_results = s_result_messages(a)
+    assert final_results.len() == 2
+    assert pi.text(final_results[0], "toolCallId") == "tool-1" && pi.text(final_results[1], "toolCallId") == "tool-2"
+    assert pi.text(a.context.messages[2], "toolCallId") == "tool-1"
+    assert pi.text(a.context.messages[3], "toolCallId") == "tool-2"
+
+    let b = s_fixture([s_echo_tool("echo")])
+    b.prompt([pi.ai.user(.Str("run"), 1)])?
+    b.respond(s_assistant_calls([s_call("tool-1", "echo", .Str("first"))]))
+    assert b.hook_context.is_null()
+    let .Some(_) = b.next_tool(10) else { assert false; return }
+    b.report(result("one"), false, 15)
+    assert s_result_messages(b).len() == 1
+}
+
+priv fn s_late_hook(input: std.json.Value) -> std.json.Value {
+    let context = pi.field(input, "context")
+    assert pi.text(context, "system") == "sys"
+    assert pi.items(pi.field(context, "tools")).len == 1
+    let messages = pi.items(pi.field(context, "messages"))
+    assert messages.len() == 2
+    assert pi.text(messages[0], "role") == "user" && pi.text(messages[1], "role") == "assistant"
+    .Null
+}
+
+test "hooks installed after respond or an earlier sequential report see the pre-batch context" {
+    let a = s_fixture([s_echo_tool("echo")])
+    a.context.system = "sys"
+    a.tool_execution = "sequential"
+    a.prompt([pi.ai.user(.Str("run"), 1)])?
+    a.respond(s_assistant_calls([
+        s_call("tool-1", "echo", .Str("first")), s_call("tool-2", "echo", .Str("second")),
+    ]))
+    assert a.hook_context.is_null()
+    let .Some(_) = a.next_tool(10) else { assert false; return }
+    a.report(result("one"), false, 15)
+    assert a.hook_context.is_null()
+    assert s_result_messages(a).len() == 1
+    a.hooks.before_tool = .Some(s_late_hook)
+    a.hooks.after_tool = .Some(s_late_hook)
+    let .Some(_) = a.next_tool(20) else { assert false; return }
+    assert !a.hook_context.is_null()
+    a.report(result("two"), false, 25)
+    let messages = s_result_messages(a)
+    assert messages.len() == 2
+    assert pi.text(messages[0], "toolCallId") == "tool-1" && pi.text(messages[1], "toolCallId") == "tool-2"
+
+    let b = s_fixture([s_echo_tool("echo")])
+    b.context.system = "sys"
+    b.prompt([pi.ai.user(.Str("run"), 1)])?
+    b.respond(s_assistant_calls([s_call("tool-1", "echo", .Str("first"))]))
+    assert b.hook_context.is_null()
+    let .Some(_) = b.dispatch(10) else { assert false; return }
+    assert b.hook_context.is_null()
+    b.hooks.after_tool = .Some(s_late_hook)
+    b.report_call("tool-1", result("one"), false, 15)
+    assert s_result_messages(b).len() == 1
+
+    let c = s_fixture([s_echo_tool("echo")])
+    c.context.system = "sys"
+    c.prompt([pi.ai.user(.Str("run"), 1)])?
+    c.respond(s_assistant_calls([s_call("tool-1", "echo", .Str("first"))]))
+    assert c.hook_context.is_null()
+    c.hooks.before_tool = .Some(s_late_hook)
+    c.hooks.after_tool = .Some(s_late_hook)
+    let .Some(_) = c.dispatch(10) else { assert false; return }
+    assert !c.hook_context.is_null()
+    c.report_call("tool-1", result("one"), false, 15)
+    assert s_result_messages(c).len() == 1
+}
+
+test "length-truncated batches keep token-limit errors ahead of user abort" {
+    let a = s_fixture([s_echo_tool("echo")])
+    a.hooks.before_tool = .Some(s_never_called)
+    a.hooks.after_tool = .Some(s_never_called)
+    a.prompt([pi.ai.user(.Str("run"), 1)])?
+    a.respond(pi.obj([
+        ("role", .Str("assistant")), ("stopReason", .Str("length")),
+        ("content", pi.array([
+            s_call("tool-1", "echo", .Str("first")), s_call("tool-2", "echo", .Str("second")),
+        ])),
+    ]))
+    let _ = a.take_events()
+    a.abort_turn(30)
+    assert a.aborted && a.idle()
+    let events = a.take_events()
+    assert s_types(events) == [
+        "tool_execution_start", "tool_execution_end", "message_start", "message_end",
+        "tool_execution_start", "tool_execution_end", "message_start", "message_end", "turn_end", "agent_end",
+    ]
+    let messages = s_result_messages(a)
+    assert messages.len() == 2
+    for m in messages {
+        assert pi.flag(m, "isError")
+        assert pi.ai.message_text(m).contains("output token limit")
+        assert !pi.ai.message_text(m).contains("Operation aborted")
+    }
+
+    let b = s_fixture([s_echo_tool("echo")])
+    b.prompt([pi.ai.user(.Str("run"), 1)])?
+    b.respond(pi.obj([
+        ("role", .Str("assistant")), ("stopReason", .Str("length")),
+        ("content", pi.array([s_call("tool-1", "echo", .Str("first"))])),
+    ]))
+    let .Some(task) = b.next_tool(10) else { assert false; return }
+    assert task.error.contains("output token limit")
+    b.abort_turn(20)
+    assert b.idle()
+    let legacy_messages = s_result_messages(b)
+    assert legacy_messages.len() == 1
+    assert pi.ai.message_text(legacy_messages[0]) == task.error
+}

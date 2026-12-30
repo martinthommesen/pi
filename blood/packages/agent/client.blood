@@ -48,11 +48,7 @@ priv fn retry_request(mut a: Agent, message: std.json.Value, code: str, hint: u6
     a.retries += 1
     let delay = pi.max(pi.ai.retry_delay_ms(a.retry_base_ms, a.retries, a.retry_limit_ms), hint)
     a.retry_at = now + delay
-    if !a.started { a.events.push(message_event("message_start", message)) }
-    a.events.push(message_event("message_end", message))
-    a.events.push(event("turn_end", [("message", message.clone()), ("toolResults", pi.array([]))]))
-    a.batch.push(message.clone())
-    finish_run(mut a, true)
+    a.finish_failed_turn(message.clone(), true)
     a.events.push(event("auto_retry_start", [
         ("attempt", pi.number(a.retries)), ("maxAttempts", pi.number(a.max_retries)),
         ("delayMs", pi.number(delay)), ("errorMessage", .Str(error.clone())),
@@ -96,12 +92,14 @@ pub fn Client.poll(mut client: Client, mut a: Agent, auth: pi.ai.Credentials, wa
         a.events.push(event("turn_start"))
         a.started = false
         a.phase = .Request
+        a.request_prepared = false
     }
     if a.phase == .Request {
         if a.max_turns > 0 && a.turns > a.max_turns {
             a.fail_turn("Reached limit of ${a.max_turns} turns", pi.now())
             return
         }
+        a.prepare_request()
         let configured = client.proxy.clone()
         if configured is .Some(config) {
             let proxy = stream_proxy(a.model, a.context, ProxyOptions {

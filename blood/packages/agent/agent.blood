@@ -6,6 +6,21 @@ namespace pi.agent
 @derive(Copy, Eq, Show)
 pub enum Phase { Idle, Request, Streaming, Tools, Executing, Retry }
 
+priv struct Call {
+    raw: std.json.Value,
+    args: std.json.Value = .Null,
+    error: str = "",
+    status: str = "pending",
+    executed: bool = false,
+    started: u64 = 0,
+    result: std.json.Value = .Null,
+    is_error: bool = false,
+    terminate: bool = false,
+    duration: u64 = 0,
+    has_duration: bool = false,
+    message_emitted: bool = false,
+}
+
 pub struct Agent {
     model: pi.ai.Model,
     context: pi.ai.Context = pi.ai.Context {},
@@ -22,16 +37,22 @@ pub struct Agent {
     all_follow_up: bool = false,
     updates: bool = true,
     events: Vec<std.json.Value> = [],
+    tool_execution: str = "parallel",
+    hooks: Hooks = Hooks {},
     priv batch: Vec<std.json.Value> = [],
-    priv pending: Vec<std.json.Value> = [],
     priv results: Vec<std.json.Value> = [],
+    priv calls: Vec<Call> = [],
     priv started: bool = false,
-    priv tool_started: u64 = 0,
     priv retry_at: u64 = 0,
     priv retries: u64 = 0,
     max_retries: u64 = 0,
     retry_base_ms: u64 = 2000,
     retry_limit_ms: u64 = 60000,
+    priv parallel_batch: bool = false,
+    priv batch_decided: bool = false,
+    priv request_prepared: bool = false,
+    priv hook_context: std.json.Value = .Null,
+    priv batch_messages: u64 = 0,
 }
 
 pub fn Agent.new(model: pi.ai.Model, context: pi.ai.Context = pi.ai.Context {}, options: pi.ai.Options = pi.ai.Options {}) -> Agent {
@@ -53,6 +74,13 @@ priv fn next_turn(mut a: Agent) {
     a.started = false
     a.phase = .Request
     a.events.push(event("turn_start"))
+    a.parallel_batch = false
+    a.batch_decided = false
+    a.request_prepared = false
+    a.calls.clear()
+    a.hook_context = .Null
+    a.batch_messages = 0
+    a.active = .Null
 }
 
 pub fn Agent.prompt(mut a: Agent, move messages: Vec<std.json.Value>) fails { pi.core.Error } {
@@ -61,13 +89,27 @@ pub fn Agent.prompt(mut a: Agent, move messages: Vec<std.json.Value>) fails { pi
     a.turns = 0
     a.aborted = false
     a.last = .Null
+    a.active = .Null
     a.batch.clear()
     a.results.clear()
-    a.pending.clear()
+    a.calls.clear()
     a.retries = 0
+    a.parallel_batch = false
+    a.batch_decided = false
+    a.request_prepared = false
+    a.hook_context = .Null
+    a.batch_messages = 0
     a.events.push(event("agent_start"))
     next_turn(mut a)
     for m in move messages { deliver(mut a, move m) }
+    drain_steering(mut a)
+}
+
+priv fn drain_steering(mut a: Agent) {
+    while !a.steering.is_empty() {
+        if a.steering.try_remove(0) is .Some(m) { deliver(mut a, move m) }
+        if !a.all_steering { break }
+    }
 }
 
 pub fn Agent.enqueue(mut a: Agent, move message: std.json.Value, steer: bool) {
@@ -83,22 +125,283 @@ priv fn finish_run(mut a: Agent, retry: bool = false) {
     let messages = std.mem.replace(mut a.batch, Vec.new<std.json.Value>())
     a.events.push(event("agent_end", [("messages", pi.array(move messages)), ("willRetry", .Bool(retry))]))
     a.phase = if retry { .Retry } else { .Idle }
+    a.calls.clear()
+    a.hook_context = .Null
+    a.batch_messages = 0
+    a.active = .Null
+}
+
+priv fn context_json(a: Agent) -> std.json.Value {
+    context_view(a.context.system, a.context.messages, a.context.tools)
+}
+
+priv fn pending_index(a: Agent) -> Option<u64> {
+    let i: u64 = 0
+    while i < a.calls.len() {
+        if a.calls[i].status == "pending" { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn scan_calls(a: Agent) -> (u64, Option<u64>, Option<u64>) {
+    let running: u64 = 0
+    let first_running: Option<u64> = .None
+    let first_pending: Option<u64> = .None
+    let i: u64 = 0
+    while i < a.calls.len() {
+        if a.calls[i].status == "running" {
+            running += 1
+            if first_running.is_none() { first_running = .Some(i) }
+        } else if a.calls[i].status == "pending" {
+            if first_pending.is_none() { first_pending = .Some(i) }
+        }
+        i += 1
+    }
+    (running, first_running, first_pending)
+}
+
+priv fn ensure_hook_context(mut a: Agent) {
+    if !a.hook_context.is_null() { return }
+    let messages = Vec.new<std.json.Value>()
+    let limit = pi.min(a.batch_messages, a.context.messages.len())
+    let i: u64 = 0
+    while i < limit {
+        messages.push(a.context.messages[i].clone())
+        i += 1
+    }
+    a.hook_context = pi.obj([
+        ("system", .Str(a.context.system.clone())),
+        ("messages", pi.array(move messages)),
+        ("tools", pi.array(a.context.tools.clone())),
+    ])
+}
+
+priv fn truncated_error(call: std.json.Value) -> str {
+    "Tool call \"${pi.text(call, "name")}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments."
+}
+
+priv fn decide_batch(mut a: Agent) {
+    if a.batch_decided { return }
+    a.batch_decided = true
+    if pi.text(a.last, "stopReason") == "length" {
+        a.parallel_batch = false
+        return
+    }
+    let sequential = a.tool_execution == "sequential"
+    if !sequential {
+        for call in a.calls {
+            let name = pi.text(call.raw, "name")
+            for tool in a.context.tools {
+                if pi.text(tool, "name") == name && pi.text(tool, "executionMode") == "sequential" {
+                    sequential = true
+                    break
+                }
+            }
+            if sequential { break }
+        }
+    }
+    a.parallel_batch = !sequential
+}
+
+priv fn emit_end(mut a: Agent, index: u64) {
+    let call = a.calls[index].clone()
+    let fields = Vec.new<(str, std.json.Value)>()
+    fields.push(("result", call.result.clone()))
+    fields.push(("isError", .Bool(call.is_error)))
+    if call.has_duration { fields.push(("durationMs", pi.number(call.duration))) }
+    a.events.push(tool_event("tool_execution_end", call.raw, move fields))
+}
+
+priv fn emit_message(mut a: Agent, index: u64, now: u64) {
+    if a.calls[index].message_emitted { return }
+    let call = a.calls[index].clone()
+    let output = call.result.clone()
+    if !pi.has(output, "content") { output = pi.extend(move output, [("content", pi.array([]))]) }
+    let msg = pi.ai.tool_result(call.raw, output, call.is_error, now)
+    if pi.has(call.result, "usage") { msg = pi.extend(move msg, [("usage", pi.field(call.result, "usage"))]) }
+    if call.has_duration { msg = pi.extend(move msg, [("durationMs", pi.number(call.duration))]) }
+    a.events.push(message_event("message_start", msg))
+    a.events.push(message_event("message_end", msg))
+    a.context.messages.push(msg.clone())
+    a.batch.push(msg.clone())
+    a.results.push(msg)
+    a.calls[index].message_emitted = true
+}
+
+priv fn flush_messages(mut a: Agent, now: u64) {
+    let i: u64 = 0
+    while i < a.calls.len() {
+        if !a.calls[i].message_emitted { emit_message(mut a, i, now) }
+        i += 1
+    }
+}
+
+priv fn finish_batch(mut a: Agent, now: u64) {
+    flush_messages(mut a, now)
+    a.active = .Null
+    a.hook_context = .Null
+    a.batch_messages = 0
+    end_turn(mut a)
+}
+
+priv fn prepare_index(mut a: Agent, index: u64, now: u64, prepared: Option<std.json.Value>) -> Invocation {
+    let call = a.calls[index].raw.clone()
+    a.events.push(tool_event("tool_execution_start", call, [("args", pi.field(call, "arguments"))]))
+    let invocation = if pi.text(a.last, "stopReason") == "length" {
+        Invocation { call: call.clone(), args: pi.field(call, "arguments"), error: truncated_error(call) }
+    } else if a.aborted {
+        Invocation { call: call.clone(), args: pi.field(call, "arguments"), error: "Tool execution aborted" }
+    } else {
+        if a.hooks.before_tool.is_some() { ensure_hook_context(mut a) }
+        prepare_tool_call(a.context.tools, a.hook_context, a.hooks, call, prepared, false, a.last)
+    }
+    a.calls[index].args = invocation.args.clone()
+    a.calls[index].error = invocation.error.clone()
+    a.calls[index].terminate = invocation.terminate
+    a.calls[index].started = now
+    invocation
+}
+
+priv fn finalize_index(mut a: Agent, index: u64, move output: std.json.Value, error: bool, now: u64) {
+    let call = a.calls[index].clone()
+    let result_value = move output
+    if !call.executed && call.terminate {
+        if !pi.has(result_value, "terminate") {
+            result_value = pi.extend(move result_value, [("terminate", .Bool(true))])
+        }
+    }
+    if !call.executed && !call.error.is_empty() && !pi.has(result_value, "details") {
+        result_value = pi.extend(move result_value, [("details", pi.obj([]))])
+    }
+    let outcome = if call.executed {
+        if a.hooks.after_tool.is_some() { ensure_hook_context(mut a) }
+        finish_tool_call(
+            a.hooks, call.raw, call.args, a.hook_context, a.last, result_value,
+            ToolCallState { is_error: error, aborted: a.aborted },
+        )
+    } else {
+        ToolOutcome {
+            result: result_value.clone(), is_error: error || pi.flag(result_value, "isError"),
+            terminate: call.terminate || pi.flag(result_value, "terminate"),
+        }
+    }
+    let duration = if call.executed { now - pi.min(now, call.started) } else { 0 }
+    a.calls[index].result = outcome.result.clone()
+    a.calls[index].is_error = outcome.is_error
+    a.calls[index].terminate = outcome.terminate
+    a.calls[index].duration = duration
+    a.calls[index].has_duration = call.executed
+    emit_end(mut a, index)
+    a.calls[index].status = "done"
+}
+
+priv fn abort_calls(mut a: Agent, now: u64) {
+    decide_batch(mut a)
+    let parallel = a.parallel_batch
+    let truncated = pi.text(a.last, "stopReason") == "length"
+    let count = a.calls.len()
+    let i: u64 = 0
+    while i < count {
+        let status = a.calls[i].status.clone()
+        if status == "pending" {
+            let call = a.calls[i].raw.clone()
+            let message = if truncated { truncated_error(call) } else { "Operation aborted" }
+            a.events.push(tool_event("tool_execution_start", call, [("args", pi.field(call, "arguments"))]))
+            a.calls[i].executed = false
+            a.calls[i].error = message.clone()
+            a.calls[i].result = error_result(message)
+            a.calls[i].is_error = true
+            a.calls[i].terminate = false
+            a.calls[i].has_duration = false
+            emit_end(mut a, i)
+            a.calls[i].status = "done"
+            if !parallel { emit_message(mut a, i, now) }
+        } else if status == "running" {
+            if truncated && !a.calls[i].executed {
+                let call = a.calls[i].raw.clone()
+                finalize_index(mut a, i, error_result(truncated_error(call)), true, now)
+            } else {
+                finalize_index(mut a, i, result("Tool execution aborted"), true, now)
+            }
+            if !parallel { emit_message(mut a, i, now) }
+        }
+        i += 1
+    }
+    a.active = .Null
+    finish_batch(mut a, now)
+}
+
+priv fn run_finish_turn(a: Agent, results: Vec<std.json.Value>) -> str {
+    if a.hooks.finish_turn is .Some(run) {
+        let input = pi.obj([
+            ("message", a.last.clone()), ("toolResults", pi.array(results.clone())),
+            ("context", context_json(a)), ("newMessages", pi.array(a.batch.clone())),
+        ])
+        let value = run(input)
+        if value.is_object() { return pi.text(value, "action") }
+    }
+    ""
+}
+
+/// Complete a failed provider turn, running finishTurn before turn_end and keeping the failed
+/// assistant in context for a retry or terminal response.
+pub fn Agent.finish_failed_turn(mut a: Agent, move message: std.json.Value, will_retry: bool) {
+    a.last = message.clone()
+    a.calls.clear()
+    let started = a.started
+    deliver(mut a, move message, started)
+    a.started = false
+    let _ = run_finish_turn(a, [])
+    a.events.push(event("turn_end", [("message", a.last.clone()), ("toolResults", pi.array([]))]))
+    finish_run(mut a, will_retry)
 }
 
 priv fn end_turn(mut a: Agent) {
     let results = std.mem.replace(mut a.results, Vec.new<std.json.Value>())
-    let tools = !results.is_empty()
-    a.events.push(event("turn_end", [("message", a.last.clone()), ("toolResults", pi.array(move results))]))
+    let all_terminate = !a.calls.is_empty()
+    for call in a.calls { if !call.terminate { all_terminate = false; break } }
+    let has_results = !results.is_empty()
+    let decision = run_finish_turn(a, results)
+    a.events.push(event("turn_end", [("message", a.last.clone()), ("toolResults", pi.array(results.clone()))]))
     let reason = pi.text(a.last, "stopReason")
-    if a.aborted || reason == "error" || reason == "aborted" { finish_run(mut a); return }
-    let steer = !a.steering.is_empty()
-    if !tools && !steer && a.follow_up.is_empty() { finish_run(mut a); return }
-    next_turn(mut a)
-    if steer {
-        while !a.steering.is_empty() {
-            if a.steering.try_remove(0) is .Some(m) { deliver(mut a, move m) }
-            if !a.all_steering { break }
+    if a.aborted || reason == "error" || reason == "aborted" {
+        finish_run(mut a)
+        return
+    }
+    if decision == "end" {
+        finish_run(mut a)
+        return
+    }
+    let tools = has_results && !all_terminate
+    let explicit = decision == "continue"
+    let steer_before = !a.steering.is_empty()
+    let follow_before = !a.follow_up.is_empty()
+    if !tools && !steer_before && !follow_before && !explicit {
+        finish_run(mut a)
+        return
+    }
+    let prepared = Vec.new<std.json.Value>()
+    if a.hooks.prepare_next_turn is .Some(run) {
+        let input = pi.obj([
+            ("message", a.last.clone()), ("toolResults", pi.array(results.clone())),
+            ("context", context_json(a)), ("newMessages", pi.array(a.batch.clone())),
+            ("model", a.model.describe()),
+            ("thinkingLevel", .Str(if a.options.thinking.is_empty() { "off" } else { a.options.thinking.clone() })),
+        ])
+        let value = run(input)
+        apply_update(mut a, value.clone())
+        if value.is_object() {
+            if value.get_view("messages") is .Some(messages) {
+                if messages.is_array() { prepared = std.slice.to_vec<std.json.Value>(pi.items(messages)) }
+            }
         }
+    }
+    let steer = !a.steering.is_empty()
+    next_turn(mut a)
+    for m in move prepared { deliver(mut a, move m) }
+    if steer {
+        drain_steering(mut a)
     } else if !tools {
         while !a.follow_up.is_empty() {
             if a.follow_up.try_remove(0) is .Some(m) { deliver(mut a, move m) }
@@ -125,59 +428,139 @@ pub fn Agent.respond(mut a: Agent, move msg: std.json.Value) {
     if a.phase != .Request && a.phase != .Streaming { return }
     let reason = pi.text(msg, "stopReason")
     a.last = msg.clone()
-    a.pending = pi.ai.tool_calls(msg)
+    a.calls.clear()
+    for call in pi.ai.tool_calls(msg) {
+        a.calls.push(Call { raw: call.clone() })
+    }
+    a.batch_decided = false
+    a.parallel_batch = false
     let started = a.started
     deliver(mut a, move msg, started)
+    a.hook_context = .Null
+    a.batch_messages = 0
     if reason == "aborted" { a.aborted = true }
-    if a.aborted || reason == "error" || a.pending.is_empty() {
-        a.pending.clear()
+    if a.aborted || reason == "error" || a.calls.is_empty() {
+        a.calls.clear()
+        a.hook_context = .Null
         end_turn(mut a)
-    } else { a.phase = .Tools }
+    } else {
+        a.batch_messages = a.context.messages.len()
+        a.phase = .Tools
+    }
 }
 
 pub fn Agent.pending_call(a: Agent) -> std.json.Value {
-    if a.phase == .Tools && !a.pending.is_empty() { a.pending[0].clone() } else { .Null }
+    if a.phase == .Tools {
+        if pending_index(a) is .Some(index) { return a.calls[index].raw.clone() }
+    }
+    .Null
 }
+
+pub fn Agent.has_pending_tools(a: Agent) -> bool { pending_index(a).is_some() }
 
 pub fn Agent.next_tool(mut a: Agent, now: u64, prepared: Option<std.json.Value> = .None) -> Option<Invocation> {
     if a.phase != .Tools { return .None }
-    let .Some(call) = a.pending.try_remove(0) else { return .None }
-    if prepared is .Some(args) { call = pi.extend(move call, [("arguments", args.clone())]) }
-    let check = Invocation { call: call.clone(), args: pi.field(call, "arguments") }
-    if a.aborted { check.error = "Tool execution aborted" }
-    else if pi.text(a.last, "stopReason") == "length" { check.error = "Tool call was truncated at the output limit. Try again with a smaller input." }
-    else {
-        match try validate(call, a.context.tools) {
-            .Ok(args) => check.args = args
-            .Err(e) => check.error = e.message
-        }
-    }
-    a.tool_started = now
-    a.events.push(tool_event("tool_execution_start", call, [("args", check.args.clone())]))
-    a.active = call
+    a.batch_decided = true
+    a.parallel_batch = false
+    let .Some(index) = pending_index(a) else { return .None }
+    let invocation = prepare_index(mut a, index, now, prepared)
+    let error = !invocation.error.is_empty()
+    a.calls[index].executed = !error
+    a.calls[index].status = "running"
+    a.active = a.calls[index].raw.clone()
     a.phase = .Executing
-    .Some(check)
+    .Some(invocation)
+}
+
+/// Prepare the next pending call and allow several allowed calls to run concurrently.
+pub fn Agent.dispatch(mut a: Agent, now: u64, prepared: Option<std.json.Value> = .None) -> Option<Invocation> {
+    if a.phase != .Tools && a.phase != .Executing { return .None }
+    decide_batch(mut a)
+    let first_prepared = prepared.clone()
+    loop {
+        let (running, _, pending) = scan_calls(a)
+        if !a.parallel_batch && running > 0 { return .None }
+        let .Some(index) = pending else {
+            if running == 0 { finish_batch(mut a, now) }
+            return .None
+        }
+        let supplied = std.mem.replace(mut first_prepared, .None)
+        let invocation = prepare_index(mut a, index, now, supplied)
+        if !invocation.error.is_empty() {
+            let res = error_result(invocation.error)
+            if invocation.terminate { res = pi.extend(move res, [("terminate", .Bool(true))]) }
+            a.calls[index].executed = false
+            a.calls[index].result = res
+            a.calls[index].is_error = true
+            a.calls[index].has_duration = false
+            emit_end(mut a, index)
+            a.calls[index].status = "done"
+            if !a.parallel_batch { emit_message(mut a, index, now) }
+            continue
+        }
+        a.calls[index].executed = true
+        a.calls[index].status = "running"
+        a.calls[index].started = now
+        a.active = a.calls[index].raw.clone()
+        a.phase = .Executing
+        return .Some(invocation)
+    }
+}
+
+priv fn complete_report(mut a: Agent, index: u64, now: u64) {
+    if !a.parallel_batch { emit_message(mut a, index, now) }
+    let (running, next_running, next_pending) = scan_calls(a)
+    if running == 0 {
+        a.active = .Null
+        if next_pending is .Some(_) { a.phase = .Tools } else { finish_batch(mut a, now) }
+        return
+    }
+    a.phase = .Executing
+    if next_running is .Some(next) { a.active = a.calls[next].raw.clone() }
+}
+
+/// Report the result of the active legacy tool call.
+pub fn Agent.report(mut a: Agent, move output: std.json.Value, error: bool, now: u64) {
+    if a.phase != .Executing { return }
+    let (_, first, _) = scan_calls(a)
+    let .Some(index) = first else { return }
+    finalize_index(mut a, index, move output, error, now)
+    complete_report(mut a, index, now)
+}
+
+/// Report a tool result by call id, allowing parallel completions in any order.
+pub fn Agent.report_call(mut a: Agent, id: str, move output: std.json.Value, error: bool, now: u64) {
+    if a.phase != .Tools && a.phase != .Executing { return }
+    let index = 0u64
+    let found = false
+    while index < a.calls.len() {
+        if a.calls[index].status == "running" && pi.text(a.calls[index].raw, "id") == id { found = true; break }
+        index += 1
+    }
+    if !found { return }
+    finalize_index(mut a, index, move output, error, now)
+    complete_report(mut a, index, now)
 }
 
 pub fn Agent.progress(mut a: Agent, move partial: std.json.Value) {
     if a.phase != .Executing { return }
-    a.events.push(tool_event("tool_execution_update", a.active, [
-        ("args", pi.field(a.active, "arguments")), ("partialResult", partial),
-    ]))
+    let id = pi.text(a.active, "id")
+    progress_call(mut a, id, move partial)
 }
 
-pub fn Agent.report(mut a: Agent, move output: std.json.Value, error: bool, now: u64) {
-    if a.phase != .Executing { return }
-    let msg = pi.ai.tool_result(a.active, output, error, now)
-    let elapsed = now - pi.min(now, a.tool_started)
-    a.events.push(tool_event("tool_execution_end", a.active, [
-        ("result", output), ("isError", .Bool(error)), ("durationMs", pi.number(elapsed)),
-    ]))
-    a.results.push(msg.clone())
-    deliver(mut a, move msg)
-    a.active = .Null
-    if a.pending.is_empty() { end_turn(mut a) }
-    else { a.phase = .Tools }
+pub fn Agent.progress_call(mut a: Agent, id: str, move partial: std.json.Value) {
+    if a.phase != .Tools && a.phase != .Executing { return }
+    let i: u64 = 0
+    while i < a.calls.len() {
+        if a.calls[i].status == "running" && pi.text(a.calls[i].raw, "id") == id {
+            let call = a.calls[i].raw.clone()
+            a.events.push(tool_event("tool_execution_update", call, [
+                ("args", pi.field(a.calls[i].raw, "arguments")), ("partialResult", partial),
+            ]))
+            return
+        }
+        i += 1
+    }
 }
 
 pub fn Agent.fail_turn(mut a: Agent, reason: str, now: u64, aborted: bool = false) {
@@ -195,6 +578,19 @@ pub fn Agent.abort_turn(mut a: Agent, now: u64) {
         return
     }
     if a.phase == .Request || a.phase == .Streaming { a.fail_turn("Request was aborted", now, true) }
-    if a.phase == .Executing { a.report(result("Tool execution aborted"), true, now) }
-    while a.next_tool(now).is_some() { a.report(result("Tool execution aborted"), true, now) }
+    if a.phase == .Tools || a.phase == .Executing { abort_calls(mut a, now) }
+}
+
+/// Apply the prepareRequest hook once before opening the next provider request.
+pub fn Agent.prepare_request(mut a: Agent) {
+    if a.phase != .Request || a.request_prepared { return }
+    a.request_prepared = true
+    if a.hooks.prepare_request is .Some(run) {
+        let input = pi.obj([
+            ("context", context_json(a)), ("model", a.model.describe()),
+            ("thinkingLevel", .Str(if a.options.thinking.is_empty() { "off" } else { a.options.thinking.clone() })),
+        ])
+        let value = run(input)
+        apply_update(mut a, value)
+    }
 }

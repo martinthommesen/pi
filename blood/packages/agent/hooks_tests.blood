@@ -1,0 +1,472 @@
+namespace pi.agent
+
+priv fn h_echo_tool(name: str) -> std.json.Value {
+    pi.obj([
+        ("name", .Str(name.clone())),
+        ("parameters", pi.obj([
+            ("type", .Str("object")),
+            ("properties", pi.obj([("value", pi.obj([("type", .Str("string"))]))])),
+            ("required", pi.strings(["value"])),
+        ])),
+    ])
+}
+
+priv fn h_edit_tool() -> std.json.Value {
+    let item = pi.obj([
+        ("type", .Str("object")),
+        ("properties", pi.obj([
+            ("oldText", pi.obj([("type", .Str("string"))])), ("newText", pi.obj([("type", .Str("string"))])),
+        ])),
+        ("required", pi.strings(["oldText", "newText"])),
+    ])
+    pi.obj([
+        ("name", .Str("edit")),
+        ("parameters", pi.obj([
+            ("type", .Str("object")),
+            ("properties", pi.obj([("edits", pi.obj([("type", .Str("array")), ("items", item)]))])),
+            ("required", pi.strings(["edits"])),
+        ])),
+    ])
+}
+
+priv fn h_fixture(tools: Vec<std.json.Value> = []) -> Agent {
+    let a = Agent.new(pi.ai.Model { provider: "local", id: "demo", api: "openai-completions", base_url: "http://localhost" })
+    a.context.tools = tools.clone()
+    a
+}
+
+priv fn h_call(id: str, name: str, args: std.json.Value) -> std.json.Value {
+    pi.obj([
+        ("type", .Str("toolCall")), ("id", .Str(id.clone())), ("name", .Str(name.clone())), ("arguments", args.clone()),
+    ])
+}
+
+priv fn h_value_call(id: str, name: str, value: str) -> std.json.Value {
+    h_call(id, name, pi.obj([("value", .Str(value.clone()))]))
+}
+
+priv fn h_assistant_calls(calls: Vec<std.json.Value>) -> std.json.Value {
+    pi.obj([
+        ("role", .Str("assistant")), ("stopReason", .Str("toolUse")), ("content", pi.array(calls.clone())),
+    ])
+}
+
+priv fn h_result_messages(a: Agent) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    for m in a.context.messages { if pi.text(m, "role") == "toolResult" { out.push(m.clone()) } }
+    out
+}
+
+priv fn h_end_for(events: Vec<std.json.Value>, id: str) -> std.json.Value {
+    for e in events {
+        if pi.text(e, "type") == "tool_execution_end" && pi.text(e, "toolCallId") == id { return e.clone() }
+    }
+    .Null
+}
+
+priv fn h_never_called(_input: std.json.Value) -> std.json.Value {
+    assert false
+    .Null
+}
+
+priv fn h_prep_edit(name: str, args: std.json.Value) -> std.json.Value {
+    if name != "edit" { return args.clone() }
+    if pi.has(args, "oldText") && pi.has(args, "newText") {
+        let edits = Vec.new<std.json.Value>()
+        for e in pi.items(pi.field(args, "edits")) { edits.push(e.clone()) }
+        edits.push(pi.obj([("oldText", pi.field(args, "oldText")), ("newText", pi.field(args, "newText"))]))
+        return pi.obj([("edits", pi.array(move edits))])
+    }
+    args.clone()
+}
+
+priv fn h_before_policy(input: std.json.Value) -> std.json.Value {
+    let tool_call = pi.field(input, "toolCall")
+    let id = pi.text(tool_call, "id")
+    assert pi.text(pi.field(input, "assistantMessage"), "role") == "assistant"
+    assert pi.field(input, "context").is_object()
+    assert pi.field(pi.field(input, "context"), "messages").is_array()
+    if id == "blocked" { return pi.obj([("block", .Bool(true)), ("reason", .Str("Blocked by policy"))]) }
+    if id == "mutated" {
+        assert pi.text(pi.field(input, "args"), "value") == "go"
+        return pi.obj([("args", pi.obj([("value", pi.number(123))]))])
+    }
+    if id == "hookerr" { return pi.obj([("error", .Str("hook failed"))]) }
+    .Null
+}
+
+priv fn h_after_policy(input: std.json.Value) -> std.json.Value {
+    let tool_call = pi.field(input, "toolCall")
+    let id = pi.text(tool_call, "id")
+    assert pi.text(pi.field(input, "assistantMessage"), "role") == "assistant"
+    assert pi.field(input, "context").is_object()
+    if id == "blocked" || id == "hookerr" { assert false }
+    if id == "edit" {
+        let raw = pi.field(tool_call, "arguments")
+        assert pi.has(raw, "oldText") && !pi.has(raw, "edits")
+        assert pi.items(pi.field(pi.field(input, "args"), "edits")).len == 1
+    }
+    if id == "aborted" {
+        assert pi.flag(pi.field(input, "signal"), "aborted")
+        assert pi.flag(input, "isError")
+        return pi.obj([("details", pi.obj([("aborted", .Bool(true))]))])
+    }
+    if id == "redact" {
+        return pi.obj([("content", pi.array([pi.ai.text_block("redacted")]))])
+    }
+    if id == "both" {
+        return pi.obj([
+            ("content", pi.array([pi.ai.text_block("both")])),
+            ("structuredContent", pi.obj([("value", .Str("both"))])),
+        ])
+    }
+    if id == "flags" {
+        assert !pi.flag(input, "isError")
+        return pi.obj([
+            ("details", pi.obj([("note", .Str("kept"))])), ("isError", .Bool(true)),
+            ("terminate", .Bool(true)), ("usage", pi.obj([("input", pi.number(2))])),
+        ])
+    }
+    if id == "fail" { return pi.obj([("error", .Str("after failed"))]) }
+    .Null
+}
+
+priv fn h_missing_error(tool_call: std.json.Value) -> str {
+    if pi.text(tool_call, "name") == "hidden" { return "Call hidden from a script" }
+    ""
+}
+
+priv fn h_prepare_first(input: std.json.Value) -> std.json.Value {
+    let messages = pi.items(pi.field(pi.field(input, "context"), "messages"))
+    assert messages.len() == 1 && pi.text(messages[0], "content") == "hello"
+    assert pi.text(pi.field(input, "model"), "id") == "demo"
+    assert pi.text(input, "thinkingLevel") == "off"
+    let model = pi.extend(pi.field(input, "model"), [("id", .Str("replacement")), ("name", .Str("replacement"))])
+    pi.obj([
+        ("context", pi.obj([("messages", pi.array([pi.ai.user(.Str("canonical"), 9)]))])),
+        ("model", model), ("thinkingLevel", .Str("high")),
+    ])
+}
+
+priv fn h_prepare_second(input: std.json.Value) -> std.json.Value {
+    let messages = pi.items(pi.field(pi.field(input, "context"), "messages"))
+    assert messages.len() == 3
+    assert pi.text(messages[0], "content") == "canonical"
+    assert pi.text(messages[2], "content") == "second"
+    assert pi.text(pi.field(input, "model"), "id") == "replacement"
+    pi.obj([("thinkingLevel", .Str("off"))])
+}
+
+priv fn h_prepare_next(input: std.json.Value) -> std.json.Value {
+    let context = pi.field(input, "context")
+    let messages = pi.items(pi.field(context, "messages"))
+    assert messages.len() == 3 && pi.text(messages[2], "role") == "toolResult"
+    assert pi.text(pi.field(input, "model"), "id") == "demo"
+    assert pi.text(input, "thinkingLevel") == "off"
+    assert pi.items(pi.field(input, "toolResults")).len == 1
+    assert pi.items(pi.field(input, "newMessages")).len == 3
+    let model = pi.extend(pi.field(input, "model"), [("id", .Str("next-model")), ("name", .Str("next-model"))])
+    pi.obj([
+        ("context", pi.obj([
+            ("system", .Str("new system")),
+            ("messages", pi.array(std.slice.to_vec<std.json.Value>(pi.items(pi.field(context, "messages"))))),
+        ])),
+        ("messages", pi.array([pi.ai.user(.Str("updated guidance"), 77)])),
+        ("model", model), ("thinkingLevel", .Str("low")),
+    ])
+}
+
+priv fn h_finish_end_ready(input: std.json.Value) -> std.json.Value {
+    let messages = pi.items(pi.field(pi.field(input, "context"), "messages"))
+    assert pi.text(messages[messages.len() - 1], "role") == "toolResult"
+    assert pi.items(pi.field(input, "toolResults")).len == 1
+    let new_messages = pi.items(pi.field(input, "newMessages"))
+    assert pi.text(new_messages[new_messages.len() - 1], "role") == "toolResult"
+    pi.obj([("action", .Str("end"))])
+}
+
+priv fn h_continue_once(input: std.json.Value) -> std.json.Value {
+    let count = 0u64
+    for m in pi.items(pi.field(pi.field(input, "context"), "messages")) {
+        if pi.text(m, "role") == "assistant" { count += 1 }
+    }
+    if count == 1 { return pi.obj([("action", .Str("continue"))]) }
+    .Null
+}
+
+priv fn h_finish_error_continue(input: std.json.Value) -> std.json.Value {
+    assert pi.text(pi.field(input, "message"), "stopReason") == "error"
+    pi.obj([("action", .Str("continue"))])
+}
+
+test "prepareArguments, before blocks and arg mutation, hook errors and missingToolError match the reference loop" {
+    let a = h_fixture([h_edit_tool(), h_echo_tool("echo")])
+    a.hooks.prepare_arguments = .Some(h_prep_edit)
+    a.hooks.before_tool = .Some(h_before_policy)
+    a.hooks.after_tool = .Some(h_after_policy)
+    a.hooks.missing_tool_error = .Some(h_missing_error)
+    a.prompt([pi.ai.user(.Str("run"), 1)])?
+    a.respond(h_assistant_calls([
+        h_call("edit", "edit", pi.obj([("oldText", .Str("before")), ("newText", .Str("after"))])),
+        h_value_call("mutated", "echo", "go"),
+        h_value_call("blocked", "echo", "no"),
+        h_value_call("hookerr", "echo", "boom"),
+        h_call("hidden", "hidden", pi.obj([])),
+        h_call("missing", "missing", pi.obj([])),
+    ]))
+    let _ = a.take_events()
+    let .Some(edit) = a.dispatch(10) else { assert false; return }
+    assert edit.id() == "edit" && edit.error.is_empty()
+    assert pi.text(pi.field(edit.call, "arguments"), "oldText") == "before"
+    assert !pi.has(pi.field(edit.call, "arguments"), "edits")
+    let edits = pi.items(pi.field(edit.args, "edits"))
+    assert edits.len() == 1 && pi.text(edits[0], "oldText") == "before"
+    assert pi.text(edits[0], "newText") == "after"
+    let .Some(mutated) = a.dispatch(10) else { assert false; return }
+    assert mutated.id() == "mutated" && pi.count(mutated.args, "value") == 123
+    assert a.dispatch(10).is_none()
+    a.report_call("edit", result("edited"), false, 15)
+    a.report_call("mutated", result("mutated"), false, 16)
+    let messages = h_result_messages(a)
+    assert messages.len() == 6
+    assert pi.ai.message_text(messages[0]) == "edited"
+    assert pi.ai.message_text(messages[1]) == "mutated"
+    assert pi.ai.message_text(messages[2]) == "Blocked by policy" && pi.flag(messages[2], "isError")
+    assert pi.field(messages[2], "details").is_object()
+    assert pi.ai.message_text(messages[3]) == "hook failed" && pi.flag(messages[3], "isError")
+    assert pi.ai.message_text(messages[4]) == "Call hidden from a script" && pi.flag(messages[4], "isError")
+    assert pi.ai.message_text(messages[5]) == "Tool missing not found" && pi.flag(messages[5], "isError")
+    let events = a.take_events()
+    assert pi.has(h_end_for(events, "edit"), "durationMs") && pi.count(h_end_for(events, "edit"), "durationMs") == 5
+    assert !pi.has(h_end_for(events, "blocked"), "durationMs")
+    assert !pi.has(h_end_for(events, "hookerr"), "durationMs")
+    assert pi.flag(h_end_for(events, "blocked"), "isError")
+    assert pi.flag(h_end_for(events, "hookerr"), "isError")
+}
+
+test "afterToolCall replaces fields, drops mismatched structured content and reports hook failures" {
+    let a = h_fixture([h_echo_tool("echo")])
+    a.hooks.after_tool = .Some(h_after_policy)
+    a.prompt([pi.ai.user(.Str("run"), 1)])?
+    a.respond(h_assistant_calls([
+        h_value_call("redact", "echo", "a"), h_value_call("both", "echo", "b"),
+        h_value_call("flags", "echo", "c"), h_value_call("fail", "echo", "d"), h_value_call("keep", "echo", "e"),
+    ]))
+    let _ = a.take_events()
+    let .Some(_) = a.dispatch(10) else { assert false; return }
+    let .Some(_) = a.dispatch(10) else { assert false; return }
+    let .Some(_) = a.dispatch(10) else { assert false; return }
+    let .Some(_) = a.dispatch(10) else { assert false; return }
+    let .Some(_) = a.dispatch(10) else { assert false; return }
+    assert a.dispatch(10).is_none()
+    let base = pi.extend(result("original"), [
+        ("details", pi.obj([("old", .Bool(true))])),
+        ("structuredContent", pi.obj([("value", .Str("original"))])),
+    ])
+    a.report_call("redact", base.clone(), false, 15)
+    a.report_call("both", base.clone(), false, 16)
+    a.report_call("flags", base.clone(), false, 17)
+    a.report_call("fail", base.clone(), false, 18)
+    a.report_call("keep", base.clone(), false, 19)
+    let events = a.take_events()
+    let redact = pi.field(h_end_for(events, "redact"), "result")
+    assert pi.ai.message_text(redact) == "redacted"
+    assert !pi.has(redact, "structuredContent")
+    assert pi.flag(pi.field(redact, "details"), "old")
+    let both = pi.field(h_end_for(events, "both"), "result")
+    assert pi.ai.message_text(both) == "both" && pi.text(pi.field(both, "structuredContent"), "value") == "both"
+    let flags = h_end_for(events, "flags")
+    let flag_result = pi.field(flags, "result")
+    assert pi.flag(flags, "isError")
+    assert pi.text(pi.field(flag_result, "details"), "note") == "kept"
+    assert pi.count(pi.field(flag_result, "usage"), "input") == 2
+    assert pi.text(pi.field(flag_result, "structuredContent"), "value") == "original"
+    let failed = h_end_for(events, "fail")
+    assert pi.flag(failed, "isError") && pi.ai.message_text(pi.field(failed, "result")) == "after failed"
+    let keep = pi.field(h_end_for(events, "keep"), "result")
+    assert pi.text(pi.field(keep, "structuredContent"), "value") == "original"
+    let messages = h_result_messages(a)
+    assert messages.len() == 5
+    assert pi.count(pi.field(messages[2], "usage"), "input") == 2
+    assert pi.text(pi.field(messages[2], "details"), "note") == "kept"
+    assert pi.ai.message_text(messages[3]) == "after failed" && pi.flag(messages[3], "isError")
+    assert a.phase == .Request
+}
+
+test "standalone nested tool calls run prepare, before and after hooks without events" {
+    let tools = Vec.new<std.json.Value>()
+    tools.push(h_echo_tool("echo"))
+    tools.push(h_edit_tool())
+    let hooks = Hooks {
+        prepare_arguments: .Some(h_prep_edit), before_tool: .Some(h_before_policy),
+        after_tool: .Some(h_after_policy), missing_tool_error: .Some(h_missing_error),
+    }
+    let context = context_view("", [], tools)
+    let assistant = pi.obj([("role", .Str("assistant")), ("content", pi.array([]))])
+    let edit = prepare_tool_call(
+        tools, context, hooks,
+        h_call("edit", "edit", pi.obj([("oldText", .Str("a")), ("newText", .Str("b"))])), .None, false, assistant,
+    )
+    assert edit.error.is_empty() && pi.items(pi.field(edit.args, "edits")).len == 1
+    assert pi.text(pi.field(edit.call, "arguments"), "oldText") == "a"
+    assert !pi.has(pi.field(edit.call, "arguments"), "edits")
+    let mutated = prepare_tool_call(
+        tools, context, hooks, h_value_call("mutated", "echo", "go"), .None, false, assistant,
+    )
+    assert mutated.error.is_empty() && pi.count(mutated.args, "value") == 123
+    let blocked = prepare_tool_call(
+        tools, context, hooks, h_value_call("blocked", "echo", "no"), .None, false, assistant,
+    )
+    assert blocked.error == "Blocked by policy"
+    let hidden = prepare_tool_call(
+        tools, context, hooks, h_call("hidden", "hidden", pi.obj([])), .None, false, assistant,
+    )
+    assert hidden.error == "Call hidden from a script"
+    let missing = prepare_tool_call(
+        tools, context, hooks, h_call("missing", "missing", pi.obj([])), .None, false, assistant,
+    )
+    assert missing.error == "Tool missing not found"
+    let aborted = prepare_tool_call(
+        tools, context, hooks, h_value_call("mutated", "echo", "go"), .None, true, assistant,
+    )
+    assert aborted.error == "Operation aborted"
+    let base = pi.extend(result("ok"), [("structuredContent", pi.obj([("value", .Str("original"))]))])
+    let outcome = finish_tool_call(hooks, mutated.call, mutated.args, context, assistant, base, ToolCallState {})
+    assert !outcome.is_error && outcome.terminate == false
+    let redacted = finish_tool_call(
+        hooks, h_call("redact", "echo", pi.obj([("value", .Str("a"))])), pi.obj([("value", .Str("a"))]),
+        context, assistant, base, ToolCallState {},
+    )
+    assert !pi.has(redacted.result, "structuredContent") && pi.ai.message_text(redacted.result) == "redacted"
+    let edit_outcome = finish_tool_call(hooks, edit.call, edit.args, context, assistant, base, ToolCallState {})
+    assert !edit_outcome.is_error
+    let aborted_outcome = finish_tool_call(
+        hooks, h_call("aborted", "echo", pi.obj([("value", .Str("a"))])), pi.obj([("value", .Str("a"))]),
+        context, assistant, base, ToolCallState { is_error: true, aborted: true },
+    )
+    assert aborted_outcome.is_error && pi.flag(pi.field(aborted_outcome.result, "details"), "aborted")
+}
+
+priv fn h_prepare_steering_one(input: std.json.Value) -> std.json.Value {
+    let messages = pi.items(pi.field(pi.field(input, "context"), "messages"))
+    assert messages.len() == 2
+    assert pi.text(messages[0], "content") == "hello" && pi.text(messages[1], "content") == "steer-1"
+    pi.obj([("thinkingLevel", .Str("low"))])
+}
+
+priv fn h_prepare_steering_two(input: std.json.Value) -> std.json.Value {
+    let messages = pi.items(pi.field(pi.field(input, "context"), "messages"))
+    assert messages.len() == 3
+    assert pi.text(messages[0], "content") == "hello"
+    assert pi.text(messages[1], "content") == "steer-1" && pi.text(messages[2], "content") == "steer-2"
+    .Null
+}
+
+test "prequeued steering drains before the initial prompt request according to all_steering" {
+    let a = h_fixture()
+    a.enqueue(pi.ai.user(.Str("steer-1"), 2), true)
+    a.enqueue(pi.ai.user(.Str("steer-2"), 3), true)
+    a.hooks.prepare_request = .Some(h_prepare_steering_one)
+    a.prompt([pi.ai.user(.Str("hello"), 1)])?
+    assert a.context.messages.len() == 2
+    assert a.steering.len() == 1 && pi.ai.message_text(a.steering[0]) == "steer-2"
+    let events = a.take_events()
+    let kinds = Vec.new<str>()
+    let contents = Vec.new<str>()
+    for e in events {
+        kinds.push(pi.text(e, "type"))
+        if pi.text(e, "type") == "message_end" { contents.push(pi.text(pi.field(e, "message"), "content")) }
+    }
+    assert kinds == [
+        "agent_start", "turn_start", "message_start", "message_end", "message_start", "message_end",
+    ]
+    assert contents == ["hello", "steer-1"]
+    a.prepare_request()
+    assert a.options.thinking == "low"
+
+    let b = h_fixture()
+    b.all_steering = true
+    b.enqueue(pi.ai.user(.Str("steer-1"), 2), true)
+    b.enqueue(pi.ai.user(.Str("steer-2"), 3), true)
+    b.hooks.prepare_request = .Some(h_prepare_steering_two)
+    b.prompt([pi.ai.user(.Str("hello"), 1)])?
+    assert b.context.messages.len() == 3 && b.steering.len() == 0
+    b.prepare_request()
+    b.respond(std.json.Value.parse(r#"{"role":"assistant","content":[{"type":"text","text":"done"}],"stopReason":"stop"}"#)?)
+    assert b.idle()
+    assert b.context.messages.len() == 4
+}
+
+test "prepareRequest runs once before each request after pending messages and replaces state" {
+    let a = h_fixture([h_echo_tool("echo")])
+    a.hooks.prepare_request = .Some(h_prepare_first)
+    a.prompt([pi.ai.user(.Str("hello"), 1)])?
+    a.prepare_request()
+    assert a.context.messages.len() == 1 && pi.text(a.context.messages[0], "content") == "canonical"
+    assert a.model.id == "replacement"
+    assert a.options.thinking == "high"
+    a.prepare_request()
+    a.respond(std.json.Value.parse(r#"{"role":"assistant","content":[{"type":"text","text":"done"}],"stopReason":"stop"}"#)?)
+    assert a.idle()
+    a.hooks.prepare_request = .Some(h_prepare_second)
+    a.prompt([pi.ai.user(.Str("second"), 2)])?
+    a.prepare_request()
+    assert a.options.thinking == ""
+    assert a.context.messages.len() == 3
+    assert pi.text(a.context.messages[2], "content") == "second"
+}
+
+test "prepareNextTurn runs after turn_end and before the next turn appends prepared messages" {
+    let a = h_fixture([h_echo_tool("echo")])
+    a.hooks.prepare_next_turn = .Some(h_prepare_next)
+    a.prompt([pi.ai.user(.Str("run"), 1)])?
+    a.respond(h_assistant_calls([h_value_call("tool-1", "echo", "first")]))
+    let _ = a.take_events()
+    let .Some(_) = a.dispatch(10) else { assert false; return }
+    a.report_call("tool-1", result("one"), false, 20)
+    assert a.phase == .Request && a.turns == 2
+    assert a.context.system == "new system"
+    assert a.model.id == "next-model"
+    assert a.options.thinking == "low"
+    assert a.context.messages.len() == 4
+    assert pi.text(a.context.messages[3], "content") == "updated guidance"
+    let events = a.take_events()
+    let kinds = Vec.new<str>()
+    for e in events { kinds.push(pi.text(e, "type")) }
+    assert kinds == [
+        "tool_execution_start", "tool_execution_end", "message_start", "message_end", "turn_end",
+        "turn_start", "message_start", "message_end",
+    ]
+    assert pi.text(pi.field(events[7], "message"), "content") == "updated guidance"
+}
+
+test "finishTurn runs after tool results before turn_end, can end, and hard-exits keep queues" {
+    let a = h_fixture([h_echo_tool("echo")])
+    a.hooks.finish_turn = .Some(h_finish_end_ready)
+    a.hooks.prepare_next_turn = .Some(h_never_called)
+    a.prompt([pi.ai.user(.Str("run"), 1)])?
+    a.respond(h_assistant_calls([h_value_call("tool-1", "echo", "first")]))
+    let .Some(_) = a.dispatch(10) else { assert false; return }
+    a.report_call("tool-1", result("one"), false, 20)
+    assert a.idle() && a.turns == 1
+    let events = a.take_events()
+    let kinds = Vec.new<str>()
+    for e in events { kinds.push(pi.text(e, "type")) }
+    assert kinds[kinds.len() - 2] == "turn_end" && kinds[kinds.len() - 1] == "agent_end"
+
+    let b = h_fixture()
+    b.hooks.finish_turn = .Some(h_continue_once)
+    b.prompt([pi.ai.user(.Str("run"), 1)])?
+    b.respond(std.json.Value.parse(r#"{"role":"assistant","content":[{"type":"text","text":"first"}],"stopReason":"stop"}"#)?)
+    assert b.phase == .Request && b.turns == 2
+    b.respond(std.json.Value.parse(r#"{"role":"assistant","content":[{"type":"text","text":"second"}],"stopReason":"stop"}"#)?)
+    assert b.idle() && b.turns == 2
+
+    let c = h_fixture()
+    c.hooks.finish_turn = .Some(h_finish_error_continue)
+    c.prompt([pi.ai.user(.Str("run"), 1)])?
+    c.enqueue(pi.ai.user(.Str("later"), 2), false)
+    c.respond(std.json.Value.parse(r#"{"role":"assistant","content":[{"type":"text","text":""}],"stopReason":"error","errorMessage":"boom"}"#)?)
+    assert c.idle() && c.turns == 1
+    assert c.follow_up.len() == 1 && pi.ai.message_text(c.follow_up[0]) == "later"
+}

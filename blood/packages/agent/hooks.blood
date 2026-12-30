@@ -1,0 +1,168 @@
+// Tool and turn hooks shared by the Agent loop and standalone nested tool calls.
+namespace pi.agent
+
+pub struct Hooks {
+    before_tool: Option<fn(std.json.Value) -> std.json.Value> = .None,
+    after_tool: Option<fn(std.json.Value) -> std.json.Value> = .None,
+    prepare_arguments: Option<fn(str, std.json.Value) -> std.json.Value> = .None,
+    missing_tool_error: Option<fn(std.json.Value) -> str> = .None,
+    prepare_request: Option<fn(std.json.Value) -> std.json.Value> = .None,
+    prepare_next_turn: Option<fn(std.json.Value) -> std.json.Value> = .None,
+    finish_turn: Option<fn(std.json.Value) -> std.json.Value> = .None,
+}
+
+pub struct ToolOutcome {
+    result: std.json.Value,
+    is_error: bool,
+    terminate: bool,
+}
+
+@derive(Copy)
+pub struct ToolCallState {
+    is_error: bool = false,
+    aborted: bool = false,
+}
+
+/// Error result with the same empty details object as the reference loop.
+pub fn error_result(message: str) -> std.json.Value {
+    pi.extend(result(message), [("details", pi.obj([]))])
+}
+
+/// Build the JSON context view handed to hooks.
+pub fn context_view(system: str, messages: Vec<std.json.Value>, tools: Vec<std.json.Value>) -> std.json.Value {
+    pi.obj([
+        ("system", .Str(system.clone())), ("messages", pi.array(messages.clone())), ("tools", pi.array(tools.clone())),
+    ])
+}
+
+/// Apply a request or next-turn replacement to the agent's persistent runtime state.
+pub fn apply_update(mut a: Agent, update: std.json.Value) {
+    if !update.is_object() { return }
+    if update.get_view("context") is .Some(value) {
+        if value.is_object() {
+            if value.get_view("system") is .Some(v) { if v.as_str() is .Some(s) { a.context.system = s } }
+            if value.get_view("messages") is .Some(v) {
+                if v.is_array() { a.context.messages = std.slice.to_vec<std.json.Value>(pi.items(v)) }
+            }
+            if value.get_view("tools") is .Some(v) {
+                if v.is_array() { a.context.tools = std.slice.to_vec<std.json.Value>(pi.items(v)) }
+            }
+        }
+    }
+    if update.get_view("model") is .Some(value) {
+        if value.is_object() {
+            let provider = pi.text(value, "provider")
+            match try pi.ai.model_from(provider, value.clone()) {
+                .Ok(model) => a.model = model
+                .Err(_) => ()
+            }
+        }
+    }
+    if update.get_view("thinkingLevel") is .Some(value) {
+        if value.as_str() is .Some(level) {
+            a.options.thinking = if level == "off" { "" } else { level }
+        }
+    }
+}
+
+/// Validate arguments and run the before hook without emitting events or adding messages.
+pub fn prepare_tool_call(
+    tools: Vec<std.json.Value>, context: std.json.Value, hooks: Hooks, call: std.json.Value,
+    prepared: Option<std.json.Value> = .None, aborted: bool = false, assistant: std.json.Value = .Null,
+) -> Invocation {
+    if aborted { return Invocation { call: call.clone(), args: pi.field(call, "arguments"), error: "Operation aborted" } }
+    let name = pi.text(call, "name")
+    let found = for tool in tools {
+        if pi.text(tool, "name") == name { break true }
+    } else { false }
+    if !found {
+        let message = ""
+        if hooks.missing_tool_error is .Some(run) { message = run(call.clone()).clone() }
+        if message.is_empty() { message = "Tool $name not found" }
+        return Invocation { call: call.clone(), args: pi.field(call, "arguments"), error: message }
+    }
+    let arguments = pi.field(call, "arguments")
+    if prepared is .Some(value) { arguments = value.clone() }
+    else if hooks.prepare_arguments is .Some(run) {
+        let value = run(name.clone(), arguments.clone())
+        if !value.is_null() { arguments = value.clone() }
+    }
+    let prepared_call = pi.extend(call.clone(), [("arguments", arguments.clone())])
+    let validated = match try validate(prepared_call, tools) {
+        .Ok(value) => value
+        .Err(err) => return Invocation { call: call.clone(), args: arguments, error: err.message.clone() }
+    }
+    let args = validated.clone()
+    if hooks.before_tool is .Some(run) {
+        let input = pi.obj([
+            ("assistantMessage", assistant.clone()), ("toolCall", call.clone()),
+            ("args", validated), ("context", context.clone()),
+            ("signal", pi.obj([("aborted", .Bool(false))])),
+        ])
+        let decision = run(input)
+        if decision.is_object() {
+            let failure = pi.text(decision, "error")
+            if !failure.is_empty() { return Invocation { call: call.clone(), args: args, error: failure } }
+            if pi.flag(decision, "block") {
+                let reason = pi.text(decision, "reason")
+                if reason.is_empty() { reason = "Tool execution was blocked" }
+                return Invocation {
+                    call: call.clone(), args: args, error: reason, terminate: pi.flag(decision, "terminate"),
+                }
+            }
+            if decision.get_view("args") is .Some(value) {
+                if !value.is_null() { args = pi.field(decision, "args") }
+            }
+        }
+    }
+    Invocation { call: call.clone(), args, error: "" }
+}
+
+/// Run the after hook and merge its partial override into the executed result.
+pub fn finish_tool_call(
+    hooks: Hooks, call: std.json.Value, args: std.json.Value, context: std.json.Value,
+    assistant: std.json.Value, result: std.json.Value, state: ToolCallState,
+) -> ToolOutcome {
+    let output = result.clone()
+    let error = state.is_error || pi.flag(output, "isError")
+    if hooks.after_tool is .Some(run) {
+        let input = pi.obj([
+            ("assistantMessage", assistant.clone()), ("toolCall", call.clone()), ("args", args.clone()),
+            ("result", output.clone()), ("isError", .Bool(error)), ("context", context.clone()),
+            ("signal", pi.obj([("aborted", .Bool(state.aborted))])),
+        ])
+        let decision = run(input)
+        if decision.is_object() {
+            let failure = pi.text(decision, "error")
+            if !failure.is_empty() {
+                output = error_result(failure)
+                error = true
+            } else {
+                let replaced_content = decision.get_view("content") is .Some(v) && !v.is_null()
+                if replaced_content { output = pi.extend(move output, [("content", pi.field(decision, "content"))]) }
+                if decision.get_view("details") is .Some(v) {
+                    if !v.is_null() { output = pi.extend(move output, [("details", pi.field(decision, "details"))]) }
+                }
+                if decision.get_view("usage") is .Some(v) {
+                    if !v.is_null() { output = pi.extend(move output, [("usage", pi.field(decision, "usage"))]) }
+                }
+                if decision.get_view("terminate") is .Some(v) {
+                    if v.as_bool() is .Some(flag) { output = pi.extend(move output, [("terminate", .Bool(flag))]) }
+                }
+                if decision.get_view("structuredContent") is .Some(v) {
+                    if !v.is_null() {
+                        output = pi.extend(move output, [("structuredContent", pi.field(decision, "structuredContent"))])
+                    } else if replaced_content {
+                        output = pi.without(output, ["structuredContent"])
+                    }
+                } else if replaced_content {
+                    output = pi.without(output, ["structuredContent"])
+                }
+                if decision.get_view("isError") is .Some(v) {
+                    if v.as_bool() is .Some(flag) { error = flag }
+                }
+            }
+        }
+    }
+    ToolOutcome { result: output.clone(), is_error: error, terminate: pi.flag(output, "terminate") }
+}

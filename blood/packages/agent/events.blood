@@ -41,6 +41,7 @@ pub struct Invocation {
     call: std.json.Value,
     args: std.json.Value,
     error: str = "",
+    terminate: bool = false,
 }
 
 pub fn Invocation.name(t: Invocation) -> str { pi.text(t.call, "name") }
