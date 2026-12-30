@@ -1,0 +1,60 @@
+namespace pi.signin
+
+test "sign-in tokens verify by hash, touch once a minute, expire idle and revoke by person" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        prepare(mut db)?
+        let made = issue(mut db, NewSignIn { person: "p1", name: "Ann", provider: "owner", subject: "p1", label: "Laptop", kind: "device" }, 0)?
+        let id = pi.text(made, "signIn")
+        let token = pi.text(made, "token")
+        assert id.len() == 16 && token.starts_with("$id.")
+        assert sign_in_of(token) == id && sign_in_of("nodot").is_empty() && sign_in_of(".x").is_empty()
+        assert hash_token("secret").len() == 64
+        let principal = verify(mut db, token, 0)? ?? pi.obj([])
+        assert pi.text(principal, "kind") == "person" && pi.text(principal, "person") == "p1"
+        assert pi.text(principal, "name") == "Ann" && pi.text(principal, "signIn") == id
+        assert verify(mut db, "$id.wrong", 0)?.is_none()
+        assert verify(mut db, "bogus", 0)?.is_none()
+        assert verify(mut db, token, IDLE_MS)?.is_some()
+        assert verify(mut db, token, IDLE_MS * 2)?.is_some()
+        let third = issue(mut db, NewSignIn { person: "p1", name: "Ann", provider: "owner", subject: "p1", label: "Tablet", kind: "device" }, 0)?
+        assert verify(mut db, pi.text(third, "token"), IDLE_MS + 1)?.is_none()
+        assert principal_of(mut db, pi.text(third, "signIn"), 0)?.is_none()
+        let second = issue(mut db, NewSignIn { person: "p1", name: "Ann", provider: "owner", subject: "p1", label: "Phone", kind: "device" }, 0)?
+        let second_token = pi.text(second, "token")
+        assert principal_of(mut db, pi.text(second, "signIn"), 0)?.is_some()
+        named(mut db, [("p1", "Annie")])?
+        assert pi.text(verify(mut db, second_token, 1)? ?? pi.obj([]), "name") == "Annie"
+        assert !revoke(mut db, "other", pi.text(second, "signIn"))?
+        assert revoke(mut db, "p1", pi.text(second, "signIn"))?
+        assert verify(mut db, second_token, 2)?.is_none()
+        assert revoke_of(mut db, ["p1"])?.len() == 1
+        assert verify(mut db, token, 3)?.is_none()
+    }
+}
+
+test "URL tokens bind to one path and last once, an hour or a day" {
+    provide { std.sys.Host } {
+        let tokens = Tokens.new()
+        let once = issue_url(mut tokens, "s1", "/x/a.txt", "once", 1000)?
+        let once_url = pi.text(once, "url")
+        assert once_url.starts_with("/x/a.txt?pi-roam-token=")
+        let once_token = once_url["/x/a.txt?pi-roam-token=".len..once_url.len].clone()
+        assert take_url(mut tokens, "/x/b.txt", once_token, 1000).is_none()
+        assert take_url(mut tokens, "/x/a.txt", once_token, 1000) == .Some("s1")
+        assert take_url(mut tokens, "/x/a.txt", once_token, 1000).is_none()
+        let late = issue_url(mut tokens, "s1", "/x/a.txt", "once", 1000)?
+        let late_token = pi.text(late, "url")["/x/a.txt?pi-roam-token=".len..].clone()
+        assert take_url(mut tokens, "/x/a.txt", late_token, 1000 + ONCE_MS + 1).is_none()
+        let hour = issue_url(mut tokens, "s2", "/x/a.txt", "hour", 2000)?
+        let hour_token = pi.text(hour, "url")["/x/a.txt?pi-roam-token=".len..].clone()
+        assert take_url(mut tokens, "/x/a.txt", hour_token, 2000) == .Some("s2")
+        assert take_url(mut tokens, "/x/a.txt", hour_token, 2000 + HOUR_MS - 1) == .Some("s2")
+        assert take_url(mut tokens, "/x/a.txt", hour_token, 2000 + HOUR_MS).is_none()
+        let day = issue_url(mut tokens, "s3", "/x/a.txt", "day", 3000)?
+        let day_token = pi.text(day, "url")["/x/a.txt?pi-roam-token=".len..].clone()
+        assert take_url(mut tokens, "/x/a.txt", day_token, 3000 + DAY_MS - 1) == .Some("s3")
+        assert take_url(mut tokens, "/x/a.txt", day_token, 3000 + DAY_MS).is_none()
+    }
+}

@@ -93,9 +93,9 @@ class Pipe extends LinkEnd {
 	readonly exit;
 	error = "";
 
-	constructor(dir: string) {
+	constructor(dir: string, args: string[] = []) {
 		super();
-		const child = spawn(exe, ["server", "--stdio", "--dir", dir], { stdio: "pipe" });
+		const child = spawn(exe, ["server", "--stdio", "--dir", dir, ...args], { stdio: "pipe" });
 		this.process = child;
 		this.exit = once(child, "close");
 		let buffer = Buffer.alloc(0);
@@ -136,6 +136,30 @@ async function run(dir: string, test: (host: Host) => Promise<void>) {
 		await client.load([], context);
 		client.connect(pipe, { principal: { kind: "server" } }, context);
 		await test(client);
+	} finally {
+		await client.close(context);
+		pipe.close();
+		assert.equal((await pipe.exit)[0], 0, pipe.error);
+	}
+	assert.deepEqual(errors, []);
+}
+
+async function runHttp(dir: string, test: (host: Host, port: number) => Promise<void>) {
+	const errors: unknown[] = [];
+	const client = createHost({ onError: (e) => errors.push(e), readyTimeout: 5000 });
+	const pipe = new Pipe(dir, ["--http", "--port", "0"]);
+	try {
+		await client.load([], context);
+		client.connect(pipe, { principal: { kind: "server" } }, context);
+		const deadline = Date.now() + 10000;
+		let port = 0;
+		while (port === 0 && Date.now() < deadline) {
+			const match = /listening http:\/\/127\.0\.0\.1:(\d+)/.exec(pipe.error);
+			if (match) port = Number(match[1]);
+			else await delay(20);
+		}
+		assert.ok(port > 0, `HTTP listener did not start: ${pipe.error}`);
+		await test(client, port);
 	} finally {
 		await client.close(context);
 		pipe.close();
@@ -2197,4 +2221,71 @@ text(left.comments.length);`;
 			chat.release();
 		},
 	);
+});
+
+
+it("serves signed file downloads, ranges and sandboxed pages over the HTTP host", { timeout: 45000 }, async () => {
+	const dir = mkdtempSync(join(tmpdir(), "roam-http-"));
+	try {
+		writeFileSync(join(dir, "a.txt"), "0123456789");
+		writeFileSync(join(dir, "page.html"), "<p>hi</p>");
+		writeFileSync(join(dir, "x.svg"), "<svg/>");
+		writeFileSync(join(dir, "beep.wav"), "RIFF");
+		await runHttp(dir, async (client, port) => {
+			const root = await client.get(Workspace, { workspace: PI_WORKSPACE }, context);
+			const workspace = root.info.value.workspace;
+			const devices = await client.get(Machines, { workspace }, context, { follow: "all" });
+			const device = devices.machines.value.rows.find((row) => row.status === "ready" && row.access === "use");
+			assert.ok(device);
+			const at = { workspace, machine: device.machine };
+			const files = await client.get(Files, at, context, { follow: "all" });
+			const base = `http://127.0.0.1:${port}`;
+			const { url } = await files.download({ path: join(dir, "a.txt") }, context);
+			assert.match(url, /^\/x\/pi\.files\/download\//);
+			const whole = await fetch(base + url);
+			assert.equal(whole.status, 200);
+			assert.equal(await whole.text(), "0123456789");
+			assert.match(whole.headers.get("content-disposition") ?? "", /attachment; filename="a.txt"/);
+			assert.equal(whole.headers.get("content-type"), "text/plain");
+			assert.equal(whole.headers.get("x-content-type-options"), "nosniff");
+			assert.equal((await fetch(base + url)).status, 401);
+			const hour = await files.download({ path: join(dir, "a.txt"), lasts: "hour" }, context);
+			const first = await fetch(base + hour.url, { headers: { range: "bytes=0-3" } });
+			assert.equal(first.status, 206);
+			assert.equal(await first.text(), "0123");
+			const seek = await fetch(base + hour.url, { headers: { range: "bytes=6-" } });
+			assert.equal(seek.status, 206);
+			assert.equal(await seek.text(), "6789");
+			const past = await fetch(base + hour.url, { headers: { range: "bytes=20-" } });
+			assert.equal(past.status, 416);
+			const sound = await fetch(base + (await files.download({ path: join(dir, "beep.wav") }, context)).url);
+			assert.equal(sound.headers.get("content-type"), "audio/wav");
+			const drawing = await fetch(base + (await files.download({ path: join(dir, "x.svg") }, context)).url);
+			assert.equal(drawing.headers.get("content-type"), "image/svg+xml");
+			assert.match(drawing.headers.get("content-disposition") ?? "", /^attachment;/);
+			const page = await files.page({ path: join(dir, "page.html") }, context);
+			assert.match(page.url, /^\/x\/pi\.files\/page\//);
+			const shown = await fetch(base + page.url);
+			assert.equal(shown.status, 200);
+			assert.equal(await shown.text(), "<p>hi</p>");
+			assert.equal(shown.headers.get("content-type"), "text/html");
+			assert.match(shown.headers.get("content-disposition") ?? "", /^inline;/);
+			const csp = shown.headers.get("content-security-policy") ?? "";
+			assert.match(csp, /(^|; )default-src 'none'(;|$)/);
+			assert.match(csp, /(^|; )style-src 'unsafe-inline'(;|$)/);
+			assert.match(csp, /(^|; )frame-ancestors 'self'(;|$)/);
+			assert.match(csp, /; sandbox$/);
+			assert.equal(shown.headers.get("x-frame-options"), "SAMEORIGIN");
+			assert.equal(shown.headers.get("x-content-type-options"), "nosniff");
+			await assert.rejects(files.page({ path: join(dir, "a.txt") }, context));
+			await assert.rejects(files.download({ path: join(dir, "missing") }, context));
+			const other = await fetch(base + hour.url.replace("/a.txt?", "/page.html?"));
+			assert.equal(other.status, 401);
+			files.release();
+			devices.release();
+			root.release();
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

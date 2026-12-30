@@ -1,0 +1,162 @@
+// Sign-ins: one row per signed-in device or browser, token secrets kept only as SHA-256 hashes.
+namespace pi.signin
+
+pub const SIGN_INS: str = "pi.signin.store:pi.signin.sign-ins"
+pub const IDLE_MS: u64 = 400 * 24 * 60 * 60 * 1000
+pub const TOUCH_MS: u64 = 60 * 1000
+
+priv fn failed(message: str) -> pi.core.Error { pi.core.Error { code: "unavailable", message: message.clone() } }
+priv fn key(sign_in: str) -> std.json.Value { pi.obj([("signIn", .Str(sign_in.clone()))]) }
+
+pub fn prepare(mut db: pi.store.Store) needs { std.sys.Fs } fails { pi.core.Error } {
+    let .Ok(shape) = try std.json.Value.parse(r#"{
+        "version":1,"key":["signIn"],
+        "columns":{
+            "signIn":{"type":"str"},"hash":{"type":"str"},"provider":{"type":"str"},"subject":{"type":"str"},
+            "label":{"type":"str"},"kind":{"type":"str"},"principal":{"type":"json","version":1,"schema":{}},
+            "person":{"type":"str"},"createdAt":{"type":"int"},"lastUsedAt":{"type":"int"}
+        },
+        "indexes":{
+            "by_person_last_used":["person","lastUsedAt","signIn"],
+            "by_identity":["provider","subject","signIn"],
+            "by_last_used":["lastUsedAt","signIn"]
+        }
+    }"#) else { fail failed("Invalid sign-ins table") }
+    let _ = db.prepare(pi.store.define("pi.signin.store", "pi.signin.sign-ins", shape)?)?
+}
+
+pub fn new_token(bytes: u64) -> str needs { std.sys.Random } fails { pi.core.Error } {
+    let .Ok(raw) = try std.sys.Random.bytes(bytes) else { fail failed("Cannot generate a sign-in token") }
+    std.enc.base64_str(raw.view_of(), .UrlNoPad)
+}
+
+pub fn hash_token(token: str) -> str { std.enc.hex_32(std.crypto.sha256(token)) }
+
+pub fn matches_hash(token: str, hash: str) -> bool { std.crypto.ct_eq(hash_token(token), hash) }
+
+pub fn sign_in_of(token: str) -> str {
+    let dot = std.text.find_byte_in(token, 0, token.len, 46)
+    if dot == 0 || dot >= token.len { return "" }
+    token[0..dot].clone()
+}
+
+pub struct NewSignIn {
+    pub person: str,
+    pub name: str,
+    pub provider: str,
+    pub subject: str,
+    pub label: str,
+    pub kind: str,
+}
+
+pub fn issue(mut db: pi.store.Store, who: NewSignIn, now: u64) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let sign_in = new_token(12)?
+    let secret = new_token(32)?
+    let principal = pi.obj([
+        ("kind", .Str("person")), ("person", .Str(who.person.clone())), ("name", .Str(who.name.clone())),
+        ("signIn", .Str(sign_in.clone())),
+    ])
+    let row = pi.obj([
+        ("signIn", .Str(sign_in.clone())), ("hash", .Str(hash_token(secret))),
+        ("provider", .Str(who.provider.clone())), ("subject", .Str(who.subject.clone())), ("label", .Str(who.label.clone())),
+        ("kind", .Str(who.kind.clone())), ("principal", principal), ("person", .Str(who.person.clone())),
+        ("createdAt", pi.number(now)), ("lastUsedAt", pi.number(now)),
+    ])
+    let _ = db.commit([pi.store.put(SIGN_INS, row)])?
+    pi.obj([("signIn", .Str(sign_in.clone())), ("token", .Str("$sign_in.$secret"))])
+}
+
+pub fn verify(mut db: pi.store.Store, token: str, now: u64) -> Option<std.json.Value>
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let sign_in = sign_in_of(token)
+    if sign_in.is_empty() { return Option.None }
+    let secret = token[sign_in.len() + 1..token.len].clone()
+    let .Some(row) = db.get(SIGN_INS, key(sign_in))? else { return Option.None }
+    if !matches_hash(secret, pi.text(row, "hash")) { return Option.None }
+    let last = pi.count(row, "lastUsedAt")
+    if now > last && now - last > IDLE_MS {
+        let _ = db.commit([pi.store.remove(SIGN_INS, key(sign_in))])?
+        return Option.None
+    }
+    if now > last && now - last > TOUCH_MS {
+        let _ = db.commit([pi.store.update(SIGN_INS, key(sign_in), pi.obj([("lastUsedAt", pi.number(now))]))])?
+    }
+    Option.Some(pi.field(row, "principal"))
+}
+
+pub fn principal_of(mut db: pi.store.Store, sign_in: str, now: u64) -> Option<std.json.Value>
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let .Some(row) = db.get(SIGN_INS, key(sign_in))? else { return Option.None }
+    let last = pi.count(row, "lastUsedAt")
+    if now > last && now - last > IDLE_MS {
+        let _ = db.commit([pi.store.remove(SIGN_INS, key(sign_in))])?
+        return Option.None
+    }
+    Option.Some(pi.field(row, "principal"))
+}
+
+pub fn revoke(mut db: pi.store.Store, person: str, sign_in: str) -> bool
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let .Some(row) = db.get(SIGN_INS, key(sign_in))? else { return false }
+    if pi.text(row, "person") != person { return false }
+    let _ = db.commit([pi.store.remove(SIGN_INS, key(sign_in))])?
+    true
+}
+
+pub fn revoke_of(mut db: pi.store.Store, persons: Vec<str>) -> Vec<str>
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let gone = Vec.new<str>()
+    let q = pi.store.Query { table: SIGN_INS.clone(), filter: .Null, order: ["signIn"], desc: false }
+    for row in pi.items(pi.field(db.page(q, 100000)?, "items")) {
+        let person = pi.text(row, "person")
+        if !persons.contains(person) { continue }
+        let id = pi.text(row, "signIn")
+        gone.push(id.clone())
+        let _ = db.commit([pi.store.remove(SIGN_INS, key(id))])?
+    }
+    gone
+}
+
+pub fn named(mut db: pi.store.Store, persons: Vec<(str, str)>) needs { std.sys.Fs } fails { pi.core.Error } {
+    let q = pi.store.Query { table: SIGN_INS.clone(), filter: .Null, order: ["signIn"], desc: false }
+    let writes = Vec.new<std.json.Value>()
+    for row in pi.items(pi.field(db.page(q, 100000)?, "items")) {
+        let person = pi.text(row, "person")
+        for pair in persons {
+            if pair.0 != person { continue }
+            let principal = pi.field(row, "principal")
+            if pi.text(principal, "kind") != "person" || pi.text(principal, "name") == pair.1 { continue }
+            let next = pi.extend(principal.clone(), [("name", .Str(pair.1.clone()))])
+            writes.push(pi.store.update(SIGN_INS, key(pi.text(row, "signIn")), pi.obj([("principal", next)])))
+        }
+    }
+    if !writes.is_empty() { let _ = db.commit(writes)? }
+}
+
+pub fn local(mut db: pi.store.Store, person: str, name: str, now: u64) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let q = pi.store.Query { table: SIGN_INS.clone(), filter: .Null, order: ["signIn"], desc: false }
+    for row in pi.items(pi.field(db.page(q, 100000)?, "items")) {
+        if pi.text(row, "provider") != "owner" || pi.text(row, "subject") != person || pi.text(row, "kind") != "device" { continue }
+        let principal = pi.field(row, "principal")
+        if pi.text(principal, "kind") == "person" && pi.text(principal, "name") == name { return principal.clone() }
+        let next = pi.extend(principal.clone(), [("name", .Str(name.clone()))])
+        let _ = db.commit([pi.store.update(SIGN_INS, key(pi.text(row, "signIn")), pi.obj([("principal", next.clone())]))])?
+        return next
+    }
+    let made = issue(mut db, NewSignIn {
+        person: person.clone(), name: name.clone(), provider: "owner", subject: person.clone(),
+        label: "Local", kind: "device",
+    }, now)?
+    pi.obj([
+        ("kind", .Str("person")), ("person", .Str(person.clone())), ("name", .Str(name.clone())),
+        ("signIn", pi.field(made, "signIn")),
+    ])
+}

@@ -35,13 +35,13 @@ Legend: `[x]` implemented and tested, `[~]` partial, `[ ]` not yet implemented.
 | --- | --- | --- |
 | `things`, `sessions`, `preferences`, `translations` | [~] | `roam-things`, `roam-sessions`, `roam-preferences`; translations catalog/UI not ported. |
 | `mentions` | [~] | Party, workspace, skill, Markdown and file mentions with send-time permission checks (`roam-worker/mentions.blood`, `roam-transcript/mentions.blood`). Remaining: model mention types and UI completion. |
-| `files` | [~] | Local listing, read, search, completion, paging and file mentions. Remaining: upload/attach/download/page transfers (need signed-in HTTP host). |
+| `files` | [~] | Local listing, read, search, completion, paging and file mentions; signed `download` and `page` URLs over the loopback HTTP host with bearer/URL-token auth, byte ranges, attachment and sandboxed-page headers. Remaining: upload/attach and attach slots, page links, transfer cancellation watches. |
 | `terminals` | [~] | Blood pty/VT runtime, `Terminals` contract object and agent tools with keyed writes, waits and capture. Remaining: daemon-persisted programs, attach sockets, foreground job detection, machine Settings list. |
 | `git` / `vcs` | [~] | `pi.vcs`: Blood `git` library backend for stack, changed files, patches, new-folder grouping and exact renames; `Vcs` object with comments store, admission and machine rules, drafts, reply/edit/resolve/remove, send to the main agent and review tools. Remaining: similarity rename detection, remote-machine repositories, Changes pane UI. |
 | `harness`, `prompt`, `tools`, `context`, `search`, `subagents` | [~] | Tool switches, prompts, instructions/skills/templates, context search/read, FTS5 message search, subagent spawn/wait/answers. Remaining: full parity audit of every tool switch and UI part. |
 | `markdown-documents`, `transcript`, `canvas`, `html-widgets` | [~] | Text merge/receipts, transcript views, board store/rendering, widget versions/state/frame relay. Remaining: full web/page UI components. |
 | `agent-to-agent`, `providers`, `model-tools`, `docs` | [~] | Networks, messages, reply grants, model catalog/tools, documentation shelf. Remaining: provider sign-in/OAuth and UI. |
-| `auth`, `sign-in`, `secrets`, `radius`, `public-address`, `ssh` | [ ] | Not yet ported; needs authenticated transport, sign-in host, secret vault and SSH forwarding. |
+| `auth`, `sign-in`, `secrets`, `radius`, `public-address`, `ssh` | [~] | `pi.signin` ports sign-in rows with hashed `<id>.<secret>` tokens, idle expiry, touch throttling, revoke/named queries and path-bound URL tokens; local sign-in and loopback HTTP auth for file routes. Remaining: owner/device link providers and pages, sign-in contract objects, relayed identities, secret vault, Radius and SSH. |
 | `backup`, `ports`, `shell-env`, `environments` | [~] | Local machine catalog and Work/Use rules; backup, ports, login shell env and remote machine connections remain. |
 | `chrome`, `coding`, `home`, `layout`, `onboarding`, `runner`, `control`, `debug`, `host-bridge` | [~] | Server-side coding/session/control pieces exist; full page UI, app frame, plugin management and onboarding remain. |
 
@@ -50,6 +50,6 @@ Legend: `[x]` implemented and tested, `[~]` partial, `[ ]` not yet implemented.
 - [x] Standalone runtime isolation check (`blood/scripts/standalone.py`) keeps the native programs independent of Node and OpenCode.
 - [x] Offline provider fixtures; no paid API calls in tests.
 - [x] Native Blood tests (`blood --frozen test --all-reaching`), lint and check on Linux, macOS and Windows via `.github/workflows/blood.yml`.
-- [~] Authenticated transport, remote connectivity and file transfers.
+- [~] Authenticated transport, remote connectivity and file transfers: sign-in token authority, loopback HTTP host, signed download/page routes; remaining upload/attach, WebSocket links, remote machines.
 - [ ] Native Roam desktop applications (`apps/roam-mac`, `apps/roam-windows`).
 - [~] Complete installation and user documentation for every ported component.

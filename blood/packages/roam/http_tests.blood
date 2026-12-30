@@ -1,0 +1,118 @@
+namespace pi.roam
+
+priv fn cleanup(path: str) needs { std.sys.Fs } { if (try std.sys.Fs.remove_tree(path)).is_err() { assert false } }
+
+priv fn call(mut s: Server, target: str, extra: str, now: u64) -> (u64, str)
+    needs { std.sys.Fs }
+{
+    let raw = "GET $target HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n$extra\r\n"
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(raw)
+    let response = handle_http(mut s, bytes.view_of(), now)
+    let text = std.text.from_utf8_lossy(response.view_of())
+    let .Ok(end) = try std.text.find(text, "\r\n\r\n") else { return (0u64, "") }
+    let head = text[0..end].clone()
+    let lines = head.split("\r\n")
+    let parts = lines[0].split(" ")
+    let status = if parts.len() > 1 { std.num.parse_u64(parts[1]) ?? 0u64 } else { 0u64 }
+    (status, text[end + 4..text.len].clone())
+}
+
+priv fn header_of(text: str, name: str) -> str {
+    let .Ok(end) = try std.text.find(text, "\r\n\r\n") else { return "" }
+    let lines = text[0..end].clone().split("\r\n")
+    let lower = std.text.ascii_lower_str(name)
+    for i in 1..lines.len() {
+        let .Ok(pair) = try std.text.split_once(lines[i], ":") else { continue }
+        if std.text.ascii_lower_str(pair.before.trim()) == lower { return pair.after.trim().clone() }
+    }
+    ""
+}
+
+test "HTTP download and page routes authenticate, range, type and sandbox files" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let base = pi.env.join(std.sys.temp_dir(), "pi-roam-http-${pi.uuid()?}")
+        std.sys.Fs.create_dir(base)?
+        defer cleanup(base)
+        let dir = pi.env.join(base, "work")
+        std.sys.Fs.create_dir(dir)?
+        dir = std.sys.Fs.resolve(dir)?
+        pi.env.write_file(pi.env.join(dir, "a.txt"), "0123456789")?
+        pi.env.write_file(pi.env.join(dir, "page.html"), "<p>hi</p>")?
+        pi.env.write_file(pi.env.join(dir, "x.svg"), "<svg/>")?
+        pi.env.write_file(pi.env.join(dir, "beep.wav"), "RIFF")?
+        let s = open()?
+        defer Server.close(move s)
+        let owner = pi.things.person("local")
+        let machine = s.world.fixed(s.db, s.world.root, pi.things.DEVICE)?
+        let project = pi.obj([
+            ("kind", .Str(pi.things.PROJECT.clone())), ("name", .Str("Shop")),
+            ("input", pi.obj([("folder", .Str(dir.clone()))])),
+        ])
+        let parent = pi.text(s.world.make(mut s.db, owner, s.world.root, project, true)?, "workspace")
+        let input = pi.obj([("location", pi.obj([
+            ("kind", .Str("folder")),
+            ("location", pi.obj([("machine", .Str(machine.clone())), ("folder", .Str(dir.clone()))])),
+        ]))])
+        let session_args = pi.obj([("kind", .Str(pi.things.SESSION.clone())), ("name", .Str("Review")), ("input", input)])
+        let session = pi.text(s.world.make(mut s.db, owner, parent, session_args, true)?, "workspace")
+        let now = pi.now()
+        let made = pi.signin.issue(mut s.db, pi.signin.NewSignIn {
+            person: "local", name: "Owner", provider: "owner", subject: "local", label: "Local", kind: "device",
+        }, now)?
+        let token = pi.text(made, "token")
+        let sign_in = pi.text(made, "signIn")
+        let principal = pi.obj([
+            ("kind", .Str("person")), ("person", .Str("local")), ("name", .Str("Owner")), ("signIn", .Str(sign_in.clone())),
+        ])
+        let params = pi.obj([("workspace", .Str(session.clone())), ("machine", .Str(machine.clone()))])
+        let ctx = pi.host.Context { name: pi.files.FILES.clone(), identity: "", params, principal }
+        let file = pi.env.join(dir, "a.txt")
+        let minted = pi.files.invoke_with_tokens(s.world, s.db, ctx, "download", pi.obj([("path", .Str(file.clone()))]), mut s.tokens)?
+        let url = pi.text(minted, "url")
+        assert url.starts_with("/x/pi.files/download/")
+        let auth = "Authorization: Bearer $token\r\n"
+        let (status, body) = call(mut s, url, auth, now)
+        assert status == 200 && body == "0123456789"
+        let (status, body) = call(mut s, url, "${auth}Range: bytes=2-4\r\n", now)
+        assert status == 206 && body == "234"
+        let (status, _) = call(mut s, url, "${auth}Range: bytes=20-\r\n", now)
+        assert status == 416
+        let (status, _) = call(mut s, url, "", now)
+        assert status == 401
+        let hour_minted = pi.files.invoke_with_tokens(s.world, s.db, ctx, "download", pi.obj([("path", .Str(file.clone())), ("lasts", .Str("hour"))]), mut s.tokens)?
+        let hour_url = pi.text(hour_minted, "url")
+        let (status, body) = call(mut s, hour_url, "Range: bytes=0-3\r\n", now)
+        assert status == 206 && body == "0123"
+        let (status, body) = call(mut s, hour_url, "Range: bytes=6-\r\n", now)
+        assert status == 206 && body == "6789"
+        let (status, _) = call(mut s, hour_url, "", now + 7200000)
+        assert status == 401
+        let page_minted = pi.files.invoke_with_tokens(s.world, s.db, ctx, "page", pi.obj([("path", .Str(pi.env.join(dir, "page.html")))]), mut s.tokens)?
+        let page_url = pi.text(page_minted, "url")
+        let (status, body) = call(mut s, page_url, "", now)
+        assert status == 200 && body == "<p>hi</p>"
+        let page_headers = {
+            let raw = "GET $page_url HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+            let bytes = std.bytes.Bytes.new()
+            bytes.push_str(raw)
+            std.text.from_utf8_lossy(handle_http(mut s, bytes.view_of(), now).view_of())
+        }
+        assert header_of(page_headers, "content-type") == "text/html"
+        assert header_of(page_headers, "content-disposition").starts_with("inline;")
+        assert header_of(page_headers, "content-security-policy").ends_with("; sandbox")
+        assert header_of(page_headers, "x-frame-options") == "SAMEORIGIN"
+        assert header_of(page_headers, "x-content-type-options") == "nosniff"
+        let bad_page = try pi.files.invoke_with_tokens(s.world, s.db, ctx, "page", pi.obj([("path", .Str(file.clone()))]), mut s.tokens)
+        assert page_minted.is_object() && bad_page.is_err()
+        let missing = pi.files.download_path(session, machine, pi.env.join(dir, "missing"))
+        let (status, _) = call(mut s, missing, auth, now)
+        assert status == 404
+        let malformed = "/x/pi.files/download/$session/${"m".repeat(201)}/a.txt"
+        let (status, _) = call(mut s, malformed, auth, now)
+        assert status == 400
+        let svg = pi.files.download_path(session, machine, pi.env.join(dir, "x.svg"))
+        let (status, body) = call(mut s, svg, "Authorization: Bearer $token\r\n", now)
+        assert status == 200 && body == "<svg/>"
+    }
+}

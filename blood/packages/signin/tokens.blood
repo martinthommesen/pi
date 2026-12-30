@@ -1,0 +1,72 @@
+// Path-bound URL tokens for navigations and media reads that carry no Authorization header.
+namespace pi.signin
+
+pub const URL_TOKEN_PARAM: str = "pi-roam-token"
+pub const ONCE_MS: u64 = 60 * 1000
+pub const HOUR_MS: u64 = 60 * 60 * 1000
+pub const DAY_MS: u64 = 24 * 60 * 60 * 1000
+
+pub struct Tokens {
+    priv once: Map<str, std.json.Value> = Map.new<str, std.json.Value>(),
+    priv hour: Map<str, std.json.Value> = Map.new<str, std.json.Value>(),
+    priv day: Map<str, std.json.Value> = Map.new<str, std.json.Value>(),
+}
+
+pub fn Tokens.new() -> Tokens { Tokens {} }
+
+priv fn sweep(mut tokens: Map<str, std.json.Value>, now: u64) {
+    let expired = Vec.new<str>()
+    for hash in tokens.keys() {
+        let item = tokens.lookup(hash) ?? .Null
+        if pi.count(item, "expiresAt") <= now { expired.push(hash.clone()) }
+    }
+    for hash in expired { let _ = tokens.remove(hash) }
+}
+
+priv fn entry(sign_in: str, path: str, expires_at: u64) -> std.json.Value {
+    pi.obj([
+        ("signIn", .Str(sign_in.clone())), ("path", .Str(path.clone())), ("expiresAt", pi.number(expires_at)),
+    ])
+}
+
+pub fn issue_url(mut tokens: Tokens, sign_in: str, path: str, lasts: str, now: u64) -> std.json.Value
+    needs { std.sys.Random } fails { pi.core.Error }
+{
+    let token = new_token(32)?
+    let hash = hash_token(token)
+    if lasts == "hour" {
+        sweep(mut tokens.hour, now)
+        tokens.hour.insert(hash, entry(sign_in, path, now + HOUR_MS))
+    } else if lasts == "day" {
+        sweep(mut tokens.day, now)
+        tokens.day.insert(hash, entry(sign_in, path, now + DAY_MS))
+    } else {
+        sweep(mut tokens.once, now)
+        tokens.once.insert(hash, entry(sign_in, path, now + ONCE_MS))
+    }
+    pi.obj([("url", .Str("${path}?${URL_TOKEN_PARAM}=$token"))])
+}
+
+pub fn take_url(mut tokens: Tokens, path: str, token: str, now: u64) -> Option<str> {
+    sweep(mut tokens.once, now)
+    sweep(mut tokens.hour, now)
+    sweep(mut tokens.day, now)
+    let hash = hash_token(token)
+    match tokens.once.lookup(hash.clone()) {
+        .Some(item) => {
+            if pi.text(item, "path") != path { return Option.None }
+            let _ = tokens.once.remove(hash)
+            return Option.Some(pi.text(item, "signIn"))
+        }
+        .None => ()
+    }
+    match tokens.hour.lookup(hash.clone()) {
+        .Some(item) => if pi.text(item, "path") == path { return Option.Some(pi.text(item, "signIn")) },
+        .None => ()
+    }
+    match tokens.day.lookup(hash) {
+        .Some(item) => if pi.text(item, "path") == path { return Option.Some(pi.text(item, "signIn")) },
+        .None => ()
+    }
+    Option.None
+}

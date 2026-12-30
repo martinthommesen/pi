@@ -9,5 +9,6 @@ Package {
         Dep { name: "pi.env", allow_ffi: true, caps: [.Env, .Fs] }
         Dep { name: "pi.store", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "pi.agents", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "pi.signin", caps: [.Clock, .Fs, .Stdio] }
     ]
 }

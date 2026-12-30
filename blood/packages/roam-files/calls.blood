@@ -1,7 +1,14 @@
 namespace pi.files
 
 pub fn invoke(w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context, method: str, args: std.json.Value)
-    -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { pi.core.Error }
+    -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } fails { pi.core.Error }
+{
+    let tokens = pi.signin.Tokens.new()
+    invoke_with_tokens(w, db, ctx, method, args, mut tokens)?
+}
+
+pub fn invoke_with_tokens(w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context, method: str, args: std.json.Value,
+    mut tokens: pi.signin.Tokens) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } fails { pi.core.Error }
 {
     let r = reach(w, db, ctx)?
     let c = contract(ctx.name)?
@@ -28,7 +35,9 @@ pub fn invoke(w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context, meth
         "read" => contents(r, r.resolve(path)?)?
         "search" => search(folder(r.resolve(path)?)?, args)?
         "complete" => complete(r, folder(r.resolve(path)?)?, pi.text(args, "prefix"))?
-        "upload" | "attach" | "download" | "page" => fail pi.host.error("forbidden", "File transfers need a person's sign-in")
+        "download" => mint_download(mut tokens, w, db, ctx, args, pi.now())?
+        "page" => mint_page(mut tokens, w, db, ctx, args, pi.now())?
+        "upload" | "attach" => fail pi.host.error("forbidden", "File transfers need a person's sign-in")
         _ => fail invalid("Unknown file command")
     }
 }

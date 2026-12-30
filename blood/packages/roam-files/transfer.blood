@@ -1,0 +1,240 @@
+// Signed file transfer routes: path encoding, file type and read helpers for download and page routes.
+namespace pi.files
+
+pub const DOWNLOAD_ROUTE: str = "/x/pi.files/download"
+pub const PAGE_ROUTE: str = "/x/pi.files/page"
+pub const UPLOAD_ROUTE: str = "/x/pi.files/upload"
+
+priv fn encode_component(text: str) -> str {
+    let result = ""
+    std.enc.push_percent(mut result, text, .Component)
+    result
+}
+
+priv fn escape_segment(name: str) -> str {
+    name.replace("%", "%25").replace("\\", "%5C")
+}
+
+pub fn decode_segment(segment: str) -> Option<str> {
+    let .Ok(bytes) = try std.enc.percent_decode_bytes(segment) else { return Option.None }
+    let .Ok(text) = try std.text.from_utf8_slice(bytes.view_of()) else { return Option.None }
+    Option.Some(unescape_segment(text))
+}
+
+priv fn unescape_segment(segment: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < segment.len() {
+        if segment.byte(i) == 37 && i + 2 < segment.len() {
+            let a = segment.byte(i + 1)
+            let b = segment.byte(i + 2)
+            if (a == 50 && b == 53) || (a == 53 && b == 67) {
+                out = if a == 50 { "$out%" } else { "$out\\" }
+                i += 3
+                continue
+            }
+        }
+        out = "$out${segment[i..i + 1]}"
+        i += 1
+    }
+    out
+}
+
+pub fn path_segments(path: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if std.os.target() is .Windows {
+        let normalized = path.replace("/", "\\")
+        if normalized.starts_with("\\\\") {
+            let rest = normalized[2..normalized.len].clone()
+            let parts = rest.split("\\")
+            let names = Vec.new<str>()
+            for part in parts { if !part.is_empty() { names.push(part.clone()) } }
+            if names.len() >= 2 {
+                out.push(escape_segment("\\\\${names[0]}\\${names[1]}"))
+                for i in 2..names.len() { out.push(escape_segment(names[i])) }
+            }
+            return out
+        }
+        if normalized.len() >= 3 && normalized.byte(1) == 58 {
+            out.push(escape_segment(normalized[0..2].clone()))
+            let tail = normalized[3..normalized.len].clone()
+            let rest = tail.split("\\")
+            for part in rest { if !part.is_empty() { out.push(escape_segment(part)) } }
+            return out
+        }
+    }
+    for part in path.split("/") { if !part.is_empty() { out.push(escape_segment(part)) } }
+    out
+}
+
+pub fn segments_path(segments: Vec<str>) -> Option<str> {
+    let names = Vec.new<str>()
+    for segment in segments {
+        let name = unescape_segment(segment)
+        if name.contains("%") { return Option.None }
+        names.push(name)
+    }
+    if names.is_empty() { return Option.Some("/") }
+    let first = names[0].clone()
+    let windows = is_windows_root(first)
+    let start = if windows { 1u64 } else { 0u64 }
+    if windows && names.len() < 2 { return Option.None }
+    for i in start..names.len() {
+        let name = names[i]
+        if name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\\") || name.contains("\x00") {
+            return Option.None
+        }
+    }
+    let out = if windows { "${first}\\" } else { "/" }
+    for i in start..names.len() {
+        if i > start { out = if windows { "$out\\" } else { "$out/" } }
+        out = "$out${names[i]}"
+    }
+    Option.Some(out)
+}
+
+priv fn is_windows_root(segment: str) -> bool {
+    if segment.len() == 2 && segment.byte(0) >= 65 && segment.byte(0) <= 90 && segment.byte(1) == 58 { return true }
+    if segment.len() == 2 && segment.byte(0) >= 97 && segment.byte(0) <= 122 && segment.byte(1) == 58 { return true }
+    if segment.starts_with("\\\\") && segment.contains("\\") {
+        let rest = segment[2..segment.len]
+        let slash = std.text.find_byte_in(rest, 0, rest.len, 92)
+        return slash > 0 && slash + 1 < rest.len
+    }
+    false
+}
+
+priv struct Route {
+    route: str,
+    workspace: str,
+    machine: str,
+}
+
+priv fn transfer_path(r: Route, path: str) -> str {
+    let out = r.route.clone()
+    out = "$out/${encode_component(r.workspace)}"
+    out = "$out/${encode_component(r.machine)}"
+    for segment in path_segments(path) { out = "$out/${encode_component(segment)}" }
+    out
+}
+
+pub fn download_path(workspace: str, machine: str, path: str) -> str {
+    transfer_path(Route { route: DOWNLOAD_ROUTE.clone(), workspace: workspace.clone(), machine: machine.clone() }, path)
+}
+
+pub fn page_path(workspace: str, machine: str, path: str) -> str {
+    transfer_path(Route { route: PAGE_ROUTE.clone(), workspace: workspace.clone(), machine: machine.clone() }, path)
+}
+
+pub fn upload_path(workspace: str, machine: str, path: str) -> str {
+    transfer_path(Route { route: UPLOAD_ROUTE.clone(), workspace: workspace.clone(), machine: machine.clone() }, path)
+}
+
+pub fn extension_of(name: str) -> str {
+    let dot = name.rfind(".") ?? name.len
+    if dot == 0 || dot >= name.len { return "" }
+    std.text.ascii_lower_str(name[dot + 1..name.len].clone())
+}
+
+pub fn is_page(name: str) -> bool {
+    let ext = extension_of(name)
+    ext == "html" || ext == "htm"
+}
+
+pub fn mime_of(name: str) -> str {
+    match extension_of(name) {
+        "png" => "image/png", "jpg" | "jpeg" => "image/jpeg", "gif" => "image/gif", "webp" => "image/webp",
+        "avif" => "image/avif", "bmp" => "image/bmp", "ico" => "image/x-icon",
+        "mp3" => "audio/mpeg", "m4a" => "audio/mp4", "aac" => "audio/aac", "wav" => "audio/wav",
+        "flac" => "audio/flac", "ogg" | "oga" | "opus" => "audio/ogg",
+        "mp4" | "m4v" => "video/mp4", "mov" => "video/quicktime", "webm" => "video/webm", "ogv" => "video/ogg",
+        "html" | "htm" => "text/html", "svg" => "image/svg+xml", "pdf" => "application/pdf",
+        "css" => "text/css", "js" | "mjs" => "text/javascript", "json" => "application/json",
+        "md" | "markdown" => "text/markdown", "txt" => "text/plain", "csv" => "text/csv",
+        "xml" => "application/xml", "yaml" | "yml" => "application/yaml", "toml" => "application/toml",
+        "zip" => "application/zip", "gz" => "application/gzip", "tar" => "application/x-tar",
+        "wasm" => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
+priv fn signed_url(mut tokens: pi.signin.Tokens, ctx: pi.host.Context, path: str, lasts: str, now: u64)
+    -> std.json.Value needs { std.sys.Random } fails { pi.core.Error }
+{
+    let p = ctx.principal
+    if pi.text(p, "kind") != "person" || pi.text(p, "signIn").is_empty() {
+        fail pi.host.error("forbidden", "files: a transfer needs a sign-in")
+    }
+    pi.signin.issue_url(mut tokens, pi.text(p, "signIn"), path, lasts, now)?
+}
+
+pub fn mint_download(mut tokens: pi.signin.Tokens, w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context, args: std.json.Value, now: u64)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let r = reach(w, db, ctx)?
+    let path = pi.text(args, "path")
+    let real = r.resolve(path)?
+    let s = stat(real)?
+    if s.kind != .File { fail invalid("files: $path is no file") }
+    let url_path = download_path(pi.text(ctx.params, "workspace"), pi.text(ctx.params, "machine"), real)
+    signed_url(mut tokens, ctx, url_path, pi.text(args, "lasts", "once"), now)?
+}
+
+pub fn mint_page(mut tokens: pi.signin.Tokens, w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context, args: std.json.Value, now: u64)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let r = reach(w, db, ctx)?
+    let path = pi.text(args, "path")
+    let real = r.resolve(path)?
+    let s = stat(real)?
+    if s.kind != .File { fail invalid("files: $path is no file") }
+    if !is_page(pi.env.name(real)) { fail invalid("files: $path is no HTML page") }
+    let url_path = page_path(pi.text(ctx.params, "workspace"), pi.text(ctx.params, "machine"), real)
+    signed_url(mut tokens, ctx, url_path, "hour", now)?
+}
+
+priv fn open_verified(r: Reach, physical: str) -> (str, u64) needs { std.sys.Fs } fails { pi.core.Error } {
+    let fd = match try std.sys.Fs.open(physical, .ReadNonBlockNoFollow) {
+        .Ok(file) => move file
+        .Err(_) => fail invalid("Cannot open file")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(info) = try std.sys.Fs.stat_fd(fd) else { fail invalid("Cannot inspect file") }
+    if info.kind != .File { fail invalid("Expected a regular file") }
+    let same = stat(physical)?
+    if same.dev != info.dev || same.inode != info.inode { fail denied() }
+    (pi.env.name(physical), info.len)
+}
+
+pub fn download_info(w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context, path: str)
+    -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let r = reach(w, db, ctx)?
+    let physical = r.resolve(path)?
+    let (name, size) = open_verified(r, physical)?
+    pi.obj([("name", .Str(name)), ("size", pi.number(size)), ("path", .Str(physical))])
+}
+
+pub fn read_range(w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context, path: str, offset: u64,
+    length: u64) -> Vec<u8> needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let r = reach(w, db, ctx)?
+    let physical = r.resolve(path)?
+    let fd = match try std.sys.Fs.open(physical, .ReadNonBlockNoFollow) {
+        .Ok(file) => move file
+        .Err(_) => fail invalid("Cannot open file")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(info) = try std.sys.Fs.stat_fd(fd) else { fail invalid("Cannot inspect file") }
+    if info.kind != .File { fail invalid("Expected a regular file") }
+    let same = stat(physical)?
+    if same.dev != info.dev || same.inode != info.inode { fail denied() }
+    let bytes = std.bytes.Bytes.with_capacity(length)
+    while bytes.len() < length {
+        let .Ok(n) = try std.sys.Fs.read_at(fd, offset + bytes.len(), length - bytes.len(), mut bytes) else {
+            fail invalid("Cannot read file")
+        }
+        if n == 0 { break }
+    }
+    bytes.view_of().to_vec()
+}

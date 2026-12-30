@@ -221,7 +221,7 @@ pub fn git_stack(root: str, now: u64) -> std.json.Value needs { std.sys.Fs } fai
     for i in 0..pi.min(commits.len(), STACK_MAX) {
         let entry = commits[i]
         let commit = entry.commit
-        let at = if commit.committer.timestamp > 0 { commit.committer.timestamp.to_u64() * 1000 } else { 0u64 }
+        let at = if commit.author.timestamp > 0 { commit.author.timestamp.to_u64() * 1000 } else { 0u64 }
         revisions.push(pi.obj([
             ("revision", .Str(entry.oid.to_hex())), ("kind", .Str("commit")),
             ("short", .Str(entry.oid.short_hex(7))),
