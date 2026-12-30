@@ -88,6 +88,14 @@ jobs:
           "BLOOD_WIN_DIRECT_LLD=1" >> $env:GITHUB_ENV
           & "$env:ProgramFiles\LLVM\bin\clang.exe" --version
 
+      - name: Install the pinned Windows console host
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python3 scripts/conpty.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "LIB=$PWD\bin;$env:LIB" >> $env:GITHUB_ENV
+
       - run: blood --version
       - run: blood pkg fetch
       - run: blood --frozen check

@@ -1,7 +1,9 @@
 Package {
     name: "pi.envd"
     entry: "pi.envd.main"
-    ffi: Ffi {}
+    // Microsoft's import library binds pty's three console calls to the host
+    // shipped with Pi, preserving OSC links on older Windows installations.
+    ffi: Ffi { windows: Link { libs: ["conpty"] } }
     deps: [
         Dep { name: "pi.core" }
         Dep { name: "pi.env", allow_ffi: true, caps: [.Env, .Fs] }

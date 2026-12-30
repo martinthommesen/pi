@@ -7,6 +7,7 @@ import tempfile
 
 from catalog import install
 import compaction_test
+import conpty
 import conversations
 import psychoscript
 import resources_test
@@ -27,6 +28,7 @@ def build(entry, name):
 
 def main():
     BIN.mkdir(exist_ok=True)
+    conpty.configure()
     catalog = json.loads(install().read_bytes())
     search_tools.install()
     psychoscript.build()

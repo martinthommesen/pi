@@ -4,7 +4,7 @@ This directory builds Pi from Blood source. The original checkout alongside it p
 
 ## Build and verify
 
-Use Blood 0.0.26 with Clang, Python 3 and curl for build downloads. The TLS test creates a disposable local certificate with OpenSSL. On Windows, start in an x64 Visual Studio Developer Shell with LLVM installed. The [Blood workflow](../.github/workflows/blood.yml) records the exact compiler archives and toolchain setup for the three supported runners.
+Use Blood 0.0.26 with Clang, Python 3 and curl for build downloads. The TLS test creates a disposable local certificate with OpenSSL. On Windows, start in an x64 Visual Studio Developer Shell with LLVM installed. Run `python3 scripts/conpty.py` and `$env:LIB = "$PWD\bin;$env:LIB"` in PowerShell before a standalone daemon build. The [Blood workflow](../.github/workflows/blood.yml) records the exact compiler archives and toolchain setup for the three supported runners.
 
 From this directory, run the following commands.
 
@@ -37,7 +37,7 @@ Use a configured provider or a local service described by `models.json`. The def
 ## Native components
 
 - `pi.tui` uses Blood's terminal, text editor, fuzzy matching, and Markdown libraries. The terminal and RPC use the same Pi session engine. Interactive tests open Pi through the new daemon and check resizing, input, streamed output, saved sessions and terminal restoration.
-- `pi-env` serves interactive terminals with Blood's [pty package](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/pty). Its Unix backend uses the package's C shim for OS calls. Windows uses ConPTY directly. Terminal lifetime currently follows the connection.
+- `pi-env` serves interactive terminals with Blood's [pty package](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/pty). Its Unix backend uses the package's C shim for OS calls. Windows uses Microsoft's [ConPTY](https://www.nuget.org/packages/Microsoft.Windows.Console.ConPTY/1.25.261109001) host. Keep `conpty.dll` and `OpenConsole.exe` beside `pi-env.exe` so the host can preserve terminal output, including hyperlinks. Terminal lifetime currently follows the connection.
 - `pi.ai` and `pi.agent` implement model selection, requests, streaming, tool validation, retries and the turn loop. Provider tests use fixtures and local services. Live service and subscription compatibility remain unverified.
 - `pi.coding` handles print and JSONL output, attachments, project configuration, and version 3 session files. RPC reads one JSON command per line. Try `{"id":"example","type":"get_state"}`. Responses carry the command ID alongside streamed agent events. The client can interrupt a model or shell, manage queued messages, select models, navigate sessions and export transcripts.
 - The session engine supports manual and threshold compaction, one overflow recovery attempt, and replay of edits and earlier checkpoints. Markdown templates in `prompts/` and skills in `skills/` use Blood's YAML parser. Project resources load after trust approval. Use `--skill` or `--prompt-template` for explicit paths.
