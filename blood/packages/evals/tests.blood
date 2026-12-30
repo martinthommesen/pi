@@ -1,0 +1,87 @@
+// Cohort and reporting rules shared by isolated and imported runs.
+namespace pi.evals
+
+priv fn examples(n: u64) -> Vec<Task> fails { pi.core.Error } {
+    let cases = discover(pi.array([pi.obj([("name", .Str("tool access > create")), ("file", .Str("docs"))])]))?
+    plan(cases, "fixture/model", n)?
+}
+
+test "discovery rejects duplicate and ambiguous identities and variant drift" {
+    let a = std.json.Value.parse(r#"[{"name":"test > case","file":"a"}]"#)?
+    let cases = discover(a)?
+    compare_discovery(cases, cases)?
+    assert (try compare_discovery(cases, discover(std.json.Value.parse(r#"[{"name":"test > case","file":"b"}]"#)?)?)).is_err()
+    let item = pi.items(a)[0]
+    assert (try discover(pi.array([item.clone(), item.clone()]))).is_err()
+    assert (try discover(pi.array([pi.extend(item.clone(), [("name", .Str("one > two > three"))])]))).is_err()
+    assert (try plan(cases, "model", 1)).is_err()
+    assert (try plan(cases, "provider/model", 0)).is_err()
+    let tasks = examples(2)?
+    assert tasks.len() == 4 && tasks[0].variant == CONTROL && tasks[1].variant == TREATMENT
+    assert tasks[2].variant == TREATMENT && tasks[3].variant == CONTROL && tasks[2].run == 2
+    assert tasks[0].session_id() != tasks[3].session_id() && tasks[0].session_id().len == 64
+}
+
+priv fn scored(t: Task, score: f64, n: u64) -> std.json.Value {
+    pi.extend(t.identity(), [
+        ("outcome", .Str("scored")), ("score", pi.decimal(score)), ("totalTokens", pi.number(n)),
+        ("toolCalls", pi.number(2)), ("estimatedCostUsd", pi.decimal(0.01)),
+    ])
+}
+
+test "only complete scored pairs count and mixed outcomes in the same arm mean flaky" {
+    let tasks = examples(2)?
+    let results = pi.array([
+        scored(tasks[0], 0.5, 100), scored(tasks[1], 1.0, 120),
+        scored(tasks[2], 1.0, 180), scored(tasks[3], 1.0, 200),
+    ])
+    let report = summarize("digest", expected(tasks), results)?
+    let item = pi.items(pi.field(report, "comparisons"))[0]
+    assert pi.real(item, "controlPassRate") == 0.5 && pi.real(item, "lift") == 0.5
+    assert pi.real(pi.field(item, "totalTokens"), "controlMean") == 150.0
+    assert pi.text(pi.field(item, "totalMs"), "meanDelta", "missing") == "missing"
+    assert pi.field(pi.field(item, "totalMs"), "controlMean").is_null()
+    assert std.text.join(pi.string_list(pi.field(item, "flags")), ",") == "treatment-saturated,flaky"
+    let text = format(report)
+    assert text.contains("+50.0 pp (with 100.0%, without 50.0%)")
+    assert text.contains("+$$0.0000 (with $$0.0100, without $$0.0100, 2 pairs)")
+}
+
+test "blocked pairs preserve operational totals and distinguish missing measurements from zero" {
+    let tasks = examples(2)?
+    let a = pi.without(scored(tasks[0], 1.0, 0), ["totalTokens"])
+    let b = scored(tasks[1], 1.0, 0)
+    let c = errored(tasks[2]).value
+    let result = summarize("digest", expected(tasks), pi.array([a.clone(), a, b, c]))?
+    let item = pi.items(pi.field(result, "comparisons"))[0]
+    assert pi.count(item, "blockedPairs") == 2 && pi.field(item, "lift").is_null()
+    let totals = pi.field(result, "operationalTotals")
+    assert pi.field(pi.field(pi.items(totals)[0], "totalTokens"), "total").is_null()
+    assert pi.real(pi.field(pi.items(totals)[1], "totalTokens"), "total", -1.0) == 0.0
+    let text = format(result)
+    assert text.contains("Pass rate  withheld because pairs are blocked")
+    assert text.contains("without_docs: expected 1 observation, found 2")
+    assert text.contains("without_docs: expected 1 observation, found 0; with_docs: errored")
+}
+
+priv fn vitest(assertions: Vec<std.json.Value>) -> std.json.Value {
+    pi.obj([("testResults", pi.array([pi.obj([("assertionResults", pi.array(assertions.clone()))])]))])
+}
+
+test "import reports only with a unique assertion, a matching provider and valid metrics" {
+    let tasks = examples(1)?
+    let test_case = std.json.Value.parse(r#"{"status":"passed","fullName":"tool access create","meta":{"eval":{"avgScore":0.5},"harness":{"run":{"artifacts":{"piSessionJsonl":"test"},"usage":{"provider":"fixture","model":"model","inputTokens":33,"metadata":{"cacheReadTokens":7}},"timings":{"totalMs":2000},"errors":[]}}}}"#)?
+    let o = observe(tasks[0], vitest([test_case.clone()]))
+    assert pi.text(o.value, "outcome") == "scored" && pi.real(o.value, "score") == 0.5
+    assert pi.count(o.value, "inputTokens") == 33 && pi.count(o.value, "cacheReadTokens") == 7
+    assert pi.count(o.value, "totalMs") == 2000 && o.session == .Some("test")
+    let duplicate = vitest([test_case.clone(), test_case.clone()])
+    assert pi.text(observe(tasks[0], duplicate).value, "outcome") == "errored"
+    let failed = observe(tasks[0], vitest([pi.extend(test_case.clone(), [("status", .Str("failed"))])]))
+    assert pi.text(failed.value, "outcome") == "errored" && pi.count(failed.value, "inputTokens") == 33
+    let wrong = tasks[0].clone()
+    wrong.model = "fixture/other"
+    assert !pi.has(observe(wrong, vitest([test_case.clone()])).value, "inputTokens")
+    let skipped = pi.obj([("fullName", .Str("tool access create")), ("status", .Str("todo"))])
+    assert pi.text(observe(tasks[0], vitest([skipped])).value, "outcome") == "skipped"
+}

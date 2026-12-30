@@ -1,0 +1,101 @@
+// Identify cases and alternate the first documentation variant to limit order bias.
+namespace pi.evals
+
+pub const CONTROL: str = "without_docs"
+pub const TREATMENT: str = "with_docs"
+
+pub struct Case {
+    file: str,
+    set: str,
+    id: str,
+}
+
+pub struct Task {
+    scenario: Case,
+    variant: str,
+    model: str,
+    run: u64,
+}
+
+/// Parse Vitest discovery output, rejecting ambiguous names and cross-file collisions.
+pub fn discover(items: std.json.Value) -> Vec<Case> fails { pi.core.Error } {
+    if !items.is_array() { fail invalid("Discovered eval cases must be an array.") }
+    let seen = Set.new<str>()
+    let cases = Vec.new<Case>()
+    for item in pi.items(items) {
+        let .Some(file) = pi.field(item, "file").as_str() else { fail invalid("Discovered eval case is invalid.") }
+        let .Some(name) = pi.field(item, "name").as_str() else { fail invalid("Discovered eval case is invalid.") }
+        let fields = name.split(" > ")
+        if fields.len() != 2 || fields[0].trim().is_empty() || fields[1].trim().is_empty() {
+            fail invalid("Documentation eval must use \"<eval set> > <case>\": $name")
+        }
+        if seen.contains(name) { fail invalid("Duplicate eval case identity: $name") }
+        seen.insert(name)
+        cases.push(Case { file, set: fields[0].clone(), id: fields[1].clone() })
+    }
+    cases
+}
+
+/// Verify the same test is selected in both variants, regardless of discovery order.
+pub fn compare_discovery(left: Vec<Case>, right: Vec<Case>) fails { pi.core.Error } {
+    let message = "Documentation variants discovered different eval cases."
+    if left.len() != right.len() { fail invalid(message) }
+    let files = Map.new<str, str>()
+    for item in left { files.insert(item.name(), item.file.clone()) }
+    for item in right { if files.lookup(item.name()) != .Some(item.file.clone()) { fail invalid(message) } }
+}
+
+/// Use the same ordinary suite and title separator as Vitest's list command.
+pub fn Case.name(c: Case) -> str { "${c.set} > ${c.id}" }
+
+/// Create the complete cohort before any arm is executed.
+pub fn plan(cases: Vec<Case>, model: str, repetitions: u64) -> Vec<Task> fails { pi.core.Error } {
+    if !model.contains("/") || model.starts_with("/") || model.ends_with("/") {
+        fail invalid("Model identity must contain a provider and model.")
+    }
+    if repetitions == 0 || repetitions > 9007199254740991 { fail invalid("Runs per variant must be a positive integer.") }
+    let runs = Vec.new<Task>()
+    for c in cases {
+        for n in 1..repetitions + 1 {
+            let first = if n % 2 == 1 { CONTROL } else { TREATMENT }
+            let second = if n % 2 == 1 { TREATMENT } else { CONTROL }
+            for v in [first, second] {
+                runs.push(Task { scenario: c.clone(), variant: v.clone(), model: model.clone(), run: n })
+            }
+        }
+    }
+    runs
+}
+
+/// Project a task into the stable fields shared by every observation.
+pub fn Task.identity(t: Task) -> std.json.Value {
+    pi.obj([
+        ("evalSet", .Str(t.scenario.set.clone())), ("caseId", .Str(t.scenario.id.clone())),
+        ("variant", .Str(t.variant.clone())), ("model", .Str(t.model.clone())), ("runNumber", pi.number(t.run)),
+    ])
+}
+
+/// Hash the ordered identity to name a private session directory, keeping prompts out of paths.
+pub fn Task.session_id(t: Task) -> str {
+    let keys = pi.array([.Str(t.scenario.set.clone()), .Str(t.scenario.id.clone()), .Str(t.variant.clone()), .Str(t.model.clone()), pi.number(t.run)])
+    digest(keys)
+}
+
+/// Compute the SHA-256 digest of the compact JSON protocol.
+pub fn digest(protocol: std.json.Value) -> str {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(protocol.encode())
+    std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+}
+
+/// Serialize planned tasks, including their source file for the runner.
+pub fn expected(tasks: Vec<Task>) -> std.json.Value {
+    let out = Vec.new<std.json.Value>()
+    for t in tasks {
+        let source = pi.obj([("file", .Str(t.scenario.file.clone())), ("fullName", .Str(t.scenario.name()))])
+        out.push(pi.merge(move source, t.identity()))
+    }
+    pi.array(move out)
+}
+
+priv fn invalid(message: str) -> pi.core.Error { pi.core.Error { code: "InvalidEval", message: message.clone() } }

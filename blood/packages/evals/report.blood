@@ -1,0 +1,235 @@
+// Paired documentation scores use only complete pairs. Cost totals include failed and incomplete arms.
+namespace pi.evals
+
+@derive(Eq, Hash)
+priv struct Key {
+    set: str,
+    id: str,
+    model: str,
+    run: u64,
+}
+
+priv struct Arm {
+    expected: u64 = 0,
+    observed: u64 = 0,
+    value: std.json.Value = .Null,
+}
+
+priv struct Group {
+    key: Key,
+    without: Arm = Arm {},
+    with_docs: Arm = Arm {},
+}
+
+@derive(Copy)
+priv struct Total {
+    available: u64 = 0,
+    sum: f64 = 0.0,
+}
+
+priv struct Comparison {
+    key: str,
+    total: u64 = 0,
+    eligible: u64 = 0,
+    control: u64 = 0,
+    treatment: u64 = 0,
+    metrics: Map<str, Metric> = Map.new<str, Metric>(),
+    previous: str = "",
+    control_pass: bool = false,
+    treatment_pass: bool = false,
+    flaky: bool = false,
+}
+
+@derive(Copy)
+priv struct Metric { control: Total = Total {}, treatment: Total = Total {} }
+
+/// Produce Pi's schema v3 report. Never publish an overall rate for a cohort containing a blocked pair.
+pub fn summarize(protocol_digest: str, tasks: std.json.Value, observations: std.json.Value)
+    -> std.json.Value fails { pi.core.Error }
+{
+    let groups = Vec.new<Group>()
+    let index = Map.new<Key, u64>()
+    if !tasks.is_array() || !observations.is_array() { fail invalid("The plan and observations must be arrays.") }
+    for task in pi.items(tasks) { locate(mut groups, mut index, task, .Plan)? }
+    for run in pi.items(observations) { locate(mut groups, mut index, run, .Observed)? }
+    groups.sort_by { a, b =>
+        if a.key.set != b.key.set { return compare(a.key.set, b.key.set) }
+        if a.key.id != b.key.id { return compare(a.key.id, b.key.id) }
+        if a.key.model != b.key.model { return compare(a.key.model, b.key.model) }
+        a.key.run.cmp(b.key.run)
+    }
+    let sets = Vec.new<std.json.Value>()
+    let blocked = Vec.new<std.json.Value>()
+    let current = Comparison { key: "" }
+    for g in groups {
+        if current.key != g.key.set {
+            if current.total > 0 { sets.push(current.report()) }
+            current = Comparison { key: g.key.set.clone() }
+        }
+        current.total += 1
+        let issues = Vec.new<str>()
+        check_arm(g.without, CONTROL, mut issues)
+        check_arm(g.with_docs, TREATMENT, mut issues)
+        if !issues.is_empty() {
+            blocked.push(pi.obj([
+                ("evalSet", .Str(g.key.set.clone())), ("caseId", .Str(g.key.id.clone())), ("model", .Str(g.key.model.clone())),
+                ("runNumber", pi.number(g.key.run)), ("reasons", pi.strings(issues)),
+            ]))
+        } else { current.add(g) }
+    }
+    if current.total > 0 { sets.push(current.report()) }
+    pi.obj([
+        ("schemaVersion", pi.number(3)), ("protocolDigest", .Str(protocol_digest.clone())),
+        ("control", .Str(CONTROL)), ("treatment", .Str(TREATMENT)), ("comparisons", pi.array(move sets)),
+        ("blockedPairs", pi.array(move blocked)), ("operationalTotals", pi.array([totals(observations, CONTROL), totals(observations, TREATMENT)])),
+    ])
+}
+
+@derive(Copy)
+priv enum Source { Plan, Observed }
+
+priv fn locate(mut groups: Vec<Group>, mut index: Map<Key, u64>, value: std.json.Value, source: Source)
+    fails { pi.core.Error }
+{
+    let key = Key { set: pi.text(value, "evalSet"), id: pi.text(value, "caseId"), model: pi.text(value, "model"), run: pi.count(value, "runNumber") }
+    let variant = pi.text(value, "variant")
+    if key.set.is_empty() || key.id.is_empty() || key.model.is_empty() || key.run == 0 || (variant != CONTROL && variant != TREATMENT) {
+        fail invalid("Invalid eval run identity.")
+    }
+    if source is .Observed {
+        for field in fields() {
+            if pi.has(value, field) && !valid_number(pi.field(value, field)) { fail invalid("$field must be a finite non-negative number.") }
+        }
+        match pi.text(value, "outcome") {
+            "scored" => if !valid_score(pi.field(value, "score")) { fail invalid("Eval score must be between 0 and 1.") }
+            "unscored" | "skipped" | "errored" | "pending" => ()
+            _ => fail invalid("Unknown eval outcome.")
+        }
+    }
+    let pos = index.lookup(key) ?? groups.len()
+    if pos == groups.len() {
+        index.insert(key.clone(), pos)
+        groups.push(Group { key })
+    }
+    if variant == CONTROL { track(mut groups[pos].without, value, source) }
+    else { track(mut groups[pos].with_docs, value, source) }
+}
+
+priv fn track(mut arm: Arm, value: std.json.Value, source: Source) {
+    match source {
+        .Plan => arm.expected += 1
+        .Observed => { arm.observed += 1; arm.value = value.clone() }
+    }
+}
+
+priv fn compare(a: str, b: str) -> std.Ordering {
+    let left = std.text.lower(a)
+    let right = std.text.lower(b)
+    if left == right { return b.cmp(a) }
+    left.cmp(right)
+}
+
+priv fn check_arm(arm: Arm, name: str, mut issues: Vec<str>) {
+    let expected = arm.expected
+    let observed = arm.observed
+    if expected != 1 { issues.push("$name: design expected 1 run, found $expected") }
+    if observed != expected {
+        let unit = if expected == 1 { "observation" } else { "observations" }
+        issues.push("$name: expected $expected $unit, found $observed")
+    } else if expected == 1 && pi.text(arm.value, "outcome") != "scored" {
+        issues.push("$name: ${pi.text(arm.value, "outcome")}")
+    }
+}
+
+priv fn Total.add(mut t: Total, n: f64) {
+    t.available += 1
+    t.sum += n
+}
+
+priv fn Comparison.add(mut c: Comparison, group: Group) {
+    c.eligible += 1
+    let control = group.without.value
+    let treatment = group.with_docs.value
+    let a = pi.real(control, "score") >= 1.0
+    let b = pi.real(treatment, "score") >= 1.0
+    if a { c.control += 1 }
+    if b { c.treatment += 1 }
+    if c.previous == group.key.id && (c.control_pass != a || c.treatment_pass != b) { c.flaky = true }
+    c.previous = group.key.id.clone()
+    c.control_pass = a
+    c.treatment_pass = b
+    for field in paired() {
+        if !pi.has(control, field) || !pi.has(treatment, field) { continue }
+        let i = c.metrics.ensure(field.clone(), Metric {})
+        c.metrics.with_value_mut(i) { mut metric =>
+            metric.control.add(pi.real(control, field))
+            metric.treatment.add(pi.real(treatment, field))
+        }
+    }
+}
+
+priv fn paired() -> Vec<str> { ["totalTokens", "toolCalls", "totalMs", "estimatedCostUsd"] }
+
+priv fn difference(b: f64, a: f64) -> std.json.Value {
+    // Round only the difference as Pi does with toPrecision(15).
+    pi.decimal(std.num.parse_f64(std.text.fmt_f64_sci(b - a, 14)) ?? (b - a))
+}
+
+priv fn Comparison.report(c: Comparison) -> std.json.Value {
+    let flags = Vec.new<str>()
+    let a: std.json.Value = .Null
+    let b: std.json.Value = .Null
+    let lift: std.json.Value = .Null
+    if c.total == c.eligible && c.total > 0 {
+        let control = c.control.to_f64() / c.eligible.to_f64()
+        let treatment = c.treatment.to_f64() / c.eligible.to_f64()
+        a = pi.decimal(control)
+        b = pi.decimal(treatment)
+        lift = difference(treatment, control)
+        if control == treatment { flags.push("no-lift") }
+        if treatment < control { flags.push("negative-delta") }
+        if control == 1.0 { flags.push("control-saturated") }
+        if treatment == 1.0 { flags.push("treatment-saturated") }
+    }
+    if c.flaky { flags.push("flaky") }
+    let report = pi.obj([
+        ("evalSet", .Str(c.key.clone())), ("totalPairs", pi.number(c.total)), ("eligiblePairs", pi.number(c.eligible)),
+        ("blockedPairs", pi.number(c.total - c.eligible)), ("controlPassRate", a), ("treatmentPassRate", b), ("lift", lift),
+        ("flags", pi.strings(flags)),
+    ])
+    for field in paired() {
+        let m = c.metrics.lookup(field) ?? Metric {}
+        let n = m.control.available
+        let metric = pi.obj([("eligiblePairs", pi.number(n)), ("controlMean", .Null), ("treatmentMean", .Null), ("meanDelta", .Null)])
+        if n != 0 {
+            let x = m.control.sum / n.to_f64()
+            let y = m.treatment.sum / n.to_f64()
+            metric = pi.extend(move metric, [("controlMean", pi.decimal(x)), ("treatmentMean", pi.decimal(y)), ("meanDelta", difference(y, x))])
+        }
+        report = pi.extend(move report, [(field.clone(), metric)])
+    }
+    report
+}
+
+priv fn totals(observations: std.json.Value, variant: str) -> std.json.Value {
+    let runs = 0u64
+    let totals = Map.new<str, Total>()
+    let metrics = fields()
+    for observation in pi.items(observations) {
+        if pi.text(observation, "variant") != variant { continue }
+        runs += 1
+        for field in metrics {
+            if !pi.has(observation, field) { continue }
+            let i = totals.ensure(field.clone(), Total {})
+            totals.with_value_mut(i) { mut total => total.add(pi.real(observation, field)) }
+        }
+    }
+    let result = pi.obj([("variant", .Str(variant.clone())), ("runs", pi.number(runs))])
+    for field in metrics {
+        let total = totals.lookup(field) ?? Total {}
+        let value = if total.available > 0 { pi.decimal(total.sum) } else { std.json.Value.Null }
+        let summary = pi.obj([("availableRuns", pi.number(total.available)), ("total", value)])
+        result = pi.extend(move result, [(field.clone(), summary)])
+    }
+    result
+}

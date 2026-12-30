@@ -32,20 +32,18 @@ pub fn Agent.system(agent: Agent, context: std.json.Value, now: u64) -> std.json
         }
     }
     let desired = agent.hook("sections", agent.sections.clone())
-    let patch = Vec.new<(str, std.json.Value)>()
-    for key in pi.keys(shown) {
-        if pi.field(shown, key) != pi.field(desired, key) { patch.push((key.clone(), pi.field(desired, key))) }
-    }
-    for key in pi.keys(desired) { if !pi.has(shown, key) { patch.push((key.clone(), pi.field(desired, key))) } }
+    let patch = pi.ai.prompt_changes(shown, desired)
     let removed = Vec.new<std.json.Value>()
     let added = Vec.new<std.json.Value>()
     for tool in tools {
         if !unchanged(tool, agent.offered) { removed.push(pi.obj([("name", pi.field(tool, "name"))])) }
     }
     for tool in agent.offered { if !unchanged(tool, tools) { added.push(tool.clone()) } }
-    if !baseline && removed.is_empty() && added.is_empty() && patch.is_empty() { return .Null }
+    if !baseline && removed.is_empty() && added.is_empty() && patch.is_null() { return .Null }
     let msg = pi.ai.system("", [], now)
-    if baseline || !patch.is_empty() { msg = pi.extend(move msg, [("sections", pi.obj(move patch))]) }
+    if baseline || !patch.is_null() {
+        msg = pi.extend(move msg, [("sections", if patch.is_null() { pi.obj([]) } else { patch })])
+    }
     if !removed.is_empty() { msg = pi.extend(move msg, [("toolsRemoved", pi.array(move removed))]) }
     if !added.is_empty() { msg = pi.extend(move msg, [("toolsAdded", pi.array(move added))]) }
     let record = pi.durable.entry("pi.system", move msg)

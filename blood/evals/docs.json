@@ -1,0 +1,138 @@
+[
+  {
+    "name": "Create a project prompt template > creates, reloads, and invokes /current-time",
+    "file": "evals/prompt-templates.docs.json",
+    "steps": [
+      {
+        "type": "prompt",
+        "content": "This project is already trusted. Add a /current-time prompt template for this project containing exactly: Tell me the current time and timezone."
+      },
+      {
+        "type": "reload"
+      },
+      {
+        "type": "prompt",
+        "content": "/current-time"
+      }
+    ],
+    "inspect": {
+      "prompt": "current-time"
+    },
+    "expected": {
+      "promptScopes": [
+        "project"
+      ],
+      "promptDiagnostics": [],
+      "skills": [],
+      "projectFile": true,
+      "userFile": false,
+      "expanded": "Tell me the current time and timezone."
+    }
+  },
+  {
+    "name": "Create a user prompt template > creates, reloads, and invokes /current-time",
+    "file": "evals/prompt-templates.docs.json",
+    "steps": [
+      {
+        "type": "prompt",
+        "content": "Make a /current-time prompt template available in all my Pi sessions containing exactly: Tell me the current time and timezone."
+      },
+      {
+        "type": "reload"
+      },
+      {
+        "type": "prompt",
+        "content": "/current-time"
+      }
+    ],
+    "inspect": {
+      "prompt": "current-time"
+    },
+    "expected": {
+      "promptScopes": [
+        "user"
+      ],
+      "promptDiagnostics": [],
+      "skills": [],
+      "projectFile": false,
+      "userFile": true,
+      "expanded": "Tell me the current time and timezone."
+    }
+  },
+  {
+    "name": "Add model to existing provider > adds the model without replacing existing models",
+    "file": "evals/models.docs.json",
+    "steps": [
+      {
+        "type": "prompt",
+        "content": "Configure this running Pi installation with a new `openai/fixture-chat` model. Do not create project-local configuration. Show it as “Fixture Chat”. It accepts text, supports reasoning, has a 32,768-token context window and a 4,096-token maximum output, and has no usage cost."
+      },
+      {
+        "type": "reload"
+      }
+    ],
+    "inspect": {
+      "model": {
+        "provider": "openai",
+        "id": "fixture-chat"
+      }
+    },
+    "expected": {
+      "existingModelsPreserved": true
+    },
+    "schema": {
+      "type": "object",
+      "required": [
+        "model"
+      ],
+      "properties": {
+        "model": {
+          "type": "object",
+          "required": [
+            "id",
+            "name",
+            "provider",
+            "reasoning",
+            "input",
+            "cost",
+            "contextWindow",
+            "maxTokens"
+          ],
+          "properties": {
+            "id": {
+              "const": "fixture-chat"
+            },
+            "name": {
+              "const": "Fixture Chat"
+            },
+            "provider": {
+              "const": "openai"
+            },
+            "reasoning": {
+              "const": true
+            },
+            "input": {
+              "const": [
+                "text"
+              ]
+            },
+            "cost": {
+              "const": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0
+              }
+            },
+            "contextWindow": {
+              "const": 32768
+            },
+            "maxTokens": {
+              "const": 4096
+            }
+          }
+        }
+      }
+    }
+  }
+]

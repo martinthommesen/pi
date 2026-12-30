@@ -1,0 +1,166 @@
+// Compose Pi's ordered prompt sections. Model and cwd are bound at the time of a model or session change.
+namespace pi.coding
+
+pub struct Prompt {
+    preamble: str = "",
+    selected: Vec<str> = [],
+    hidden: Vec<str> = [],
+    snippets: std.json.Value = .Null,
+    guidelines: std.json.Value = .Null,
+    extra: Vec<str> = [],
+    docs: str = "",
+    addendum: str = "",
+    context: Vec<(str, str)> = [],
+    skills: str = "",
+    custom: std.json.Value = .Null,
+}
+
+/// Build reusable ordered sections before rendering them into one provider request.
+pub fn Prompt.sections(p: Prompt) -> std.json.Value fails { pi.core.Error } {
+    let parts = pi.obj([])
+    if !p.preamble.is_empty() { parts = pi.extend(move parts, [("preamble", .Str(p.preamble.clone()))]) }
+    else {
+        let text = "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code."
+        parts = pi.obj([("preamble", .Str(text))])
+        let visible = Vec.new<str>()
+        let descriptions = Vec.new<str>()
+        for key in p.selected {
+            if p.hidden.contains(key) { continue }
+            visible.push(key.clone())
+            let description = pi.text(p.snippets, key)
+            if !description.is_empty() { descriptions.push("- $key: $description") }
+        }
+        if descriptions.is_empty() { descriptions.push("(none)") }
+        let tools = "${std.text.join(descriptions, "\n")}\n\nAdditional tools may be available."
+        section(mut parts, "tools", tools)
+        section(mut parts, "rules", rules(p, visible))
+        if !p.docs.is_empty() { section(mut parts, "docs", routing(p.docs)) }
+    }
+    if !p.addendum.is_empty() { section(mut parts, "addendum", p.addendum) }
+    if !p.context.is_empty() {
+        let body = "Project-specific instructions and guidelines:"
+        for pair in p.context { body.push("\n\n<project_instructions path=\"${pair.0}\">\n${pair.1}\n</project_instructions>") }
+        section(mut parts, "project_context", body)
+    }
+    if (p.selected.contains("read") || p.selected.contains("bash")) && !p.skills.trim().is_empty() {
+        section(mut parts, "skills", p.skills.trim())
+    }
+    for tag in pi.keys(p.custom) {
+        if !valid_tag(tag) { fail invalid("Invalid system prompt section name: $tag") }
+        let content = pi.text(p.custom, tag)
+        if !content.is_empty() { section(mut parts, tag, content) }
+    }
+    parts
+}
+
+priv fn section(mut parts: std.json.Value, key: str, text: str) {
+    parts = pi.extend(parts.clone(), [(key.clone(), .Str("<$key>\n$text\n</$key>"))])
+}
+
+priv fn valid_tag(tag: str) -> bool {
+    if tag.is_empty() || tag == "preamble" { return false }
+    for i in 0..tag.len {
+        let ch = tag.byte(i)
+        if ch >= 97 && ch <= 122 { continue }
+        if i == 0 || (ch != 95 && ch != 45 && !std.text.is_ascii_digit(ch)) { return false }
+    }
+    true
+}
+
+priv fn rules(p: Prompt, visible: Vec<str>) -> str {
+    let lines = Vec.new<str>()
+    let bash = visible.contains("bash")
+    let pwsh = visible.contains("powershell")
+    if (bash || pwsh) && !visible.contains("grep") && !visible.contains("find") && !visible.contains("ls") {
+        if bash && pwsh { lines.push("Use bash or PowerShell for file operations like listing, searching, and finding files") }
+        else if pwsh { lines.push("Use PowerShell for file operations like listing, searching, and finding files") }
+        else { lines.push("Use bash for file operations like ls, rg, find") }
+    }
+    for tool in visible { lines.append_cloned(pi.string_list(pi.field(p.guidelines, tool))) }
+    lines.append_cloned(p.extra)
+    lines.push("Be concise in your responses")
+    lines.push("Show file paths clearly when working with files")
+    let result = Vec.new<str>()
+    for line in lines {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() && !result.contains("- $trimmed") { result.push("- $trimmed") }
+    }
+    std.text.join(result, "\n")
+}
+
+priv fn routing(root: str) -> str {
+    let home = root.replace("\\", "/")
+    "Pi documentation (read only when the user asks about the harness itself, its SDK, extensions, themes, skills, or TUI):\n- Main documentation: $home/README.md\n- Additional docs: $home/docs\n- Examples: $home/examples\n- Resolve references relative to the documentation directory. Read the relevant pages and examples before changing Pi.\n- See docs/models.md, docs/custom-provider.md, docs/prompt-templates.md, docs/skills.md, docs/extensions.md, docs/themes.md, docs/tui.md, docs/keybindings.md, docs/sdk.md, docs/packages.md, docs/environment-variables.md, docs/mcp.md and docs/codemode.md."
+}
+
+/// Render the current nonempty prompt sections in insertion order.
+pub fn render_prompt(parts: std.json.Value) -> str {
+    let sections = Vec.new<str>()
+    for key in pi.keys(parts) {
+        let text = pi.text(parts, key)
+        if !text.is_empty() { sections.push(text) }
+    }
+    std.text.join(sections, "\n\n")
+}
+
+priv fn identity(prefix: str, model: pi.ai.Model, cwd: str) -> str {
+    let result = prefix.clone()
+    if !model.id.is_empty() {
+        let name = if model.name.is_empty() { model.id.clone() } else { model.name.clone() }
+        let id = if name == model.id { "" } else { "id: ${model.id}, " }
+        result.push("\n\n<model>\nYou are powered by the model $name (${id}provider: ${model.provider}).\n</model>")
+    }
+    result.push("\n\n<cwd>\n${cwd.replace("\\", "/")}\n</cwd>")
+    result
+}
+
+priv fn contribution(mut p: Prompt, tool: std.json.Value) {
+    let key = pi.text(tool, "name")
+    let snippet = match key {
+        "read" => "Read file contents"
+        "ls" => "List directory contents"
+        "write" => "Create or overwrite files"
+        "edit" => "Make precise file edits with exact text replacement, including multiple disjoint edits in one call"
+        "powershell" => "Execute PowerShell commands"
+        "bash" => "Execute bash commands (ls, grep, find, etc.)"
+        "grep" => "Search file contents for patterns (respects .gitignore)"
+        "find" => "Find files by glob pattern (respects .gitignore)"
+        _ => pi.text(tool, "description").split("\n")[0].clone()
+    }
+    p.snippets = pi.extend(p.snippets.clone(), [(key.clone(), .Str(snippet))])
+    let guides: Vec<str> = match key {
+        "read" => ["Use read to examine files instead of cat or sed."]
+        "write" => ["Use write only for new files or complete rewrites."]
+        "powershell" | "bash" => ["You can inspect PI_* environment variables for current model and session details."]
+        "edit" => [
+            "Use edit for targeted changes. Batch changes to one file in a single call.",
+            "Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping. Merge nearby changes without including large unchanged regions.",
+        ]
+        _ => []
+    }
+    p.guidelines = pi.extend(p.guidelines.clone(), [(key.clone(), pi.strings(guides))])
+    p.selected.push(key)
+}
+
+test "system prompts hide indirect tools, deduplicate rules and preserve independently changeable sections" {
+    let prompt = Prompt {
+        docs: "/opt/pi", skills: "Read relevant instructions", extra: [" rule ", "rule", ""],
+        hidden: ["read"], context: [("AGENTS.md", "Keep changes small.")],
+    }
+    contribution(mut prompt, pi.obj([("name", .Str("read"))]))
+    contribution(mut prompt, pi.obj([("name", .Str("ls"))]))
+    let parts = prompt.sections()?
+    assert !pi.text(parts, "tools").contains("read:") && pi.text(parts, "tools").contains("ls:")
+    assert pi.text(parts, "rules").split("- rule").len() == 2
+    assert pi.has(parts, "skills") && pi.has(parts, "project_context")
+    let model = pi.ai.Model { id: "alpha", name: "Demo", provider: "ex", api: "", base_url: "" }
+    let text = identity(render_prompt(parts), model, "/test")
+    assert text.contains("\n<model>\nYou are powered by the model Demo (id: alpha, provider: ex).")
+    assert text.ends_with("<cwd>\n/test\n</cwd>")
+    assert pi.ai.prompt_changes(parts, parts).is_null()
+    prompt.docs = ""
+    let change = pi.ai.prompt_changes(parts, prompt.sections()?)
+    assert pi.keys(change).len == 1 && pi.has(change, "docs") && pi.field(change, "docs").is_null()
+    prompt.custom = pi.obj([("preamble", .Str("custom"))])
+    assert (try prompt.sections()).is_err()
+}

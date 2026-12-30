@@ -1,0 +1,13 @@
+Package {
+    name: "pi.eval"
+    entry: "pi.eval.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "pi.core" }
+        Dep { name: "pi.evals" }
+        Dep { name: "pi.env", allow_ffi: true, caps: [.Env, .Fs] }
+        Dep { name: "pi.coding", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Process] }
+        Dep { name: "pi.ai", allow_ffi: true, caps: [.Env, .Fs] }
+        Dep { name: "pi.schema" }
+    ]
+}

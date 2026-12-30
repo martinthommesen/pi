@@ -7,6 +7,8 @@ pub struct Credentials {
     stored: std.json.Value = .Null,
     runtime: str = "",
     runtime_provider: str = "",
+    // A host can resolve credentials once and transfer only the chosen provider's access to an isolated worker.
+    resolved: Option<Access> = .None,
 }
 
 pub struct Access {
@@ -27,6 +29,7 @@ pub fn credentials(dir: str, runtime: str = "", provider: str = "") -> Credentia
 }
 
 priv fn key_of(c: Credentials, name: str) -> Access needs { std.sys.Env } {
+    if name == c.runtime_provider && c.resolved is .Some(access) { return access.clone() }
     let config = pi.field(c.providers, name)
     let bearer = pi.flag(config, "authHeader")
     if !c.runtime.is_empty() && (c.runtime_provider.is_empty() || c.runtime_provider == name) {
@@ -102,6 +105,7 @@ pub fn resolve_secret(value: str) -> str needs { std.sys.Process, std.sys.Env, s
 }
 
 pub fn Credentials.resolve(c: Credentials, m: Model) -> Access needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { pi.core.Error } {
+    if m.provider == c.runtime_provider && c.resolved is .Some(access) { return access.clone() }
     let a = key_of(c, m.provider)
     if a.source == "auth.json" || a.source == "models.json" { a.key = resolve_secret(a.key)? }
     let h = pi.merge(pi.field(pi.field(c.providers, m.provider), "headers"), m.headers)

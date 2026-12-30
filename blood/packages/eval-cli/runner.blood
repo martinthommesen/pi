@@ -1,0 +1,98 @@
+// Plan both arms from the same immutable case list and persist each observation before starting the next.
+namespace pi.eval
+
+priv fn compare(flags: std.json.Value) -> u8 needs {
+    std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc,
+} fails { pi.core.Error, std.sys.IoError } {
+    let selection = selection(flags)?
+    let defs = filter(json(required(flags, "--cases")?)?, pi.text(flags, "--testNamePattern"))?
+    let cases = pi.evals.discover(defs)?
+    if cases.is_empty() { fail invalid("No documentation eval cases matched the selection.") }
+    let tasks = pi.evals.plan(cases, reference(selection), selection.n)?
+    let scenarios = Map.new<str, std.json.Value>()
+    for row in pi.items(defs) {
+        if pi.items(pi.field(row, "steps")).is_empty() { fail invalid("Every case needs a nonempty steps array.") }
+        if pi.keys(pi.field(row, "expected")).is_empty() && !pi.has(row, "schema") { fail invalid("Every case needs expected output or a schema.") }
+        if pi.has(row, "schema") { let _ = pi.schema.compile(pi.field(row, "schema"))? }
+        scenarios.insert(pi.text(row, "name"), row.clone())
+    }
+    let variants = images(flags)?
+    let network = pi.text(flags, "--network", "bridge")
+    let access = request(flags, selection)?
+    let dir = if pi.has(flags, "--artifact-dir") { pi.text(flags, "--artifact-dir") }
+        else { pi.env.join(".eval", "${pi.iso_time(pi.now()).replace(":", "-")}_${pi.uuid()?}") }
+    if std.sys.Fs.exists(dir)? { fail invalid("Artifact directory already exists: $dir") }
+    pi.env.ensure_parent(dir)?
+    std.sys.Fs.create_dir(dir)?
+    let plan = pi.evals.expected(tasks)
+    let files = Vec.new<str>()
+    let identities = Vec.new<std.json.Value>()
+    for c in cases {
+        if !files.contains(c.file) { files.push(c.file.clone()) }
+        identities.push(pi.obj([("evalSet", .Str(c.set.clone())), ("caseId", .Str(c.id.clone())), ("file", .Str(c.file.clone()))]))
+    }
+    let protocol = pi.obj([
+        ("schemaVersion", pi.number(1)), ("model", .Str(reference(selection))), ("runsPerVariant", pi.number(selection.n)),
+        ("images", variants.clone()), ("files", pi.strings(files)), ("cases", pi.array(move identities)),
+        ("caseDigest", .Str(pi.evals.digest(defs))), ("tasks", plan.clone()),
+    ])
+    let digest = pi.evals.digest(protocol)
+    save(dir, "protocol.json", pi.extend(protocol, [("protocolDigest", .Str(digest.clone()))]))?
+    save(dir, "expected-runs.json", plan)?
+    let runs = Vec.new<std.json.Value>()
+    let rows = ""
+    for t in tasks {
+        let .Some(row) = scenarios.get_view(t.scenario.name()) else { fail invalid("Missing planned case") }
+        let progress = "[${runs.len() + 1}/${tasks.len()}] ${t.scenario.name()} | ${t.variant} | ${t.model} | run ${t.run}"
+        std.sys.Stdio.eprintln(pi.visible(progress))
+        let observed = match try isolated(variants, t, row, access, network) {
+            .Ok(run) => {
+                let report = pi.evals.result(t, run, grade(row, run)?)
+                save(dir, "tasks/${t.session_id()}/vitest.json", report)?
+                pi.evals.observe(t, report)
+            }
+            .Err(e) => { std.sys.Stdio.eprintln(pi.visible(e.message)); pi.evals.errored(t) }
+        }
+        persist(dir, t, observed)?
+        rows.push("${observed.value.encode()}\n")
+        pi.env.save_private(pi.env.join(dir, "observations.jsonl"), rows)?
+        runs.push(observed.value)
+    }
+    let report = pi.evals.summarize(digest, plan, pi.array(runs))?
+    std.sys.Stdio.eprintln("Artifacts: ${pi.visible(dir)}")
+    publish(dir, report, pi.flag(flags, "--json"))?
+}
+
+priv fn save(dir: str, file: str, item: std.json.Value) needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error } {
+    pi.env.save_private(pi.env.join(dir, file), "${item.encode()}\n")?
+}
+
+priv fn filter(items: std.json.Value, pattern: str) -> std.json.Value fails { pi.core.Error } {
+    if pattern.is_empty() { return items.clone() }
+    let schema = pi.obj([("type", .Str("string")), ("pattern", .Str(pattern.clone()))])
+    let matcher = pi.schema.compile(schema)?
+    let selected = Vec.new<std.json.Value>()
+    for item in pi.items(items) {
+        if matcher.check(pi.field(item, "name")) { selected.push(item.clone()) }
+    }
+    pi.array(move selected)
+}
+
+priv fn grade(scenario: std.json.Value, run: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    if !pi.items(pi.field(run, "errors")).is_empty() { return .Null }
+    let output = pi.field(run, "output")
+    let expected = pi.field(scenario, "expected")
+    for name in pi.keys(expected) {
+        if !pi.has(output, name) || !pi.schema.equal(pi.field(output, name), pi.field(expected, name)) { return pi.number(0) }
+    }
+    if pi.has(scenario, "schema") && !pi.schema.compile(pi.field(scenario, "schema"))?.check(output) { return pi.number(0) }
+    for call in pi.items(pi.field(scenario, "tools")) {
+        let found = for event in pi.items(pi.field(pi.field(run, "session"), "events")) {
+            if pi.text(event, "type") != "tool_call" || pi.text(event, "name") != pi.text(call, "name") { continue }
+            if pi.has(call, "arguments") && !pi.schema.equal(pi.field(call, "arguments"), pi.field(event, "arguments")) { continue }
+            break true
+        } else { false }
+        if !found { return pi.number(0) }
+    }
+    pi.number(1)
+}

@@ -18,14 +18,27 @@ priv fn reload(mut ui: Ui, a: Args, mut rt: Runtime)
 {
     if rt.busy() { fail invalid("Wait for the current turn to finish") }
     let cfg = config(a, rt.config.dir, rt.config.cwd)?
+    let keys = load_keys(cfg.dir)?
+    rt.reconfigure(a, move cfg)?
+    ui.keys = keys
+    ui.files.clear()
+    appearance(mut ui, a, rt.config.values)
+    if !rt.config.diagnostics.is_empty() { notice(mut ui, std.text.join(rt.config.diagnostics, "\n"), .Warning) }
+    else { notice(mut ui, "Reloaded configuration", .Good) }
+}
+
+/// Reload resources and runtime settings without starting a new session.
+pub fn Runtime.reconfigure(mut rt: Runtime, a: Args, move cfg: Config)
+    needs { std.sys.Fs, std.sys.Env } fails { pi.core.Error }
+{
+    if rt.busy() { fail invalid("Wait for the current turn to finish") }
     let active = enabled(a, cfg.values)?
     let system = system_prompt(a, cfg, active)?
-    let keys = load_keys(cfg.dir)?
     let settings = cfg.values
     rt.registry = registry(a, settings, active, system)
     rt.agent.context.tools = exposed(active, settings)
     rt.active_tools = active
-    rt.agent.context.system = system
+    rt.agent.context.system = identity(system, rt.agent.model, cfg.cwd)
     rt.tools.shell_path = pi.text(settings, "shellPath")
     rt.tools.command_prefix = pi.text(settings, "shellCommandPrefix")
     rt.tools.resize = pi.flag(pi.field(settings, "images"), "autoResize", true)
@@ -35,12 +48,7 @@ priv fn reload(mut ui: Ui, a: Args, mut rt: Runtime)
     rt.agent.all_steering = pi.text(settings, "steeringMode") == "all"
     rt.agent.all_follow_up = pi.text(settings, "followUpMode") == "all"
     if !a.has("models") { rt.scoped_models = pi.string_list(pi.field(settings, "enabledModels")) }
-    ui.keys = keys
-    ui.files.clear()
-    appearance(mut ui, a, settings)
     rt.config = cfg
-    if !rt.config.diagnostics.is_empty() { notice(mut ui, std.text.join(rt.config.diagnostics, "\n"), .Warning) }
-    else { notice(mut ui, "Reloaded configuration", .Good) }
 }
 
 priv fn save_preference(cfg: Config, key: str, move value: std.json.Value)

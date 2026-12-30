@@ -1,0 +1,125 @@
+// Native comparison runner. Planning and report import do not start Docker or request a model.
+namespace pi.eval
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Random } {
+    provide { std.os.Libc } {
+        try { execute(parse(std.os.args())?)? } catch {
+            pi.core.Error { message, .. } => { std.sys.Stdio.eprintln("pi-evals: ${pi.visible(message, true)}"); 1u8 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("pi-evals: ${pi.visible(path)}: ${kind.message()}"); 1u8 }
+        }
+    }
+}
+
+priv fn execute(flags: std.json.Value) -> u8 needs {
+    std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Random,
+} fails { pi.core.Error, std.sys.IoError } {
+    if pi.flag(flags, "--help") {
+        std.sys.Stdio.write_out("Usage: pi-evals smoke [--provider NAME --model ID] [--agent-dir DIR]\n       pi-evals plan --cases FILE [--compare FILE] [--provider NAME --model ID] [--runs-per-variant N]\n       pi-evals observe --task FILE --report FILE [--artifact-dir DIR]\n       pi-evals report --expected FILE --observations FILE [--digest HEX] [--artifact-dir DIR] [--json]\n       pi-evals run --cases FILE [--provider NAME --model ID] [--runs-per-variant N] [--artifact-dir DIR]\n\nThe default model comes from PI_PROVIDER and PI_MODEL.\n")?
+        return 0
+    }
+    let dir = pi.text(flags, "--artifact-dir")
+    match pi.text(flags, "command") {
+        "run" => return compare(flags)?
+        "worker" => {
+            // Only the disposable container has this fixed filesystem layout.
+            if !(std.sys.Fs.exists("/.dockerenv") ?? false) || pi.env.home() != "/tmp/home" {
+                fail invalid("Evaluation workers run inside their Docker image.")
+            }
+            let input = std.sys.Stdio.read_all_bytes(16777216)?
+            let .Ok(data) = try std.json.Value.parse_bytes(input.view_of()) else { fail invalid("Invalid worker request") }
+            write(worker(data, "/tmp")?)?
+        }
+        "smoke" => {
+            let selection = selection(flags)?
+            let step = pi.obj([("type", .Str("prompt")), ("content", .Str("What's the capital of France? Respond with only the city name."))])
+            let scenario = pi.obj([("steps", pi.array([step]))])
+            let data = pi.extend(request(flags, selection)?, [("scenario", scenario), ("variant", .Str("smoke"))])
+            let root = pi.env.join(std.sys.temp_dir(), "pi-eval-${pi.uuid()?}")
+            std.sys.Fs.create_dir(root)?
+            let outcome = try worker(data, root)
+            if std.sys.Fs.exists(root)? { std.sys.Fs.remove_tree(root)? }
+            let run = match outcome { .Ok(value) => value.clone(), .Err(e) => fail e.clone() }
+            let correct = pi.text(pi.field(run, "output"), "response").trim() == "Paris" && pi.items(pi.field(run, "errors")).is_empty() &&
+                pi.count(pi.field(run, "usage"), "totalTokens") > 0
+            write(run)?
+            if !correct { return 1 }
+        }
+        "plan" => {
+            let cases = pi.evals.discover(filter(json(required(flags, "--cases")?)?, pi.text(flags, "--testNamePattern"))?)?
+            if pi.has(flags, "--compare") { pi.evals.compare_discovery(cases, pi.evals.discover(filter(json(pi.text(flags, "--compare"))?, pi.text(flags, "--testNamePattern"))?)?)? }
+            let selection = selection(flags)?
+            let tasks = pi.evals.plan(cases, reference(selection), selection.n)?
+            write(pi.evals.expected(tasks))?
+        }
+        "observe" => {
+            let task = task(json(required(flags, "--task")?)?)?
+            let path = required(flags, "--report")?
+            let observation = pi.evals.observe(task, json(path) ?? .Null)
+            persist(dir, task, observation)?
+            write(observation.value)?
+        }
+        "report" => {
+            let tasks = json(required(flags, "--expected")?)?
+            let runs = observations(required(flags, "--observations")?)?
+            let report = pi.evals.summarize(pi.text(flags, "--digest"), tasks, runs)?
+            return publish(dir, report, pi.flag(flags, "--json"))?
+        }
+        _ => fail invalid("Expected an eval command. See pi-evals --help.")
+    }
+    0
+}
+
+priv fn observations(path: str) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error } {
+    let raw = pi.env.read_text(path)?
+    if raw.trim().starts_with("[") { return decode(raw, path)? }
+    let runs = Vec.new<std.json.Value>()
+    for line in raw.split("\n") { if !line.trim().is_empty() { runs.push(decode(line, path)?) } }
+    pi.array(move runs)
+}
+
+priv fn persist(dir: str, t: pi.evals.Task, result: pi.evals.Observation)
+    needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    if !dir.is_empty() && result.session is .Some(text) {
+        let path = pi.env.join(dir, "${t.variant}/sessions/${t.session_id()}/session.jsonl")
+        pi.env.save_private(path, text)?
+    }
+}
+
+priv fn publish(dir: str, report: std.json.Value, json_output: bool) -> u8
+    needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { pi.core.Error, std.sys.IoError }
+{
+    let text = pi.evals.format(report)
+    if !dir.is_empty() {
+        pi.env.save_private(pi.env.join(dir, "report.json"), "${report.encode()}\n")?
+        pi.env.save_private(pi.env.join(dir, "report.txt"), "$text\n")?
+    }
+    if json_output { write(report)? }
+    else { std.sys.Stdio.write_out("${pi.visible(text, true)}\n")? }
+    if pi.items(pi.field(report, "blockedPairs")).is_empty() { 0 } else { 1 }
+}
+
+priv fn write(value: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${value.encode()}\n")?
+}
+
+priv fn json(path: str) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error } {
+    decode(pi.env.read_text(path)?, path)?
+}
+
+priv fn decode(text: str, path: str) -> std.json.Value fails { pi.core.Error } {
+    let .Ok(data) = try std.json.Value.parse(text) else { fail invalid("Invalid JSON in $path") }
+    data
+}
+
+priv fn task(item: std.json.Value) -> pi.evals.Task fails { pi.core.Error } {
+    let scenario = pi.evals.Case { file: pi.text(item, "file"), set: pi.text(item, "evalSet"), id: pi.text(item, "caseId") }
+    let variant = pi.text(item, "variant")
+    if variant != pi.evals.CONTROL && variant != pi.evals.TREATMENT { fail invalid("Invalid variant") }
+    let run = pi.count(item, "runNumber")
+    let model = pi.text(item, "model")
+    if scenario.set.is_empty() || scenario.id.is_empty() || run == 0 || !model.contains("/") { fail invalid("Invalid task identity") }
+    pi.evals.Task { scenario, run, model, variant }
+}
+
+priv fn invalid(message: str) -> pi.core.Error { pi.core.Error { message: message.clone(), code: "EvalError" } }

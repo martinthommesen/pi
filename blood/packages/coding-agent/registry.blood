@@ -152,7 +152,7 @@ priv fn register(mut rt: Runtime) {
     rt.registry.candidates = candidates
     rt.active_tools = active
     rt.agent.context.tools = exposed(direct, rt.config.values)
-    rt.agent.context.system = rt.registry.system.clone()
+    rt.agent.context.system = identity(rt.registry.system, rt.agent.model, rt.config.cwd)
     if !section.is_empty() {
         let tag = if has_script { "codemode" } else { "mcp_servers" }
         rt.agent.context.system.push("\n\n<$tag>$section\n</$tag>")

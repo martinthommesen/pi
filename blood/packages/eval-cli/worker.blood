@@ -1,0 +1,162 @@
+// Run only the selected model in one disposable workspace. The host retains all grading data.
+namespace pi.eval
+
+priv struct Driver {
+    auth: pi.ai.Credentials,
+    args: pi.coding.Args,
+    started: u64,
+    scenario: std.json.Value,
+    variant: str,
+}
+
+priv fn request(options: std.json.Value, selection: Selection) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc } fails { pi.core.Error }
+{
+    let dir = pi.text(options, "--agent-dir", pi.env.variable("PI_CODING_AGENT_DIR", pi.env.join(pi.env.home(), ".pi/agent")))
+    let credentials = pi.ai.credentials(dir)?
+    let catalog = pi.ai.catalog()?
+    catalog.apply(credentials.providers)?
+    let .Some(model) = catalog.find(selection.provider, selection.model) else { fail invalid("Unknown model ${reference(selection)}") }
+    let auth = credentials.resolve(model)?
+    pi.obj([
+        ("model", model.describe()), ("key", .Str(auth.key)), ("bearer", .Bool(auth.bearer)),
+        ("account", .Str(auth.account)), ("headers", auth.headers),
+    ])
+}
+
+priv fn worker(data: std.json.Value, root: str) -> std.json.Value needs {
+    std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.os.Libc,
+} fails { pi.core.Error } {
+    let variant = pi.text(data, "variant")
+    let descriptor = pi.field(data, "model")
+    let provider = pi.text(descriptor, "provider")
+    let model = pi.ai.model_from(provider, descriptor)?
+    let access = pi.ai.Access {
+        source: "runtime", key: pi.text(data, "key"), bearer: pi.flag(data, "bearer"), account: pi.text(data, "account"),
+        headers: pi.field(data, "headers"),
+    }
+    let auth = pi.ai.Credentials { runtime_provider: provider.clone(), resolved: .Some(access) }
+    let scenario = pi.field(data, "scenario")
+    let cwd = pi.env.join(root, "workspace")
+    let dir = pi.env.join(root, "home/.pi/agent")
+    let flags: Vec<str> = [
+        "--provider", provider, "--model", model.id.clone(), "--thinking", "off", "--max-turns", "64",
+        "--session-dir", pi.env.join(root, "sessions"), "--approve", "--no-mcp", "--no-extensions", "--no-context-files",
+    ]
+    if variant == "smoke" { flags.push("--no-tools") }
+    else { flags.append_cloned(["--tools", "read,write,edit,grep,find,ls"]) }
+    let driver = Driver {
+        auth, args: pi.coding.parse_args(flags)?, started: std.sys.Clock.now(), scenario, variant,
+    }
+    if (std.sys.Fs.exists(cwd) ?? true) || (std.sys.Fs.exists(dir) ?? true) { fail invalid("Evaluation requires a fresh workspace and home.") }
+    if (try pi.env.mkdirs(dir)) is .Err(e) { fail pi.env.io_error(e) }
+    seed(cwd, pi.field(driver.scenario, "workspaceFiles"))?
+    let catalog = pi.ai.Catalog { models: [model] }
+    let rt = pi.coding.runtime(driver.args, dir, cwd, catalog, driver.auth)?
+    let engine = pi.coding.Engine.new()
+    defer pi.coding.Engine.close(move engine)
+    let answer = ""
+    let errors = Vec.new<std.json.Value>()
+    match try drive(driver, mut rt, mut engine) {
+        .Ok(value) => answer = value
+        .Err(e) => errors.push(pi.obj([("name", .Str("EvalError")), ("message", .Str(e.message.clone()))]))
+    }
+    let inspected = match try inspect(driver, rt) {
+        .Ok(value) => value
+        .Err(e) => {
+            errors.push(pi.obj([("name", .Str("InspectionError")), ("message", .Str(e.message.clone()))]))
+            std.json.Value.Null
+        }
+    }
+    let elapsed = (std.sys.Clock.now() - driver.started).to_f64() / 1000000.0
+    let output = pi.extend(inspected, [("response", .Str(answer))])
+    diagnostics(rt, move output, move errors, elapsed)
+}
+
+priv fn seed(cwd: str, files: std.json.Value) needs { std.sys.Fs } fails { pi.core.Error } {
+    if (try pi.env.mkdirs(cwd)) is .Err(e) { fail pi.env.io_error(e) }
+    for name in pi.keys(files) {
+        let path = fixture(cwd, name)?
+        let .Some(text) = pi.field(files, name).as_str() else { fail invalid("Invalid file content for $name") }
+        if (try pi.env.write_file(path, text, .CreateNew, true, 0o600)) is .Err(e) { fail pi.env.io_error(e) }
+    }
+}
+
+priv fn fixture(cwd: str, name: str) -> str fails { pi.core.Error } {
+    if name.is_empty() || name.contains("\x00") || name.contains(":") || name.contains("\\") { fail invalid("Invalid workspace fixture: $name") }
+    for component in name.split("/") {
+        if component.is_empty() || component == ".." || component == "." { fail invalid("Fixture must stay inside the workspace: $name") }
+    }
+    pi.env.join(cwd, name)
+}
+
+priv fn drive(driver: Driver, mut rt: pi.coding.Runtime, mut e: pi.coding.Engine) -> str needs {
+    std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.os.Libc,
+} fails { pi.core.Error } {
+    let answer = ""
+    let prompted = false
+    let deadline = driver.started + 600000000000
+    for step in pi.items(pi.field(driver.scenario, "steps")) {
+        let kind = pi.text(step, "type")
+        if kind == "reload" {
+            let cfg = pi.coding.config(driver.args, rt.config.dir, rt.config.cwd)?
+            rt.reconfigure(driver.args, move cfg)?
+            continue
+        }
+        if kind != "prompt" { fail invalid("Invalid evaluation step: $kind") }
+        if driver.variant != "smoke" { pi.evals.verify_prompt(rt.agent.context.system, driver.variant)? }
+        let text = pi.text(step, "content")
+        if text.trim().is_empty() { fail invalid("Empty prompt") }
+        prompted = true
+        e.prompt(mut rt, pi.ai.user(.Str(text), pi.now()))?
+        loop {
+            if std.sys.Clock.now() >= deadline {
+                e.abort(mut rt)
+                let _ = e.events(mut rt)?
+                fail invalid("Agent run timed out")
+            }
+            e.poll(mut rt, driver.auth, 5000000)
+            let _ = e.events(mut rt)?
+            if !rt.busy() { break }
+        }
+        let last = rt.agent.last
+        let reason = pi.text(last, "stopReason")
+        if reason != "stop" && reason != "toolUse" { fail invalid(pi.text(last, "errorMessage", "Unexpected stop reason: $reason")) }
+        answer = pi.ai.message_text(last)
+        if answer.is_empty() && reason == "stop" { fail invalid("Agent produced no assistant text") }
+    }
+    if !prompted { fail invalid("Expected at least one prompt step") }
+    answer
+}
+
+priv fn diagnostics(rt: pi.coding.Runtime, move output: std.json.Value, move errors: Vec<std.json.Value>, elapsed: f64)
+    -> std.json.Value
+{
+    let stats = pi.coding.stats(rt)
+    let tokens = pi.field(stats, "tokens")
+    let model = rt.agent.model
+    let metadata = pi.obj([("cacheReadTokens", pi.field(tokens, "cacheRead")), ("cacheWriteTokens", pi.field(tokens, "cacheWrite"))])
+    let prices = pi.field(model.metadata, "cost")
+    let tiers = pi.items(pi.field(prices, "tiers")).to_vec()
+    tiers.push(prices)
+    for tier in tiers {
+        if pi.real(tier, "input") > 0.0 || pi.real(tier, "output") > 0.0 || pi.real(tier, "cacheRead") > 0.0 || pi.real(tier, "cacheWrite") > 0.0 {
+            metadata = pi.extend(move metadata, [("estimatedCostUsd", pi.field(stats, "cost"))])
+            break
+        }
+    }
+    let usage = pi.obj([
+        ("provider", .Str(model.provider.clone())), ("model", .Str(model.id.clone())),
+        ("inputTokens", pi.field(tokens, "input")), ("outputTokens", pi.field(tokens, "output")), ("totalTokens", pi.field(tokens, "total")),
+        ("toolCalls", pi.field(stats, "toolCalls")), ("metadata", metadata),
+    ])
+    let snapshot = "${rt.session.header.encode()}\n"
+    for entry in rt.session.entries { snapshot.push("${entry.encode()}\n") }
+    let artifacts = pi.obj([("runId", .Str(rt.session.id())), ("piSessionJsonl", .Str(snapshot))])
+    let hash = std.enc.hex_32(std.crypto.sha256(rt.agent.context.system))
+    pi.obj([
+        ("output", output), ("session", pi.evals.transcript(rt.agent.context.messages)), ("usage", usage),
+        ("timings", pi.obj([("totalMs", pi.decimal(elapsed))])), ("metadata", pi.obj([("systemPromptSha256", .Str(hash))])),
+        ("artifacts", artifacts), ("errors", pi.array(move errors)),
+    ])
+}

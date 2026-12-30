@@ -1,0 +1,12 @@
+namespace pi.ai
+
+/// Return a patch that updates changed sections and removes vanished ones.
+pub fn prompt_changes(previous: std.json.Value, current: std.json.Value) -> std.json.Value {
+    let changes = Vec.new<(str, std.json.Value)>()
+    for key in pi.keys(current) {
+        if pi.field(previous, key) != pi.field(current, key) { changes.push((key.clone(), pi.field(current, key))) }
+    }
+    for key in pi.keys(previous) { if !pi.has(current, key) { changes.push((key.clone(), .Null)) } }
+    if changes.is_empty() { return .Null }
+    pi.obj(move changes)
+}

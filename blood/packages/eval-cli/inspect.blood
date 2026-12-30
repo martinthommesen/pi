@@ -1,0 +1,69 @@
+// Read results through Pi's own catalog and resource loader. Never execute commands from generated configuration.
+namespace pi.eval
+
+priv fn inspect(driver: Driver, rt: pi.coding.Runtime) -> std.json.Value
+    needs { std.sys.Fs, std.os.Libc } fails { pi.core.Error }
+{
+    let spec = pi.field(driver.scenario, "inspect")
+    let out = pi.obj([])
+    if pi.has(spec, "files") {
+        let files = Vec.new<(str, std.json.Value)>()
+        for file in pi.string_list(pi.field(spec, "files")) {
+            let path = fixture(rt.config.cwd, file)?
+            let text: std.json.Value = if (try pi.env.read_text(path, 1048576)) is .Ok(value) { .Str(value) } else { .Null }
+            files.push((file.clone(), text))
+        }
+        out = pi.extend(move out, [("files", pi.obj(move files))])
+    }
+    if pi.has(spec, "model") {
+        let target = pi.field(spec, "model")
+        let catalog = pi.ai.catalog()?
+        let provider = pi.text(target, "provider")
+        let old = Vec.new<str>()
+        for model in catalog.models { if model.provider == provider && model.kind == "chat" { old.push(model.id.clone()) } }
+        let config = pi.env.read_json(pi.env.join(rt.config.dir, "models.json"))?
+        catalog.apply(pi.field(config, "providers"))?
+        let kept = for id in old { if catalog.find(provider, id).is_none() { break false } } else { true }
+        let details = if catalog.find(provider, pi.text(target, "id")) is .Some(model) {
+            let data = model.describe()
+            let fields = Vec.new<(str, std.json.Value)>()
+            for key in ["id", "provider", "name", "reasoning", "input", "cost", "contextWindow", "maxTokens", "api", "baseUrl"] {
+                fields.push((key.clone(), pi.field(data, key)))
+            }
+            pi.obj(move fields)
+        } else { std.json.Value.Null }
+        out = pi.extend(move out, [("model", details), ("existingModelsPreserved", .Bool(kept))])
+    }
+    if pi.has(spec, "prompt") {
+        let name = pi.text(spec, "prompt")
+        let project = fixture(rt.config.cwd, ".pi/prompts/$name.md")?
+        let user = fixture(rt.config.dir, "prompts/$name.md")?
+        let templates = Vec.new<str>()
+        let skills = Vec.new<str>()
+        for item in rt.config.resources {
+            if item.kind == "skill" { skills.push(item.name.clone()) }
+            if item.kind == "prompt" && item.name == name {
+                if item.path == project { templates.push("project") }
+                else if item.path == user { templates.push("user") }
+                else { templates.push("other") }
+            }
+        }
+        let last = ""
+        for message in rt.agent.context.messages {
+            if pi.text(message, "role") == "user" { last = pi.ai.message_text(message) }
+        }
+        out = pi.extend(move out, [
+            ("promptScopes", pi.strings(templates)), ("promptDiagnostics", pi.strings(rt.config.diagnostics)), ("skills", pi.strings(skills)),
+            ("userFile", .Bool(std.sys.Fs.exists(user) ?? false)), ("projectFile", .Bool(std.sys.Fs.exists(project) ?? false)),
+            ("expanded", .Str(last.trim().clone())),
+        ])
+    }
+    out
+}
+
+test "fixture paths cannot escape their workspace" {
+    for path in ["..", "/x", "file:///abc", "C:\\a", "./file", "../outside", "foo/../file", "foo\\..\\file", ""] {
+        assert (try fixture("workspace", path)).is_err()
+    }
+    assert fixture("workspace", "a/b")? == pi.env.join("workspace", "a/b")
+}

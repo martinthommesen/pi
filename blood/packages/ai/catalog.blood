@@ -74,6 +74,10 @@ pub fn model_from(provider: str, v: std.json.Value) -> Model fails { pi.core.Err
     if base_url.is_empty() && provider != "azure" && api != "azure-openai-responses" { fail settings_error("Missing baseUrl for $provider/$id") }
     let metadata = pi.without(v, ["headers", "apiKey", "provider", "id", "name", "api", "type", "baseUrl", "reasoning", "contextWindow", "maxTokens"])
     if !pi.has(metadata, "input") { metadata = pi.extend(move metadata, [("input", pi.strings(["text"]))]) }
+    if !pi.has(metadata, "cost") {
+        let cost = pi.obj([("input", pi.number(0)), ("output", pi.number(0)), ("cacheRead", pi.number(0)), ("cacheWrite", pi.number(0))])
+        metadata = pi.extend(move metadata, [("cost", cost)])
+    }
     let model = Model {
         provider: provider.clone(), api, name: pi.text(v, "name", id), id, kind, base_url, metadata, headers: pi.field(v, "headers"),
         reasoning: pi.flag(v, "reasoning"), context_window: pi.count(v, "contextWindow", 128000),
@@ -166,7 +170,10 @@ pub fn Catalog.apply(mut c: Catalog, providers: std.json.Value) fails { pi.core.
             let index = c.index(name, id, kind)
             let api = if kind == "chat" { pi.text(config, "api") } else { "" }
             let base = pi.text(config, "baseUrl")
-            if index is .Some(i) {
+            let fallback = if index.is_none() && kind == "chat" {
+                chat_defaults(c, name, pi.text(entry, "api", api))
+            } else { index }
+            if fallback is .Some(i) {
                 if api.is_empty() { api = c.models[i].api.clone() }
                 if base.is_empty() { base = c.models[i].base_url.clone() }
             }
@@ -178,4 +185,32 @@ pub fn Catalog.apply(mut c: Catalog, providers: std.json.Value) fails { pi.core.
             if index is .Some(i) { c.models[i] = move m } else { c.models.push(move m) }
         }
     }
+}
+
+// Model definitions can add chat IDs to an existing provider without restating its API or URL.
+// Only a matching ID may contribute defaults for image and classifier models.
+priv fn chat_defaults(c: Catalog, provider: str, api: str) -> Option<u64> {
+    let preferred: Option<u64> = .None
+    let first: Option<u64> = .None
+    for i in 0..c.models.len() {
+        let m = c.models[i]
+        if m.provider != provider || m.kind != "chat" { continue }
+        if m.api == api { return .Some(i) }
+        if m.api == "openai-completions" && preferred.is_none() { preferred = .Some(i) }
+        if first.is_none() { first = .Some(i) }
+    }
+    if preferred.is_some() { preferred } else { first }
+}
+
+test "an added chat model adopts its provider defaults and keeps all prior models" {
+    let c = Catalog { models: [
+        Model { provider: "a", id: "one", api: "openai-responses", base_url: "https://a.example" },
+        Model { provider: "a", id: "two", api: "openai-completions", base_url: "https://b.example" },
+    ] }
+    c.apply(std.json.Value.parse(r#"{"a":{"models":[{"id":"new"},{"id":"three","api":"openai-responses"}]}}"#)?)?
+    assert c.models.len() == 4 && c.models[2].base_url == "https://b.example"
+    assert c.models[3].base_url == "https://a.example"
+    assert pi.count(pi.field(c.models[3].metadata, "cost"), "input", 42) == 0
+    let image = std.json.Value.parse(r#"{"a":{"models":[{"id":"image","type":"image"}]}}"#)?
+    assert (try c.apply(image)).is_err()
 }

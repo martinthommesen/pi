@@ -1,0 +1,79 @@
+// Normalize one isolated arm. A missing result is different from a judge score of zero.
+namespace pi.evals
+
+pub struct Observation {
+    value: std.json.Value,
+    session: Option<str> = .None,
+}
+
+/// Keep errors in the cohort even when the container wrote no report.
+pub fn errored(task: Task) -> Observation {
+    Observation { value: pi.extend(task.identity(), [("outcome", .Str("errored"))]) }
+}
+
+/// Import an existing Vitest report or a report from the native harness.
+pub fn observe(task: Task, report: std.json.Value) -> Observation {
+    let full = "${task.scenario.set} ${task.scenario.id}"
+    let found: std.json.Value = .Null
+    for suite in pi.items(pi.field(report, "testResults")) {
+        for assertion in pi.items(pi.field(suite, "assertionResults")) {
+            if pi.text(assertion, "fullName") != full { continue }
+            if !found.is_null() { return errored(task) }
+            found = assertion.clone()
+        }
+    }
+    let status = pi.text(found, "status")
+    match status {
+        "skipped" | "todo" | "disabled" => return Observation { value: pi.extend(task.identity(), [("outcome", .Str("skipped"))]) }
+        "pending" => return Observation { value: pi.extend(task.identity(), [("outcome", .Str("pending"))]) }
+        "passed" | "failed" => ()
+        _ => return errored(task)
+    }
+    let meta = pi.field(found, "meta")
+    let run = pi.field(pi.field(meta, "harness"), "run")
+    let usage = pi.field(run, "usage")
+    let output = errored(task)
+    output.session = pi.field(pi.field(run, "artifacts"), "piSessionJsonl").as_str()
+    if "${pi.text(usage, "provider")}/${pi.text(usage, "model")}" != task.model { return output }
+    let metrics = Vec.new<(str, std.json.Value)>()
+    let timings = pi.field(run, "timings")
+    let metadata = pi.field(usage, "metadata")
+    for field in fields() {
+        let valid = match field {
+            "totalMs" => add_metric(mut metrics, timings, field)
+            "cacheReadTokens" | "cacheWriteTokens" | "estimatedCostUsd" => add_metric(mut metrics, metadata, field)
+            _ => add_metric(mut metrics, usage, field)
+        }
+        if !valid { return output }
+    }
+    output.value = pi.extend(output.value, move metrics)
+    if status == "failed" || !pi.items(pi.field(run, "errors")).is_empty() { return output }
+    let score = pi.field(pi.field(meta, "eval"), "avgScore")
+    if score.is_null() { output.value = pi.extend(output.value, [("outcome", .Str("unscored"))]) }
+    else if valid_score(score) {
+        output.value = pi.extend(output.value, [("outcome", .Str("scored")), ("score", score)])
+    }
+    output
+}
+
+priv fn add_metric(mut metrics: Vec<(str, std.json.Value)>, source: std.json.Value, field: str) -> bool {
+    if !pi.has(source, field) { return true }
+    let metric = pi.field(source, field)
+    if !valid_number(metric) { return false }
+    metrics.push((field.clone(), metric))
+    true
+}
+
+priv fn valid_number(n: std.json.Value) -> bool {
+    let .Some(value) = n.as_f64() else { return false }
+    value >= 0.0 && value.is_finite()
+}
+
+priv fn valid_score(n: std.json.Value) -> bool {
+    let .Some(value) = n.as_f64() else { return false }
+    value >= 0.0 && value <= 1.0
+}
+
+priv fn fields() -> Vec<str> {
+    ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "totalTokens", "toolCalls", "totalMs", "estimatedCostUsd"]
+}

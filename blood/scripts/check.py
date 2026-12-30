@@ -9,7 +9,9 @@ from catalog import install
 import compaction_test
 import conpty
 import conversations
+import documents
 import durable_test
+import evals_test
 import mcp_test
 import psychoscript
 import resources_test
@@ -32,6 +34,7 @@ def main():
     BIN.mkdir(exist_ok=True)
     conpty.configure()
     catalog = json.loads(install().read_bytes())
+    documents.install()
     search_tools.install()
     psychoscript.build()
     build("pi.transport.main", "pi-fetch")
@@ -39,6 +42,7 @@ def main():
     daemon = build("pi.envd.main", "pi-env")
     build("pi.stored.main", "pi-store")
     build("pi.durabled.main", "pi-durable")
+    build("pi.eval.main", "pi-evals")
     with tempfile.TemporaryDirectory() as folder:
         version = subprocess.check_output([pi, "--version"], text=True, cwd=folder, timeout=10)
         if version.strip() != "1.12.0":
@@ -66,6 +70,7 @@ def main():
     conversations.main()
     rpc_test.main()
     durable_test.main()
+    evals_test.main()
     mcp_test.main()
     resources_test.main()
     compaction_test.main()

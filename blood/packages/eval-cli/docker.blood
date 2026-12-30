@@ -1,0 +1,84 @@
+// Use pinned local image IDs, read-only filesystems, disposable homes and no host mounts.
+namespace pi.eval
+
+priv fn images(flags: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Random } fails { pi.core.Error }
+{
+    let images = pi.obj([])
+    let seen = Set.new<str>()
+    for variant in [pi.evals.CONTROL, pi.evals.TREATMENT] {
+        let suffix = variant.replace("_", "-")
+        let tag = pi.text(flags, "--$suffix-image", "pi-blood-evals-$suffix:local")
+        let raw = docker(["image", "inspect", "--format", "{{.Id}}", "--", tag.clone()], "", 30000)?
+        let id = raw.trim().clone()
+        if !id.starts_with("sha256:") || id.len != 71 { fail invalid("Invalid Docker image ID for $tag") }
+        if seen.contains(id) { fail invalid("Documentation variants resolved to the same image.") }
+        seen.insert(id.clone())
+        images = pi.extend(move images, [(variant.clone(), pi.obj([("id", .Str(id)), ("name", .Str(tag))]))])
+    }
+    images
+}
+
+priv fn isolated(images: std.json.Value, task: pi.evals.Task, scenario: std.json.Value, access: std.json.Value, network: str)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Random } fails { pi.core.Error }
+{
+    let image = pi.text(pi.field(images, task.variant), "id")
+    let name = "pi-eval-${pi.uuid()?}"
+    let args: Vec<str> = [
+        "run", "--rm", "--name", name.clone(), "--read-only", "--user", "65532:65532", "--cap-drop", "ALL",
+        "--security-opt=no-new-privileges", "--pids-limit", "128", "--memory", "1g",
+        "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,mode=1777,size=256m", "--pull", "never", "--network", network.clone(), "-i", image,
+    ]
+    let source = pi.obj([
+        ("workspaceFiles", pi.field(scenario, "workspaceFiles")), ("inspect", pi.field(scenario, "inspect")),
+        ("steps", pi.field(scenario, "steps")),
+    ])
+    let data = pi.extend(access.clone(), [("variant", .Str(task.variant.clone())), ("scenario", source)])
+    let text = match try docker(args, data.encode(), 660000) {
+        .Ok(text) => text
+        .Err(e) => {
+            // A disconnected CLI can leave the isolated job running until the container deadline.
+            if (try docker(["container", "stop", "--timeout", "1", name], "", 15000)) is .Err(cleanup) {
+                if !cleanup.message.contains("No such container") {
+                    fail invalid("${e.message}. Could not stop evaluation container: ${cleanup.message}")
+                }
+            }
+            fail e
+        }
+    }
+    decode(text, "evaluation worker")?
+}
+
+priv fn docker(args: Vec<str>, stdin: str, timeout: u64) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Random } fails { pi.core.Error }
+{
+    let argv: Vec<str> = ["docker"]
+    argv.append_cloned(args)
+    let job = pi.env.start_job(1, pi.obj([("op", .Str("process")), ("argv", pi.strings(argv)), ("timeoutMs", pi.number(timeout))]))?
+    defer pi.env.Job.kill(move job)
+    if !stdin.is_empty() && !job.write(stdin) { fail invalid("Evaluation worker input too large") }
+    job.end_input()
+    let output = std.bytes.Bytes.new()
+    let errors = std.bytes.Bytes.new()
+    loop {
+        let frames = Vec.new<pi.env.Frame>()
+        let done = job.pump(mut frames)?
+        for item in frames {
+            if item.kind == pi.env.ERROR { fail invalid("Docker process failed or timed out") }
+            if item.kind == pi.env.RESULT && pi.count(item.json, "exitCode", 1) != 0 {
+                let reason = std.text.from_utf8_lossy(errors.view_of())
+                fail invalid("Docker ${args[0]} exited with code ${pi.count(item.json, "exitCode")}. ${reason.trim()}")
+            }
+            if item.kind != pi.env.EVENT { continue }
+            if pi.text(item.json, "stream") == "stderr" {
+                if errors.len() < 4096 { errors.push_bytes(item.payload.view_of()) }
+            } else {
+                if output.len() + item.payload.len() > 67108864 { fail invalid("Evaluation result exceeds 64 MiB") }
+                output.push_bytes(item.payload.view_of())
+            }
+        }
+        if done { break }
+        if frames.is_empty() { std.sys.Clock.sleep(std.time.Duration { ns: 5000000 }) }
+    }
+    std.text.from_utf8_lossy(output.view_of())
+}

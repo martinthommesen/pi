@@ -1,0 +1,6 @@
+Package {
+    name: "pi.evals"
+    deps: [
+        Dep { name: "pi.core" }
+    ]
+}

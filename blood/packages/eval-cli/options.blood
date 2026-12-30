@@ -1,0 +1,58 @@
+// Keep model defaults as a pair. Mixing one flag with a stale environment value could select the wrong provider.
+namespace pi.eval
+
+priv struct Selection { provider: str, model: str, n: u64 }
+
+priv fn reference(s: Selection) -> str { "${s.provider}/${s.model}" }
+
+priv fn selection(options: std.json.Value) -> Selection needs { std.sys.Env } fails { pi.core.Error } {
+    let cli = pi.has(options, "--provider") || pi.has(options, "--model")
+    let p = if cli { required(options, "--provider")? } else { pi.env.variable("PI_PROVIDER") }
+    let m = if cli { required(options, "--model")? } else { pi.env.variable("PI_MODEL") }
+    if p.trim().is_empty() || m.trim().is_empty() { fail invalid("Set PI_PROVIDER and PI_MODEL, or pass --provider and --model.") }
+    let runs = pi.text(options, "--runs-per-variant", pi.env.variable("PI_EVAL_RUNS_PER_VARIANT"))
+    let n = if runs.trim().is_empty() { 1u64 } else { std.num.parse_u64(runs.trim()) ?? 0u64 }
+    if n == 0 || n > 9007199254740991 { fail invalid("Runs per variant must be a positive integer.") }
+    Selection { provider: p.trim().clone(), model: m.trim().clone(), n }
+}
+
+priv fn parse(args: Vec<str>) -> std.json.Value fails { pi.core.Error } {
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" { return pi.obj([("--help", .Bool(true))]) }
+    let flags = pi.obj([("command", .Str(args[0].clone()))])
+    let i = 1u64
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        let name = arg.clone()
+        let value = ""
+        let equals = false
+        if (try std.text.split_once(arg, "=")) is .Ok(pair) {
+            name = pair.before.clone()
+            value = pair.after.clone()
+            equals = true
+        }
+        if name == "-t" { name = "--testNamePattern" }
+        if pi.has(flags, name) { fail invalid("Duplicate option $name") }
+        match name {
+            "--json" | "--help" => {
+                if equals { fail invalid("Unexpected value for $name") }
+                flags = pi.extend(move flags, [(name, .Bool(true))])
+                continue
+            }
+            "--provider" | "--model" | "--runs-per-variant" | "--cases" | "--compare" | "--task" | "--artifact-dir" |
+            "--report" | "--expected" | "--observations" | "--digest" | "--testNamePattern" | "--agent-dir" |
+            "--with-docs-image" | "--without-docs-image" | "--network" => ()
+            _ => fail invalid("Unsupported eval argument: $arg")
+        }
+        if !equals && i < args.len() && !args[i].starts_with("--") { value = args[i].clone(); i += 1 }
+        if value.is_empty() { fail invalid("Missing value for $name") }
+        flags = pi.extend(move flags, [(name, .Str(value))])
+    }
+    flags
+}
+
+priv fn required(flags: std.json.Value, name: str) -> str fails { pi.core.Error } {
+    let value = pi.text(flags, name)
+    if value.trim().is_empty() { fail invalid("Missing option $name") }
+    value
+}

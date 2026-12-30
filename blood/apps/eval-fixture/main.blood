@@ -1,0 +1,59 @@
+// Offline CI service for two isolated eval workers. Run only on their private Docker network.
+namespace pi.eval_fixture
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+    try { serve()? } catch {
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln(kind.message()); 1u8 }
+    }
+}
+
+priv fn serve() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded("/fixture.json", 1048576)?
+    let .Ok(items) = try std.json.Value.parse_bytes(bytes.view_of()) else { return 1 }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(8081), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.write_out("ready\n")?
+    for row in pi.items(items) {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let buf = std.bytes.Bytes.new()
+        let scan = 0u64
+        loop {
+            if std.sys.Net.recv_upto(peer, mut buf, 65536)? == 0 { return 2 }
+            match http.next_request(buf.view_of(), mut scan, 1048576) {
+                .More => continue
+                .Refused { .. } => return 3
+                .Whole(req) => {
+                    let start = req.body.off.to_u64()
+                    let .Ok(body) = try std.json.Value.parse_bytes(buf.view_range(start, start + req.body.len.to_u64())) else { return 4 }
+                    if http.path(buf.view_of(), req.head) != "/v1/chat/completions" || !verify(body, row) { return 5 }
+                    break
+                }
+            }
+        }
+        let payload = pi.text(row, "response")
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${payload.len}\r\nConnection: close\r\n\r\n"
+        std.sys.Net.send(peer, head)?
+        std.sys.Net.send(peer, payload)?
+        std.sys.Stdio.write_out("verified\n")?
+    }
+    0
+}
+
+priv fn verify(body: std.json.Value, row: std.json.Value) -> bool {
+    let messages = pi.field(body, "messages")
+    let system = pi.text(messages.at(0) ?? .Null, "content")
+    if !system.contains("<rules>") || system.contains("<docs>") != pi.flag(row, "docs") { return false }
+    let last = ""
+    for message in pi.items(messages) { if pi.text(message, "role") == "user" { last = pi.text(message, "content") } }
+    if last.trim() != pi.text(row, "user") { return false }
+    let names = Set.new<str>()
+    for tool in pi.items(pi.field(body, "tools")) {
+        let name = pi.text(pi.field(tool, "function"), "name")
+        match name {
+            "read" | "write" | "edit" | "grep" | "find" | "ls" => names.insert(name)
+            _ => return false
+        }
+    }
+    names.len() == 6
+}

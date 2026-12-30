@@ -62,6 +62,7 @@ pub fn Runtime.set_model(mut rt: Runtime, model: pi.ai.Model, thinking: str = ""
     if model.reference() != rt.agent.model.reference() {
         rt.session.append("model_change", [("provider", .Str(model.provider.clone())), ("modelId", .Str(model.id.clone()))])?
         rt.agent.model = model.clone()
+        register(mut rt)
     }
     rt.set_level(level)?
     update_tool_env(mut rt)
@@ -114,6 +115,7 @@ pub fn Runtime.switch(mut rt: Runtime, move next: Session, catalog: pi.ai.Catalo
     rt.store = replay.store.clone()
     rt.config.cwd = rt.session.cwd()
     rt.registry.reload = true
+    register(mut rt)
     update_tool_env(mut rt)
 }
 
@@ -135,7 +137,7 @@ priv fn replace_session(mut rt: Runtime, cmd: std.json.Value, catalog: pi.ai.Cat
         rt.registry = registry(a, cfg.values, active, prompt)
         rt.agent.context.tools = exposed(active, cfg.values)
         rt.active_tools = active
-        rt.agent.context.system = prompt
+        rt.agent.context.system = identity(prompt, rt.agent.model, cfg.cwd)
         rt.tools.shell_path = pi.text(cfg.values, "shellPath")
         rt.tools.command_prefix = pi.text(cfg.values, "shellCommandPrefix")
         rt.config = cfg

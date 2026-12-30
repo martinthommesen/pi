@@ -1,0 +1,108 @@
+// Preserve the same transcript, tool call and report shapes as a Vitest evaluation.
+namespace pi.evals
+
+/// Convert model-facing messages into the evaluation transcript.
+pub fn transcript(messages: Vec<std.json.Value>) -> std.json.Value {
+    let events = Vec.new<std.json.Value>()
+    for message in messages {
+        let role = pi.text(message, "role")
+        let body = content(message)
+        if role == "toolResult" {
+            let raw = pi.field(message, "content")
+            let mixed = for part in pi.items(raw) { if pi.text(part, "type") != "text" { break true } } else { false }
+            let event = pi.obj([
+                ("type", .Str("tool_result")), ("toolCallId", pi.field(message, "toolCallId")), ("name", pi.field(message, "toolName")),
+                ("content", if mixed { raw } else { .Str(body.clone()) }),
+            ])
+            if pi.flag(message, "isError") {
+                let text = if body.is_empty() { "Tool failed" } else { body.clone() }
+                event = pi.extend(move event, [("error", pi.obj([("message", .Str(text))]))])
+            }
+            events.push(event)
+            continue
+        }
+        if role != "user" && role != "assistant" { continue }
+        if role == "user" || !body.is_empty() {
+            events.push(pi.obj([("type", .Str("message")), ("role", .Str(role.clone())), ("content", .Str(body))]))
+        }
+        if role == "assistant" {
+            for part in pi.items(pi.field(message, "content")) {
+                if pi.text(part, "type") != "toolCall" { continue }
+                events.push(pi.obj([
+                    ("type", .Str("tool_call")), ("id", pi.field(part, "id")), ("name", pi.field(part, "name")),
+                    ("arguments", pi.field(part, "arguments")),
+                ]))
+            }
+        }
+    }
+    pi.obj([("events", pi.array(move events))])
+}
+
+priv fn content(message: std.json.Value) -> str {
+    let data = pi.field(message, "content")
+    if data.as_str() is .Some(text) { return text }
+    let parts = Vec.new<str>()
+    for part in pi.items(data) { if pi.text(part, "type") == "text" { parts.push(pi.text(part, "text")) } }
+    std.text.join(parts, "\n")
+}
+
+/// Retain a partial harness result on failure. A low judge score alone is a successful run.
+pub fn result(task: Task, run: std.json.Value, score: std.json.Value) -> std.json.Value {
+    let ok = pi.items(pi.field(run, "errors")).is_empty()
+    let status = if ok { "passed" } else { "failed" }
+    let title = task.scenario.id
+    let set = task.scenario.set
+    let scores = if score.is_null() { pi.array([]) } else { pi.array([pi.obj([("name", .Str("Pi")), ("score", score.clone())])]) }
+    let meta = pi.obj([
+        ("eval", pi.obj([("avgScore", score.clone()), ("scores", scores), ("thresholdFailed", .Bool(false))])),
+        ("harness", pi.obj([("name", .Str(task.variant.clone())), ("run", run.clone())])),
+    ])
+    let assertion = pi.obj([
+        ("ancestorTitles", pi.strings([set.clone()])), ("fullName", .Str("$set $title")), ("title", .Str(title.clone())),
+        ("status", .Str(status.clone())), ("failureMessages", pi.array([])), ("meta", meta),
+    ])
+    let suite = pi.obj([
+        ("name", .Str(task.scenario.file.clone())), ("status", .Str(status)), ("message", .Str("")), ("assertionResults", pi.array([assertion])),
+    ])
+    pi.obj([
+        ("numFailedTests", pi.number(if ok { 0u64 } else { 1u64 })), ("numPassedTests", pi.number(if ok { 1u64 } else { 0u64 })),
+        ("numPendingTests", pi.number(0)), ("numTodoTests", pi.number(0)), ("numTotalTests", pi.number(1)),
+        ("startTime", pi.number(0)), ("success", .Bool(ok)), ("testResults", pi.array([suite])),
+    ])
+}
+
+/// Require each arm to have the intended documentation visibility and the standard prompt rules.
+pub fn verify_prompt(prompt: str, variant: str) fails { pi.core.Error } {
+    if variant != CONTROL && variant != TREATMENT { fail invalid("Expected with_docs or without_docs") }
+    if !prompt.contains("\n<rules>\n") { fail invalid("Pi system prompt lost its rules in the $variant eval variant.") }
+    if prompt.contains("\n<docs>\nPi documentation (read only") != (variant == TREATMENT) {
+        fail invalid("Pi system prompt does not match the $variant eval variant.")
+    }
+}
+
+/// Remove exactly the docs section, leaving rules, addenda and working directory intact.
+pub fn exclude_documentation(prompt: str) -> str fails { pi.core.Error } {
+    let .Ok(start) = try std.text.find(prompt, "\n<docs>\n") else { fail invalid("Default Pi system prompt has no Pi documentation section.") }
+    let end_marker = "\n</docs>"
+    let .Ok(end) = try std.text.find(prompt[start..prompt.len], end_marker) else { fail invalid("Default Pi system prompt has no complete Pi documentation section.") }
+    let suffix = prompt[start + end + end_marker.len..prompt.len]
+    if !suffix.contains("\n<cwd>\n") { fail invalid("Default Pi system prompt has no working-directory section.") }
+    "${prompt[0..start]}$suffix"
+}
+
+test "scoring and running have independent outcomes and no prompt section leaks across arms" {
+    let prompt = "Hi\n<rules>\nrule\n</rules>\n<docs>\nPi documentation (read only)\n</docs>\n<cwd>\nhere\n</cwd>"
+    verify_prompt(prompt, TREATMENT)?
+    let control = exclude_documentation(prompt)?
+    verify_prompt(control, CONTROL)?
+    assert control.ends_with("<cwd>\nhere\n</cwd>") && !control.contains("<docs>")
+    assert (try verify_prompt(control, TREATMENT)).is_err()
+    let messages = std.json.Value.parse(r#"[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"toolCall","name":"read","id":"a","arguments":{}}]},{"role":"toolResult","toolName":"read","toolCallId":"a","content":[],"isError":true}]"#)?
+    let events = transcript(pi.items(messages).to_vec())
+    assert pi.items(pi.field(events, "events")).len == 3
+    let task = Task { scenario: Case { file: "file", set: "test", id: "case" }, variant: CONTROL, model: "fixture/model", run: 1 }
+    let run = pi.obj([("usage", pi.obj([("provider", .Str("fixture")), ("model", .Str("model"))])), ("session", events), ("errors", pi.array([]))])
+    let report = result(task, run, pi.number(0))
+    assert pi.flag(report, "success")
+    assert pi.text(observe(task, report).value, "outcome") == "scored"
+}
