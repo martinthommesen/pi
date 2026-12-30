@@ -39,7 +39,7 @@ priv fn thing_change(w: World, db: pi.store.Store, p: std.json.Value, id: str, m
     match method {
         "removeThing" => {
             if pi.flag(row, "fixed") { fail invalid("A fixed thing stays in place") }
-            cut_thing(mut writes, target, pi.text(row, "kind"))
+            cut_thing(w, mut writes, target, pi.text(row, "kind"))
         }
         "renameThing" => writes.push(patch("things", one("thing", target), one("name", check_name(args)?)))
         "setView" => writes.push(patch("things", one("thing", target), one("view", pi.text(args, "view"))))

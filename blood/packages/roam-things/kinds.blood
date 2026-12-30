@@ -21,6 +21,19 @@ priv const KINDS: str = r#"{
         "input":{"type":"object","properties":{},"additionalProperties":false},
         "permissions":{"read":{"for":"people","here":false,"people":"viewer","agents":"viewer"},"use":{"for":"people","here":true,"people":"editor","agents":"editor"},"work":{"for":"agents","here":false,"people":"viewer","agents":"viewer"}}
     },
+    "pi.secrets.file":{
+        "seed":{"name":"Built-in key vault","input":{}},
+        "implements":"pi.secrets.vault",
+        "placeAtLeast":{"people":"editor","agents":"admin"},
+        "input":{"type":"object","properties":{},"additionalProperties":false},
+        "permissions":{}
+    },
+    "pi.secrets.settings":{
+        "seed":{"name":"Vault","input":{}},
+        "placeAtLeast":{"people":"editor","agents":"admin"},
+        "input":{"type":"object","properties":{},"additionalProperties":false},
+        "permissions":{"view":{"for":"people","here":false,"people":"admin","agents":"admin"}}
+    },
     "pi.prompt.instructions":{
         "make":{"atLeast":{"people":"editor","agents":"admin"},"for":"all"},
         "placeAtLeast":{"people":"editor","agents":"admin"},

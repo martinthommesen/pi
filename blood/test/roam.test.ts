@@ -26,6 +26,8 @@ import { FileMention } from "../../apps/roam/plugins/files/file-mention.ts";
 import { Terminals } from "../../apps/roam/plugins/terminals/own.ts";
 import { Vcs } from "../../apps/roam/plugins/vcs/contract.ts";
 import { Onboarding } from "../../apps/roam/plugins/onboarding/contract.ts";
+import { FileVaultKind, VaultRecovery } from "../../apps/roam/plugins/secrets/contract.ts";
+import { VaultSettings, VaultSettingsKind } from "../../apps/roam/plugins/secrets/vault-settings.ts";
 import { CodemodeKind } from "../../apps/roam/plugins/harness/codemode-kind.ts";
 import { ShownThings } from "../../apps/roam/plugins/harness/contract.ts";
 import { type FrameId, WidgetFrame, type WidgetId, WidgetKind } from "../../apps/roam/plugins/html-widgets/contract.ts";
@@ -2348,6 +2350,71 @@ it("records the owner's onboarding progress and reuses the track's live session 
 			]);
 			assert.equal(await onboarding.open({ track: "coding" }, context), session);
 			onboarding.release();
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("serves the original Vault settings and recovery clients, rotates the file vault and persists the selection", { timeout: 35000 }, async () => {
+	const dir = mkdtempSync(join(tmpdir(), "roam-vault-"));
+	try {
+		let primary = "";
+		let recoveryKey = "";
+		await run(dir, async (client) => {
+			const things = await client.get(ThingsList, { workspace: PI_WORKSPACE, from: "here", kind: NO_KIND }, context, {
+				follow: "all",
+			});
+			const fixed = things.list.value.rows.filter((row) => row.kind === VaultSettingsKind.name);
+			assert.deepEqual(
+				fixed.map((row) => [row.kind, row.name, row.fixed]),
+				[[VaultSettingsKind.name, "Vault", true]],
+			);
+			assert.equal(readdirSync(dir).filter((name) => name.startsWith(".blood.secrets-key-")).length, 1);
+			const settings = await client.get(VaultSettings, {}, context, { follow: "all" });
+			const recovery = await client.get(VaultRecovery, {}, context);
+			const status = settings.status.value;
+			assert.ok(status);
+			assert.equal(status.at.kind, "idle");
+			assert.equal(status.primaryKind, FileVaultKind.name);
+			assert.deepEqual(settings.backends.value, [{ kind: FileVaultKind.name, label: "File vault", selectable: true }]);
+			assert.deepEqual(await settings.inventory({}, context), []);
+			const oldKey = await recovery.recoveryKey({}, context);
+			assert.match(oldKey, /^([0-9A-HJKMNP-TV-Z]{4}-){12}[0-9A-HJKMNP-TV-Z]{4}$/);
+			const request = { at: status.at, action: { kind: "start", destination: FileVaultKind.name } } as const;
+			const changed = await settings.change(request, context);
+			assert.equal(changed?.destination, FileVaultKind.name);
+			assert.equal(changed?.rotated, true);
+			assert.ok(changed?.recoveryKey);
+			assert.notEqual(changed.recoveryKey, oldKey);
+			assert.equal(changed.recoveryKey, await recovery.recoveryKey({}, context));
+			let after = settings.status.value;
+			for (let i = 0; i < 100 && !(after?.at.kind === "idle" && after.at.primary !== status.at.primary); i++) {
+				await delay(20);
+				after = settings.status.value;
+			}
+			assert.ok(after?.at.kind === "idle");
+			assert.notEqual(after.at.primary, status.at.primary);
+			assert.equal(after.primaryKind, FileVaultKind.name);
+			primary = after.at.primary;
+			recoveryKey = changed.recoveryKey;
+			await assert.rejects(settings.change(request, context), { code: "pi.secrets.vault-changed" });
+			assert.equal(readdirSync(dir).filter((name) => name.startsWith(".blood.secrets-key-")).length, 2);
+			settings.release();
+			recovery.release();
+			things.release();
+		});
+		await run(dir, async (client) => {
+			const settings = await client.get(VaultSettings, {}, context, { follow: "all" });
+			const recovery = await client.get(VaultRecovery, {}, context);
+			const status = settings.status.value;
+			assert.equal(status?.at.kind, "idle");
+			assert.equal(status?.at.primary, primary);
+			assert.equal(status?.primaryKind, FileVaultKind.name);
+			assert.equal(await recovery.recoveryKey({}, context), recoveryKey);
+			assert.deepEqual(await settings.inventory({}, context), []);
+			settings.release();
+			recovery.release();
 		});
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

@@ -2,6 +2,8 @@ namespace pi.things
 
 test "thing kind contract versions match Roam v1" {
     assert thing_contract("pi.environments.this-device")?.fingerprint == "b981c211eda00fc8"
+    assert thing_contract("pi.secrets.file")?.fingerprint == "8b8b27a1fa1c999c"
+    assert thing_contract("pi.secrets.settings")?.fingerprint == "6490d127761a9d6e"
     assert thing_contract("pi.prompt.instructions")?.fingerprint == "d3565ceb181d6ab4"
     assert thing_contract("pi.prompt.agents-files")?.fingerprint == "d41ce6840c237cbd"
     assert thing_contract("pi.prompt.skills")?.fingerprint == "b93c7642c867095f"
