@@ -215,5 +215,13 @@ pub fn Server.drive(mut s: Server, now: u64)
     }
     s.pool.poll(s.world, mut s.db, mut s.host, held)?
     if s.db.meta.seq != s.published || s.pool.changed() { refresh(mut s)? }
+    for (session, thing) in s.pool.presentations() {
+        for target in s.objects.keys() {
+            let .Some(ctx) = s.objects.get_view(target) else { continue }
+            if ctx.name != pi.sessions.SHOWN || pi.text(ctx.params, "session") != session || !s.host.active(target) { continue }
+            if !(pi.sessions.decide(s.world, s.db, ctx)? is .Allow { .. }) { continue }
+            s.host.emit(target, "shown", pi.obj([("thing", .Str(thing.clone()))]), s.world.now)?
+        }
+    }
     s.host.flush()?
 }

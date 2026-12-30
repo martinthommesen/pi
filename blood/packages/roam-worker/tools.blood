@@ -164,13 +164,16 @@ priv fn output(text: str, data: std.json.Value = .Null) -> pi.harness.ToolResult
     pi.harness.ToolResult { output: value, error: data.is_null() }
 }
 
-priv fn dispatch(mut worker: Worker, w: pi.things.World, mut db: pi.store.Store)
+priv fn dispatch(mut worker: Worker, w: pi.things.World, mut db: pi.store.Store, mut shown: Vec<(str, str)>)
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
 {
     for call in worker.h.calls() {
         if !worker.h.permits(call.id)? { continue }
         let result = match try execute(w, mut db, worker.session, call) {
-            .Ok(value) => output(value.encode(), value)
+            .Ok(value) => {
+                if call.name == "${WORKSPACE_TOOLS}open" { shown.push((worker.session.clone(), pi.text(call.args, "thing"))) }
+                output(value.encode(), value)
+            }
             .Err(why) => output(why.message)
         }
         let _ = worker.h.complete(call.id, result)?

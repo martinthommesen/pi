@@ -2,6 +2,13 @@ namespace pi.worker
 
 pub fn Pool.busy(pool: Pool) -> bool { pool.busy || !pool.waits.is_empty() }
 pub fn Pool.changed(pool: Pool) -> bool { pool.changed }
+/// Only bound readers receive a presentation event. Nothing is retained for a future connection.
+pub fn Pool.presentations(mut pool: Pool) -> Vec<(str, str)> {
+    let sent = pool.shown.clone()
+    pool.shown.clear()
+    sent
+}
+
 pub fn Pool.acknowledge(mut pool: Pool) { pool.changed = false }
 
 priv fn erase(root: str, id: str) needs { std.sys.Fs } fails { pi.core.Error } {
@@ -61,7 +68,7 @@ pub fn Pool.poll(mut pool: Pool, w: pi.things.World, mut db: pi.store.Store, mut
         configure(mut pool.workers[i], w, db)?
         deliver(mut pool.workers[i], w, mut db)?
         pool.workers[i].h.poll()?
-        dispatch(mut pool.workers[i], w, mut db)?
+        dispatch(mut pool.workers[i], w, mut db, mut pool.shown)?
         if publish(mut pool.workers[i], w, mut db)? { pool.changed = true }
         let busy = pool.workers[i].h.busy()
         if busy { pool.busy = true }

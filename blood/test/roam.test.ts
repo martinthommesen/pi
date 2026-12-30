@@ -11,6 +11,7 @@ import { join, resolve } from "node:path";
 import { it } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { Project } from "../../apps/roam/plugins/coding/contract.ts";
+import { ShownThings } from "../../apps/roam/plugins/harness/contract.ts";
 import { DocumentKind } from "../../apps/roam/plugins/markdown-documents/contract.ts";
 import {
 	Mentions,
@@ -479,6 +480,7 @@ text(await api("pi__markdown_documents__document"));
 const {document}=await tools.pi__markdown_documents__document__make({name:"Review",markdown:"First"});
 await tools.pi__markdown_documents__document__edit({document,edits:[{old:"First",new:"Edited by agent"}]});
 text(await tools.pi__markdown_documents__document__read({document}));
+text(await tools.pi__things__workspace__open({thing:document}));
 text(await tools.pi__things__workspace__rename({thing:document,name:"Draft note"}));
 text(await tools.pi__things__workspace__things({kind:"pi__markdown_documents__document"}));
 text(await tools.pi__things__workspace__workspaces({}));
@@ -562,6 +564,12 @@ text(await tools.pi__things__workspace__ask({question:"Which branch?",choices:["
 					"configure",
 				);
 				assert.ok(chat);
+				const shows = withTicks(await client.get(ShownThings, { session }, context), "read");
+				assert.ok(shows);
+				const heard: ThingId[] = [];
+				const watch = await shows.shown.on(({ value }) => {
+					heard.push(value.thing);
+				}, context);
 				const spending = withTicks(await client.get(SessionSpend, { session }, context), "read");
 				assert.ok(spending);
 				await chat.submit(
@@ -592,6 +600,9 @@ text(await tools.pi__things__workspace__ask({question:"Which branch?",choices:["
 				});
 				note = docs.list.value.rows[0]!.thing;
 				assert.equal(docs.list.value.rows[0]!.name, "Draft note");
+				assert.deepEqual(heard, [note]);
+				await watch.stop();
+				shows.release();
 				const doc = withTicks(await client.get(DocumentKind.contract, { workspace, thing: note }, context), "read");
 				assert.ok(doc);
 				assert.deepEqual(await doc.readText({}, context), { markdown: "Edited by agent" });

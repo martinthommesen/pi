@@ -33,6 +33,10 @@ priv fn place_tool(w: pi.things.World, mut db: pi.store.Store, session: str, ver
     let thing = pi.text(args, "thing")
     let here = at_place(p, id)
     match verb {
+        "open" => {
+            if w.open_at(db, p, thing)?.ticks.is_empty() { fail denied() }
+            done("opened")
+        }
         "workspaces" => places(w, db, p, args)?
         "things" => available_things(w, db, p, id, args)?
         "rename" => {

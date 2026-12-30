@@ -10,6 +10,7 @@ pub linear struct Pool {
     priv waits: Map<u64, Wait> = Map.new<u64, Wait>(),
     priv busy: bool = false,
     priv changed: bool = false,
+    priv shown: Vec<(str, str)> = [],
 }
 
 priv linear struct Worker {

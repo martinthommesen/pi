@@ -13,4 +13,5 @@ test "contract and storage versions match Roam v1" {
     assert contract("pi.sessions.own-agent")?.fingerprint == "106a956d6e3f9c70"
     assert contract("pi.sessions.agent-things")?.fingerprint == "0df558246c0422ed"
     assert contract("pi.mentions.mentions")?.fingerprint == "a58cbf3e8846d4d9"
+    assert contract("pi.harness.shown-things")?.fingerprint == "5cc5a91055a0056d"
 }
