@@ -209,7 +209,10 @@ pub fn Registry.resolve(registry: Registry, config: std.json.Value, servers: pi.
     for group in groups {
         let prefix = "${pi.text(group, "name")}__"
         for tool in agent.nested {
-            if pi.text(tool, "name").starts_with(prefix) { agent.namespaces.push(group.clone()); break }
+            if pi.text(tool, "name").starts_with(prefix) || pi.text(tool, "namespace") == pi.text(group, "name") {
+                agent.namespaces.push(group.clone())
+                break
+            }
         }
     }
     // Hide instructions for servers outside the conversation's allowlist.

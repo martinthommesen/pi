@@ -1,0 +1,115 @@
+namespace pi.worker
+
+priv fn manage(w: pi.things.World, mut db: pi.store.Store, s: str, kind: str, verb: str, args: std.json.Value)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    for group in management() {
+        if group.kind != kind { continue }
+        let name = "${group.name}__$verb"
+        for row in catalog(group.source)? {
+            if pi.text(row, "name") != name { continue }
+            let call = pi.harness.Call { id: 1, name: name.clone(), call_id: "settings", args: args.clone(), conversation: 1 }
+            assert pi.schema.compile(pi.field(row, "parameters"))?.check(args)
+            let value = management_tool(w, mut db, s, group, call)?
+            assert pi.schema.compile(pi.field(row, "structuredOutputSchema"))?.check(value)
+            return value
+        }
+    }
+    fail invalid("Missing tool $kind.$verb")
+}
+
+test "settings validate the current authority and a switch immediately revokes its own tools" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = pi.things.open(mut db, 501)?
+        let project = make_project(w, mut db, "App")?
+        let s = make_session(w, mut db, project)?
+        let coding = "pi.tools.coding"
+        let base = w.effective(db, s, coding)?
+        let initial = manage(w, mut db, s, coding, "config", one("thing", base))?
+        assert pi.count(initial, "maxBytes") == 51200
+        let change = pi.obj([("thing", .Str(base)), ("maxLines", pi.number(125))])
+        assert (try manage(w, mut db, s, coding, "configure", change)).is_err()
+        assert (try manage(w, mut db, s, coding, "make", pi.obj([]))).is_err()
+        give(w, mut db, s, pi.things.agent(s), "admin")?
+        let made = manage(w, mut db, s, coding, "make", pi.obj([("maxLines", pi.number(110))]))?
+        assert pi.text(made, "applies") == "in-effect"
+        let id = pi.text(made, "thing")
+        let edit = pi.obj([("thing", .Str(id.clone())), ("maxBytes", pi.number(5000))])
+        let updated = manage(w, mut db, s, coding, "configure", edit)?
+        assert pi.count(updated, "maxLines") == 110 && pi.count(updated, "maxBytes") == 5000
+        let change_tool = pi.obj([("thing", .Str(id.clone())), ("tool", .Str("read")), ("on", .Bool(false))])
+        let _ = manage(w, mut db, s, coding, "switch", change_tool)?
+        let next = pi.string_list(toolbox(w, db, s, .Null, true, false)?)
+        assert next.contains("write") && !next.contains("read") && !next.contains("grep")
+        let off = pi.extend(change_tool.clone(), [("tool", .Str("manage"))])
+        let _ = manage(w, mut db, s, coding, "switch", off)?
+        assert (try manage(w, mut db, s, coding, "config", one("thing", id))).is_err()
+        assert !pi.string_list(toolbox(w, db, s, .Null, true, false)?).contains("pi__tools__coding__config")
+    }
+}
+
+test "settings use the exact input and output shapes of each enabled Pi kind" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = pi.things.open(mut db, 501)?
+        let project = make_project(w, mut db, "App")?
+        let s = make_session(w, mut db, project)?
+        give(w, mut db, w.root, pi.things.agent(s), "admin")?
+        for group in management() {
+            let id = w.effective(db, s, group.kind)?
+            if id.is_empty() { continue }
+            let key = settings_key(group.kind)
+            let _ = manage(w, mut db, s, group.kind, "config", one(key, id))?
+        }
+        let defaults = w.effective(db, s, pi.things.DEFAULTS)?
+        let edit = pi.obj([("defaults", .Str(defaults)), ("shared", .Bool(false)), ("manage", .Bool(true))])
+        let updated = manage(w, mut db, s, pi.things.DEFAULTS, "configure", edit)?
+        assert pi.flag(updated, "manage") && !pi.flag(updated, "shared")
+        let next = make_session(w, mut db, project)?
+        assert pi.flag(w.place(db, next)?, "private")
+        let skills = "pi.prompt.skills"
+        let args = std.json.Value.parse(r#"{"switches":{"project":false}}"#)?
+        let made = manage(w, mut db, s, skills, "make", args)?
+        let saved = pi.field(manage(w, mut db, s, skills, "config", made)?, "switches")
+        assert !pi.flag(saved, "project") && pi.flag(saved, "user")
+        let helpers = "pi.subagents.tools"
+        let disable = pi.obj([("thing", .Str(w.effective(db, s, helpers)?)), ("on", .Bool(false))])
+        assert !pi.flag(manage(w, mut db, s, helpers, "switch", disable)?, "enabled")
+        let tools = pi.string_list(toolbox(w, db, s, .Null, false, false)?)
+        assert !tools.contains("${SUB_PREFIX}spawn") && tools.contains("${SUB_PREFIX}switch")
+    }
+}
+
+test "projects, machine interfaces and shared instructions are accessible through the agent's own grants" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = pi.things.open(mut db, 800)?
+        let parent = make_project(w, mut db, "Parent")?
+        let s = make_session(w, mut db, parent)?
+        let p = pi.things.agent(s)
+        let machines = place_tool(w, mut db, s, "things", one("kind", "pi__environments__machine"))?
+        assert !pi.items(machines).is_empty()
+        let make = pi.obj([("name", .Str("Nested")), ("workspace", .Str(parent.clone())), ("folder", .Str("/child"))])
+        let call = pi.harness.Call { id: 1, conversation: 1, call_id: "p", name: "pi__coding__project__make", args: make }
+        assert (try execute(w, mut db, s, call)).is_err()
+        give(w, mut db, parent, p, "admin")?
+        let target = pi.text(execute(w, mut db, s, call)?, "workspace")
+        assert pi.text(w.place(db, target)?, "parent") == parent
+        call = pi.harness.Call {
+            id: 2, conversation: 1, call_id: "new", name: "pi__prompt__instructions__make",
+            args: pi.obj([("workspace", .Str(parent)), ("name", .Str("Local")), ("text", .Str("From parent"))]),
+        }
+        let note = execute(w, mut db, s, call)?
+        call.name = "pi__prompt__instructions__read"
+        call.args = note.clone()
+        assert pi.text(execute(w, mut db, s, call)?, "text") == "From parent"
+        call.name = "pi__prompt__instructions__write"
+        call.args = pi.extend(move note, [("text", .Str("New instructions"))])
+        let _ = execute(w, mut db, s, call)?
+        assert prompt(w, db, s)?.contains("New instructions")
+    }
+}

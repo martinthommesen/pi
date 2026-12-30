@@ -116,6 +116,9 @@ priv fn invoke(mut h: Harness, task: std.json.Value, tool: Tool, agent: Agent, c
     let id = pi.count(task, "id")
     let name = pi.text(call, "name")
     let settings = h.host.tools.clone()
+    let limits = pi.field(agent.settings, "toolLimits")
+    settings.max_lines = pi.min(100000, pi.max(1, pi.count(limits, "maxLines", settings.max_lines)))
+    settings.max_bytes = pi.min(10485760, pi.max(1, pi.count(limits, "maxBytes", settings.max_bytes)))
     if pi.has(agent.settings, "cwd") { settings.cwd = pi.env.resolve(settings.cwd, pi.text(agent.settings, "cwd"))? }
     if tool.hosted {
         h.hosted.push(Call {

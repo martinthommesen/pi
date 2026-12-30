@@ -12,7 +12,7 @@ pub fn shell_spec(settings: Settings, shell: str, args: std.json.Value) -> std.j
     let ms = if timeout > 0.0 { pi.max(1, timeout.to_u64()) } else { 0u64 }
     let spec = pi.obj([
         ("op", .Str("exec")), ("cwd", .Str(settings.cwd.clone())), ("env", settings.env.clone()),
-        ("timeoutMs", pi.number(ms)), ("spill", pi.obj([("afterBytes", pi.number(MAX_BYTES)), ("afterLines", pi.number(MAX_LINES))])),
+        ("timeoutMs", pi.number(ms)), ("spill", pi.obj([("afterBytes", pi.number(settings.max_bytes)), ("afterLines", pi.number(settings.max_lines))])),
     ])
     if shell == "powershell" {
         let exe = std.sys.which("pwsh", .BinaryOnly) ?? "powershell"
@@ -28,6 +28,8 @@ pub struct Output {
     priv lines: u64 = 0,
     priv width: u64 = 0,
     priv last_width: u64 = 0,
+    priv max_lines: u64 = MAX_LINES,
+    priv max_bytes: u64 = MAX_BYTES,
     code: u64 = 0,
     status: str = "",
     path: str = "",
@@ -47,8 +49,9 @@ pub fn Output.append(mut s: Output, data: [u8]) {
     }
     s.total += data.len
     s.buffer.push_bytes(data)
-    if s.buffer.len() > STRUCTURED * 2 {
-        let start = s.buffer.len() - STRUCTURED
+    let keep = pi.max(STRUCTURED, s.max_bytes + 1)
+    if s.buffer.len() > keep * 2 {
+        let start = s.buffer.len() - keep
         while start < s.buffer.len() && (s.buffer.byte(start) & 192) == 128 { start += 1 }
         s.buffer.consume(start)
     }
@@ -64,24 +67,24 @@ pub fn Output.text(s: Output, limit: u64 = STRUCTURED) -> str {
 
 pub fn Output.result(s: Output, final: bool = true) -> std.json.Value {
     let lines = s.lines + (if s.width != 0 { 1u64 } else { 0u64 })
-    let text = s.text(MAX_BYTES + 1)
+    let text = s.text(s.max_bytes + 1)
     let details: std.json.Value = .Null
-    if lines > MAX_LINES || s.total > MAX_BYTES {
+    if lines > s.max_lines || s.total > s.max_bytes {
         let end = text.len
         if text.ends_with("\n") { end -= 1 }
         let start = end
         let shown: u64 = 0
         let partial = false
-        while shown < MAX_LINES && shown < lines {
+        while shown < s.max_lines && shown < lines {
             let i = start
             if shown > 0 {
                 if i == 0 { break }
                 i -= 1
             }
             while i > 0 && text.byte(i - 1) != 10 { i -= 1 }
-            if end - i > MAX_BYTES || (i == 0 && text.len < s.total) {
+            if end - i > s.max_bytes || (i == 0 && text.len < s.total) {
                 if shown > 0 && !text[start..end].trim().is_empty() { break }
-                i = end - pi.min(end, MAX_BYTES)
+                i = end - pi.min(end, s.max_bytes)
                 while i < end && (text.byte(i) & 192) == 128 { i += 1 }
                 partial = true
             }
@@ -89,9 +92,9 @@ pub fn Output.result(s: Output, final: bool = true) -> std.json.Value {
             shown += 1
             if partial || start == 0 { break }
         }
-        let by = if shown == MAX_LINES { "lines" } else { "bytes" }
+        let by = if shown == s.max_lines { "lines" } else { "bytes" }
         text = text[start..end].clone()
-        details = pi.obj([("truncation", truncation(text, shown, lines, s.total, by, false, partial))])
+        details = pi.obj([("truncation", truncation(text, shown, lines, s.total, by, false, partial, s.max_lines, s.max_bytes))])
         let note = ""
         if !s.path.is_empty() {
             details = pi.extend(move details, [("fullOutputPath", .Str(s.path.clone()))])
@@ -102,7 +105,7 @@ pub fn Output.result(s: Output, final: bool = true) -> std.json.Value {
             let bytes = if s.width == 0 { s.last_width } else { s.width }
             text.push("\n\n[Showing last ${size(text.len)} of line $first (line is ${size(bytes)}).$note]")
         } else {
-            let cap = if by == "bytes" { " (${size(MAX_BYTES)} limit)" } else { "" }
+            let cap = if by == "bytes" { " (${size(s.max_bytes)} limit)" } else { "" }
             text.push("\n\n[Showing lines $first-$lines of $lines$cap.$note]")
         }
     }
@@ -137,7 +140,11 @@ pub fn Shell.start(mut s: Shell, spec: std.json.Value) needs { std.sys.Env, std.
     s.started = pi.now()
     s.progress = s.started
     s.dirty = false
-    s.output = Output {}
+    let spill = pi.field(spec, "spill")
+    s.output = Output {
+        max_lines: pi.max(1, pi.min(100000, pi.count(spill, "afterLines", MAX_LINES))),
+        max_bytes: pi.max(1, pi.min(10485760, pi.count(spill, "afterBytes", MAX_BYTES))),
+    }
     s.deltas.clear()
     s.jobs.push_linear(move job)
 }
@@ -205,4 +212,14 @@ test "bounded output keeps complete lines, partial Unicode tails and the full st
     assert pi.flag(pi.field(pi.field(value, "details"), "truncation"), "lastLinePartial")
     assert !pi.text(pi.field(value, "structuredContent"), "output").contains("�")
     assert pi.ai.content_text(pi.field(value, "content")).contains("Showing last")
+}
+
+test "per-session command limits constrain the visible tail and preserve the structured output" {
+    let output = Output { max_lines: 2, max_bytes: 12 }
+    output.append("one\ntwo\nthree\n")
+    let value = output.result()
+    let details = pi.field(pi.field(value, "details"), "truncation")
+    assert pi.count(details, "maxBytes") == 12 && pi.count(details, "maxLines") == 2
+    assert pi.text(details, "content") == "two\nthree"
+    assert pi.text(pi.field(value, "structuredContent"), "output") == "one\ntwo\nthree\n"
 }

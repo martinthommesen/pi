@@ -12,6 +12,8 @@ pub struct Settings {
     resize: bool = true,
     image_limits: std.json.Value = .Null,
     images: bool = true,
+    max_lines: u64 = MAX_LINES,
+    max_bytes: u64 = MAX_BYTES,
 }
 
 pub fn failure(message: str) -> pi.core.Error { pi.core.Error { code: "tool", message: message.clone() } }

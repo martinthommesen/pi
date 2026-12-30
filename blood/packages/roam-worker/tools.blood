@@ -9,10 +9,17 @@ priv struct Group {
     name: str,
     source: str,
     description: str,
+    management: bool = false,
+    listed: str = "",
+    seed: str = "",
+}
+
+priv fn label(group: Group) -> str {
+    if group.listed.is_empty() { group.name.clone() } else { group.listed.clone() }
 }
 
 priv fn groups() -> Vec<Group> {
-    [
+    let result: Vec<Group> = [
         Group {
             kind: "pi.harness.places", name: "pi__things__workspace", source: PLACE_TOOLS,
             description: "List workspaces and things you can reach. Your role there determines what you may change. Ask people questions or request access and items. An answer arrives as a message.",
@@ -29,7 +36,25 @@ priv fn groups() -> Vec<Group> {
             kind: "pi.markdown-documents.tools", name: "pi__markdown_documents__document", source: DOCUMENT_TOOLS,
             description: "Shared Markdown documents. People can edit while you work. Prefer exact edits for small changes.",
         },
+        Group {
+            kind: "pi.prompt.instructions-tools", name: "pi__prompt__instructions",
+            description: "Instructions: text that reaches the prompt of the agents at and below their place.",
+            source: r#"[
+                {"name":"pi__prompt__instructions__read","description":"Reads the text of instructions (`instructions` from pi__things__workspace__things or a make's answer).","parameters":{"type":"object","properties":{"instructions":{"type":"string"}},"required":["instructions"],"additionalProperties":false},"structuredOutputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false},"replay":"safe"},
+                {"name":"pi__prompt__instructions__write","description":"Replaces the whole text of instructions you may edit (`instructions` from pi__things__workspace__things or a make's answer; Admin). Read it first to keep what should stay. Answers `{}`.","parameters":{"type":"object","properties":{"instructions":{"type":"string"},"text":{"type":"string"}},"required":["instructions","text"],"additionalProperties":false},"structuredOutputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+                {"name":"pi__prompt__instructions__make","description":"Makes instructions in your session, or in a place (`workspace` from pi__things__workspace__workspaces; needs Admin there: your session's own agents are Editor of it, so give a `workspace` where you are Admin), whose `text` reaches the prompt of the agents at and below it. Answers `{ instructions }`. You get no role of your own on what you make: your role at its place decides what you may do with it.","parameters":{"type":"object","properties":{"workspace":{"type":"string"},"name":{"type":"string","minLength":1,"maxLength":200},"text":{"type":"string"}},"required":["name","text"],"additionalProperties":false},"structuredOutputSchema":{"type":"object","properties":{"instructions":{"type":"string"}},"required":["instructions"],"additionalProperties":false}}
+            ]"#,
+        },
+        Group {
+            kind: "pi.coding.project-tools", name: "pi__coding__project",
+            description: "Projects: a folder on a machine that its sessions start in.",
+            source: r#"[
+                {"name":"pi__coding__project__make","description":"Makes a project right below a place (`workspace` from pi__things__workspace__workspaces): `folder` its start folder (a full path), `machine` the machine it is on (a row's `thing` from pi__things__workspace__things({ kind: \"pi__environments__machine\" }); This device when left out), `model` what its sessions start with (the nearest session defaults' when left out; `null` for none); `private: true` makes it Private: people from above don't see it (needs Admin at the place). Needs Editor at the place. Answers `{ workspace }`. You get no role of your own on what you make: your role at its place decides what you may do with it.","parameters":{"type":"object","properties":{"workspace":{"type":"string"},"name":{"type":"string","minLength":1,"maxLength":200},"folder":{"type":"string","minLength":1,"maxLength":4096,"pattern":"^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\[^\\\\/]+[\\\\/][^\\\\/]+(?:[\\\\/]|$))"},"machine":{"type":"string","minLength":1,"maxLength":200},"model":{"anyOf":[{"type":"object","properties":{"provider":{"type":"string","maxLength":200},"model":{"type":"string","maxLength":200},"thinking":{"anyOf":[{"type":"string","const":"off"},{"type":"string","const":"minimal"},{"type":"string","const":"low"},{"type":"string","const":"medium"},{"type":"string","const":"high"},{"type":"string","const":"xhigh"},{"type":"string","const":"max"}]}},"required":["provider","model","thinking"],"additionalProperties":false},{"type":"null"}]},"private":{"type":"boolean"}},"required":["workspace","name","folder"],"additionalProperties":false},"structuredOutputSchema":{"type":"object","properties":{"workspace":{"type":"string"}},"required":["workspace"],"additionalProperties":false}}
+            ]"#,
+        },
     ]
+    result.append_cloned(management())
+    result
 }
 
 priv fn catalog(source: str) -> Vec<std.json.Value> fails { pi.core.Error } {
@@ -40,6 +65,14 @@ priv fn catalog(source: str) -> Vec<std.json.Value> fails { pi.core.Error } {
 priv fn add_tools(mut tools: Vec<str>, w: pi.things.World, db: pi.store.Store, session: str, requested: std.json.Value, group: Group, sub: bool)
     fails { pi.core.Error }
 {
+    if group.management {
+        let allow = pi.string_list(requested)
+        if requested.is_array() && !allow.contains(label(group)) { return }
+        if sub && (group.name == SUBAGENTS || group.kind == "pi.agent-to-agent.messages") { return }
+        if !may_manage(w, db, session, group.kind)? { return }
+        for row in catalog(group.source)? { tools.push(pi.text(row, "name")) }
+        return
+    }
     let config = enabled(w, db, session, group.kind)?
     if config.is_null() || !pi.flag(config, "enabled", true) { return }
     let off = pi.string_list(pi.field(config, "disabled"))
@@ -58,13 +91,19 @@ priv fn add_tools(mut tools: Vec<str>, w: pi.things.World, db: pi.store.Store, s
 priv fn extension() -> pi.harness.Extension fails { pi.core.Error } {
     let tools = Vec.new<pi.harness.Tool>()
     let namespaces = Vec.new<std.json.Value>()
+    let seen = Set.new<str>()
     for group in groups() {
-        namespaces.push(pi.obj([
-            ("name", .Str(group.name.clone())), ("description", .Str(group.description.clone())), ("instructions", .Str(group.description.clone())),
-        ]))
+        let space = label(group)
+        if !seen.contains(space) {
+            seen.insert(space.clone())
+            namespaces.push(pi.obj([
+                ("name", .Str(space.clone())), ("description", .Str(group.description.clone())), ("instructions", .Str(group.description.clone())),
+            ]))
+        }
         for row in catalog(group.source)? {
             let name = pi.text(row, "name")
             let def = pi.tools.definition(name, pi.text(row, "description"), pi.field(row, "parameters"))
+            def = pi.extend(move def, [("namespace", .Str(space.clone()))])
             let safe = pi.text(row, "replay") == "safe" || name == "${WORKSPACE_TOOLS}ask" || name == "${WORKSPACE_TOOLS}request" ||
                 name == "${WORKSPACE_TOOLS}ask_elevation" || name == "${WORKSPACE_TOOLS}withdraw"
             tools.push(pi.harness.Tool { definition: def, hosted: true, safe, model: false, output_schema: pi.field(row, "structuredOutputSchema") })
@@ -158,6 +197,15 @@ priv fn document_tool(w: pi.things.World, mut db: pi.store.Store, session: str, 
 priv fn execute(w: pi.things.World, mut db: pi.store.Store, session: str, call: pi.harness.Call)
     -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
 {
+    if call.name.starts_with("pi__prompt__instructions__") { return instructions_tool(w, mut db, session, call)? }
+    if call.name == "pi__coding__project__make" {
+        let args = call.args
+        let spec = pi.obj([
+            ("kind", .Str(pi.things.PROJECT.clone())), ("name", pi.field(args, "name")),
+            ("input", pi.without(args, ["name", "workspace"])),
+        ])
+        return w.make(mut db, pi.things.agent(session), pi.text(args, "workspace"), spec, true)?
+    }
     if call.name.starts_with(SESSION_PREFIX) { return session_tool(w, mut db, session, call)? }
     if call.name.starts_with(DOCUMENT_PREFIX) { return document_tool(w, mut db, session, call)? }
     if call.name.starts_with(WORKSPACE_TOOLS) {
@@ -177,6 +225,26 @@ priv fn output(text: str, data: std.json.Value = .Null) -> pi.harness.ToolResult
     pi.harness.ToolResult { output: value, error: data.is_null() }
 }
 
+priv fn handle_call(mut worker: Worker, w: pi.things.World, mut db: pi.store.Store, call: pi.harness.Call)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    for group in management() {
+        if !call.name.starts_with("${group.name}__") { continue }
+        let verb = call.name[group.name.len + 2..call.name.len]
+        if verb == "make" || verb == "configure" || verb == "config" || verb == "switch" {
+            return management_tool(w, mut db, worker.session, group, call)?
+        }
+    }
+    if call.name.starts_with(SUB_PREFIX) { return subagent_tool(mut worker, w, mut db, call)? }
+    if call.name == "${SESSION_PREFIX}archive" { return archive_on_answer(mut worker, w, db, call.conversation)? }
+    if call.name == "${WORKSPACE_TOOLS}things" {
+        let agent = worker.h.agent(call.conversation)?
+        let place = pi.text(call.args, "workspace", worker.session)
+        return available_things(w, db, pi.things.agent(worker.session), place, call.args, agent.nested)?
+    }
+    execute(w, mut db, worker.session, call)?
+}
+
 priv fn dispatch(mut worker: Worker, w: pi.things.World, mut db: pi.store.Store, mut shown: Vec<(str, str)>)
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
 {
@@ -190,10 +258,7 @@ priv fn dispatch(mut worker: Worker, w: pi.things.World, mut db: pi.store.Store,
             let _ = worker.h.complete(call.id, result)?
             continue
         }
-        let reply = if call.name.starts_with(SUB_PREFIX) { try subagent_tool(mut worker, w, mut db, call) }
-            else if call.name == "${SESSION_PREFIX}archive" { try archive_on_answer(mut worker, w, db, call.conversation) }
-            else { try execute(w, mut db, worker.session, call) }
-        let result = match reply {
+        let result = match try handle_call(mut worker, w, mut db, call) {
             .Ok(value) => {
                 if value.is_null() && call.name.starts_with(SUB_PREFIX) { continue }
                 if call.name == "${WORKSPACE_TOOLS}open" { shown.push((worker.session.clone(), pi.text(call.args, "thing"))) }

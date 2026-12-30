@@ -30,10 +30,10 @@ pub linear struct Run {
 /// One dedicated VM process per script. The parent supplies only JSON and the selected tools.
 /// In particular the worker inherits no provider configuration or authentication environment.
 pub fn start(id: str, code: str, settings: pi.tools.Settings, tools: Vec<std.json.Value>, store: std.json.Value = .Null,
-             namespaces: Vec<std.json.Value> = []) -> Run
+             namespaces: Vec<std.json.Value> = [], default_tokens: u64 = 10000) -> Run
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { pi.core.Error }
 {
-    let opts = options(code)?
+    let opts = options(code, default_tokens)?
     let started = pi.now()
     let path = pi.tools.binary(settings.bin_dir, "pi-psychoscript")
     let spec = pi.obj([

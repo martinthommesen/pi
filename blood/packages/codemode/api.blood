@@ -10,8 +10,8 @@ pub fn definition() -> std.json.Value {
 @derive(Copy)
 pub struct Options { tokens: u64 = 10000, timeout_ms: u64 = 0 }
 
-pub fn options(source: str) -> Options fails { pi.core.Error } {
-    let opts = Options {}
+pub fn options(source: str, default_tokens: u64 = 10000) -> Options fails { pi.core.Error } {
+    let opts = Options { tokens: default_tokens }
     let tag = "// @options:"
     let end = std.bytes.find_byte(source, 0, source.len, 10)
     let first = source[0..end].trim()
@@ -121,7 +121,7 @@ priv fn namespace_info(tools: Vec<std.json.Value>, namespaces: Vec<std.json.Valu
         let items = Vec.new<str>()
         for t in tools {
             let key = pi.text(t, "name")
-            if key.starts_with("${name}__") { items.push(identifier(key)) }
+            if key.starts_with("${name}__") || pi.text(t, "namespace") == name { items.push(identifier(key)) }
         }
         return pi.extend(entry.clone(), [("tools", pi.strings(items))])
     }

@@ -1,0 +1,104 @@
+// Settings are ordinary things. Read the current switch at dispatch as well as when projecting the tools.
+namespace pi.worker
+
+priv fn settings_key(kind: str) -> str {
+    match kind {
+        "pi.sessions.defaults" => "defaults"
+        "pi.prompt.agents-files" => "agentsFiles"
+        "pi.prompt.skills" => "skills"
+        "pi.prompt.templates" => "templates"
+        "pi.mcp.files" => "files"
+        _ => "thing"
+    }
+}
+
+priv fn may_manage(w: pi.things.World, db: pi.store.Store, session: str, kind: str) -> bool fails { pi.core.Error } {
+    let id = w.effective(db, session, kind)?
+    if id.is_empty() { return false }
+    let access = w.answer(db, pi.things.agent(session), session, id)?
+    if !access.ticks.contains("read") { return false }
+    !pi.string_list(pi.field(w.setting(db, session, kind)?, "disabled")).contains("manage")
+}
+
+priv fn read_switches(w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context, key: str)
+    -> std.json.Value fails { pi.core.Error }
+{
+    let fields = pi.without(w.view_of(db, ctx)?, ["name"])
+    if key == "thing" { return fields }
+    let manage = !pi.string_list(pi.field(fields, "disabled")).contains("manage")
+    if key == "defaults" { return pi.extend(pi.field(fields, "defaults"), [("manage", .Bool(manage))]) }
+    pi.obj([("switches", pi.without(fields, ["disabled"])), ("manage", .Bool(manage))])
+}
+
+priv fn new_switches(w: pi.things.World, mut db: pi.store.Store, session: str, g: Group, args: std.json.Value)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let p = pi.things.agent(session)
+    let kind = g.kind
+    let key = settings_key(kind)
+    let place = pi.text(args, "workspace", session)
+    let source = w.effective(db, place, kind)?
+    let initial = if source.is_empty() || !w.answer(db, p, place, source)?.ticks.contains("read") {
+        pi.field(pi.field(w.kind_info(kind), "seed"), "input")
+    } else { w.setting(db, place, kind)? }
+    let fields = pi.without(args, ["workspace", "name", "manage"])
+    let input = if key == "thing" { pi.merge(initial.clone(), fields) }
+        else if key == "defaults" {
+            let defaults = pi.merge(pi.field(initial, "defaults"), fields)
+            pi.extend(initial.clone(), [("defaults", defaults)])
+        } else { pi.merge(initial.clone(), pi.field(args, "switches")) }
+    if pi.has(args, "manage") {
+        let off: Vec<str> = if pi.flag(args, "manage") { [] } else { ["manage"] }
+        input = pi.extend(move input, [("disabled", pi.strings(off))])
+    }
+    let spec = pi.obj([("kind", .Str(kind.clone())), ("name", .Str(pi.text(args, "name", g.seed))), ("input", input)])
+    let made = w.make(mut db, p, place, spec, false)?
+    let id = pi.text(made, "thing")
+    if key != "thing" { return one(key, id) }
+    let answer = w.answer(db, p, session, id)?
+    let status = if answer.kind.is_empty() { "elsewhere" }
+        else if w.effective(db, session, kind)? != id { "overridden" }
+        else if answer.ticks.is_empty() { "not-yet" } else { "in-effect" }
+    pi.extend(move made, [("applies", .Str(status))])
+}
+
+priv fn management_tool(w: pi.things.World, mut db: pi.store.Store, session: str, g: Group, call: pi.harness.Call)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    let kind = g.kind
+    if !may_manage(w, db, session, kind)? { fail denied() }
+    let args = call.args
+    let verb = call.name[g.name.len + 2..call.name.len]
+    if verb == "make" { return new_switches(w, mut db, session, g, args)? }
+    let p = pi.things.agent(session)
+    let key = settings_key(kind)
+    let id = pi.text(args, key)
+    let a = w.open_at(db, p, id)?
+    if a.kind != kind || !a.ticks.contains("read") { fail denied() }
+    let ctx = tool_context(kind, p, pi.obj([("thing", .Str(id)), ("workspace", .Str(a.place.clone()))]))
+    if verb == "config" { return read_switches(w, db, ctx, key)? }
+    if !a.ticks.contains("edit") { fail denied() }
+    if verb == "switch" {
+        let on = pi.field(args, "on")
+        let tool = pi.text(args, "tool")
+        if kind == "pi.harness.codemode" && tool.is_empty() {
+            return pi.obj([("enabled", w.invoke(mut db, ctx, "switchCodemode", pi.obj([("on", on)]))?)])
+        }
+        if kind == "pi.subagents.tools" && tool != "manage" {
+            let _ = w.invoke(mut db, ctx, "set", pi.obj([("enabled", on)]))?
+        } else {
+            let off = w.invoke(mut db, ctx, "switchTool", pi.without(args, ["thing"]))?
+            if kind != "pi.subagents.tools" { return pi.obj([("disabled", off)]) }
+        }
+        return read_switches(w, db, ctx, key)?
+    }
+    if verb != "configure" { fail invalid("Unknown settings tool") }
+    if key == "thing" { return w.invoke(mut db, ctx, "configure", pi.without(args, ["thing"]))? }
+    if key == "defaults" { let _ = w.invoke(mut db, ctx, "setFields", pi.without(args, ["defaults", "manage"]))? }
+    else if pi.has(args, "switches") { let _ = w.invoke(mut db, ctx, "set", pi.field(args, "switches"))? }
+    if pi.has(args, "manage") {
+        let _ = w.invoke(mut db, ctx, "switchTool", pi.obj([("tool", .Str("manage")), ("on", pi.field(args, "manage"))]))?
+    }
+    if key == "defaults" { return read_switches(w, db, ctx, key)? }
+    pi.obj([])
+}

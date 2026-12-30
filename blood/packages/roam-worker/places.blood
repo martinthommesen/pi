@@ -66,11 +66,17 @@ priv fn places(w: pi.things.World, db: pi.store.Store, p: std.json.Value, args: 
     pi.array(move result)
 }
 
-priv fn available_things(w: pi.things.World, db: pi.store.Store, p: std.json.Value, workspace: str, args: std.json.Value)
+priv fn available_things(w: pi.things.World, db: pi.store.Store, p: std.json.Value, workspace: str, args: std.json.Value,
+    nested: Vec<std.json.Value> = [])
     -> std.json.Value fails { pi.core.Error }
 {
     let kind = declared(pi.text(args, "kind"))
-    if !kind.is_empty() && !w.knows(kind) { fail invalid("Unknown thing kind") }
+    if !kind.is_empty() && !w.knows(kind) && !w.has_interface(kind) { fail invalid("Unknown thing kind") }
+    let spaces = Map.new<str, str>()
+    for tool in nested {
+        let name = pi.text(tool, "name")
+        if (try std.text.rfind(name, "__")) is .Ok(i) { spaces.insert(name[0..i].clone(), pi.text(tool, "namespace")) }
+    }
     let params = pi.obj([("kind", .Str(kind)), ("workspace", .Str(workspace.clone())), ("from", .Str(""))])
     let list = rows(read_view(w, db, p, "things-list", params)?)
     let here = w.place(db, workspace)?
@@ -96,7 +102,9 @@ priv fn available_things(w: pi.things.World, db: pi.store.Store, p: std.json.Val
             ("kind", .Str(kind.clone())), ("from", .Str(from)), ("home", home),
             ("may", pi.field(row, "ticks")),
         ])
-        if name == pi.things.MARKDOWN { line = pi.extend(move line, [("toolsIn", .Str(kind.clone()))]) }
+        let fallback = pi.transcript.agent_name(pi.text(row, "implements"))
+        let space = spaces.lookup(kind) ?? spaces.lookup(fallback) ?? ""
+        if !space.is_empty() { line = pi.extend(move line, [("toolsIn", .Str(space))]) }
         if pi.flag(row, "hidden") { line = pi.extend(move line, [("hidden", .Bool(true))]) }
         if pi.flag(w.kind_info(name), "override") {
             let active = winners.lookup(name) == .Some(id.clone())

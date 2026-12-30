@@ -16,7 +16,8 @@ priv fn toolbox(w: pi.things.World, db: pi.store.Store, session: str, requested:
         let off = pi.string_list(pi.field(config, "disabled"))
         for tool in pi.tools.builtins() {
             let name = pi.text(tool, "name")
-            if off.contains(name) || (requested.is_array() && !allow.contains(name)) { continue }
+            let gate = match name { "ls" | "find" | "grep" => "read", "powershell" => "bash", _ => name.clone() }
+            if off.contains(gate) || (requested.is_array() && !allow.contains(name)) { continue }
             if name == "powershell" && !(std.os.target() is .Windows) { continue }
             tools.push(name)
         }
@@ -78,10 +79,14 @@ priv fn configuration(w: pi.things.World, db: pi.store.Store, session: str, id: 
     }
     let names = pi.string_list(tools)
     if names.contains("codemode") {
+        let seen = Set.new<str>()
         for group in groups() {
+            let space = label(group)
+            if seen.contains(space) { continue }
             for name in names {
                 if name.starts_with("${group.name}__") {
-                    instructions.push("\n${group.description} In PsychoScript call api(\"${group.name}\") for the available tools.")
+                    seen.insert(space.clone())
+                    instructions.push("\n${group.description} In PsychoScript call api(\"$space\") for the available tools.")
                     break
                 }
             }
@@ -97,6 +102,10 @@ priv fn configuration(w: pi.things.World, db: pi.store.Store, session: str, id: 
     }
     if !pi.field(choice, "compaction").is_null() { config = pi.extend(move config, [("compaction", pi.field(choice, "compaction"))]) }
     pi.harness.check_agent(config)?
+    let coding = enabled(w, db, session, "pi.tools.coding")?
+    let mode = enabled(w, db, session, "pi.harness.codemode")?
+    let limits = pi.merge(select(coding, ["maxLines", "maxBytes"]), select(mode, ["maxOutputTokens"]))
+    config = pi.extend(move config, [("toolLimits", limits)])
     if pi.has(choice, "reply") { config = pi.extend(move config, [("replySchema", pi.field(choice, "reply"))]) }
     config
 }
@@ -110,7 +119,7 @@ priv fn configure(mut worker: Worker, w: pi.things.World, db: pi.store.Store)
         let config = configuration(w, db, worker.session, worker.agent, "$c")?
         let doc = pi.durable.builtin("pi.agent", c)
         let current = worker.h.session.snapshot(doc)?
-        let keep = pi.without(current, ["cwd", "tools", "instructions", "model", "thinkingLevel", "compaction", "replySchema"])
+        let keep = pi.without(current, ["cwd", "tools", "instructions", "model", "thinkingLevel", "compaction", "replySchema", "toolLimits"])
         let next = pi.merge(move keep, config)
         if !pi.schema.equal(next, current) {
             let tx = worker.h.session.begin()?

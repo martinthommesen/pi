@@ -11,6 +11,7 @@ import { join, resolve } from "node:path";
 import { it } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { Project } from "../../apps/roam/plugins/coding/contract.ts";
+import { CodemodeKind } from "../../apps/roam/plugins/harness/codemode-kind.ts";
 import { ShownThings } from "../../apps/roam/plugins/harness/contract.ts";
 import { DocumentKind } from "../../apps/roam/plugins/markdown-documents/contract.ts";
 import {
@@ -34,6 +35,7 @@ import {
 	SessionWorkspace,
 } from "../../apps/roam/plugins/sessions/contract.ts";
 import { RecentFolders } from "../../apps/roam/plugins/sessions/own.ts";
+import { CodingToolsKind } from "../../apps/roam/plugins/tools/contract.ts";
 import {
 	AgentsPicker,
 	ArchivedList,
@@ -1203,3 +1205,66 @@ it("delivers a background helper's answer exactly once, including after a restar
 		},
 	);
 });
+
+it(
+	"applies inherited tool switches and output budgets in the model request and in PsychoScript",
+	{ timeout: 30000 },
+	async () => {
+		let coding: ThingId, mode: ThingId;
+		await scriptedSession(
+			(_r, i) => {
+				if (i === 0)
+					return {
+						tool: "codemode",
+						args: {
+							code: `text(await tools.pi__tools__coding__config({thing:${JSON.stringify(coding)}}));
+text(await tools.pi__harness__codemode__config({thing:${JSON.stringify(mode)}}));
+text(await tools.read({path:"long.txt"}));`,
+						},
+					};
+				if (i === 1) return { tool: "codemode", args: { code: `text("oversized-"+"a".repeat(5000)+"-end")` } };
+				return "budget checked";
+			},
+			async (client, workspace, turns, dir) => {
+				writeFileSync(join(dir, "long.txt"), Array.from({ length: 151 }, (_, i) => `line-${i + 1}`).join("\n"));
+				const place = withTicks(await client.get(Workspace, { workspace }, context), "make");
+				assert.ok(place);
+				coding = (
+					await place.makeThing(
+						{
+							kind: CodingToolsKind.name,
+							name: "Special",
+							input: { disabled: ["bash"], maxLines: 100, maxBytes: 4096 },
+						},
+						context,
+					)
+				).thing;
+				mode = (
+					await place.makeThing(
+						{ kind: CodemodeKind.name, name: "Short replies", input: { maxOutputTokens: 500 } },
+						context,
+					)
+				).thing;
+				const chat = await mainChat(client, workspace);
+				await chat.submit({ requestId: "test", parts: ["Check limits"], whenBusy: "followUp" }, context);
+				await eventually(
+					() => JSON.stringify(chat.view.value).includes("budget checked"),
+					() => chat.view.value,
+				);
+				const direct = turns[0]!.tools!.map((t) => t.function.name);
+				assert.ok(direct.includes("read") && !direct.includes("bash") && !direct.includes("powershell"));
+				const read = JSON.stringify(turns[1]!.messages.at(-1));
+				assert.match(read, /maxLines/);
+				assert.match(read, /maxOutputTokens/);
+				assert.match(read, /line-100/);
+				assert.doesNotMatch(read, /line-101/);
+				assert.match(read, /offset=101/);
+				const clipped = JSON.stringify(turns[2]!.messages.at(-1));
+				assert.ok(clipped.length < 3500, clipped.slice(-300));
+				assert.match(clipped, /truncat|limit|omitted/i);
+				chat.release();
+				place.release();
+			},
+		);
+	},
+);

@@ -157,7 +157,8 @@ pub fn search_tools(tools: Vec<std.json.Value>, query: str, limit: u64 = 8, pref
     let docs = Vec.new<Document>()
     for t in tools {
         let name = pi.text(t, "name")
-        if name == "codemode" || !namespace_matches(name, prefix) { continue }
+        if name == "codemode" { continue }
+        if !namespace_matches(name, prefix) && !name.starts_with("${prefix}__") && folded(pi.text(t, "namespace")) != folded(prefix) { continue }
         let doc = document(t)
         if !prefix.is_empty() { doc.summary.clear() }
         docs.push(doc)

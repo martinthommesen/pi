@@ -1,0 +1,22 @@
+namespace pi.worker
+
+priv fn instructions_tool(w: pi.things.World, mut db: pi.store.Store, session: str, call: pi.harness.Call)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { pi.core.Error }
+{
+    let kind = "pi.prompt.instructions"
+    let args = call.args
+    let p = pi.things.agent(session)
+    if call.name.ends_with("__make") {
+        let spec = pi.obj([("kind", .Str(kind)), ("name", pi.field(args, "name")), ("input", select(args, ["text"]))])
+        let made = w.make(mut db, p, pi.text(args, "workspace", session), spec, false)?
+        return one("instructions", pi.text(made, "thing"))
+    }
+    let id = pi.text(args, "instructions")
+    let a = w.open_at(db, p, id)?
+    if a.kind != kind || !a.ticks.contains("read") { fail denied() }
+    let ctx = tool_context(kind, p, pi.obj([("workspace", .Str(a.place.clone())), ("thing", .Str(id))]))
+    if call.name.ends_with("__read") { return select(w.view_of(db, ctx)?, ["text"]) }
+    if !call.name.ends_with("__write") { fail invalid("Unknown prompt tool") }
+    let _ = w.invoke(mut db, ctx, "set", select(args, ["text"]))?
+    pi.obj([])
+}

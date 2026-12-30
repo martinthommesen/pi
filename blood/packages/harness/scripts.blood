@@ -45,7 +45,8 @@ priv fn launch_script(mut h: Harness, task: std.json.Value, agent: Agent, call: 
     for tool in agent.nested {
         if pi.text(tool, "name") != "codemode" { tools.push(pi.extend(tool.clone(), [("external", .Bool(true))])) }
     }
-    let run = pi.codemode.start(pi.text(call, "id"), code, settings, tools, values, agent.namespaces)?
+    let budget = pi.count(pi.field(agent.settings, "toolLimits"), "maxOutputTokens", 10000)
+    let run = pi.codemode.start(pi.text(call, "id"), code, settings, tools, values, agent.namespaces, budget)?
     h.scripts.push_linear(Script { id, run: move run })
 }
 

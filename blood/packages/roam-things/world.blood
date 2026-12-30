@@ -131,6 +131,12 @@ priv fn live(row: std.json.Value) -> bool { !row.is_null() && pi.count(row, "arc
 pub fn World.kind_info(w: World, name: str) -> std.json.Value { pi.field(w.kinds, name) }
 pub fn World.knows(w: World, name: str) -> bool { pi.has(w.kinds, name) }
 
+pub fn World.has_interface(w: World, name: str) -> bool {
+    if name.is_empty() { return false }
+    for kind in pi.keys(w.kinds) { if pi.text(pi.field(w.kinds, kind), "implements") == name { return true } }
+    false
+}
+
 priv fn waiting(ctx: pi.host.Context) -> pi.host.Decision {
     .Wait(pi.host.error("unavailable", "Waiting for ${ctx.name} access"))
 }

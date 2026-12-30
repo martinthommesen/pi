@@ -8,13 +8,13 @@ pub fn size(n: u64) -> str {
     "${tenth / 10}.${tenth % 10}$unit"
 }
 
-priv fn truncation(text: str, lines: u64, total: u64, bytes: u64, by: str, first: bool = false, partial: bool = false, limit: u64 = MAX_LINES) -> std.json.Value {
+priv fn truncation(text: str, lines: u64, total: u64, bytes: u64, by: str, first: bool = false, partial: bool = false, limit: u64 = MAX_LINES, cap: u64 = MAX_BYTES) -> std.json.Value {
     pi.obj([
         ("content", .Str(text.clone())), ("truncated", .Bool(true)), ("truncatedBy", .Str(by.clone())),
         ("totalLines", pi.number(total)), ("totalBytes", pi.number(bytes)),
         ("outputLines", pi.number(lines)), ("outputBytes", pi.number(text.len)),
         ("lastLinePartial", .Bool(partial)), ("firstLineExceedsLimit", .Bool(first)),
-        ("maxLines", pi.number(limit)), ("maxBytes", pi.number(MAX_BYTES)),
+        ("maxLines", pi.number(limit)), ("maxBytes", pi.number(cap)),
     ])
 }
 
@@ -83,32 +83,32 @@ priv fn read_fd(fd: std.os.Fd, name: str, args: std.json.Value, settings: Settin
     let total = scan.newlines + 1
     if first >= total { fail failure("Offset $offset is beyond end of file ($total lines total)") }
     let selected = pi.min(limit, total - first)
-    let content = load_chunk(fd, scan.start, pi.min(scan.end - scan.start, MAX_BYTES + 7))?
+    let content = load_chunk(fd, scan.start, pi.min(scan.end - scan.start, settings.max_bytes + 7))?
     let raw = content.view_of()
     let skip = if first == 0 && std.bytes.starts_with(raw, "\u{feff}") { 3u64 } else { 0u64 }
     let value = std.text.from_utf8_lossy(raw[skip..raw.len])
     let lines = if scan.selected == 0 { 0u64 } else if scan.last_start == scan.end { selected - 1 } else { selected }
-    if scan.selected <= MAX_BYTES && lines <= MAX_LINES {
+    if scan.selected <= settings.max_bytes && lines <= settings.max_lines {
         let next = offset + selected
         if next <= total { return text_result("$value\n\n[${total - next + 1} more lines in file. Use offset=$next to continue.]") }
         return text_result(value)
     }
-    let large = scan.first_bytes > MAX_BYTES
+    let large = scan.first_bytes > settings.max_bytes
     let output = ""
     let shown: u64 = 0
     for line in value.split("\n") {
         let extra = if shown == 0 { 0u64 } else { 1u64 }
-        if shown == MAX_LINES || output.len + extra + line.len > MAX_BYTES { break }
+        if shown == settings.max_lines || output.len + extra + line.len > settings.max_bytes { break }
         if shown > 0 { output.push("\n") }
         output.push(line)
         shown += 1
     }
-    let by = if shown == MAX_LINES { "lines" } else { "bytes" }
-    let details = pi.obj([("truncation", truncation(output, shown, lines, scan.selected, by, large))])
-    let cap = size(MAX_BYTES)
+    let by = if shown == settings.max_lines { "lines" } else { "bytes" }
+    let details = pi.obj([("truncation", truncation(output, shown, lines, scan.selected, by, large, false, settings.max_lines, settings.max_bytes))])
+    let cap = size(settings.max_bytes)
     if large {
         let length = size(scan.first_bytes)
-        return text_result("[Line $offset is $length, exceeds $cap limit. Use bash: sed -n '${offset}p' $name | head -c $MAX_BYTES]", details)
+        return text_result("[Line $offset is $length, exceeds $cap limit. Use bash: sed -n '${offset}p' $name | head -c ${settings.max_bytes}]", details)
     }
     let next = offset + shown
     let suffix = if by == "lines" { "" } else { " ($cap limit)" }
