@@ -1,0 +1,7 @@
+namespace pi.worker
+
+test "prompt list versions match Roam v1" {
+    assert prompt_contract("pi.prompt.agents-files-list")?.fingerprint == "de20dcb717bb5640"
+    assert prompt_contract("pi.prompt.skills-list")?.fingerprint == "5b31e6b7562c4a86"
+    assert prompt_contract("pi.prompt.templates-list")?.fingerprint == "b63efd41c732fc5a"
+}

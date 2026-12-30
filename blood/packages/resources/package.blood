@@ -1,0 +1,10 @@
+Package {
+    name: "pi.resources"
+    deps: [
+        Dep { name: "pi.core" }
+        Dep { name: "pi.env", allow_ffi: true, caps: [.Env, .Fs] }
+        Dep { name: "pi.tools", allow_ffi: true, caps: [.Env, .Fs] }
+        Dep { name: "yaml", source: .Blood }
+        Dep { name: "html", source: .Blood }
+    ]
+}

@@ -21,6 +21,7 @@ priv linear struct Worker {
     seq: u64 = 0,
     seen: u64 = pi.storage.CURRENT,
     configured: u64 = pi.storage.CURRENT,
+    prompt_read: u64 = 0,
     last: std.json.Value = .Null,
     spend: std.json.Value = .Null,
     activity: Map<u64, Activity> = Map.new<u64, Activity>(),
@@ -64,6 +65,7 @@ pub fn Pool.configure(mut pool: Pool, mut w: pi.things.World, root: str, agent_d
         let i = w.models.ensure(model.provider.clone(), [])
         w.models.with_value_mut(i) { mut ids => ids.push(model.id.clone()) }
     }
+    w.user_home = pi.env.home()
     pool.root = root.clone()
     pool.base = .Some(host)
 }

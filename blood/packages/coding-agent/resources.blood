@@ -2,150 +2,15 @@
 // participate after the same trust decision used for project settings.
 namespace pi.coding
 
-priv struct Origin { kind: str, scope: str, source: str }
-
-pub struct Resource {
-    name: str,
-    path: str,
-    scope: str,
-    source: str,
-    kind: str,
-    description: str = "",
-    hint: str = "",
-    hidden: bool = false,
-    content: str = "",
-}
-
-priv fn property(doc: yaml.Doc, root: yaml.NodeId, key: str) -> str {
-    if doc.get(root, key) is .Some(id) { return doc.as_str(id) ?? "" }
-    ""
-}
-
-priv fn markdown(path: str, origin: Origin, raw: str) -> Resource fails { pi.core.Error } {
-    let text = raw.replace("\r\n", "\n")
-    if text.starts_with("\u{feff}") { text = text[3..text.len].clone() }
-    let file = pi.env.name(path)
-    let name = if file.ends_with(".md") { file[0..file.len - 3].clone() } else { file.clone() }
-    let desc = ""
-    let hint = ""
-    let hidden = false
-    let skill = origin.kind == "skill"
-    if skill && file == "SKILL.md" { name = pi.env.name(pi.env.parent(path)) }
-    if text.starts_with("---\n") {
-        let end = 3u64
-        loop {
-            end = std.bytes.find(text, end, text.len, "\n---")
-            if end == text.len { fail invalid("Unterminated frontmatter") }
-            if end + 4 == text.len || text.byte(end + 4) == 10 { break }
-            end += 4
-        }
-        if end > 4 {
-            let .Ok(doc) = try yaml.parse(text[4..end]) else { fail invalid("Invalid YAML frontmatter") }
-            if doc.root_id() is .Some(root) {
-                desc = property(doc, root, "description")
-                hint = property(doc, root, "argument-hint")
-                if skill {
-                    let declared = property(doc, root, "name")
-                    if !declared.is_empty() { name = declared }
-                    if doc.get(root, "disable-model-invocation") is .Some(id) { hidden = doc.as_bool(id) ?? false }
-                }
-            }
-        }
-        text = text[pi.min(end + 5, text.len)..text.len].clone()
-    }
-    if skill {
-        if desc.trim().is_empty() { fail invalid("A skill needs a description") }
-        name = "skill:$name"
-    } else if desc.is_empty() {
-        for line in text.split("\n") {
-            if line.trim().is_empty() { continue }
-            let end = 0u64
-            for _ in 0..60 {
-                if end >= line.len { break }
-                end += std.text.scalar_len(line.byte(end))
-            }
-            desc = line[0..end].clone()
-            if end < line.len { desc.push("...") }
-            break
-        }
-    }
-    Resource {
-        name, description: desc, hint, hidden, path: path.clone(), scope: origin.scope.clone(), source: origin.source.clone(),
-        kind: origin.kind.clone(), content: if skill { text.trim().clone() } else { text },
-    }
-}
-
-priv struct Discovery {
-    resources: Vec<Resource> = [],
-    names: Set<str> = Set.new<str>(),
-    visited: Set<str> = Set.new<str>(),
-    diagnostics: Vec<str> = [],
-}
-
-priv fn add_resource(mut d: Discovery, path: str, origin: Origin) needs { std.sys.Fs } {
-    let loaded = try { markdown(path, origin, pi.env.read_text(path, 4194304)?)? }
-    match loaded {
-        .Err(e) => d.diagnostics.push("$path: ${e.message}")
-        .Ok(r) => {
-            if d.names.contains(r.name) { d.diagnostics.push("$path: duplicate command /${r.name}"); return }
-            d.names.insert(r.name.clone())
-            d.resources.push(r)
-        }
-    }
-}
-
-priv fn discover(mut d: Discovery, path: str, origin: Origin, depth: u64 = 0, filter: str = "")
-    needs { std.sys.Fs }
-{
-    let kind = origin.kind
-    if depth > 64 { return }
-    let .Ok(st) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) else {
-        if origin.source == "cli" { d.diagnostics.push("Resource not found: $path") }
-        return
-    }
-    let canonical = std.sys.Fs.resolve(path) ?? path.clone()
-    let key = "$kind:$canonical:$filter"
-    if d.visited.contains(key) { return }
-    d.visited.insert(key)
-    if st.kind == .File {
-        if filter.is_empty() || pi.tools.matches(filter, path.replace("\\", "/")) { add_resource(mut d, path, origin) }
-        return
-    }
-    if st.kind != .Dir { return }
-    if kind == "skill" && filter.is_empty() {
-        let direct = pi.env.join(path, "SKILL.md")
-        if std.sys.Fs.exists(direct) ?? false {
-            add_resource(mut d, direct, origin)
-            return
-        }
-    }
-    let .Ok(list) = try std.sys.Fs.list(path) else { return }
-    list.sort_by_key(|entry: std.sys.DirEntry| -> str { entry.name.clone() })
-    for entry in list {
-        if entry.name.starts_with(".") || entry.name == "node_modules" { continue }
-        let sub = pi.env.join(path, entry.name)
-        let dir = entry.kind == .Dir
-        if entry.kind == .Symlink || entry.kind == .Other {
-            let .Ok(info) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(sub)) else { continue }
-            dir = info.kind == .Dir
-        }
-        if dir {
-            if kind == "skill" || !filter.is_empty() { discover(mut d, sub, origin, depth + 1, filter) }
-        } else if entry.name.ends_with(".md") && (depth == 0 || !filter.is_empty()) {
-            discover(mut d, sub, origin, depth + 1, filter)
-        }
-    }
-}
-
-priv fn configured(mut d: Discovery, base: str, entries: Vec<str>, kind: str, scope: str, source: str)
+priv fn configured(mut d: pi.resources.Discovery, base: str, entries: Vec<str>, kind: str, scope: str, source: str)
     needs { std.sys.Env, std.sys.Fs } fails { pi.core.Error }
 {
-    let origin = Origin { kind: kind.clone(), scope: scope.clone(), source: source.clone() }
+    let origin = pi.resources.Origin { kind: kind.clone(), scope: scope.clone(), source: source.clone() }
     for item in entries {
         if item.is_empty() { continue }
         if item.starts_with("!") {
             let path = pi.env.resolve(base, item[1..item.len].clone())?.replace("\\", "/")
-            d.resources.retain(|r: Resource| -> bool {
+            d.resources.retain(|r: pi.resources.Resource| -> bool {
                 r.kind != kind || !pi.tools.matches(path, r.path.replace("\\", "/"))
             })
             continue
@@ -157,33 +22,33 @@ priv fn configured(mut d: Discovery, base: str, entries: Vec<str>, kind: str, sc
             while root > 0 && pattern.byte(root - 1) != 47 { root -= 1 }
             let folder = if root == 0 { pi.env.resolve(base, ".")? } else { pi.env.resolve(base, pattern[0..root].clone())? }
             let full = pi.env.join(folder, pattern[root..pattern.len].clone()).replace("\\", "/")
-            discover(mut d, folder, origin, 0, full)
+            pi.resources.discover(mut d, folder, origin, 0, full)
         } else {
-            discover(mut d, pi.env.resolve(base, item)?, origin)
+            pi.resources.discover(mut d, pi.env.resolve(base, item)?, origin)
         }
     }
 }
 
-priv fn resources(a: Args, cfg: Config, global: std.json.Value, local: std.json.Value) -> Discovery
+priv fn resources(a: Args, cfg: Config, global: std.json.Value, local: std.json.Value) -> pi.resources.Discovery
     needs { std.sys.Env, std.sys.Fs } fails { pi.core.Error }
 {
-    let d = Discovery {}
+    let d = pi.resources.Discovery {}
     let project = pi.env.join(cfg.cwd, ".pi")
     for kind in ["prompt", "skill"] {
         let skills = kind == "skill"
         let key = if skills { "skills" } else { "prompts" }
         let arg = if skills { "skill" } else { "prompt-template" }
-        let personal = Origin { kind: kind.clone(), scope: "user", source: "auto" }
-        let local_dir = Origin { kind: kind.clone(), scope: "project", source: "auto" }
+        let personal = pi.resources.Origin { kind: kind.clone(), scope: "user", source: "auto" }
+        let local_dir = pi.resources.Origin { kind: kind.clone(), scope: "project", source: "auto" }
         if !a.has("no-${arg}s") {
-            discover(mut d, pi.env.join(cfg.dir, key), personal)
-            if skills { discover(mut d, pi.env.join(pi.env.home(), ".agents/skills"), personal) }
+            pi.resources.discover(mut d, pi.env.join(cfg.dir, key), personal)
+            if skills { pi.resources.discover(mut d, pi.env.join(pi.env.home(), ".agents/skills"), personal) }
             configured(mut d, cfg.dir, pi.string_list(pi.field(global, key)), kind, "user", "local")?
             if cfg.trusted {
-                discover(mut d, pi.env.join(project, key), local_dir)
+                pi.resources.discover(mut d, pi.env.join(project, key), local_dir)
                 if skills {
-                    for dir in ancestors(cfg.cwd) {
-                        discover(mut d, pi.env.join(dir, ".agents/skills"), local_dir)
+                    for dir in pi.resources.ancestors(cfg.cwd) {
+                        pi.resources.discover(mut d, pi.env.join(dir, ".agents/skills"), local_dir)
                         if std.sys.Fs.exists(pi.env.join(dir, ".git")) ?? false { break }
                     }
                 }
@@ -213,17 +78,6 @@ pub fn Config.commands(cfg: Config) -> Vec<std.json.Value> {
     items
 }
 
-priv fn skill_prompt(cfg: Config) -> str {
-    let entries = ""
-    for r in cfg.resources {
-        if r.hidden || r.kind != "skill" { continue }
-        let name = html.escape_text(r.name[6..r.name.len].clone())
-        entries.push("\n  <skill><name>$name</name><description>${html.escape_text(r.description)}</description><location>${html.escape_text(r.path)}</location></skill>")
-    }
-    if entries.is_empty() { return "" }
-    "\n\nRead the skill file when its description matches the task. Resolve references relative to its directory.\n<available_skills>$entries\n</available_skills>"
-}
-
 pub fn Config.expand(cfg: Config, text: str) -> str {
     if !text.starts_with("/") { return text.clone() }
     let end = std.bytes.find_byte(text, 1, text.len, 32)
@@ -231,7 +85,7 @@ pub fn Config.expand(cfg: Config, text: str) -> str {
     for r in cfg.resources {
         if r.name != name { continue }
         let args = text[end..text.len].trim()
-        if r.kind == "prompt" { return substitute(r.content, command_args(args)) }
+        if r.kind == "prompt" { return pi.resources.substitute(r.content, pi.resources.command_args(args)) }
         let base = pi.env.parent(r.path)
         let block = "<skill name=\"${r.name[6..r.name.len]}\" location=\"${r.path}\">\nReferences are relative to $base.\n\n${r.content}\n</skill>"
         if !args.is_empty() { block.push("\n\n$args") }

@@ -1,0 +1,34 @@
+// Wire shapes from Pi Roam’s v1 declarations. The Blood contract reader validates and fingerprints each shape.
+namespace pi.worker
+
+pub fn prompt_contract(name: str) -> pi.contract.Contract fails { pi.core.Error } {
+    let text = match name {
+        "pi.prompt.agents-files-list" => r#"{
+            "version":2,
+            "params":{"workspace":{"type":"string"},"machine":{"maxLength":200,"minLength":1,"type":"string"},"folder":{"maxLength":4096,"pattern":"^$|^(?:/|(?:/(?!\\.\\.?(?:/|$))[^/\\x00]+)+)$|^(?:[A-Za-z]:|\\\\\\\\(?!(?:\\.\\.?|\\?)\\\\)[^\\\\/\\x00]+\\\\(?!\\.\\.?\\\\)[^\\\\/\\x00]+)\\\\(?:(?!\\.\\.?(?:\\\\|$))[^\\\\/\\x00]+(?:\\\\(?!\\.\\.?(?:\\\\|$))[^\\\\/\\x00]+)*)?$","type":"string"}},
+            "admission":{"additionalProperties":false,"properties":{"kind":{"type":"string"},"within":{"anyOf":[{"const":"machine","type":"string"},{"const":"place","type":"string"}]}},"required":["kind","within"],"type":"object"},
+            "state":{
+                "looked":{"anyOf":[{"additionalProperties":false,"properties":{"kind":{"const":"reading","type":"string"}},"required":["kind"],"type":"object"},{"additionalProperties":false,"properties":{"kind":{"const":"failed","type":"string"}},"required":["kind"],"type":"object"},{"additionalProperties":false,"properties":{"files":{"items":{"additionalProperties":false,"properties":{"path":{"type":"string"},"same":{"type":"integer"},"source":{"anyOf":[{"const":"serverGlobal","type":"string"},{"const":"machineGlobal","type":"string"},{"const":"workingFolder","type":"string"}]}},"required":["path","same","source"],"type":"object"},"type":"array"},"kind":{"const":"found","type":"string"}},"required":["files","kind"],"type":"object"}]}
+            }
+        }"#
+        "pi.prompt.skills-list" => r#"{
+            "version":2,
+            "params":{"workspace":{"type":"string"},"machine":{"maxLength":200,"minLength":1,"type":"string"},"folder":{"maxLength":4096,"pattern":"^$|^(?:/|(?:/(?!\\.\\.?(?:/|$))[^/\\x00]+)+)$|^(?:[A-Za-z]:|\\\\\\\\(?!(?:\\.\\.?|\\?)\\\\)[^\\\\/\\x00]+\\\\(?!\\.\\.?\\\\)[^\\\\/\\x00]+)\\\\(?:(?!\\.\\.?(?:\\\\|$))[^\\\\/\\x00]+(?:\\\\(?!\\.\\.?(?:\\\\|$))[^\\\\/\\x00]+)*)?$","type":"string"}},
+            "admission":{"additionalProperties":false,"properties":{"kind":{"type":"string"},"within":{"anyOf":[{"const":"machine","type":"string"},{"const":"place","type":"string"}]}},"required":["kind","within"],"type":"object"},
+            "state":{
+                "looked":{"anyOf":[{"additionalProperties":false,"properties":{"kind":{"const":"reading","type":"string"}},"required":["kind"],"type":"object"},{"additionalProperties":false,"properties":{"kind":{"const":"failed","type":"string"}},"required":["kind"],"type":"object"},{"additionalProperties":false,"properties":{"kind":{"const":"found","type":"string"},"skills":{"items":{"additionalProperties":false,"properties":{"description":{"type":"string"},"disableModelInvocation":{"type":"boolean"},"name":{"type":"string"},"path":{"type":"string"},"source":{"anyOf":[{"const":"user","type":"string"},{"const":"project","type":"string"}]}},"required":["description","disableModelInvocation","name","path","source"],"type":"object"},"type":"array"},"skipped":{"items":{"additionalProperties":false,"properties":{"path":{"type":"string"},"source":{"anyOf":[{"const":"user","type":"string"},{"const":"project","type":"string"}]}},"required":["path","source"],"type":"object"},"type":"array"}},"required":["kind","skills","skipped"],"type":"object"}]}
+            }
+        }"#
+        "pi.prompt.templates-list" => r#"{
+            "version":2,
+            "params":{"workspace":{"type":"string"},"machine":{"maxLength":200,"minLength":1,"type":"string"},"folder":{"maxLength":4096,"pattern":"^$|^(?:/|(?:/(?!\\.\\.?(?:/|$))[^/\\x00]+)+)$|^(?:[A-Za-z]:|\\\\\\\\(?!(?:\\.\\.?|\\?)\\\\)[^\\\\/\\x00]+\\\\(?!\\.\\.?\\\\)[^\\\\/\\x00]+)\\\\(?:(?!\\.\\.?(?:\\\\|$))[^\\\\/\\x00]+(?:\\\\(?!\\.\\.?(?:\\\\|$))[^\\\\/\\x00]+)*)?$","type":"string"}},
+            "admission":{"additionalProperties":false,"properties":{"kind":{"type":"string"},"within":{"anyOf":[{"const":"machine","type":"string"},{"const":"place","type":"string"}]}},"required":["kind","within"],"type":"object"},
+            "state":{
+                "looked":{"anyOf":[{"additionalProperties":false,"properties":{"kind":{"const":"reading","type":"string"}},"required":["kind"],"type":"object"},{"additionalProperties":false,"properties":{"kind":{"const":"failed","type":"string"}},"required":["kind"],"type":"object"},{"additionalProperties":false,"properties":{"kind":{"const":"found","type":"string"},"templates":{"items":{"additionalProperties":false,"properties":{"argumentHint":{"type":"string"},"description":{"type":"string"},"name":{"type":"string"},"path":{"type":"string"},"source":{"anyOf":[{"const":"user","type":"string"},{"const":"project","type":"string"}]}},"required":["description","name","path","source"],"type":"object"},"type":"array"}},"required":["kind","templates"],"type":"object"}]}
+            }
+        }"#
+        _ => fail pi.core.Error { code: "unavailable", message: "No contract for $name" }
+    }
+    let .Ok(shape) = try std.json.Value.parse(text) else { fail pi.core.Error { message: "Invalid contract $name" } }
+    pi.contract.declare(name, shape)?
+}

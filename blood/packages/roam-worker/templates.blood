@@ -1,0 +1,115 @@
+// Keep the original typed parts while the template moves or repeats arguments.
+// Double the marker in both sources before substitution so ordinary text cannot introduce a mention.
+namespace pi.worker
+
+priv fn escape_markers(s: str) -> str { s.replace("\x7f", "\x7f-") }
+
+priv fn restore(text: str, mentions: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let seen = Set.new<u64>()
+    let result = Vec.new<std.json.Value>()
+    let plain = ""
+    let pos = 0u64
+    let size = 0u64
+    while pos < text.len {
+        let i = std.bytes.find_byte(text, pos, text.len, 127)
+        plain.push(text[pos..i])
+        size += i - pos
+        if size > 4000000 { return [] }
+        if i == text.len { break }
+        pos = i + 1
+        if pos < text.len && text.byte(pos) == 45 {
+            plain.push("\x7f")
+            pos += 1
+            continue
+        }
+        let end = std.bytes.find_byte(text, pos, text.len, 46)
+        let index = std.num.parse_u64(text[pos..end]) ?? mentions.len()
+        if end == text.len || index >= mentions.len() { return [] }
+        pos = end + 1
+        let words = "@${pi.text(mentions[index], "label")}"
+        size += words.len
+        if size > 4000000 { return [] }
+        if seen.contains(index) { plain.push(words); continue }
+        seen.insert(index)
+        if !plain.is_empty() { result.push(.Str(plain.clone())); plain = "" }
+        result.push(mentions[index].clone())
+    }
+    if !plain.is_empty() { result.push(.Str(plain)) }
+    result
+}
+
+priv fn rewrite(args: std.json.Value, resources: Vec<pi.resources.Resource>) -> std.json.Value {
+    let input = ""
+    let mentions = Vec.new<std.json.Value>()
+    for part in pi.items(pi.field(args, "parts")) {
+        if part.as_str() is .Some(s) { input.push(escape_markers(s)) }
+        else {
+            input.push("\x7f${mentions.len()}.")
+            mentions.push(part.clone())
+        }
+    }
+    if !input.starts_with("/") || mentions.len() > 100 { return args.clone() }
+    let end = 1u64
+    while end < input.len && !pi.resources.space_at(input, end) { end += std.text.scalar_len(input.byte(end)) }
+    let name = input[1..end]
+    if name.is_empty() || name == "compact" || name.contains("\x7f") { return args.clone() }
+    for r in resources {
+        if r.kind != "prompt" || r.name != name { continue }
+        let values = pi.resources.command_args(input[end..input.len])
+        let filled = pi.resources.substitute(escape_markers(r.content), values, true)
+        if filled.trim().is_empty() { break }
+        let parts = restore(filled, mentions)
+        if parts.is_empty() { break }
+        return pi.extend(args.clone(), [("parts", pi.array(move parts))])
+    }
+    args.clone()
+}
+
+priv fn sending(session: str, args: std.json.Value) -> bool {
+    if pi.text(args, "to") != "people" { return true }
+    for item in pi.items(pi.field(args, "parts")) {
+        let s = pi.field(item, "subject")
+        if pi.text(item, "type") == PARTY_MENTION && pi.text(s, "session") == session &&
+            pi.text(s, "kind") == "agent" && pi.keys(s).len == 2 { return true }
+    }
+    false
+}
+
+priv fn prepare_input(w: pi.things.World, db: pi.store.Store, session: str, cwd: str, args: std.json.Value)
+    -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
+{
+    if !sending(session, args) { return args.clone() }
+    for item in pi.items(pi.field(args, "parts")) {
+        let .Some(text) = item.as_str() else { break }
+        if text.is_empty() { continue }
+        if text.starts_with("/") { return rewrite(args, offered(w, db, session, cwd, TEMPLATES)?) }
+        break
+    }
+    args.clone()
+}
+
+priv fn mentioned_skills(w: pi.things.World, db: pi.store.Store, session: str, cwd: str, args: std.json.Value, field: str)
+    -> Vec<pi.resources.Resource> needs { std.sys.Fs } fails { pi.core.Error }
+{
+    for part in pi.items(pi.field(args, field)) {
+        if pi.text(part, "type") == SKILL { return offered(w, db, session, cwd, SKILLS)? }
+    }
+    []
+}
+
+priv fn skill_index(skills: Vec<pi.resources.Resource>, name: str) -> Option<u64> {
+    for i in 0..skills.len() { if skills[i].name == "skill:$name" { return .Some(i) } }
+    .None
+}
+
+priv fn skill_expansion(skills: Vec<pi.resources.Resource>, name: str, mut e: pi.transcript.Expansion) {
+    let .Some(i) = skill_index(skills, name) else {
+        e.outcome = "unavailable"
+        e.reason = "no skill of this name is found where this conversation works"
+        return
+    }
+    let skill = skills[i]
+    e.attributes.push(("path", skill.path.clone()))
+    let folder = pi.env.parent(skill.path)
+    e.text = "<skill name=\"${html.escape_attr(name)}\" location=\"${html.escape_attr(skill.path)}\">\nReferences are relative to $folder.\n\n${skill.content}\n</skill>"
+}

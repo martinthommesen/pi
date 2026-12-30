@@ -13,18 +13,22 @@ priv fn refresh(mut s: Server) needs { std.sys.Fs } fails { pi.core.Error } {
             continue
         }
         let decision = if ctx.name == pi.worker.MODELS { pi.worker.admit_models(s.world, s.db, ctx)? }
+            else if pi.worker.prompt_object(ctx.name) { pi.worker.admit_prompt(s.world, s.db, ctx)? }
             else if pi.sessions.serves(ctx.name) { pi.sessions.decide(s.world, s.db, ctx)? }
             else { s.world.decide(s.db, ctx)? }
         s.host.decide(pending.reference, move decision)?
     }
     let progress = s.pool.changed()
-    if !changed && !s.membership_changed && !progress { return }
+    let scan = s.world.now >= s.rescan
+    if scan { s.rescan = s.world.now + 1000 }
+    if !changed && !s.membership_changed && !progress && !scan { return }
     s.pool.acknowledge()
     s.membership_changed = false
     for id in s.objects.keys() {
         if !s.host.active(id) { continue }
         let .Some(ctx) = s.objects.lookup(id) else { continue }
-        if !changed && ctx.name != pi.sessions.PRESENCE && ctx.name != pi.sessions.HERE && !(progress && pi.sessions.worker(ctx.name)) { continue }
+        if !changed && ctx.name != pi.sessions.PRESENCE && ctx.name != pi.sessions.HERE &&
+            !(progress && pi.sessions.worker(ctx.name)) && !(scan && pi.worker.prompt_object(ctx.name)) { continue }
         match try initial(mut s, ctx) {
             .Err(why) => s.host.fail_object(id, move why, false)?
             .Ok(state) => {

@@ -13,6 +13,10 @@ priv fn fields(subject: std.json.Value, names: Vec<str>) -> bool {
 }
 
 priv fn valid_subject(kind: str, s: std.json.Value) -> bool {
+    if kind == SKILL {
+        let n = pi.transcript.units(pi.text(s, "name"))
+        return n > 0 && n <= 200 && fields(s, ["name"])
+    }
     if kind == PLACE_MENTION { return fields(s, ["workspace"]) }
     if kind == pi.things.MARKDOWN { return fields(s, ["workspace", "thing"]) }
     if kind != PARTY_MENTION { return true }
@@ -20,12 +24,13 @@ priv fn valid_subject(kind: str, s: std.json.Value) -> bool {
         (pi.text(s, "kind") == "agent" && fields(s, ["kind", "session"]))
 }
 
-priv fn readable(w: pi.things.World, db: pi.store.Store, p: std.json.Value, item: std.json.Value)
+priv fn readable(w: pi.things.World, db: pi.store.Store, p: std.json.Value, item: std.json.Value, skills: Vec<pi.resources.Resource>)
     -> bool fails { pi.core.Error }
 {
     let kind = pi.text(item, "type")
     let s = pi.field(item, "subject")
     if !valid_subject(kind, s) { return false }
+    if kind == SKILL { return skill_index(skills, pi.text(s, "name")).is_some() }
     if kind == PARTY_MENTION { return true }
     if kind == PLACE_MENTION { return w.role(db, p, pi.text(s, "workspace"))? > 0 }
     if kind != pi.things.MARKDOWN { return false }
@@ -34,13 +39,13 @@ priv fn readable(w: pi.things.World, db: pi.store.Store, p: std.json.Value, item
     answer.kind == kind && !answer.ticks.is_empty()
 }
 
-priv fn availability(w: pi.things.World, db: pi.store.Store, session: str, args: std.json.Value)
-    -> std.json.Value fails { pi.core.Error }
+priv fn availability(w: pi.things.World, db: pi.store.Store, session: str, args: std.json.Value,
+    skills: Vec<pi.resources.Resource> = []) -> std.json.Value fails { pi.core.Error }
 {
     let result = Vec.new<str>()
     let p = pi.things.agent(session)
     for item in pi.items(pi.field(args, "mentions")) {
-        result.push(if readable(w, db, p, item)? { "readable" } else { "unavailable" })
+        result.push(if readable(w, db, p, item, skills)? { "readable" } else { "unavailable" })
     }
     pi.strings(result)
 }
@@ -107,20 +112,14 @@ priv fn workspace_excerpt(w: pi.things.World, db: pi.store.Store, p: std.json.Va
     e.text = "Workspace \"$name\" ($id), a $kind.\n$defaults\nIts things: pi__things__workspace__things({ workspace: \"$id\" })."
 }
 
-priv fn expand(w: pi.things.World, db: pi.store.Store, session: str, args: std.json.Value)
-    -> Vec<pi.transcript.Expansion> fails { pi.core.Error }
+priv fn expand(w: pi.things.World, db: pi.store.Store, session: str, args: std.json.Value,
+    skills: Vec<pi.resources.Resource> = []) -> Vec<pi.transcript.Expansion> fails { pi.core.Error }
 {
     let parts = pi.items(pi.field(args, "parts"))
     let count = 0u64
-    let send = pi.text(args, "to") != "people"
-    for item in parts {
-        if item.as_str() is .Some(_) { continue }
-        count += 1
-        let s = pi.field(item, "subject")
-        if pi.text(item, "type") == PARTY_MENTION && pi.text(s, "session") == session &&
-            pi.text(s, "kind") == "agent" && pi.keys(s).len == 2 { send = true }
-    }
-    if !send || count == 0 { return [] }
+    if !sending(session, args) { return [] }
+    for item in parts { if item.as_str() is .None { count += 1 } }
+    if count == 0 { return [] }
     if count > 100 { fail invalid("Too many mentions") }
     let p = pi.things.agent(session)
     let budget = pi.transcript.share(count)
@@ -139,6 +138,10 @@ priv fn expand(w: pi.things.World, db: pi.store.Store, session: str, args: std.j
                 e.attributes.push(("session", other.clone()))
                 e.text = if other == session { "You: this session's agent." } else { "Another session's agent." }
             }
+        } else if kind == SKILL {
+            let name = pi.text(s, "name")
+            e.attributes.push(("name", name.clone()))
+            if read { skill_expansion(skills, name, mut e) }
         } else if kind == PLACE_MENTION {
             let id = pi.text(s, "workspace")
             e.attributes.push(("workspace", id.clone()))

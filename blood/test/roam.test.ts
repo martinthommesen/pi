@@ -22,6 +22,11 @@ import {
 	WorkspaceMention,
 } from "../../apps/roam/plugins/mentions/contract.ts";
 import { MyPreferences } from "../../apps/roam/plugins/preferences/contract.ts";
+import { AgentsFilesList } from "../../apps/roam/plugins/prompt/agents-files-list.ts";
+import { AgentsFilesKind, SkillsKind, TemplatesKind } from "../../apps/roam/plugins/prompt/contract.ts";
+import { SkillMention } from "../../apps/roam/plugins/prompt/skill-mention.ts";
+import { SkillsList } from "../../apps/roam/plugins/prompt/skills-list.ts";
+import { TemplatesList } from "../../apps/roam/plugins/prompt/templates-list.ts";
 import { SessionModels } from "../../apps/roam/plugins/providers/contract.ts";
 import {
 	AgentConversation,
@@ -1264,6 +1269,97 @@ text(await tools.read({path:"long.txt"}));`,
 				assert.match(clipped, /truncat|limit|omitted/i);
 				chat.release();
 				place.release();
+			},
+		);
+	},
+);
+
+it(
+	"reads project instructions, lists live skills and expands typed templates with mentions",
+	{ timeout: 30000 },
+	async () => {
+		await scriptedSession(
+			(_request, i) => `Read resources ${i}`,
+			async (client, workspace, turns, dir) => {
+				const holder = await agentView(client, workspace);
+				const place = withTicks(await client.get(Workspace, { workspace }, context), "make");
+				assert.ok(place);
+				const params = { workspace, machine: holder.location.value!.machine, folder: dir };
+				const skills = join(dir, ".pi", "skills"),
+					prompts = join(dir, ".pi", "prompts");
+				mkdirSync(join(skills, "hidden"), { recursive: true });
+				mkdirSync(join(skills, "bad"), { recursive: true });
+				mkdirSync(prompts);
+				const instructions = join(dir, "AGENTS.override.md");
+				writeFileSync(join(dir, "AGENTS.md"), "ordinary-ignore");
+				writeFileSync(instructions, "override-custom");
+				writeFileSync(
+					join(prompts, "check.md"),
+					"---\nargument-hint: task\ndescription: Check a task\n---\nApply $2 before $1 then $2",
+				);
+				writeFileSync(
+					join(skills, "hidden", "SKILL.md"),
+					"---\ndescription: never advertised\ndisable-model-invocation: true\n---\nprivate skill text",
+				);
+				writeFileSync(join(skills, "visible.md"), "---\ndescription: offered skill\n---\nvisible details");
+				writeFileSync(join(skills, "bad", "SKILL.md"), "no description");
+				const files = await client.get(AgentsFilesList, params, context);
+				const found = await client.get(SkillsList, params, context);
+				const templates = await client.get(TemplatesList, params, context);
+				assert.equal(files.looked.value.kind, "found");
+				assert.ok(files.looked.value.files.some((f) => f.path === instructions));
+				assert.equal(templates.looked.value.kind, "found");
+				assert.equal(templates.looked.value.templates.find((t) => t.name === "check")?.argumentHint, "task");
+				assert.equal(found.looked.value.kind, "found");
+				assert.ok(found.looked.value.skills.some((s) => s.disableModelInvocation && s.name === "hidden"));
+				assert.ok(found.looked.value.skipped.some((s) => s.path.endsWith(join("bad", "SKILL.md"))));
+				const chat = await mainChat(client, workspace);
+				const preview = withTicks(
+					await client.get(Mentions, { session: sessionOf(workspace), conversation: ROOT_MAIN }, context),
+					"send",
+				);
+				assert.ok(preview);
+				const skill = mentionPart(SkillMention, { name: "hidden" }, "helper name");
+				const check = { mentions: [{ type: skill.type, subject: skill.subject }] };
+				assert.deepEqual(await preview.check(check, context), ["readable"]);
+				const send = {
+					requestId: "read",
+					whenBusy: "followUp" as const,
+					parts: ['/check "the file" ', skill, " left"],
+				};
+				await chat.submit(send, context);
+				await eventually(
+					() => JSON.stringify(chat.view.value).includes("Read resources 0"),
+					() => chat.view.value,
+				);
+				const first = JSON.stringify(turns[0]!.messages);
+				assert.match(first, /override-custom/);
+				assert.doesNotMatch(first, /ordinary-ignore/);
+				assert.match(first, /offered skill/);
+				assert.doesNotMatch(first, /never advertised/);
+				assert.match(first, /Apply @helper name before the file then @helper name\\nleft/);
+				assert.equal(first.split("private skill text").length, 2);
+				writeFileSync(join(skills, "new.md"), "---\ndescription: recent\n---\nnew body");
+				await eventually(
+					() => found.looked.value.kind === "found" && found.looked.value.skills.some((s) => s.name === "new"),
+					() => found.looked.value,
+				);
+				for (const kind of [SkillsKind, TemplatesKind])
+					await place.makeThing({ kind: kind.name, name: "Off", input: { project: false, user: false } }, context);
+				await place.makeThing(
+					{ kind: AgentsFilesKind.name, name: "No files", input: { workingFolder: false } },
+					context,
+				);
+				assert.deepEqual(await preview.check(check, context), ["unavailable"]);
+				await chat.submit({ ...send, requestId: "switched" }, context);
+				await eventually(
+					() => JSON.stringify(chat.view.value).includes("Read resources 1"),
+					() => chat.view.value,
+				);
+				const second = JSON.stringify(turns[1]!.messages.at(-1));
+				assert.match(second, /\/check /);
+				assert.doesNotMatch(second, /private skill text/);
+				for (const ref of [preview, chat, files, found, templates, place, holder]) ref.release();
 			},
 		);
 	},

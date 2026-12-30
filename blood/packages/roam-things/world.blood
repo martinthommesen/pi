@@ -14,6 +14,7 @@ pub struct World {
     root: str,
     now: u64 = 0,
     scratch: str = "",
+    user_home: str = "",
     owner: str,
     agents: pi.agents.Registry,
     models: Map<str, Vec<str>> = Map.new<str, Vec<str>>(),

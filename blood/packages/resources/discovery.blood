@@ -1,0 +1,173 @@
+// Shared Markdown discovery for the coding CLI and Roam. Callers choose trusted directories and precedence.
+namespace pi.resources
+
+priv fn invalid(message: str) -> pi.core.Error { pi.core.Error { message: message.clone(), code: "resource" } }
+
+pub fn ancestors(path: str) -> Vec<str> {
+    let dirs = Vec.new<str>()
+    let dir = path.clone()
+    loop {
+        dirs.push(dir.clone())
+        let parent = pi.env.parent(dir)
+        if parent == dir || parent == "." || parent.is_empty() { break }
+        dir = parent
+    }
+    dirs
+}
+
+pub struct Origin { kind: str, scope: str, source: str, loose_below: bool = false }
+
+pub struct Resource {
+    name: str,
+    path: str,
+    scope: str,
+    source: str,
+    kind: str,
+    description: str = "",
+    hint: str = "",
+    hidden: bool = false,
+    content: str = "",
+}
+
+priv fn property(doc: yaml.Doc, root: yaml.NodeId, key: str) -> str {
+    if doc.get(root, key) is .Some(id) { return doc.as_str(id) ?? "" }
+    ""
+}
+
+priv fn markdown(path: str, origin: Origin, raw: str) -> Resource fails { pi.core.Error } {
+    let text = raw.replace("\r\n", "\n")
+    if text.starts_with("\u{feff}") { text = text[3..text.len].clone() }
+    let file = pi.env.name(path)
+    let name = if file.ends_with(".md") { file[0..file.len - 3].clone() } else { file.clone() }
+    let desc = ""
+    let hint = ""
+    let hidden = false
+    let skill = origin.kind == "skill"
+    if skill && file == "SKILL.md" { name = pi.env.name(pi.env.parent(path)) }
+    if text.starts_with("---\n") {
+        let end = 3u64
+        loop {
+            end = std.bytes.find(text, end, text.len, "\n---")
+            if end == text.len { fail invalid("Unterminated frontmatter") }
+            if end + 4 == text.len || text.byte(end + 4) == 10 { break }
+            end += 4
+        }
+        if end > 4 {
+            let .Ok(doc) = try yaml.parse(text[4..end]) else { fail invalid("Invalid YAML frontmatter") }
+            if doc.root_id() is .Some(root) {
+                desc = property(doc, root, "description")
+                hint = property(doc, root, "argument-hint")
+                if skill {
+                    let declared = property(doc, root, "name")
+                    if !declared.is_empty() { name = declared }
+                    if doc.get(root, "disable-model-invocation") is .Some(id) { hidden = doc.as_bool(id) ?? false }
+                }
+            }
+        }
+        text = text[pi.min(end + 5, text.len)..text.len].clone()
+    }
+    if skill {
+        if desc.trim().is_empty() { fail invalid("A skill needs a description") }
+        name = "skill:$name"
+    } else if desc.is_empty() {
+        for line in text.split("\n") {
+            if line.trim().is_empty() { continue }
+            let end = 0u64
+            for _ in 0..60 {
+                if end >= line.len { break }
+                end += std.text.scalar_len(line.byte(end))
+            }
+            desc = line[0..end].clone()
+            if end < line.len { desc.push("...") }
+            break
+        }
+    }
+    Resource {
+        name, description: desc, hint, hidden, path: path.clone(), scope: origin.scope.clone(), source: origin.source.clone(),
+        kind: origin.kind.clone(), content: if skill { text.trim().clone() } else { text },
+    }
+}
+
+pub struct Discovery {
+    include_duplicates: bool = false,
+    no_links: bool = false,
+    skipped: Vec<(str, str)> = [],
+    resources: Vec<Resource> = [],
+    names: Set<str> = Set.new<str>(),
+    visited: Set<str> = Set.new<str>(),
+    diagnostics: Vec<str> = [],
+}
+
+priv fn add_resource(mut d: Discovery, path: str, origin: Origin) needs { std.sys.Fs } {
+    let loaded = try { markdown(path, origin, pi.env.read_text(path, 4194304)?)? }
+    match loaded {
+        .Err(e) => {
+            d.diagnostics.push("$path: ${e.message}")
+            if pi.env.name(path) == "SKILL.md" { d.skipped.push((path.clone(), origin.scope.clone())) }
+        }
+        .Ok(r) => {
+            if !d.include_duplicates && d.names.contains(r.name) { d.diagnostics.push("$path: duplicate command /${r.name}"); return }
+            d.names.insert(r.name.clone())
+            d.resources.push(r)
+        }
+    }
+}
+
+pub fn discover(mut d: Discovery, path: str, origin: Origin, depth: u64 = 0, filter: str = "")
+    needs { std.sys.Fs }
+{
+    let kind = origin.kind
+    if depth > 64 { return }
+    if d.no_links {
+        let .Ok(entry) = try std.sys.Fs.lstat(path) else { return }
+        if entry.kind == .Symlink { return }
+    }
+    let .Ok(st) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) else {
+        if origin.source == "cli" { d.diagnostics.push("Resource not found: $path") }
+        return
+    }
+    let canonical = std.sys.Fs.resolve(path) ?? path.clone()
+    let key = "$kind:$canonical:$filter"
+    if d.visited.contains(key) { return }
+    d.visited.insert(key)
+    if st.kind == .File {
+        if filter.is_empty() || pi.tools.matches(filter, path.replace("\\", "/")) { add_resource(mut d, path, origin) }
+        return
+    }
+    if st.kind != .Dir { return }
+    if kind == "skill" && filter.is_empty() {
+        let direct = pi.env.join(path, "SKILL.md")
+        if (try std.sys.Fs.lstat(direct)) is .Ok(stored) && (!d.no_links || stored.kind == .File) {
+            add_resource(mut d, direct, origin)
+            return
+        }
+    }
+    let .Ok(list) = try std.sys.Fs.list(path) else { return }
+    list.sort_by_key(|entry: std.sys.DirEntry| -> str { entry.name.clone() })
+    for entry in list {
+        if entry.name.starts_with(".") || entry.name == "node_modules" { continue }
+        let sub = pi.env.join(path, entry.name)
+        let dir = entry.kind == .Dir
+        if entry.kind == .Symlink || entry.kind == .Other {
+            if d.no_links { continue }
+            let .Ok(info) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(sub)) else { continue }
+            dir = info.kind == .Dir
+        }
+        if dir {
+            if kind == "skill" || !filter.is_empty() { discover(mut d, sub, origin, depth + 1, filter) }
+        } else if entry.name.ends_with(".md") && (origin.loose_below == (depth > 0) || !filter.is_empty()) {
+            discover(mut d, sub, origin, depth + 1, filter)
+        }
+    }
+}
+
+pub fn skill_prompt(resources: Vec<Resource>) -> str {
+    let entries = ""
+    for r in resources {
+        if r.hidden || r.kind != "skill" { continue }
+        let name = html.escape_text(r.name[6..r.name.len].clone())
+        entries.push("\n  <skill><name>$name</name><description>${html.escape_text(r.description)}</description><location>${html.escape_text(r.path)}</location></skill>")
+    }
+    if entries.is_empty() { return "" }
+    "\n\nRead the skill file when its description matches the task. Resolve references relative to its directory.\n<available_skills>$entries\n</available_skills>"
+}

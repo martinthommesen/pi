@@ -58,13 +58,20 @@ priv fn command(mut worker: Worker, w: pi.things.World, db: pi.store.Store, ctx:
     let archive = pi.count(w.agents.conversation(db, worker.agent, key)?, "archived") > 0
     if archive && (method == "submit" || method == "send" || method == "compact") { fail denied() }
     let json: std.json.Value = match method {
-        "check" if ctx.name == pi.sessions.MENTIONS => availability(w, db, worker.session, args)?
+        "check" if ctx.name == pi.sessions.MENTIONS => {
+            let cwd = pi.text(worker.h.session.snapshot(pi.durable.builtin("pi.agent", c))?, "cwd")
+            let skills = mentioned_skills(w, db, worker.session, cwd, args, "mentions")?
+            availability(w, db, worker.session, args, skills)?
+        }
         "submit" => {
             if who.is_empty() { fail denied() }
             let row = w.person(db, who)?
             let author = pi.obj([("kind", .Str("person")), ("name", pi.field(row, "name")), ("person", .Str(who.clone()))])
-            let expansions = expand(w, db, worker.session, args)?
-            let _ = pi.transcript.submit(mut worker.h.session, c, worker.session, author, args, w.now, worker.h.host.settings, expansions)?
+            let cwd = pi.text(worker.h.session.snapshot(pi.durable.builtin("pi.agent", c))?, "cwd")
+            let input = prepare_input(w, db, worker.session, cwd, args)?
+            let skills = mentioned_skills(w, db, worker.session, cwd, input, "parts")?
+            let expansions = expand(w, db, worker.session, input, skills)?
+            let _ = pi.transcript.submit(mut worker.h.session, c, worker.session, author, input, w.now, worker.h.host.settings, expansions)?
             .Null
         }
         "entries" => pi.transcript.entries(worker.h.session, c, args)?
@@ -98,6 +105,7 @@ pub fn Pool.invoke(mut pool: Pool, w: pi.things.World, mut db: pi.store.Store, c
     if !contract.bind(ticks)?.methods.contains(call.name) { fail denied() }
     let session = pi.text(ctx.params, "session")
     let .Some(i) = find(pool, session) else { fail unavailable("Session ended") }
+    if call.name == "submit" || call.name == "send" { pool.workers[i].configured = pi.storage.CURRENT }
     configure(mut pool.workers[i], w, db)?
     pool.workers[i].last_used = w.now
     let reply: Option<pi.host.Value> = if call.name == "compact" {

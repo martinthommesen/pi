@@ -16,7 +16,7 @@ priv fn entries_doc(kind: str, c: u64) -> pi.durable.Doc {
     pi.durable.Doc { kind: kind.clone(), scope: .Conversation { id: c }, initial: pi.obj([("items", pi.array([]))]) }
 }
 
-priv fn units(s: str) -> u64 {
+pub fn units(s: str) -> u64 {
     let n = 0u64
     let i = 0u64
     while i < s.len {

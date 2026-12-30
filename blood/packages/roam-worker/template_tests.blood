@@ -1,0 +1,39 @@
+namespace pi.worker
+
+test "typed substitutions keep each mention at its first use, escape literal markers and append unused arguments" {
+    let skill = one("label", "a 'quoted' name")
+    let second = one("label", "二")
+    let args = pi.obj([("parts", pi.array([.Str("/fill\u{2002}"), skill.clone(), .Str(" a"), second.clone(), .Str(" \"\" tail\x7f0.")]))])
+    let template = pi.resources.Resource {
+        source: "test", scope: "project", name: "fill", path: "", kind: "prompt",
+        content: r#"${2:-empty} $1 $1 ${3:-fallback}"#,
+    }
+    let result = pi.items(pi.field(rewrite(args, [template.clone()]), "parts"))
+    assert result.len == 5
+    assert pi.schema.equal(result[1], second)
+    assert pi.schema.equal(result[3], skill)
+    assert result[4].as_str() == .Some(" @a 'quoted' name fallback\ntail\x7f0.")
+    template.name = "compact"
+    let compact = pi.obj([("parts", pi.strings(["/compact keep all"]))])
+    assert pi.schema.equal(rewrite(compact, [template]), compact)
+}
+
+test "a machine reader can only list the session's live folders" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = pi.things.open(mut db, 100)?
+        let project = make_project(w, mut db, "Code")?
+        let s = make_session(w, mut db, project)?
+        let machine = w.fixed(db, w.root, pi.things.DEVICE)?
+        assert w.agents.place_folders(db, project, machine)?.is_empty()
+        assert w.agents.place_folders(db, s, machine)? == ["/project"]
+        let params = pi.obj([("workspace", .Str(s.clone())), ("machine", .Str(machine.clone())), ("folder", .Str("/outside"))])
+        let request = tool_context(SKILL_LIST, pi.things.agent(s), params)
+        assert pi.text(look(w, db, request, true)?, "kind") == "failed"
+        let .Allow { data, .. } = admit_prompt(w, db, request)? else { fail denied() }
+        assert pi.text(data, "within") == "machine"
+        let bad = tool_context(SKILL_LIST, pi.things.person("other"), request.params)
+        assert admit_prompt(w, db, bad)? is .Deny(_)
+    }
+}

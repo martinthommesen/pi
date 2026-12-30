@@ -1,0 +1,25 @@
+namespace pi.agents
+
+/// All folders at which the current conversations of a session work on the chosen machine.
+/// Explicit null is respected and removing a subagent's choices removes its folder.
+pub fn Registry.place_folders(r: Registry, db: pi.store.Store, session: str, machine: str) -> Vec<str> fails { pi.core.Error } {
+    let agent = r.session(db, session)?
+    if agent.is_null() { return [] }
+    let id = pi.text(agent, "agentThing")
+    let main = pi.text(agent, "main")
+    let conversations: Vec<str> = [main.clone()]
+    for row in db.cached(r.settings)?.select("of", [.Str(id.clone())])? {
+        let c = pi.text(row, "conversation")
+        if c == main || pi.text(row, "name").is_empty() { continue }
+        if pi.count(r.conversation(db, id, c)?, "archived") == 0 { conversations.push(c) }
+    }
+    let result = Vec.new<str>()
+    for c in conversations {
+        let place = pi.field(r.desired(db, id, c)?, "location")
+        if pi.text(place, "machine") != machine { continue }
+        let path = pi.text(place, "folder")
+        if !path.is_empty() && !result.contains(path) { result.push(path) }
+    }
+    result.sort()
+    result
+}

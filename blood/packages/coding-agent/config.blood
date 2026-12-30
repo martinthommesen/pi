@@ -6,27 +6,15 @@ pub struct Config {
     cwd: str,
     trusted: bool,
     values: std.json.Value,
-    resources: Vec<Resource> = [],
+    resources: Vec<pi.resources.Resource> = [],
     diagnostics: Vec<str> = [],
-}
-
-pub fn ancestors(path: str) -> Vec<str> {
-    let dirs = Vec.new<str>()
-    let dir = path.clone()
-    loop {
-        dirs.push(dir.clone())
-        let parent = pi.env.parent(dir)
-        if parent == dir || parent == "." || parent.is_empty() { break }
-        dir = parent
-    }
-    dirs
 }
 
 priv fn trusted(a: Args, dir: str, cwd: str) -> bool needs { std.sys.Fs } fails { pi.core.Error } {
     if a.has("approve") { return true }
     if a.has("no-approve") { return false }
     let store = pi.env.read_json(pi.env.join(dir, "trust.json"))?
-    for path in ancestors(cwd) {
+    for path in pi.resources.ancestors(cwd) {
         let key = if std.os.target() is .Windows { std.text.ascii_lower_str(path) } else { path.clone() }
         if pi.has(store, key) { return pi.flag(store, key) }
         if pi.has(store, path) { return pi.flag(store, path) }
@@ -74,7 +62,7 @@ priv fn instructions(cfg: Config, name: str) -> str needs { std.sys.Fs } fails {
 }
 
 pub fn system_prompt(a: Args, cfg: Config, tools: Vec<std.json.Value>) -> str needs { std.sys.Env, std.sys.Fs } fails { pi.core.Error } {
-    let prompt = Prompt { preamble: instructions(cfg, "SYSTEM.md")?, skills: skill_prompt(cfg) }
+    let prompt = Prompt { preamble: instructions(cfg, "SYSTEM.md")?, skills: pi.resources.skill_prompt(cfg.resources) }
     if a.has("system-prompt") {
         let text = a.get("system-prompt")
         prompt.preamble = maybe_file(pi.env.resolve(cfg.cwd, text)?, text)?
@@ -96,7 +84,7 @@ pub fn system_prompt(a: Args, cfg: Config, tools: Vec<std.json.Value>) -> str ne
     }
     prompt.addendum = std.text.join(append, "\n\n")
     if !a.has("no-context-files") {
-        let dirs = ancestors(cfg.cwd)
+        let dirs = pi.resources.ancestors(cfg.cwd)
         dirs.reverse()
         let order: Vec<str> = [cfg.dir.clone()]
         for dir in dirs { if dir != cfg.dir { order.push(dir.clone()) } }

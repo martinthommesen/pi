@@ -1,0 +1,80 @@
+// Live v1 location lists. Re-evaluate the place on every read so moved and archived
+// conversations cannot leave access to old files behind.
+namespace pi.worker
+
+priv const FILE_LIST: str = "pi.prompt.agents-files-list"
+priv const SKILL_LIST: str = "pi.prompt.skills-list"
+priv const TEMPLATE_LIST: str = "pi.prompt.templates-list"
+
+pub fn prompt_object(name: str) -> bool {
+    name == FILE_LIST || name == SKILL_LIST || name == TEMPLATE_LIST
+}
+
+pub fn register_prompts(mut providers: Vec<pi.host.Provider>) fails { pi.core.Error } {
+    for name in [FILE_LIST, SKILL_LIST, TEMPLATE_LIST] {
+        providers.push(pi.host.Provider {
+            plugin: "pi.prompt", revision: "1", history: pi.contract.history(prompt_contract(name)?), admit: .Some(wait_models),
+        })
+    }
+}
+
+pub fn admit_prompt(w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context) -> pi.host.Decision fails { pi.core.Error } {
+    let workspace = pi.text(ctx.params, "workspace")
+    let machine = pi.text(ctx.params, "machine")
+    if machine.is_empty() || w.fixed(db, w.root, pi.things.DEVICE)? != machine { return .Deny("denied") }
+    let p = ctx.principal
+    let access = w.answer(db, p, workspace, machine)?
+    let within = match pi.text(p, "kind") {
+        "person" if access.ticks.contains("use") => "machine"
+        "agent" if access.ticks.contains("work") => "machine"
+        "person" if access.ticks.contains("read") => "place"
+        _ => return .Deny("denied")
+    }
+    .Allow { ticks: [], data: pi.obj([("kind", .Str(access.kind.clone())), ("within", .Str(within))]) }
+}
+
+priv fn rows_of(d: pi.resources.Discovery, skills: bool) -> std.json.Value {
+    let rows = Vec.new<std.json.Value>()
+    for r in d.resources {
+        let name = if skills { r.name[6..r.name.len].clone() } else { r.name.clone() }
+        let row = pi.obj([
+            ("name", .Str(name)), ("path", .Str(r.path.clone())), ("source", .Str(r.scope.clone())),
+            ("description", .Str(r.description.clone())),
+        ])
+        if skills { row = pi.extend(move row, [("disableModelInvocation", .Bool(r.hidden))]) }
+        else if !r.hint.is_empty() { row = pi.extend(move row, [("argumentHint", .Str(r.hint.clone()))]) }
+        rows.push(row)
+    }
+    let value = one("kind", "found")
+    if !skills { return pi.extend(move value, [("templates", pi.array(move rows))]) }
+    let skipped = Vec.new<std.json.Value>()
+    for (path, scope) in d.skipped { skipped.push(pi.obj([("path", .Str(path.clone())), ("source", .Str(scope.clone()))])) }
+    pi.extend(move value, [("skills", pi.array(move rows)), ("skipped", pi.array(move skipped))])
+}
+
+priv fn look(w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context, restricted: bool)
+    -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let path = pi.text(ctx.params, "folder")
+    if restricted {
+        if path.is_empty() { return one("kind", "failed") }
+        let folders = w.agents.place_folders(db, pi.text(ctx.params, "workspace"), pi.text(ctx.params, "machine"))?
+        if !folders.contains(path) { return one("kind", "failed") }
+        for part in pi.resources.ancestors(path) { if !directory(part) { return one("kind", "failed") } }
+    }
+    if !path.is_empty() && !std.path.is_abs_in(std.path.host_flavor(), path) { return one("kind", "failed") }
+    if ctx.name == FILE_LIST {
+        let files = agents_files(w.user_home, path, .Null, true, restricted)
+        return pi.extend(one("kind", "found"), [("files", pi.array(move files))])
+    }
+    let skills = ctx.name == SKILL_LIST
+    let kind = if skills { SKILLS.clone() } else { TEMPLATES.clone() }
+    rows_of(scan_resources(w.user_home, path, kind, .Null, true, restricted), skills)
+}
+
+pub fn prompt_list(w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context)
+    -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let .Allow { data, .. } = admit_prompt(w, db, ctx)? else { fail denied() }
+    pi.obj([("looked", look(w, db, ctx, pi.text(data, "within") == "place")?)])
+}
