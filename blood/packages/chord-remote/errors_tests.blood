@@ -1,0 +1,15 @@
+namespace pi.remote
+
+test "Chord and plugin errors preserve optional JSON details through the binary protocol" {
+    for code in ["invalid/args", "plugin_error"] {
+        for details in ["", "null", r#"{"message":{"key":"denied","params":[]}}"#] {
+            let e = pi.core.Error { code: code.clone(), message: "denied", details_json: details.clone() }
+            let msg = pi.link.message(.Error { call: 7, error: wire(e) })
+            let decoded = pi.link.read_binary(pi.link.binary(msg)?)?
+            let .Error { error, .. } = decoded.body else { assert false; return }
+            let raw = if code == "invalid/args" { pi.field(error, "error") } else { error.clone() }
+            assert pi.has(raw, "details") == !details.is_empty()
+            assert read_error(error)? == e
+        }
+    }
+}

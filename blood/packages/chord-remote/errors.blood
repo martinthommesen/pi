@@ -32,8 +32,13 @@ pub fn wire(e: pi.core.Error) -> std.json.Value {
         "forbidden" => { if e.message == "revoked" { reason = "revoked" } }
         _ => ()
     }
-    if !reason_ok(code, reason) { return pi.link.plugin(e.code, e.message) }
-    let body = pi.obj([("code", .Str(code)), ("message", .Str(e.message.clone()))])
+    let chord = reason_ok(code, reason)
+    let body = if chord { pi.obj([("code", .Str(code)), ("message", .Str(e.message.clone()))]) }
+        else { pi.link.plugin(e.code, e.message) }
+    if !e.details_json.is_empty() && (try std.json.Value.parse(e.details_json)) is .Ok(details) {
+        body = pi.extend(move body, [("details", details.clone())])
+    }
+    if !chord { return body }
     if !reason.is_empty() { body = pi.extend(move body, [("reason", .Str(reason))]) }
     pi.obj([("kind", .Str("chord")), ("error", body)])
 }
@@ -51,7 +56,9 @@ pub fn read_error(input: std.json.Value) -> pi.core.Error fails { pi.core.Error 
         if !reason_ok(code, reason) || (pi.has(e, "reason") && reason.is_empty()) { fail protocol("Invalid error reason") }
         if code == "invalid" { code = "invalid/$reason" }
     }
-    pi.host.error(code, pi.text(e, "message"))
+    let error = pi.host.error(code, pi.text(e, "message"))
+    if pi.has(e, "details") { error.details_json = pi.field(e, "details").encode() }
+    error
 }
 
 priv fn unpack(payload: pi.link.Payload, limits: pi.link.Limits) -> pi.host.Value fails { pi.core.Error } {

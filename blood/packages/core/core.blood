@@ -3,4 +3,9 @@ namespace pi.core
 pub const VERSION: str = "1.12.0"
 
 @derive(Show, Eq)
-pub struct Error { message: str, code: str = "" }
+pub struct Error {
+    message: str,
+    code: str = "",
+    // Chord carries optional JSON details. The empty string means absent, distinct from JSON null.
+    details_json: str = "",
+}
