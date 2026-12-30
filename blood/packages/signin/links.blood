@@ -1,0 +1,217 @@
+// Owner and device sign-in links, their origins, lifetimes and browser labels.
+namespace pi.signin
+
+pub const SIGN_IN_PREFIX: str = "/_pi-roam/sign-in/"
+pub const OWNER: str = "owner"
+pub const LINK: str = "link"
+pub const OWNER_PATH: str = "/_pi-roam/sign-in/owner/"
+pub const LINK_PATH: str = "/_pi-roam/sign-in/link/"
+pub const OLD_OWNER_PATH: str = "/_p4/sign-in/owner/"
+pub const OLD_LINK_PATH: str = "/_p4/sign-in/link/"
+pub const OWNER_BARE_PATH: str = "/_pi-roam/sign-in/owner"
+pub const LINK_BARE_PATH: str = "/_pi-roam/sign-in/link"
+pub const OLD_OWNER_BARE_PATH: str = "/_p4/sign-in/owner"
+pub const OLD_LINK_BARE_PATH: str = "/_p4/sign-in/link"
+pub const SIGN_IN_STORAGE: str = "pi.sign-in"
+pub const OWNER_LINK_MS: u64 = 10 * 60 * 1000
+pub const DEVICE_LINK_MS: u64 = 10 * 60 * 1000
+pub const LINK_NO_ADDRESS: str = "sign-in: this Pi has no address of its own for a device link (only a relay's)"
+
+priv fn invalid(message: str) -> pi.core.Error { pi.core.Error { code: "invalid/args", message: message.clone() } }
+priv fn device_key(person: str) -> std.json.Value { pi.obj([("person", .Str(person.clone()))]) }
+
+/// Mint a new one-use device link for `person`, replacing their previous unused link.
+pub fn device_mint(mut db: pi.store.Store, person: str, now: u64) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let secret = new_token(16)?
+    let expires_at = now + DEVICE_LINK_MS
+    let row = pi.obj([
+        ("person", .Str(person.clone())), ("hash", .Str(hash_token(secret))), ("expiresAt", pi.number(expires_at)),
+    ])
+    let _ = db.commit([pi.store.put(DEVICE_LINKS, row)])?
+    pi.obj([
+        ("token", .Str("$person.$secret")), ("expiresAt", pi.number(expires_at)),
+    ])
+}
+
+/// Redeem a device link token once, returning its person while unexpired.
+pub fn device_redeem(mut db: pi.store.Store, token: str, now: u64) -> Option<str>
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let dot = token.rfind(".") ?? token.len
+    if dot == 0 || dot + 1 >= token.len { return Option.None }
+    let person = token[0..dot].clone()
+    let secret = token[dot + 1..token.len].clone()
+    let .Some(row) = db.get(DEVICE_LINKS, device_key(person))? else { return Option.None }
+    if !matches_hash(secret, pi.text(row, "hash")) { return Option.None }
+    let _ = db.commit([pi.store.remove(DEVICE_LINKS, device_key(person))])?
+    if now < pi.count(row, "expiresAt") { Option.Some(person) } else { Option.None }
+}
+
+/// Forget the unused device links of the persons removed from the Pi.
+pub fn device_forget(mut db: pi.store.Store, persons: Vec<str>) -> ()
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let writes = Vec.new<std.json.Value>()
+    for person in persons {
+        if db.get(DEVICE_LINKS, device_key(person))?.is_some() {
+            writes.push(pi.store.remove(DEVICE_LINKS, device_key(person)))
+        }
+    }
+    if !writes.is_empty() { let _ = db.commit(writes)? }
+}
+
+/// The one current owner link: its secret's hash and expiry. A fresh link replaces the previous one.
+pub struct OwnerLink {
+    priv hash: Option<str> = .None,
+    priv expires_at: Option<u64> = .None,
+}
+
+/// An empty owner-link slot.
+pub fn OwnerLink.new() -> OwnerLink { OwnerLink {} }
+
+/// Make a fresh owner link at `origin`, invalidating the previous one, valid for ten minutes.
+pub fn OwnerLink.renew(mut link: OwnerLink, origin: str, now: u64) -> str
+    needs { std.sys.Random } fails { pi.core.Error }
+{
+    let token = new_token(32)?
+    link.hash = .Some(hash_token(token))
+    link.expires_at = .Some(now + OWNER_LINK_MS)
+    "${origin}${OWNER_PATH}#${token}"
+}
+
+/// Consume `token` if it is the current unexpired owner link; a matching token is used up even when expired.
+pub fn OwnerLink.consume(mut link: OwnerLink, token: str, now: u64) -> bool {
+    let .Some(hash) = link.hash else { return false }
+    if !matches_hash(token, hash) { return false }
+    link.hash = .None
+    match link.expires_at {
+        .Some(expires) => now < expires,
+        .None => false
+    }
+}
+
+priv fn word_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+priv fn starts_at(text: str, at: u64, needle: str) -> bool {
+    if at + needle.len > text.len { return false }
+    for i in 0..needle.len {
+        if text.byte(at + i) != needle.byte(i) { return false }
+    }
+    true
+}
+
+/// Whether `needle` occurs with a word boundary before it, as ECMAScript `\b` before a product name.
+priv fn has_word_prefix(text: str, needle: str) -> bool {
+    if needle.is_empty() || text.len < needle.len { return false }
+    for at in 0..text.len - needle.len + 1 {
+        if at > 0 && word_byte(text.byte(at - 1)) { continue }
+        if starts_at(text, at, needle) { return true }
+    }
+    false
+}
+
+/// Whether `needle` occurs as a whole word, as ECMAScript `\b` on both sides.
+priv fn has_word(text: str, needle: str) -> bool {
+    if needle.is_empty() || text.len < needle.len { return false }
+    for at in 0..text.len - needle.len + 1 {
+        if at > 0 && word_byte(text.byte(at - 1)) { continue }
+        let end = at + needle.len
+        if end < text.len && word_byte(text.byte(end)) { continue }
+        if starts_at(text, at, needle) { return true }
+    }
+    false
+}
+
+/// The browser label of a sign-in from its `User-Agent` header, for example "Chrome · Android".
+pub fn browser_label(user_agent: str) -> str {
+    if user_agent.is_empty() { return "" }
+    let browser = if has_word_prefix(user_agent, "Edg/") || has_word_prefix(user_agent, "Edge/") ||
+        has_word_prefix(user_agent, "EdgA/") || has_word_prefix(user_agent, "EdgiOS/") {
+        "Edge"
+    } else if has_word_prefix(user_agent, "OPR/") || has_word(user_agent, "Opera") {
+        "Opera"
+    } else if has_word_prefix(user_agent, "SamsungBrowser/") {
+        "Samsung Internet"
+    } else if has_word_prefix(user_agent, "Firefox/") || has_word_prefix(user_agent, "FxiOS/") {
+        "Firefox"
+    } else if has_word_prefix(user_agent, "CriOS/") || has_word_prefix(user_agent, "Chrome/") {
+        "Chrome"
+    } else if has_word_prefix(user_agent, "Safari/") {
+        "Safari"
+    } else { "" }
+    let system = if has_word(user_agent, "Android") {
+        "Android"
+    } else if has_word(user_agent, "iPhone") {
+        "iPhone"
+    } else if has_word(user_agent, "iPad") {
+        "iPad"
+    } else if has_word(user_agent, "CrOS") {
+        "ChromeOS"
+    } else if has_word(user_agent, "Mac OS X") || has_word(user_agent, "Macintosh") {
+        "Mac"
+    } else if has_word(user_agent, "Windows") {
+        "Windows"
+    } else if has_word(user_agent, "Linux") {
+        "Linux"
+    } else { "" }
+    if browser.is_empty() { return system.clone() }
+    if system.is_empty() { return browser.clone() }
+    "$browser · $system"
+}
+
+priv fn digits_only(text: str) -> bool {
+    if text.is_empty() || text.len > 3 { return false }
+    for i in 0..text.len {
+        let b = text.byte(i)
+        if b < 48 || b > 57 { return false }
+    }
+    (std.num.parse_u64(text) ?? 256) < 256
+}
+
+/// Whether `host` is this machine's own: `localhost`, `127.0.0.0/8` as four dot-separated parts, or `[::1]`.
+priv fn loopback_host(host: str) -> bool {
+    if host == "localhost" || host == "[::1]" { return true }
+    let parts = host.split(".")
+    if parts.len() != 4 || parts[0] != "127" { return false }
+    digits_only(parts[1]) && digits_only(parts[2]) && digits_only(parts[3])
+}
+
+pub struct PageOrigin {
+    host: str,
+    origin: str,
+    loopback: bool,
+}
+
+/// Normalize the page's address before consulting the current HTTP router.
+pub fn page_origin(origin: str) -> PageOrigin fails { pi.core.Error } {
+    let shown = std.json.Value.Str(origin.clone()).encode()
+    let .Ok(page) = try std.url.parse(origin) else { fail invalid("sign-in: $shown is no page's origin") }
+    let scheme = std.text.ascii_lower_str(page.scheme)
+    if scheme != "http" && scheme != "https" {
+        fail invalid("sign-in: $shown is no page's origin")
+    }
+    let host = std.text.ascii_lower_str(page.host)
+    let default_port = (scheme == "http" && page.port == .Some(80u16)) || (scheme == "https" && page.port == .Some(443u16))
+    let page_host = match page.port {
+        .Some(port) => if default_port { host.clone() } else { "$host:$port" },
+        .None => host.clone()
+    }
+    PageOrigin { host: page_host.clone(), origin: "${scheme}://${page_host}", loopback: loopback_host(host) }
+}
+
+/// A device link can only use a host the Pi accepts or loopback.
+pub fn PageOrigin.choose(page: PageOrigin, allowed: bool, hosted: str) -> str fails { pi.core.Error } {
+    if allowed { return page.origin.clone() }
+    if !hosted.is_empty() { return hosted.clone() }
+    if page.loopback { return page.origin.clone() }
+    fail invalid(LINK_NO_ADDRESS)
+}
+
+/// The full device link URL at `origin` carrying `token` in its fragment.
+pub fn device_link_url(origin: str, token: str) -> str {
+    "${origin}${LINK_PATH}#${token}"
+}

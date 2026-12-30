@@ -1,0 +1,405 @@
+namespace pi.signin
+
+priv const UA_CHROME: str = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+priv const INVITES_TABLE: str = "pi.things.store:pi.things.invites"
+priv const PERSONS_TABLE: str = "pi.things.store:pi.things.persons"
+
+priv fn invite_status(raw: Vec<u8>) -> u64 {
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    let .Ok(end) = try std.text.find(text, "\r\n\r\n") else { return 0u64 }
+    let lines = text[0..end].clone().split("\r\n")
+    let parts = lines[0].split(" ")
+    if parts.len() > 1 { std.num.parse_u64(parts[1]) ?? 0u64 } else { 0u64 }
+}
+
+priv fn invite_body(raw: Vec<u8>) -> str {
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    let .Ok(end) = try std.text.find(text, "\r\n\r\n") else { return "" }
+    text[end + 4..text.len].clone()
+}
+
+priv fn invite_json(raw: Vec<u8>) -> std.json.Value fails { pi.core.Error } {
+    let .Ok(value) = try std.json.Value.parse(invite_body(raw)) else {
+        fail pi.core.Error { code: "invalid", message: "Invalid JSON response" }
+    }
+    value
+}
+
+priv fn invite_raw(mut db: pi.store.Store, w: pi.things.World, method: str, path: str, body: str, ua: str,
+    principal: Option<std.json.Value>, now: u64) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let bytes = std.bytes.of_str(body)
+    let .Some(raw) = invite_http(mut db, w, method, path, bytes, ua, principal, now)? else {
+        fail pi.host.error("invalid", "Expected an invite response")
+    }
+    raw
+}
+
+priv fn invite_post(mut db: pi.store.Store, w: pi.things.World, link: str, name: Option<std.json.Value>, ua: str,
+    principal: Option<std.json.Value>, now: u64) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let fields = Vec.new<(str, std.json.Value)>()
+    fields.push(("token", .Str(link.clone())))
+    if name is .Some(value) { fields.push(("name", value.clone())) }
+    invite_raw(mut db, w, "POST", INVITE_PATH, pi.obj(move fields).encode(), ua, principal, now)?
+}
+
+priv fn workspace_ctx(principal: std.json.Value, place: str) -> pi.host.Context {
+    pi.host.Context {
+        name: pi.things.WORKSPACE.clone(), identity: "", principal: principal.clone(),
+        params: pi.obj([("workspace", .Str(place.clone()))]),
+    }
+}
+
+priv fn make_place_under(mut db: pi.store.Store, w: pi.things.World, parent: str, name: str) -> str
+    needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let args = pi.obj([
+        ("kind", .Str(pi.things.PROJECT.clone())), ("name", .Str(name.clone())),
+        ("input", pi.obj([("folder", .Str("/src/project"))])),
+    ])
+    pi.text(w.make(mut db, pi.things.person(w.owner), parent, args, true)?, "workspace")
+}
+
+priv fn make_place(mut db: pi.store.Store, w: pi.things.World, name: str) -> str
+    needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    make_place_under(mut db, w, w.root.clone(), name)?
+}
+
+priv fn issue_invite(mut db: pi.store.Store, w: pi.things.World, place: str, principal: std.json.Value,
+    args: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    w.invoke(mut db, workspace_ctx(principal, place), "invite", args)?
+}
+
+priv fn invite_token(issued: std.json.Value) -> str {
+    let url = pi.text(issued, "url")
+    let prefix = "/_pi-roam/invite/#"
+    assert url.starts_with(prefix)
+    url[prefix.len..url.len].clone()
+}
+
+priv fn invite_rows(mut db: pi.store.Store) -> Vec<std.json.Value> needs { std.sys.Fs } fails { pi.core.Error } {
+    let q = pi.store.Query { table: INVITES_TABLE.clone(), filter: .Null, order: ["invite"], desc: false }
+    let rows = Vec.new<std.json.Value>()
+    for item in pi.items(pi.field(db.page(q, 100)?, "items")) { rows.push(item.clone()) }
+    rows
+}
+
+priv fn signin_count(mut db: pi.store.Store) -> u64 needs { std.sys.Fs } fails { pi.core.Error } {
+    db.count(pi.store.Query { table: SIGN_INS.clone() })?
+}
+
+priv fn person_count(mut db: pi.store.Store) -> u64 needs { std.sys.Fs } fails { pi.core.Error } {
+    db.count(pi.store.Query { table: PERSONS_TABLE.clone() })?
+}
+
+test "invite pages and stylesheet serve both prefixes with the reference form, script and headers" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        prepare(mut db)?
+        let w = pi.things.open(mut db, 1000)?
+        assert invite_path(INVITE_PATH) && invite_path(OLD_INVITE_PATH)
+        assert !invite_path("${INVITE_PATH}inv1.s3cret") && !invite_path("${INVITE_PATH}link.css")
+        assert !invite_path("/_pi-roam/sign-in/link/")
+        let page = invite_raw(mut db, w, "GET", INVITE_PATH, "", "", Option.None, 1000)?
+        assert invite_status(page) == 200
+        let html = invite_body(page)
+        assert html.contains("<form id=join hidden>") && html.contains("Your name")
+        assert html.contains("location.hash") && html.contains("fetch(\"/_pi-roam/invite/\", { method: 'POST'")
+        assert html.contains("Bearer ") && html.contains("location.hash.slice(1) || location.pathname.slice(\"/_pi-roam/invite/\".length)")
+        for href in ["/_pi-roam/invite/tokens.css", "/_pi-roam/invite/fonts/elanor/niphra-sans.css", "link.css"] {
+            assert html.contains("<link rel=\"stylesheet\" href=\"$href\">")
+        }
+        let raw = std.text.from_utf8_lossy(page.view_of())
+        let lower = std.text.ascii_lower_str(raw)
+        assert lower.contains("content-security-policy: default-src 'none'; script-src 'self' 'nonce-")
+        assert lower.contains("connect-src 'self'") && lower.contains("style-src 'self'") && lower.contains("font-src 'self'")
+        assert lower.contains("frame-ancestors 'none'") && lower.contains("x-frame-options: deny")
+        assert lower.contains("referrer-policy: no-referrer") && lower.contains("cache-control: no-store")
+        assert lower.contains("x-content-type-options: nosniff") && !lower.contains("set-cookie")
+        let token_page = invite_raw(mut db, w, "GET", "${INVITE_PATH}inv1.s3cret", "", "", Option.None, 1000)?
+        assert invite_status(token_page) == 200 &&
+            invite_body(token_page).contains("location.pathname.slice(\"/_pi-roam/invite/\".length)")
+        let old_page = invite_raw(mut db, w, "GET", OLD_INVITE_PATH, "", "", Option.None, 1000)?
+        assert invite_status(old_page) == 200
+        let old_html = invite_body(old_page)
+        assert old_html.contains("fetch(\"/_p4/invite/\", { method: 'POST'")
+        assert old_html.contains("location.pathname.slice(\"/_p4/invite/\".length)")
+        assert old_html.contains("<link rel=\"stylesheet\" href=\"/_p4/invite/tokens.css\">")
+        let old_token = invite_raw(mut db, w, "GET", "${OLD_INVITE_PATH}inv1.s3cret", "", "", Option.None, 1000)?
+        assert invite_status(old_token) == 200 &&
+            invite_body(old_token).contains("location.pathname.slice(\"/_p4/invite/\".length)")
+        for css_path in ["${INVITE_PATH}link.css", "${OLD_INVITE_PATH}link.css"] {
+            let css = invite_raw(mut db, w, "GET", css_path, "", "", Option.None, 1000)?
+            assert invite_status(css) == 200
+            let css_raw = std.text.ascii_lower_str(std.text.from_utf8_lossy(css.view_of()))
+            assert css_raw.contains("content-type: text/css; charset=utf-8") &&
+                css_raw.contains("cache-control: public, max-age=86400")
+            assert invite_body(css).contains("var(--semantic-color-background-canvas)")
+            let css_post = invite_raw(mut db, w, "POST", css_path, "", "", Option.None, 1000)?
+            assert invite_status(css_post) == 405 &&
+                std.text.ascii_lower_str(std.text.from_utf8_lossy(css_post.view_of())).contains("allow: get")
+        }
+        let put_page = invite_raw(mut db, w, "PUT", INVITE_PATH, "", "", Option.None, 1000)?
+        assert invite_status(put_page) == 405 &&
+            std.text.ascii_lower_str(std.text.from_utf8_lossy(put_page.view_of())).contains("allow: get, post")
+        let put_token = invite_raw(mut db, w, "PUT", "${INVITE_PATH}inv1.s3cret", "", "", Option.None, 1000)?
+        assert invite_status(put_token) == 405 &&
+            std.text.ascii_lower_str(std.text.from_utf8_lossy(put_token.view_of())).contains("allow: get")
+        assert invite_http(mut db, w, "GET", "/other", [], "", Option.None, 1000)?.is_none()
+        let invalid = invite_raw(mut db, w, "POST", INVITE_PATH, "{bad", "", Option.None, 1000)?
+        assert invite_status(invalid) == 400
+        let missing = invite_raw(mut db, w, "POST", INVITE_PATH, "{\"nope\":1}", "", Option.None, 1000)?
+        assert invite_status(missing) == 403
+        assert invite_json(missing)?.encode() == "{\"refused\":\"invalid\"}"
+    }
+}
+
+test "anonymous invite asks, creates a named person, signs them in, spends the link and opens its path" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        prepare(mut db)?
+        let w = pi.things.open(mut db, 1000)?
+        let place = make_place(mut db, w, "Family")?
+        let issued = issue_invite(mut db, w, place, pi.things.person(w.owner),
+            pi.obj([("role", .Str("editor")), ("note", .Str("for Leo"))]))?
+        let link = invite_token(issued)
+        let persons = person_count(mut db)?
+        let asks = invite_post(mut db, w, link, Option.None, UA_CHROME, Option.None, 1000)?
+        assert invite_status(asks) == 200
+        assert invite_json(asks)?.encode() == "{\"ask\":{\"note\":\"for Leo\"}}"
+        assert person_count(mut db)? == persons && signin_count(mut db)? == 0
+        let row = invite_rows(mut db)?[0]
+        assert pi.count(row, "used") == 0 && pi.text(row, "redeemedBy").is_empty()
+        let answer = invite_post(mut db, w, link, .Some(.Str("  Leonardo ".clone())), UA_CHROME, Option.None, 1000)?
+        assert invite_status(answer) == 200
+        assert !std.text.ascii_lower_str(std.text.from_utf8_lossy(answer.view_of())).contains("set-cookie")
+        let body = invite_json(answer)?
+        assert pi.text(body, "open") == "/w/${w.root}/${place}"
+        let token = pi.text(body, "token")
+        let principal = verify(mut db, token, 1000)? ?? pi.obj([])
+        assert pi.text(principal, "kind") == "person" && pi.text(principal, "name") == "Leonardo"
+        let leo = pi.text(principal, "person")
+        assert pi.text(principal, "signIn") == sign_in_of(token)
+        assert w.role(db, pi.things.person(leo.clone()), place)? == pi.things.EDITOR
+        assert signin_count(mut db)? == 1
+        let after = invite_rows(mut db)?[0]
+        assert pi.count(after, "used") == 1 && pi.text(after, "redeemedBy").is_empty()
+        let reused = invite_post(mut db, w, link, .Some(.Str("Leo".clone())), UA_CHROME, Option.None, 1000)?
+        assert invite_status(reused) == 403 && invite_json(reused)?.encode() == "{\"refused\":\"invalid\"}"
+        assert w.role(db, pi.things.person(leo), place)? == pi.things.EDITOR
+    }
+}
+
+test "a signed-in person joins as themself, keeps their sign-in, and refusals name them now" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        prepare(mut db)?
+        let w = pi.things.open(mut db, 1000)?
+        w.enroll(mut db, "leo", "Leo", false)?
+        let kept = issue(mut db, NewSignIn {
+            person: "leo".clone(), name: "Leo".clone(), provider: "test".clone(), subject: "leo".clone(),
+            label: "kept".clone(), kind: "browser".clone(),
+        }, 1000)?
+        let place = make_place(mut db, w, "Family")?
+        let first = invite_token(issue_invite(mut db, w, place, pi.things.person(w.owner),
+            pi.obj([("role", .Str("editor"))]))?)
+        let stale = pi.obj([
+            ("kind", .Str("person")), ("person", .Str("leo".clone())), ("name", .Str("Stale".clone())),
+        ])
+        let answer = invite_post(mut db, w, first, .Some(.Str("Someone".clone())), UA_CHROME, .Some(stale.clone()), 1000)?
+        assert invite_status(answer) == 200
+        let body = invite_json(answer)?
+        assert pi.text(body, "open") == "/w/${w.root}/${place}" && !pi.has(body, "token")
+        assert w.person(db, "Someone")?.is_null()
+        assert w.role(db, pi.things.person("leo".clone()), place)? == pi.things.EDITOR
+        assert signin_count(mut db)? == 1
+        assert verify(mut db, pi.text(kept, "token"), 1000)?.is_some()
+        let spent = invite_token(issue_invite(mut db, w, place, pi.things.person(w.owner),
+            pi.obj([("role", .Str("viewer"))]))?)
+        let used = invite_post(mut db, w, spent, .Some(.Str("Mia".clone())), UA_CHROME, Option.None, 1000)?
+        assert invite_status(used) == 200
+        let refused = invite_post(mut db, w, spent, Option.None, UA_CHROME, .Some(stale.clone()), 1000)?
+        assert invite_status(refused) == 403
+        let refusal = invite_json(refused)?
+        assert pi.text(refusal, "refused") == "invalid" && pi.text(refusal, "signedIn") == "Leo"
+        let ghost = pi.obj([
+            ("kind", .Str("person")), ("person", .Str("ghost".clone())), ("name", .Str("Ghost".clone())),
+        ])
+        for other in [
+            ghost, pi.obj([("kind", .Str("worker")), ("session", .Str("s1".clone()))]),
+            pi.obj([("kind", .Str("server"))]),
+        ] {
+            let answer = invite_post(mut db, w, spent, Option.None, UA_CHROME, .Some(other.clone()), 1000)?
+            assert invite_status(answer) == 403 && invite_json(answer)?.encode() == "{\"refused\":\"invalid\"}"
+        }
+    }
+}
+
+test "refused links report invalid, expired, inviter and gone, and a gone link is cleared" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        prepare(mut db)?
+        let w = pi.things.open(mut db, 1000)?
+        let place = make_place(mut db, w, "Family")?
+        let invalid = invite_post(mut db, w, "nope.nope".clone(), .Some(.Str("Leo".clone())), UA_CHROME, Option.None, 1000)?
+        assert invite_status(invalid) == 403 && invite_json(invalid)?.encode() == "{\"refused\":\"invalid\"}"
+        let short = invite_token(issue_invite(mut db, w, place, pi.things.person(w.owner),
+            pi.obj([("role", .Str("editor")), ("expires", pi.number(60000))]))?)
+        w.now += 60000
+        let expired = invite_post(mut db, w, short.clone(), .Some(.Str("Leo".clone())), UA_CHROME, Option.None, w.now)?
+        assert invite_status(expired) == 403 && invite_json(expired)?.encode() == "{\"refused\":\"expired\"}"
+        let still = invite_post(mut db, w, short, .Some(.Str("Leo".clone())), UA_CHROME, Option.None, w.now)?
+        assert invite_status(still) == 403 && invite_json(still)?.encode() == "{\"refused\":\"expired\"}"
+        w.enroll(mut db, "anna", "Anna", false)?
+        let anna = pi.things.person("anna".clone())
+        let _ = w.invoke(mut db, workspace_ctx(pi.things.person(w.owner), place), "setRole",
+            pi.obj([("party", anna.clone()), ("role", .Str("admin".clone()))]))?
+        let member = invite_token(issue_invite(mut db, w, place, anna.clone(),
+            pi.obj([("role", .Str("editor"))]))?)
+        let _ = w.invoke(mut db, workspace_ctx(pi.things.person(w.owner), place), "setRole",
+            pi.obj([("party", anna), ("role", .Str("editor".clone()))]))?
+        let inviter = invite_post(mut db, w, member, .Some(.Str("Leo".clone())), UA_CHROME, Option.None, w.now)?
+        assert invite_status(inviter) == 403 && invite_json(inviter)?.encode() == "{\"refused\":\"inviter\"}"
+        let club = make_place(mut db, w, "Club")?
+        let gone = invite_token(issue_invite(mut db, w, club, pi.things.person(w.owner),
+            pi.obj([("role", .Str("editor"))]))?)
+        let _ = w.invoke(mut db, workspace_ctx(pi.things.person(w.owner), ""), "archiveWorkspace",
+            pi.obj([("workspace", .Str(club)), ("archived", .Bool(true))]))?
+        let first = invite_post(mut db, w, gone.clone(), .Some(.Str("Leo".clone())), UA_CHROME, Option.None, w.now)?
+        assert invite_status(first) == 403 && invite_json(first)?.encode() == "{\"refused\":\"gone\"}"
+        let second = invite_post(mut db, w, gone, .Some(.Str("Leo".clone())), UA_CHROME, Option.None, w.now)?
+        assert invite_status(second) == 403 && invite_json(second)?.encode() == "{\"refused\":\"invalid\"}"
+    }
+}
+
+test "a one-use retry signs the same person in and a several-use retry makes a new person" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        prepare(mut db)?
+        let w = pi.things.open(mut db, 1000)?
+        let place = make_place(mut db, w, "Family")?
+        let one = invite_token(issue_invite(mut db, w, place, pi.things.person(w.owner),
+            pi.obj([("role", .Str("editor")), ("note", .Str("for Leo"))]))?)
+        let made = w.redeem(mut db, one.clone(), "", .Some("Leo".clone()))?
+        assert pi.text(made, "kind") == "made" && !pi.flag(made, "several")
+        let leo = pi.text(made, "person")
+        let row = invite_rows(mut db)?[0]
+        assert pi.count(row, "used") == 1 && pi.text(row, "redeemedBy") == leo
+        assert signin_count(mut db)? == 0
+        let retry = invite_post(mut db, w, one.clone(), Option.None, UA_CHROME, Option.None, 1000)?
+        assert invite_status(retry) == 200
+        let body = invite_json(retry)?
+        let principal = verify(mut db, pi.text(body, "token"), 1000)? ?? pi.obj([])
+        assert pi.text(principal, "person") == leo && pi.text(principal, "name") == "Leo"
+        assert signin_count(mut db)? == 1
+        let spent = invite_rows(mut db)?[0]
+        assert pi.count(spent, "used") == 1 && pi.text(spent, "redeemedBy").is_empty()
+        let again = invite_post(mut db, w, one, Option.None, UA_CHROME, Option.None, 1000)?
+        assert invite_status(again) == 403
+        let several = invite_token(issue_invite(mut db, w, place, pi.things.person(w.owner),
+            pi.obj([("role", .Str("editor")), ("uses", .Str("unlimited"))]))?)
+        let first = w.redeem(mut db, several.clone(), "", .Some("Fan".clone()))?
+        assert pi.flag(first, "several")
+        let fan1 = pi.text(first, "person")
+        let answer = invite_post(mut db, w, several, .Some(.Str("Fan".clone())), UA_CHROME, Option.None, 1000)?
+        assert invite_status(answer) == 200
+        let second = verify(mut db, pi.text(invite_json(answer)?, "token"), 1000)? ?? pi.obj([])
+        let fan2 = pi.text(second, "person")
+        assert fan2 != fan1 && pi.text(second, "name") == "Fan"
+        let first_signins = rows(mut db, "ofPersonByLastUse", pi.obj([("person", .Str(fan1))]), 10)?
+        assert pi.items(pi.field(first_signins, "items")).is_empty()
+        let all_fans = rows(mut db, "ofProvider", pi.obj([("provider", .Str("invite"))]), 10)?
+        assert pi.items(pi.field(all_fans, "items")).len() == 2
+    }
+}
+
+test "invite names validate at the boundary and bad bodies write nothing" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        prepare(mut db)?
+        let w = pi.things.open(mut db, 1000)?
+        let place = make_place(mut db, w, "Family")?
+        let link = invite_token(issue_invite(mut db, w, place, pi.things.person(w.owner),
+            pi.obj([("role", .Str("editor"))]))?)
+        let persons = person_count(mut db)?
+        for name in [std.json.Value.Null, std.json.Value.Bool(true)] {
+            let answer = invite_post(mut db, w, link.clone(), .Some(name.clone()), UA_CHROME, Option.None, 1000)?
+            assert invite_status(answer) == 400
+        }
+        let number = invite_raw(mut db, w, "POST", INVITE_PATH,
+            pi.obj([("token", .Str(link.clone())), ("name", pi.number(42))]).encode(), UA_CHROME, Option.None, 1000)?
+        assert invite_status(number) == 400
+        let blank = invite_post(mut db, w, link.clone(), .Some(.Str("   ".clone())), UA_CHROME, Option.None, 1000)?
+        assert invite_status(blank) == 400
+        let long = invite_post(mut db, w, link.clone(), .Some(.Str("x".repeat(201))), UA_CHROME, Option.None, 1000)?
+        assert invite_status(long) == 400
+        let nul = invite_post(mut db, w, link.clone(), .Some(.Str("a\x00b".clone())), UA_CHROME, Option.None, 1000)?
+        assert invite_status(nul) == 400
+        assert person_count(mut db)? == persons && signin_count(mut db)? == 0
+        let row = invite_rows(mut db)?[0]
+        assert pi.count(row, "used") == 0 && pi.text(row, "redeemedBy").is_empty()
+        let longest = " ${"x".repeat(200)} "
+        let ok = invite_post(mut db, w, link, .Some(.Str(longest.clone())), UA_CHROME, Option.None, 1000)?
+        assert invite_status(ok) == 200
+        let body = invite_json(ok)?
+        let principal = verify(mut db, pi.text(body, "token"), 1000)? ?? pi.obj([])
+        assert pi.text(principal, "name") == "x".repeat(200)
+        assert person_count(mut db)? == persons + 1
+    }
+}
+
+test "a link to one thing opens its home, stays while hidden, and revoking it removes the newcomer and sign-in" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        prepare(mut db)?
+        let w = pi.things.open(mut db, 1000)?
+        let _signins = start(mut w, mut db, 1000)?
+        let place = make_place(mut db, w, "Family")?
+        let owner = pi.things.person(w.owner)
+        let make = pi.obj([
+            ("kind", .Str(pi.things.MARKDOWN.clone())), ("name", .Str("Plan".clone())),
+            ("input", pi.obj([("markdown", .Str("Body".clone()))])),
+        ])
+        let plan = pi.text(w.invoke(mut db, workspace_ctx(owner.clone(), place), "makeThing", make)?, "thing")
+        let issued = issue_invite(mut db, w, place, owner.clone(),
+            pi.obj([("role", .Str("viewer")), ("target", pi.obj([("thing", .Str(plan.clone()))]))]))?
+        let invite_id = pi.text(issued, "invite")
+        let opened = invite_post(mut db, w, invite_token(issued), .Some(.Str("Leo".clone())), UA_CHROME, Option.None, 1000)?
+        assert invite_status(opened) == 200
+        assert pi.text(invite_json(opened)?, "open") == "/w/${w.root}/${place}/t/${plan}"
+        let leo = pi.things.person(pi.text(verify(mut db, pi.text(invite_json(opened)?, "token"), 1000)? ?? pi.obj([]), "person"))
+        let token = pi.text(invite_json(opened)?, "token")
+        assert !w.person(db, pi.text(leo, "person"))?.is_null()
+        let kids = make_place_under(mut db, w, place.clone(), "Kids")?
+        let below = issue_invite(mut db, w, kids, owner.clone(),
+            pi.obj([("role", .Str("viewer")), ("uses", pi.number(3)),
+                ("target", pi.obj([("thing", .Str(plan.clone()))]))]))?
+        let hidden = w.invoke(mut db, workspace_ctx(owner.clone(), kids), "hideThing",
+            pi.obj([("thing", .Str(plan.clone())), ("shown", .Bool(false))]))?
+        let _ = hidden
+        let gone = invite_post(mut db, w, invite_token(below), .Some(.Str("Mia".clone())), UA_CHROME, Option.None, 1000)?
+        assert invite_status(gone) == 403 && invite_json(gone)?.encode() == "{\"refused\":\"gone\"}"
+        let _ = w.invoke(mut db, workspace_ctx(owner.clone(), kids), "hideThing",
+            pi.obj([("thing", .Str(plan.clone())), ("shown", .Bool(true))]))?
+        let shown = invite_post(mut db, w, invite_token(below), .Some(.Str("Mia".clone())), UA_CHROME, Option.None, 1000)?
+        assert invite_status(shown) == 200
+        assert pi.text(invite_json(shown)?, "open") == "/w/${w.root}/${place}/t/${plan}"
+        let _ = w.invoke(mut db, workspace_ctx(owner, place), "revokeInvite",
+            pi.obj([("invite", .Str(invite_id)), ("removePeople", .Bool(true))]))?
+        assert w.person(db, pi.text(leo, "person"))?.is_null()
+        assert verify(mut db, token, 1000)?.is_none()
+        assert w.role(db, leo, place)? == 0
+    }
+}

@@ -18,6 +18,7 @@ pub struct World {
     priv start_hosts: Vec<str> = [],
     user_home: str = "",
     owner: str,
+    person_edits: Option<PersonEdits> = .None,
     agents: pi.agents.Registry,
     models: Map<str, Vec<str>> = Map.new<str, Vec<str>>(),
     priv kinds: std.json.Value,

@@ -1,0 +1,147 @@
+// Owner and device link issuance, public pages, redemption and link refusal answers.
+namespace pi.signin
+
+/// Renew the server's owner link at `origin`, invalidating the previous one.
+pub fn owner_link(mut host: Host, origin: str, now: u64) -> str
+    needs { std.sys.Random } fails { pi.core.Error }
+{
+    host.owner.renew(origin, now)?
+}
+
+priv fn owner_path(path: str) -> bool {
+    path == OWNER_PATH || path == OLD_OWNER_PATH || path == OWNER_BARE_PATH || path == OLD_OWNER_BARE_PATH
+}
+
+pub fn link_path(path: str) -> bool {
+    owner_path(path) || path == LINK_PATH || path == OLD_LINK_PATH || path == LINK_BARE_PATH || path == OLD_LINK_BARE_PATH
+}
+
+/// Serve the public owner and device link pages, stylesheets and token posts. `principal` is the
+/// request's authenticated principal, when it has one; a refusal names that person while they exist.
+pub fn public_http(mut host: Host, mut db: pi.store.Store, w: pi.things.World, method: str, path: str, body: [u8],
+    user_agent: str, principal: Option<std.json.Value>, now: u64) -> Option<Vec<u8>>
+    needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let owner_css = path == "${OWNER_PATH}link.css" || path == "${OLD_OWNER_PATH}link.css"
+    let link_css = path == "${LINK_PATH}link.css" || path == "${OLD_LINK_PATH}link.css"
+    if owner_css || link_css {
+        if method != "GET" { return Option.Some(method_not_allowed("GET")) }
+        let headers = Vec.new<(str, str)>()
+        headers.push(("Content-Type", "text/css; charset=utf-8"))
+        headers.push(("Cache-Control", "public, max-age=86400"))
+        return Option.Some(response(200, "OK", headers, std.bytes.of_str(link_stylesheet())))
+    }
+    if !link_path(path) { return Option.None }
+    let owner_page = owner_path(path)
+    if method == "GET" {
+        let old = path.starts_with("/_p4/")
+        let page_path = if owner_page {
+            if old { OLD_OWNER_PATH.clone() } else { OWNER_PATH.clone() }
+        } else if old { OLD_LINK_PATH.clone() } else { LINK_PATH.clone() }
+        let nonce = hash_token(new_token(16)?)
+        let headers = Vec.new<(str, str)>()
+        headers.push(("Content-Type", "text/html; charset=utf-8"))
+        headers.push(("Cache-Control", "no-store"))
+        headers.push(("X-Content-Type-Options", "nosniff"))
+        headers.push(("X-Frame-Options", "DENY"))
+        headers.push(("Referrer-Policy", "no-referrer"))
+        headers.push(("Content-Security-Policy", "default-src 'none'; script-src 'self' 'nonce-$nonce'; connect-src 'self'; style-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"))
+        return Option.Some(response(200, "OK", headers, std.bytes.of_str(link_page(page_path, nonce))))
+    }
+    if method != "POST" { return Option.Some(method_not_allowed("GET, POST")) }
+    let .Ok(value) = try std.json.Value.parse_bytes(body) else {
+        return .Some(response(400, "Bad Request", [], []))
+    }
+    let .Str(token) = pi.field(value, "token") else { return .Some(refusal(db, w, .None)?) }
+    if owner_page {
+        if !host.owner.consume(token, now) { return Option.Some(refusal(db, w, principal)?) }
+        let owner = w.person(db, w.owner)?
+        if owner.is_null() { return Option.Some(refusal(db, w, principal)?) }
+        let made = issue_for_person(mut db, w, LinkClaim {
+            provider: OWNER.clone(), subject: w.owner.clone(), person: w.owner.clone(),
+            label: browser_label(user_agent), kind: "browser",
+        }, now)?
+        return Option.Some(link_answer(made))
+    }
+    let person = match device_redeem(mut db, token, now)? {
+        .Some(person) => person,
+        .None => return Option.Some(refusal(db, w, principal)?)
+    }
+    let row = w.person(db, person)?
+    if row.is_null() { return Option.Some(refusal(db, w, principal)?) }
+    let made = issue_for_person(mut db, w, LinkClaim {
+        provider: LINK.clone(), subject: person.clone(), person: person,
+        label: browser_label(user_agent), kind: "browser",
+    }, now)?
+    Option.Some(link_answer(made))
+}
+
+priv struct LinkClaim {
+    provider: str,
+    subject: str,
+    person: str,
+    label: str,
+    kind: str,
+}
+
+priv fn issue_for_person(mut db: pi.store.Store, w: pi.things.World, who: LinkClaim, now: u64) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let row = w.person(db, who.person)?
+    if row.is_null() { fail pi.host.error("forbidden", "sign-in: no such person") }
+    identify(mut db, who.provider, who.subject, who.person)?
+    issue(mut db, NewSignIn {
+        person: who.person.clone(), name: pi.text(row, "name"), provider: who.provider.clone(),
+        subject: who.subject.clone(), label: who.label.clone(), kind: who.kind.clone(),
+    }, now)?
+}
+
+priv fn signed_in_name(db: pi.store.Store, w: pi.things.World, principal: Option<std.json.Value>) -> Option<str>
+    fails { pi.core.Error }
+{
+    let .Some(p) = principal else { return Option.None }
+    if !p.is_object() || pi.text(p, "kind") != "person" { return Option.None }
+    let person = pi.text(p, "person")
+    if person.is_empty() { return Option.None }
+    let row = w.person(db, person)?
+    if row.is_null() { return Option.None }
+    Option.Some(pi.text(row, "name"))
+}
+
+priv fn refusal(db: pi.store.Store, w: pi.things.World, principal: Option<std.json.Value>) -> Vec<u8>
+    fails { pi.core.Error }
+{
+    let fields = Vec.new<(str, std.json.Value)>()
+    if signed_in_name(db, w, principal)? is .Some(name) { fields.push(("signedIn", .Str(name))) }
+    json_response(403, "Forbidden", pi.obj(move fields))
+}
+
+priv fn link_answer(made: std.json.Value) -> Vec<u8> {
+    json_response(200, "OK", pi.obj([
+        ("token", pi.field(made, "token")), ("open", .Str("/")),
+    ]))
+}
+
+priv fn json_response(status: u16, reason: str, value: std.json.Value) -> Vec<u8> {
+    let headers = Vec.new<(str, str)>()
+    headers.push(("Content-Type", "application/json; charset=utf-8"))
+    headers.push(("Cache-Control", "no-store"))
+    headers.push(("X-Content-Type-Options", "nosniff"))
+    response(status, reason, headers, std.bytes.of_str(value.encode()))
+}
+
+priv fn method_not_allowed(allow: str) -> Vec<u8> {
+    let headers = Vec.new<(str, str)>()
+    headers.push(("Allow", allow.clone()))
+    response(405, "Method Not Allowed", headers, Vec.new<u8>())
+}
+
+priv fn response(status: u16, reason: str, headers: Vec<(str, str)>, body: Vec<u8>) -> Vec<u8> {
+    let head = "HTTP/1.1 $status $reason\r\n"
+    for pair in headers { head = "${head}${pair.0}: ${pair.1}\r\n" }
+    head = "${head}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    let out = std.bytes.Bytes.new()
+    out.push_str(head)
+    out.push_bytes(body.view_of())
+    out.view_of().to_vec()
+}

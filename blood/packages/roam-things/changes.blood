@@ -142,7 +142,7 @@ pub fn World.invoke(w: World, mut db: pi.store.Store, ctx: pi.host.Context, meth
         name if name == WIDGET => result = widget_operation(w, db, ctx, method, args, mut writes)?
         name if name == BOARD => result = board_operation(w, db, p, pi.text(params, "thing"), method, args, mut writes)?
         name if name == MESSAGE_INBOX => result = edit_mailbox(w, db, pi.text(params, "session"), pi.text(args, "inbox"), mut writes)?
-        "pi.things.person" => writes.push(patch("persons", params.clone(), one("name", check_name(args)?)))
+        "pi.things.person" => change_person(w, db, mut writes, pi.text(params, "person"), .Some(check_name(args)?))?
         "pi.things.all-people" => manage_person(w, db, p, method, args, mut writes)?
         "pi.things.group" => change_group(w, db, p, pi.text(params, "group"), method, args, mut writes)?
         "pi.things.my-marks" => mark(w, db, p, args, mut writes)?
@@ -186,8 +186,10 @@ pub fn World.invoke(w: World, mut db: pi.store.Store, ctx: pi.host.Context, meth
             let current = pi.extend(w.input(db, w.address_id)?, [(field, result.clone())])
             writes.push(input_row(w.address_id, current))
         }
-        name if w.knows(name) => result = change_setting(w, db, name, pi.text(params, "thing"), method, args, mut writes)?
-        _ => fail pi.host.error("unavailable", "No provider for $method")
+        name => {
+            if !w.knows(name) { fail pi.host.error("unavailable", "No provider for $method") }
+            result = change_setting(w, db, name, pi.text(params, "thing"), method, args, mut writes)?
+        }
     }
     if !writes.is_empty() { let _ = db.commit(writes, seq)? }
     result

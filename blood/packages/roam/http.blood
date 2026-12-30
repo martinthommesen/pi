@@ -275,13 +275,36 @@ priv fn serve_http(mut s: Server, mut exchange: Exchange, req: HttpRequest, now:
         .Err(status) => return error_response(status, if status == 401 { "Unauthorized" } else { "Forbidden" })
         .Ok(name) => name
     }
+    let signed = authenticate(mut s, req, now)
+    if req.path.starts_with(pi.signin.SIGN_IN_PREFIX) || req.path.starts_with("/_p4/sign-in/") {
+        let agent = find_header(req.headers, "user-agent")
+        if req.method == "POST" && pi.signin.link_path(req.path) {
+            match framing(req.headers, JSON_MAX) {
+                .Err(status) => return body_error(status)
+                .Ok(value) => exchange.body = value
+            }
+            exchange.post = .Some(LinkPost { path: req.path.clone(), agent, allowed, principal: signed })
+            return receive_link(mut exchange, mut s, req.body.view_of(), now)
+        }
+        match try pi.signin.public_http(mut s.signins, mut s.db, s.world, req.method, req.path, [], agent, signed, now) {
+            .Ok(.Some(response)) => return response
+            .Ok(.None) => ()
+            .Err(_) => return error_response(500, "Internal Server Error")
+        }
+    }
+    let .Some(principal) = signed else { return error_response(401, "Unauthorized") }
+    if req.path == "/_pi-roam/sign-out" || req.path == "/_p4/sign-out" {
+        if req.method != "POST" { return http_respond(405, "Method Not Allowed", [("Allow", "POST")], []) }
+        let id = pi.text(principal, "signIn")
+        if pi.text(principal, "kind") != "person" || id.is_empty() { return error_response(403, "Forbidden") }
+        if (try pi.signin.revoke(mut s.db, pi.text(principal, "person"), id)).is_err() {
+            return error_response(500, "Internal Server Error")
+        }
+        return http_respond(204, "No Content", [("Cache-Control", "no-store")], [])
+    }
     let upload = req.path.starts_with("${pi.files.UPLOAD_ROUTE}/")
     let download = req.path.starts_with("${pi.files.DOWNLOAD_ROUTE}/")
     let page = req.path.starts_with("${pi.files.PAGE_ROUTE}/")
-    let principal = match authenticate(mut s, req, now) {
-        .Some(p) => p,
-        .None => return error_response(401, "Unauthorized")
-    }
     if !upload && !download && !page { return error_response(404, "Not Found") }
     if upload && req.method != "PUT" { return error_response(405, "Method Not Allowed") }
     if (download || page) && req.method != "GET" && req.method != "HEAD" { return error_response(405, "Method Not Allowed") }
@@ -448,6 +471,7 @@ priv struct WsSocket {
     binding: Binding,
     allowed: str,
     sign_in: str,
+    name: str = "",
     checked: u64,
     buffer: std.bytes.Bytes = std.bytes.Bytes.new(),
     output: std.bytes.Bytes = std.bytes.Bytes.new(),
@@ -533,6 +557,7 @@ priv fn upgrade(mut s: Server, req: HttpRequest, port: u16, tick: u64, now: u64)
         .None => return .Err(401)
     }
     let sign_in = pi.text(principal, "signIn")
+    let name = pi.text(principal, "name")
     if pi.text(principal, "kind") != "person" || sign_in.is_empty() { return .Err(403) }
     if req.method != "GET" || !has_token(find_header(req.headers, "connection"), "upgrade") ||
         lower(find_header(req.headers, "upgrade")) != "websocket" {
@@ -549,7 +574,7 @@ priv fn upgrade(mut s: Server, req: HttpRequest, port: u16, tick: u64, now: u64)
         .Ok(value) => .Chord(move value),
         .Err(_) => return .Err(403)
     } }
-    let socket = WsSocket { raw: -1, binding, allowed, sign_in, checked: s.db.meta.seq, upgrading: true }
+    let socket = WsSocket { raw: -1, binding, allowed, sign_in, name, checked: s.db.meta.seq, upgrading: true }
     socket.buffer.push_bytes(req.body.view_of())
     .Ok((move socket, accept))
 }
@@ -645,11 +670,16 @@ priv fn parse_frames(mut socket: WsSocket) -> Vec<WsFrame> {
 priv fn service_socket(mut socket: WsSocket, mut s: Server, now: u64)
     needs { std.sys.Net, std.sys.Clock, std.sys.Fs, pty.PtySys, std.os.Libc }
 {
+    let renamed: Option<std.json.Value> = .None
     if socket.checked != s.db.meta.seq {
         let listed = socket.allowed.is_empty() || (try s.world.allows_host(s.db, socket.allowed)) is .Ok(true)
-        if !listed || !((try pi.signin.principal_of(mut s.db, socket.sign_in, pi.now())) is .Ok(.Some(_))) {
-            socket.closed = true
-        }
+        if listed && (try pi.signin.principal_of(mut s.db, socket.sign_in, pi.now())) is .Ok(.Some(p)) {
+            let name = pi.text(p, "name")
+            if name != socket.name {
+                renamed = .Some(p.clone())
+                socket.name = name
+            }
+        } else { socket.closed = true }
         socket.checked = s.db.meta.seq
     }
     // A viewer may immediately close as gone. Finish the HTTP upgrade before replacing any queued output.
@@ -664,7 +694,9 @@ priv fn service_socket(mut socket: WsSocket, mut s: Server, now: u64)
     match move binding {
         .Chord(endpoint) => {
             let active = !socket.closed
+            if renamed is .Some(p) && (try endpoint.server.update(mut s.host, p)).is_err() { active = false }
             for frame in move frames {
+                if !active { break }
                 if frame.opcode == 8 { queue_frame(mut socket, 8, frame.payload.view_of()); active = false; break }
                 if (try endpoint.receive(mut s.host, move frame.payload, now)).is_err() { active = false; break }
             }
