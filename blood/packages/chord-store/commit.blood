@@ -1,0 +1,148 @@
+// A step owns its tentative ids and output records. Neither the catalog nor readers see an uncommitted write.
+namespace pi.store
+
+pub struct Commit {
+    seq: u64,
+    next_id: u64,
+    writes: Vec<std.json.Value> = [],
+}
+
+pub fn Commit.wire(c: Commit) -> std.json.Value {
+    pi.obj([("seq", pi.number(c.seq)), ("nextId", pi.number(c.next_id)), ("writes", pi.array(c.writes.clone()))])
+}
+
+priv fn begin(mut s: Store, expected: u64 = MAX) -> Commit needs { std.sys.Fs } fails { pi.core.Error } {
+    if expected != MAX && s.meta.seq != expected { fail conflict("Expected sequence $expected, found ${s.meta.seq}") }
+    if s.meta.seq == MAX { fail invalid("Sequence range exhausted") }
+    s.db.script("BEGIN IMMEDIATE")?
+    Commit { seq: s.meta.seq + 1, next_id: s.meta.next_id }
+}
+
+priv fn save(mut db: pi.sqlite.Connection, c: Commit, outbox: bool) needs { std.sys.Fs } fails { pi.core.Error } {
+    if c.next_id > MAX { fail invalid("Id range exhausted") }
+    if outbox {
+        let _ = db.run("INSERT INTO chord_outbox(seq,format,next_id,writes) VALUES(?,1,?,?)",
+            [pi.number(c.seq), pi.number(c.next_id), .Str(pi.array(c.writes.clone()).encode())])?
+    }
+    let count = db.run("UPDATE chord_meta SET last_seq=?,next_id=? WHERE singleton=1 AND last_seq=?",
+        [pi.number(c.seq), pi.number(c.next_id), pi.number(c.seq - 1)])?
+    if count != 1 { fail conflict("Store sequence changed on disk") }
+}
+
+priv fn finish(mut s: Store, c: Commit) needs { std.sys.Fs } fails { pi.core.Error } {
+    save(mut s.db, c, s.meta.outbox)?
+    s.db.script("COMMIT")?
+    s.meta.seq = c.seq
+    s.meta.next_id = c.next_id
+}
+
+priv fn rollback(mut db: pi.sqlite.Connection, e: pi.core.Error) -> pi.core.Error needs { std.sys.Fs } {
+    if (try db.script("ROLLBACK")) is .Err(reason) {
+        return pi.core.Error { code: e.code.clone(), message: "${e.message} (rollback: ${reason.message})" }
+    }
+    e.clone()
+}
+
+/// Register a table or bind its validators to an existing definition. Strictly reject divergent histories.
+pub fn Store.prepare(mut s: Store, move t: Table) -> u64 needs { std.sys.Fs } fails { pi.core.Error } {
+    let name = t.name.clone()
+    if s.catalog.get_view(name) is .Some(old) {
+        if old.migrating || old.version != t.version || old.fingerprint != t.fingerprint { fail conflict("Mismatched definition for $name") }
+    } else {
+        let c = begin(mut s)?
+        c.writes.push(definition(t))
+        for index in pi.keys(t.indexes) { c.writes.push(index_write(t, index)) }
+        if (try install(mut s.db, t)) is .Err(e) { fail rollback(mut s.db, e) }
+        if (try finish(mut s, c)) is .Err(e) { fail rollback(mut s.db, e) }
+    }
+    s.catalog.insert(name, t)
+    s.meta.seq
+}
+
+pub fn put(table: str, move row: std.json.Value) -> std.json.Value {
+    pi.obj([("kind", .Str("put")), ("table", .Str(table.clone())), ("row", row)])
+}
+
+pub fn remove(table: str, move key: std.json.Value) -> std.json.Value {
+    pi.obj([("kind", .Str("delete")), ("table", .Str(table.clone())), ("key", key)])
+}
+
+pub fn update(table: str, move key: std.json.Value, move patch: std.json.Value) -> std.json.Value {
+    pi.obj([("kind", .Str("update")), ("table", .Str(table.clone())), ("key", key), ("set", patch)])
+}
+
+/// Assert that a row still has the expected contents, or use null to require absence.
+pub fn expect(table: str, move key: std.json.Value, move row: std.json.Value) -> std.json.Value {
+    pi.obj([("kind", .Str("check")), ("table", .Str(table.clone())), ("key", key), ("row", row)])
+}
+
+priv fn remove_row(mut db: pi.sqlite.Connection, t: Table, key: std.json.Value)
+    -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let params = Vec.new<std.json.Value>()
+    let terms = equal_terms(t, key, mut params)?
+    let count = db.run("DELETE FROM ${quote(t.name)} WHERE $terms", params)?
+    pi.extend(remove(t.name, key.clone()), [("count", std.json.Value.from_i64(count))])
+}
+
+priv fn edit_row(t: Table, move row: std.json.Value, patch: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    closed(patch, pi.keys(t.columns).to_vec())?
+    for k in pi.keys(patch) {
+        if t.key.contains(k) { fail invalid("Cannot change key column $k") }
+        let value = pi.field(patch, k)
+        if value.is_null() { row = pi.without(row, [k.clone()]) }
+        else { row = pi.extend(move row, [(k.clone(), value)]) }
+    }
+    row
+}
+
+priv fn write_row(
+    mut db: pi.sqlite.Connection, catalog: Map<str, Table>, w: std.json.Value, mut c: Commit,
+) needs { std.sys.Fs } fails { pi.core.Error } {
+    let name = string(w, "table")?
+    let .Some(t) = catalog.get_view(name) else { fail invalid("Unknown table $name") }
+    if t.migrating { fail conflict("Migration in progress for $name") }
+    let key = pi.field(w, "key")
+    match pi.text(w, "kind") {
+        "check" => {
+            let current = get_row(mut db, t, key)? ?? .Null
+            if !pi.schema.equal(current, pi.field(w, "row")) { fail conflict("Row changed in $name") }
+        }
+        "put" => c.writes.push(put_row(mut db, t, pi.field(w, "row"))?)
+        "delete" => c.writes.push(remove_row(mut db, t, key)?)
+        "update" => {
+            if get_row(mut db, t, key)? is .Some(row) {
+                let next = edit_row(t, move row, pi.field(w, "set"))?
+                c.writes.push(put_row(mut db, t, next)?)
+            }
+        }
+        _ => fail invalid("Unknown table operation")
+    }
+}
+
+priv fn apply_writes(mut s: Store, writes: Vec<std.json.Value>, mut c: Commit) needs { std.sys.Fs } fails { pi.core.Error } {
+    for w in writes {
+        if pi.text(w, "kind") == "check" { write_row(mut s.db, s.catalog, w, mut c)? }
+    }
+    for w in writes { if pi.text(w, "kind") == "retire" { write_document(mut s.db, w, mut c)? } }
+    for w in writes {
+        match pi.text(w, "kind") {
+            "check" | "retire" => ()
+            "save" => write_document(mut s.db, w, mut c)?
+            _ => write_row(mut s.db, s.catalog, w, mut c)?
+        }
+    }
+}
+
+/// Commit a batch atomically. Reads of earlier keyed writes use the same database transaction.
+pub fn Store.commit(mut s: Store, writes: Vec<std.json.Value>, expected: u64 = MAX)
+    -> Commit needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let c = begin(mut s, expected)?
+    if (try apply_writes(mut s, writes, mut c)) is .Err(e) { fail rollback(mut s.db, e) }
+    if c.writes.is_empty() {
+        s.db.script("ROLLBACK")?
+        c.seq = s.meta.seq
+    } else if (try finish(mut s, c)) is .Err(e) { fail rollback(mut s.db, e) }
+    c
+}

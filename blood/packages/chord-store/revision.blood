@@ -1,0 +1,89 @@
+namespace pi.store
+
+priv fn retire_record(mut db: pi.sqlite.Connection, r: std.json.Value, seq: u64)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let id = pi.count(r, "id")
+    let history = pi.text(r, "history")
+    let revision = pi.count(r, "revision")
+    if pi.count(r, "createdAt") >= seq { fail invalid("Cannot retire a new document twice in one commit") }
+    let changed = if history == "none" {
+        db.run("DELETE FROM chord_documents WHERE id=? AND revision=? AND retired_at IS NULL", [pi.number(id), pi.number(revision)])?
+    } else {
+        db.run("UPDATE chord_documents SET retired_at=? WHERE id=? AND revision=? AND retired_at IS NULL",
+            [pi.number(seq), pi.number(id), pi.number(revision)])?
+    }
+    if changed != 1 { fail conflict("Document $id changed before retirement") }
+    if history != "rewindable" { let _ = db.run("DELETE FROM chord_revisions WHERE document_id=?", [pi.number(id)])? }
+}
+
+priv fn change_record(mut db: pi.sqlite.Connection, r: std.json.Value, seq: u64, content: std.json.Value)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let id = pi.count(r, "id")
+    let rev = pi.count(r, "revision")
+    let base = pi.text(content, "kind") == "base"
+    let version = integer(content, "version")?
+    let old = pi.count(r, "version")
+    let hash = if base { string(content, "fingerprint")? } else { pi.text(r, "fingerprint") }
+    if rev >= MAX || version < old || (!base && version != old) || (old == version && hash != pi.text(r, "fingerprint")) {
+        fail conflict("Version mismatch or exhausted revisions for document $id")
+    }
+    insert_revision(mut db, id, seq, content)?
+    let sql = "UPDATE chord_documents SET revision=revision+1,version=?,fingerprint=? WHERE id=? AND revision=? AND retired_at IS NULL"
+    if db.run(sql, [pi.number(version), .Str(hash), pi.number(id), pi.number(rev)])? != 1 {
+        fail conflict("Document $id changed before commit")
+    }
+    if base && pi.text(r, "history") != "rewindable" {
+        let _ = db.run("DELETE FROM chord_revisions WHERE document_id=? AND seq<?", [pi.number(id), pi.number(seq)])?
+    }
+}
+
+priv fn write_document(mut db: pi.sqlite.Connection, w: std.json.Value, mut c: Commit)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let a = address(pi.field(w, "address"))?
+    let r = find(mut db, a, MAX)?
+    let id = integer(w, "id", 0)?
+    let revision = integer(w, "revision", 0)?
+    if pi.count(r, "id") != id || pi.count(r, "revision") != revision { fail conflict("Stale draft for ${a.kind}") }
+    if pi.text(w, "kind") == "retire" {
+        if id == 0 { return }
+        retire_record(mut db, r, c.seq)?
+        c.writes.push(pi.obj([("kind", .Str("document.retire")), ("id", pi.number(id)), ("revision", pi.number(revision))]))
+        return
+    }
+    let version = integer(w, "version")?
+    let hash = string(w, "fingerprint")?
+    let history = string(w, "history")?
+    let value = pi.field(w, "value")
+    if !value.is_object() { fail invalid("Document root must be an object") }
+    let base = pi.obj([("version", pi.number(version)), ("fingerprint", .Str(hash.clone())), ("value", value.clone())])
+    if id == 0 {
+        if c.next_id >= MAX { fail invalid("Document id space exhausted") }
+        let created = pi.extend(a.wire(), [
+            ("id", pi.number(c.next_id)), ("createdAt", pi.number(c.seq)), ("revision", pi.number(1)),
+            ("history", .Str(history)), ("version", pi.number(version)), ("fingerprint", .Str(hash)),
+        ])
+        insert_record(mut db, created)?
+        insert_revision(mut db, c.next_id, c.seq, pi.extend(base.clone(), [("kind", .Str("base"))]))?
+        c.next_id += 1
+        c.writes.push(pi.obj([("kind", .Str("document.create")), ("record", created), ("base", base)]))
+        return
+    }
+    if history != pi.text(r, "history") { fail conflict("Document history changed") }
+    let prior = load(mut db, r, MAX)?
+    let before = pi.field(prior, "value")
+    let same_version = version == pi.count(r, "version")
+    if same_version && hash != pi.text(r, "fingerprint") { fail conflict("Document schema changed without a version bump") }
+    if same_version && pi.schema.equal(before, value) { return }
+    let content = if !same_version || pi.flag(w, "base") {
+        pi.extend(move base, [("kind", .Str("base"))])
+    } else {
+        pi.obj([("kind", .Str("delta")), ("version", pi.number(version)), ("ops", pi.delta.tuples(pi.delta.diff(before, value)))])
+    }
+    change_record(mut db, r, c.seq, content)?
+    c.writes.push(pi.obj([
+        ("kind", .Str("document.change")), ("id", pi.number(id)), ("revision", pi.number(revision)), ("content", content),
+    ]))
+}

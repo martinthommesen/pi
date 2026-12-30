@@ -1,0 +1,86 @@
+// Conditions use Chord's recorded node vocabulary. Operands are always parameters.
+namespace pi.store
+
+priv fn column(t: Table, name: str) -> str fails { pi.core.Error } {
+    let kind = pi.text(pi.field(t.columns, name), "type")
+    if kind.is_empty() || kind == "json" { fail invalid("Cannot query column $name in ${t.name}") }
+    kind
+}
+
+priv fn indexed(t: Table, columns: Vec<str>) -> bool {
+    if t.key == columns { return true }
+    for k in pi.keys(t.indexes) { if pi.string_list(pi.field(t.indexes, k)) == columns { return true } }
+    false
+}
+
+priv fn exists_term(
+    catalog: Map<str, Table>, t: Table, node: std.json.Value, mut params: Vec<std.json.Value>, depth: u64,
+) -> str fails { pi.core.Error } {
+    let parts = pi.items(node)
+    if parts.len != 3 { fail invalid("Invalid exists node") }
+    let name = parts[0].as_str() ?? ""
+    let .Some(target) = catalog.get_view(name) else { fail invalid("Unknown column set $name") }
+    let child = depth + 1
+    let cols = Vec.new<str>()
+    let terms = Vec.new<str>()
+    for item in pi.items(parts[1]) {
+        let pair = pi.string_list(item)
+        if pair.len() != 2 || pi.items(item).len != 2 || column(target, pair[0])? != column(t, pair[1])? {
+            fail invalid("Mismatched exists columns")
+        }
+        cols.push(pair[0].clone())
+        terms.push("r$child.${quote(pair[0])}=r$depth.${quote(pair[1])}")
+    }
+    if !indexed(target, cols) { fail invalid("Unindexed exists condition") }
+    if !parts[2].is_null() { terms.push(condition(catalog, target, parts[2], mut params, child, 0)?) }
+    "EXISTS (SELECT 1 FROM ${quote(target.name)} AS r$child WHERE ${std.text.join(terms, " AND ")})"
+}
+
+priv fn condition(
+    catalog: Map<str, Table>, t: Table, node: std.json.Value, mut params: Vec<std.json.Value>, depth: u64 = 0, nesting: u64 = 0,
+) -> str fails { pi.core.Error } {
+    if depth > 8 || nesting > 48 || pi.keys(node).len != 1 { fail invalid("Invalid condition") }
+    let op = pi.keys(node)[0].clone()
+    let v = pi.field(node, op)
+    if op == "exists" { return exists_term(catalog, t, v, mut params, depth)? }
+    if op == "not" { return "(NOT ${condition(catalog, t, v, mut params, depth, nesting + 1)?})" }
+    if op == "and" || op == "or" {
+        if !v.is_array() { fail invalid("Expected a list of conditions") }
+        let parts = Vec.new<str>()
+        for item in pi.items(v) { parts.push(condition(catalog, t, item, mut params, depth, nesting + 1)?) }
+        if parts.is_empty() { return if op == "and" { "1" } else { "0" } }
+        let sep = if op == "and" { " AND " } else { " OR " }
+        return "(${std.text.join(parts, sep)})"
+    }
+    if op == "isNull" {
+        let name = v.as_str() ?? ""
+        let _ = column(t, name)?
+        return "(r$depth.${quote(name)} IS NULL)"
+    }
+    let pair = pi.items(v)
+    if pair.len != 2 { fail invalid("Invalid comparison $op") }
+    let name = pair[0].as_str() ?? ""
+    let kind = column(t, name)?
+    let key = "r$depth.${quote(name)}"
+    let arg = pair[1].clone()
+    if op == "inArray" {
+        if !arg.is_array() { fail invalid("Expected list of comparison values") }
+        if pi.items(arg).len == 0 { return "0" }
+        let slots = Vec.new<str>()
+        for item in pi.items(arg) { scalar(kind, item, name)?; params.push(item.clone()); slots.push("?") }
+        return "($key IN (${std.text.join(slots, ",")}))"
+    }
+    scalar(kind, arg, name)?
+    if op == "prefix" {
+        if kind != "str" { fail invalid("Expected a string column for prefix") }
+        params.push(arg.clone())
+        params.push(arg)
+        return "(substr($key,1,length(?))=?)"
+    }
+    let token = match op {
+        "eq" => "=", "ne" => "<>", "lt" => "<", "lte" => "<=", "gt" => ">", "gte" => ">="
+        _ => fail invalid("Unknown comparison $op")
+    }
+    params.push(arg)
+    "($key$token?)"
+}

@@ -1,0 +1,88 @@
+// Only names admitted by the catalog enter SQL. Values are parameters except validated DDL defaults.
+namespace pi.store
+
+priv fn quote(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
+
+priv fn identifiers(keys: Vec<str>) -> str {
+    let names = Vec.new<str>()
+    for k in keys { names.push(quote(k)) }
+    std.text.join(names, ",")
+}
+
+priv fn literal(v: std.json.Value) -> str {
+    if v.as_str() is .Some(s) { return "'${s.replace("'", "''")}'" }
+    if v.as_bool() is .Some(b) { return if b { "1" } else { "0" } }
+    v.encode()
+}
+
+priv fn version_col(name: str) -> str { "$name$$v" }
+
+priv fn create_sql(t: Table) -> str {
+    let defs = Vec.new<str>()
+    for k in pi.keys(t.columns) {
+        let col = pi.field(t.columns, k)
+        let kind = pi.text(col, "type")
+        let id = quote(k)
+        let spelling = match kind { "int" | "bool" => "INTEGER", "num" => "REAL", _ => "TEXT" }
+        let nullable = if pi.flag(col, "optional") { "" } else { " NOT NULL" }
+        let part = "$id $spelling$nullable"
+        if pi.has(col, "default") { part.push(" DEFAULT ${literal(pi.field(col, "default"))}") }
+        if kind == "int" { part.push(" CHECK ($id BETWEEN -9007199254740991 AND 9007199254740991)") }
+        if kind == "bool" { part.push(" CHECK ($id IN (0,1))") }
+        defs.push(part)
+        if kind == "json" { defs.push("${quote(version_col(k))} INTEGER$nullable") }
+    }
+    defs.push("\"$$v\" INTEGER NOT NULL")
+    defs.push("PRIMARY KEY (${identifiers(t.key)})")
+    let rowid = t.key.len() == 1 && pi.text(pi.field(t.columns, t.key[0]), "type") == "int"
+    let suffix = if rowid { "" } else { ", WITHOUT ROWID" }
+    "CREATE TABLE ${quote(t.name)} (${std.text.join(defs, ",")}) STRICT$suffix"
+}
+
+priv fn index_sql(t: Table, name: str) -> str {
+    let fields = pi.string_list(pi.field(t.indexes, name))
+    for k in t.key { if !fields.contains(k) { fields.push(k.clone()) } }
+    let id = quote("${t.name}:$name")
+    "CREATE INDEX $id ON ${quote(t.name)} (${identifiers(fields)})"
+}
+
+priv fn definition(t: Table) -> std.json.Value {
+    pi.extend(pi.without(t.record(), ["indexes"]), [("kind", .Str("table"))])
+}
+
+priv fn index_write(t: Table, index: str) -> std.json.Value {
+    pi.obj([("kind", .Str("index")), ("table", .Str(t.name.clone())), ("name", .Str(index.clone())), ("columns", pi.field(t.indexes, index))])
+}
+
+priv fn install(mut db: pi.sqlite.Connection, t: Table) needs { std.sys.Fs } fails { pi.core.Error } {
+    db.script(create_sql(t))?
+    for index in pi.keys(t.indexes) { db.script(index_sql(t, index))? }
+    let _ = db.run("INSERT OR REPLACE INTO chord_tables(name,definition) VALUES (?,?)", [.Str(t.name.clone()), .Str(t.record().encode())])?
+}
+
+priv fn equal_terms(t: Table, key: std.json.Value, mut params: Vec<std.json.Value>) -> str fails { pi.core.Error } {
+    closed(key, t.key)?
+    let terms = Vec.new<str>()
+    for k in t.key {
+        let value = pi.field(key, k)
+        scalar(pi.text(pi.field(t.columns, k), "type"), value, k)?
+        terms.push("${quote(k)}=?")
+        params.push(value)
+    }
+    std.text.join(terms, " AND ")
+}
+
+priv fn get_row(mut db: pi.sqlite.Connection, t: Table, key: std.json.Value)
+    -> Option<std.json.Value> needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let params = Vec.new<std.json.Value>()
+    let terms = equal_terms(t, key, mut params)?
+    let rows = db.rows("SELECT * FROM ${quote(t.name)} WHERE $terms", params)?
+    if rows.is_empty() { return .None }
+    .Some(decode(t, rows[0])?)
+}
+
+pub fn Store.get(mut s: Store, name: str, key: std.json.Value) -> Option<std.json.Value> needs { std.sys.Fs } fails { pi.core.Error } {
+    let .Some(t) = s.catalog.get_view(name) else { fail invalid("Unknown table $name") }
+    get_row(mut s.db, t, key)?
+}

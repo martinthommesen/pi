@@ -1,0 +1,78 @@
+// Physical Chord store layout, v4. Each upgrade is inside the transaction that opens the catalog.
+namespace pi.store
+
+pub const SCHEMA: u64 = 4
+pub const MAX: u64 = 9007199254740991
+
+priv const V1: str = r#"
+CREATE TABLE chord_meta (
+ singleton INTEGER PRIMARY KEY CHECK (singleton = 1), last_seq INTEGER NOT NULL, next_id INTEGER NOT NULL,
+ outbox INTEGER NOT NULL CHECK (outbox IN (0,1)), outbox_floor INTEGER NOT NULL
+) STRICT;
+INSERT INTO chord_meta VALUES(1,0,2,0,0);
+CREATE TABLE chord_tables (name TEXT PRIMARY KEY, definition TEXT NOT NULL) STRICT, WITHOUT ROWID;
+CREATE TABLE chord_documents (
+ id INTEGER PRIMARY KEY, owner TEXT NOT NULL, namespace TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL,
+ history TEXT NOT NULL CHECK (history IN ('none','latest','rewindable')), created_at INTEGER NOT NULL,
+ retired_at INTEGER, meta TEXT, revision INTEGER NOT NULL, version INTEGER NOT NULL, fingerprint TEXT NOT NULL
+) STRICT;
+CREATE UNIQUE INDEX chord_documents_live ON chord_documents(owner,namespace,kind,key) WHERE retired_at IS NULL;
+CREATE TABLE chord_revisions (
+ document_id INTEGER NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('base','delta')),
+ version INTEGER NOT NULL, content TEXT NOT NULL, PRIMARY KEY(document_id,seq)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE chord_outbox (
+ seq INTEGER PRIMARY KEY, format INTEGER NOT NULL, next_id INTEGER NOT NULL, writes TEXT NOT NULL
+) STRICT;
+"#
+
+priv const V2: str = r#"
+CREATE INDEX chord_documents_address ON chord_documents(owner,namespace,kind,key,created_at);
+CREATE INDEX chord_documents_scope ON chord_documents(owner,namespace,id);
+CREATE INDEX chord_revisions_bases ON chord_revisions(document_id,seq) WHERE kind = 'base';
+"#
+
+priv const V3: str = r#"
+ALTER TABLE chord_documents ADD COLUMN host TEXT;
+CREATE INDEX chord_documents_host ON chord_documents(host) WHERE host IS NOT NULL;
+"#
+
+priv fn migrate(mut db: pi.sqlite.Connection) needs { std.sys.Fs } fails { pi.core.Error } {
+    db.script("CREATE TABLE IF NOT EXISTS chord_store_schema(singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL CHECK(version>=0)) STRICT")?
+    let _ = db.run("INSERT OR IGNORE INTO chord_store_schema(singleton,version) VALUES(1,0)")?
+    let rows = db.rows("SELECT version FROM chord_store_schema WHERE singleton=1")?
+    if rows.len() != 1 { fail invalid("Missing Chord schema version") }
+    let prior = pi.count(rows[0], "version", MAX)
+    if prior > SCHEMA { fail invalid("Unsupported Chord schema $prior") }
+    if prior == SCHEMA { return }
+    if prior < 1 { db.script(V1)? }
+    if prior < 2 { db.script(V2)? }
+    if prior < 3 { db.script(V3)? }
+    // The fourth entry marks a fresh app history without changing physical columns.
+    let _ = db.run("UPDATE chord_store_schema SET version=? WHERE singleton=1", [pi.number(SCHEMA)])?
+}
+
+priv fn invalid(message: str) -> pi.core.Error { pi.core.Error { code: "invalid", message: message.clone() } }
+priv fn conflict(message: str) -> pi.core.Error { pi.core.Error { code: "conflict", message: message.clone() } }
+
+priv fn json(text: str) -> std.json.Value fails { pi.core.Error } {
+    let .Ok(x) = try std.json.Value.parse(text) else { fail invalid("Invalid JSON value") }
+    x
+}
+
+priv fn integer(v: std.json.Value, field: str, min: u64 = 1) -> u64 fails { pi.core.Error } {
+    let n = pi.count(v, field, MAX + 1)
+    if n < min || n > MAX { fail invalid("Expected a safe integer at $field") }
+    n
+}
+
+priv fn closed(v: std.json.Value, fields: Vec<str>) fails { pi.core.Error } {
+    if !v.is_object() { fail invalid("Expected an object") }
+    for name in pi.keys(v) { if !fields.contains(name) { fail invalid("Unexpected property $name") } }
+}
+
+priv fn string(v: std.json.Value, field: str) -> str fails { pi.core.Error } {
+    let .Some(s) = pi.field(v, field).as_str() else { fail invalid("Expected a string at $field") }
+    if s.contains("\x00") { fail invalid("Unexpected NUL in $field") }
+    s
+}

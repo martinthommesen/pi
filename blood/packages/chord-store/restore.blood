@@ -1,0 +1,112 @@
+// Import into an empty store. A malformed or truncated archive leaves no schema, rows or incremental progress.
+namespace pi.store
+
+priv fn table_group(
+    mut db: pi.sqlite.Connection, parts: Vec<std.json.Value>, first: u64, mut catalog: Map<str, Table>,
+) -> u64 needs { std.sys.Fs } fails { pi.core.Error } {
+    let header = parts[first].clone()
+    closed(header, ["kind","table","version","state","key","columns","fingerprint"])?
+    let name = string(header, "table")?
+    if catalog.contains(name) { fail invalid("Duplicate table $name") }
+    let i = first + 1
+    while i < parts.len() && pi.text(parts[i], "kind") == "put" { i += 1 }
+    let end = i
+    let indexes = pi.obj([])
+    while i < parts.len() && pi.text(parts[i], "kind") == "index" {
+        let part = parts[i].clone()
+        closed(part, ["kind","table","name","columns"])?
+        let index = string(part, "name")?
+        if pi.text(part, "table") != name || pi.has(indexes, index) { fail invalid("Invalid index $index for $name") }
+        indexes = pi.extend(move indexes, [(index, pi.field(part, "columns"))])
+        i += 1
+    }
+    let t = recorded(name, pi.extend(pi.without(header, ["kind"]), [("indexes", indexes)]))?
+    install(mut db, t)?
+    for j in first + 1..end {
+        let part = parts[j].clone()
+        closed(part, ["kind","table","version","row","columns"])?
+        if pi.text(part, "table") != name { fail invalid("A put belongs to another table") }
+        let _ = put_row(mut db, t, pi.field(part, "row"), pi.field(part, "columns"), integer(part, "version")?, true)?
+    }
+    catalog.insert(name, t)
+    i
+}
+
+priv fn document_group(
+    mut db: pi.sqlite.Connection, parts: Vec<std.json.Value>, start: u64, meta: Meta,
+) -> u64 needs { std.sys.Fs } fails { pi.core.Error } {
+    closed(parts[start], ["kind", "record"])?
+    let r = pi.field(parts[start], "record")
+    let id = integer(r, "id")?
+    let created = integer(r, "createdAt")?
+    let end = if pi.has(r, "retiredAt") { integer(r, "retiredAt")? } else { meta.seq }
+    if (id >= meta.next_id && id != MAX) || created > meta.seq || end > meta.seq || end < created {
+        fail invalid("Document $id outside manifest")
+    }
+    insert_record(mut db, r)?
+    let i = start + 1
+    let last = 0u64
+    let version = 0u64
+    let active: std.json.Value = .Null
+    while i < parts.len() && pi.text(parts[i], "kind") == "document.revision" {
+        let p = parts[i].clone()
+        closed(p, ["kind","id","seq","content"])?
+        let seq = integer(p, "seq")?
+        if pi.count(p, "id") != id || seq <= last || seq < created || seq > end { fail invalid("Revision outside document lifetime") }
+        let c = pi.field(p, "content")
+        let v = integer(c, "version")?
+        match pi.text(c, "kind") {
+            "base" => {
+                closed(c, ["kind","version","value"])?
+                version = v
+                active = pi.field(c, "value")
+            }
+            "delta" => {
+                closed(c, ["kind","version","ops"])?
+                if version != v { fail invalid("Delta without a matching base for $id") }
+                active = pi.delta.apply_owned(move active, pi.delta.parse(pi.field(c, "ops"))?)?
+            }
+            _ => fail invalid("Invalid revision kind")
+        }
+        insert_revision(mut db, id, seq, c)?
+        last = seq
+        i += 1
+    }
+    let contentless = pi.has(r, "retiredAt") && pi.text(r, "history") == "latest"
+    if (contentless && version != 0) || (!contentless && version != pi.count(r, "version")) { fail invalid("Wrong final base for $id") }
+    i
+}
+
+priv fn import_parts(
+    mut db: pi.sqlite.Connection, parts: Vec<std.json.Value>, mut catalog: Map<str, Table>, outbox: bool,
+) -> Meta needs { std.sys.Fs } fails { pi.core.Error } {
+    if parts.len() < 2 { fail invalid("Incomplete archive") }
+    let header = parts[0].clone()
+    closed(header, ["kind", "lastSeq", "nextId", "format", "schema"])?
+    if pi.text(header, "kind") != "manifest" || pi.count(header, "format") != 1 || pi.count(header, "schema") != SCHEMA {
+        fail invalid("Expected a full Chord archive at schema $SCHEMA")
+    }
+    let seq = integer(header, "lastSeq", 0)?
+    let meta = Meta { seq, next_id: integer(header, "nextId", 2)?, outbox, floor: seq }
+    let i = 1u64
+    while i < parts.len() && pi.text(parts[i], "kind") == "table" { i = table_group(mut db, parts, i, mut catalog)? }
+    while i < parts.len() && pi.text(parts[i], "kind") == "document.create" { i = document_group(mut db, parts, i, meta)? }
+    if i + 1 != parts.len() || pi.text(parts[i], "kind") != "end" || integer(parts[i], "writes", 0)? != i - 1 {
+        fail invalid("Out of order parts or invalid archive count")
+    }
+    closed(parts[i], ["kind", "writes"])?
+    let _ = db.run("UPDATE chord_meta SET last_seq=?,next_id=?,outbox_floor=? WHERE singleton=1",
+        [pi.number(meta.seq), pi.number(meta.next_id), pi.number(seq)])?
+    db.script("COMMIT")?
+    meta
+}
+
+pub fn Store.restore(mut s: Store, parts: Vec<std.json.Value>) needs { std.sys.Fs } fails { pi.core.Error } {
+    if s.meta.seq != 0 || s.meta.next_id != 2 || s.catalog.len() != 0 { fail conflict("Restore requires an empty store") }
+    let catalog = Map.new<str, Table>()
+    s.db.script("BEGIN IMMEDIATE")?
+    match try import_parts(mut s.db, parts, mut catalog, s.meta.outbox) {
+        .Ok(meta) => { s.meta = meta; s.catalog = move catalog }
+        .Err(e) => fail rollback(mut s.db, e)
+    }
+}

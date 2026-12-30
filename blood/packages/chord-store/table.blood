@@ -1,0 +1,161 @@
+// A declaration contains validators. The portable catalog contains only the fingerprints of JSON columns.
+namespace pi.store
+
+pub struct Table {
+    name: str,
+    version: u64,
+    key: Vec<str>,
+    columns: std.json.Value,
+    indexes: std.json.Value,
+    fingerprint: str,
+    migrating: bool = false,
+    priv validators: Map<str, pi.schema.Validator> = Map.new<str, pi.schema.Validator>(),
+    priv converters: Map<str, fn(move std.json.Value, u64) -> Result<std.json.Value, pi.core.Error>> =
+        Map.new<str, fn(move std.json.Value, u64) -> Result<std.json.Value, pi.core.Error>>(),
+}
+
+pub fn Table.record(t: Table) -> std.json.Value {
+    pi.obj([
+        ("table", .Str(t.name.clone())), ("version", pi.number(t.version)), ("state", .Str(if t.migrating { "migrating" } else { "ready" })),
+        ("columns", t.columns.clone()), ("key", pi.strings(t.key)), ("fingerprint", .Str(t.fingerprint.clone())),
+        ("indexes", t.indexes.clone()),
+    ])
+}
+
+pub fn Table.convert(mut t: Table, name: str, migrate: fn(move std.json.Value, u64) -> Result<std.json.Value, pi.core.Error>)
+    fails { pi.core.Error }
+{
+    if !t.validators.contains(name) { fail invalid("Unknown JSON column $name") }
+    t.converters.insert(name.clone(), migrate)
+}
+
+priv fn sorted(value: std.json.Value) -> std.json.Value {
+    let keys = pi.keys(value).to_vec()
+    keys.sort()
+    let pairs = Vec.new<(str, std.json.Value)>()
+    for k in keys { pairs.push((k.clone(), pi.field(value, k))) }
+    pi.obj(move pairs)
+}
+
+priv fn valid_id(name: str, index: bool = false) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len {
+        let c = name.byte(i)
+        if c == 95 || (c >= 97 && c <= 122) || (!index && std.text.is_ascii_alpha(c)) { continue }
+        if (i == 0 && !index) || !std.text.is_ascii_digit(c) { return false }
+    }
+    true
+}
+
+priv fn fields(columns: std.json.Value, names: std.json.Value, index: bool) -> Vec<str> fails { pi.core.Error } {
+    let result = pi.string_list(names)
+    if result.is_empty() || result.len() != pi.items(names).len { fail invalid("Invalid column list") }
+    let seen = Set.new<str>()
+    for name in result {
+        let col = pi.field(columns, name)
+        let kind = pi.text(col, "type")
+        if seen.contains(name) || pi.flag(col, "optional") || !(kind == "str" || kind == "int" || (kind == "bool" && index)) {
+            fail invalid("Invalid key or index column $name")
+        }
+        seen.insert(name.clone())
+    }
+    result
+}
+
+priv fn recorded(name: str, def: std.json.Value) -> Table fails { pi.core.Error } {
+    closed(def, ["table", "version", "state", "key", "indexes", "columns", "fingerprint"])?
+    let migrating = pi.text(def, "state") == "migrating"
+    if pi.text(def, "table") != name || (!migrating && pi.text(def, "state") != "ready") { fail invalid("Unready or invalid table $name") }
+    let t = build(name, def, true)?
+    if migrating {
+        t.migrating = true
+        t.fingerprint = string(def, "fingerprint")?
+    } else if t.fingerprint != pi.text(def, "fingerprint") { fail invalid("Table fingerprint mismatch for $name") }
+    t
+}
+
+/// Define a local table. The owner's name and logical name form its unique physical name.
+pub fn define(owner: str, name: str, def: std.json.Value) -> Table fails { pi.core.Error } {
+    closed(def, ["version", "columns", "key", "indexes"])?
+    build("$owner:$name", def, false)?
+}
+
+priv fn build(name: str, def: std.json.Value, stored: bool) -> Table fails { pi.core.Error } {
+    let parts = name.split(":")
+    if parts.len() != 2 || !pi.contract.valid_name(parts[0]) || !pi.contract.valid_name(parts[1]) || name.starts_with("sqlite_") {
+        fail invalid("Invalid table name $name")
+    }
+    let columns = pi.field(def, "columns")
+    let version = integer(def, "version")?
+    let validators = Map.new<str, pi.schema.Validator>()
+    let seen = Set.new<str>()
+    let record = Vec.new<(str, std.json.Value)>()
+    let host = ""
+    for field in pi.keys(columns) {
+        let lower = std.text.ascii_lower_str(field)
+        if !valid_id(field) || seen.contains(lower) { fail invalid("Invalid or duplicate column $name.$field") }
+        seen.insert(lower)
+        let col = pi.field(columns, field)
+        let kind = string(col, "type")?
+        let value = pi.obj([("type", .Str(kind.clone()))])
+        if pi.has(col, "optional") {
+            if !pi.flag(col, "optional") { fail invalid("Expected optional: true") }
+            value = pi.extend(move value, [("optional", .Bool(true))])
+        }
+        if kind == "json" {
+            let v = integer(col, "version")?
+            let hash = if stored {
+                closed(col, ["type", "optional", "version", "fingerprint"])?
+                string(col, "fingerprint")?
+            } else {
+                closed(col, ["type", "optional", "version", "schema"])?
+                let schema = pi.field(col, "schema")
+                let snapshot = pi.contract.snapshot(schema)?
+                if snapshot.bytes { fail invalid("JSON columns cannot contain bytes") }
+                validators.insert(field.clone(), pi.schema.compile(schema)?)
+                pi.contract.fingerprint(snapshot.normal)
+            }
+            value = pi.extend(move value, [("version", pi.number(v)), ("fingerprint", .Str(hash))])
+        } else if pi.has(col, "host") {
+            closed(col, ["host", "type"])?
+            if kind != "str" || !host.is_empty() || !pi.contract.valid_name(pi.text(col, "host")) { fail invalid("Invalid host column") }
+            host = field.clone()
+            value = pi.extend(move value, [("host", pi.field(col, "host"))])
+        } else {
+            closed(col, ["type", "default", "optional"])?
+            if kind != "str" && kind != "int" && kind != "num" && kind != "bool" { fail invalid("Unknown column type $kind") }
+            if pi.has(col, "default") {
+                let initial = pi.field(col, "default")
+                scalar(kind, initial, field)?
+                value = pi.extend(move value, [("default", initial)])
+            }
+        }
+        record.push((field.clone(), value))
+    }
+    let cols = pi.obj(move record)
+    let key = fields(cols, pi.field(def, "key"), false)?
+    let indexes = if pi.has(def, "indexes") { pi.field(def, "indexes") } else { pi.obj([]) }
+    if !indexes.is_object() { fail invalid("Invalid indexes") }
+    for index in pi.keys(indexes) {
+        if !valid_id(index, true) { fail invalid("Invalid index name $index") }
+        let names = fields(cols, pi.field(indexes, index), true)?
+        if index == "host" && (names.len() != 1 || names[0] != host || key[0] == host) { fail invalid("Reserved host index") }
+    }
+    if !host.is_empty() && host != key[0] && !pi.has(indexes, "host") {
+        indexes = pi.extend(move indexes, [("host", pi.strings([host]))])
+    }
+    let form = pi.obj([("columns", sorted(cols)), ("key", pi.strings(key)), ("indexes", sorted(indexes))])
+    let hash = pi.contract.hash64(pi.obj([("tableFormVersion", pi.number(1)), ("value", form)]).encode())
+    Table { name: name.clone(), version, key, columns: cols, indexes, fingerprint: hash, validators }
+}
+
+priv fn scalar(kind: str, value: std.json.Value, field: str) fails { pi.core.Error } {
+    let valid = match kind {
+        "str" => value.as_str() is .Some(text) && !text.contains("\x00")
+        "int" => value.as_i64() is .Some(i) && i >= -9007199254740991 && i <= 9007199254740991
+        "num" => value.as_f64().is_some()
+        "bool" => value.as_bool().is_some()
+        _ => false
+    }
+    if !valid { fail invalid("Invalid $kind value in $field") }
+}

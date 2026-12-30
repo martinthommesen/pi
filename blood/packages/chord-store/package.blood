@@ -1,0 +1,11 @@
+Package {
+    name: "pi.store"
+    deps: [
+        Dep { name: "pi.core" }
+        Dep { name: "pi.contract" }
+        Dep { name: "pi.schema" }
+        Dep { name: "pi.state" }
+        Dep { name: "pi.delta" }
+        Dep { name: "pi.sqlite", caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

@@ -1,0 +1,33 @@
+namespace pi.store
+
+priv fn edit(id: str, n: u64) -> std.json.Value {
+    pi.obj([("id", .Str(id.clone())), ("path", .Str("src/${id}")), ("at", pi.number(n))])
+}
+
+test "a failed second write or stale precondition cannot publish the first row or advance the outbox" {
+    provide { std.sys.Host } {
+        let s = open(":memory:", .Some(true))?
+        defer Store.close(move s)
+        let name = "pi.notes:edits"
+        assert s.prepare(sample()?)? == 1 && s.prepare(sample()?)? == 1
+        let key = json(r#"{"id":"a"}"#)?
+        let first = pi.extend(edit("a", 9), [("meta", json(r#"{"size":5}"#)?)])
+        let bad = pi.extend(edit("b", 10), [("meta", json(r#"{"size":false}"#)?)])
+        assert (try s.commit([put(name, first.clone()), put(name, bad)])).is_err()
+        assert s.meta.seq == 1 && s.get(name, key)?.is_none()
+        let c = s.commit([put(name, first.clone()), expect(name, key.clone(), .Null),
+            update(name, key.clone(), json(r#"{"done":true,"meta":null}"#)?)], 1)?
+        assert c.seq == 2 && c.writes.len() == 2
+        let .Some(row) = s.get(name, key)? else { assert false; return }
+        assert !pi.has(row, "meta") && pi.flag(row, "done") && pi.count(row, "at") == 9
+        assert (try s.commit([expect(name, key.clone(), .Null), remove(name, key.clone())])).is_err()
+        assert (try s.commit([remove(name, key.clone())], 1)).is_err()
+        assert s.meta.seq == 2 && s.get(name, key)?.is_some()
+        let page = s.outbox(0, 3)?
+        assert page.len() == 2 && pi.schema.equal(page[1], c.wire())
+        assert pi.count(s.commit([remove(name, key.clone())])?.writes[0], "count") == 1
+        s.trim(2)?
+        assert (try s.outbox(1, 1)).is_err() && s.outbox(2, 2)?.len() == 1
+        assert s.get(name, key)?.is_none()
+    }
+}

@@ -1,0 +1,68 @@
+namespace pi.store
+
+priv fn notes(history: str = "rewindable", version: u64 = 1) -> Document fails { pi.core.Error } {
+    document("notes", version, json(r#"{"type":"object","properties":{"body":{"type":"string"}},"required":["body"],"additionalProperties":false}"#)?,
+        pi.obj([("body", .Str(""))]), true, 1, history)?
+}
+
+priv fn upgrade(move x: std.json.Value, from: u64) -> Result<std.json.Value, pi.core.Error> {
+    .Ok(pi.obj([("body", .Str("v$from ${pi.text(x, "body")}"))]))
+}
+
+test "history and retirement fence stale drafts, checkpoints and table changes share the same commit" {
+    provide { std.sys.Host } {
+        let s = open(":memory:", .Some(true))?
+        defer Store.close(move s)
+        let d = notes()?
+        let name = "pi.notes:edits"
+        let _ = s.prepare(sample()?)?
+        let new = s.draft(d, "pi.notes", "k")?
+        assert new.id == 0
+        new.value = pi.obj([("body", .Str("a"))])
+        let created = s.commit([put(name, edit("first", 1)), new.save(d)?])?
+        assert created.seq == 2 && created.next_id == 3
+        let stale = s.draft(d, "pi.notes", "k")?
+        assert stale.id == 2 && stale.revision == 1
+        let b = stale.clone()
+        b.value = pi.obj([("body", .Str("abc"))])
+        let changed = s.commit([b.save(d)?])?
+        assert pi.text(pi.field(changed.writes[0], "content"), "kind") == "delta"
+        assert (try s.commit([put(name, edit("fail", 6)), stale.retire()])).is_err()
+        assert s.count(Query { table: name.clone() })? == 1
+        let current = s.draft(d, "pi.notes", "k")?
+        assert current.deltas == 1 && current.value == b.value
+        current.value = pi.obj([("body", .Str("abcde"))])
+        assert s.commit([current.save(d)?])?.seq == 4
+        assert pi.field(s.content(2, 3)?, "value") == b.value
+        let last = s.draft(d, "pi.notes", "k")?
+        assert last.deltas == 0 && s.commit([last.save(d)?])?.seq == 4
+        let replacement = d.initial_draft("pi.notes", "k")?
+        let recreated = s.commit([replacement.save(d)?, last.retire()])?
+        assert recreated.seq == 5 && recreated.next_id == 4 && s.content(2)?.is_null()
+        assert pi.count(s.find(new.address, 4)?, "id") == 2 && pi.count(s.find(new.address)?, "id") == 3
+        assert pi.field(s.content(2, 2)?, "value") == new.value
+        assert s.keys("pi.notes", "chord", "notes")? == ["k"]
+        let d2 = notes("rewindable", 2)?
+        assert (try s.draft(d2, "pi.notes", "k")).is_err()
+        d2.migrate = .Some(upgrade)
+        let migrated = s.draft(d2, "pi.notes", "k")?
+        assert pi.text(migrated.value, "body") == "v1 "
+        assert s.commit([migrated.save(d2)?])?.seq == 6 && (try s.draft(d, "pi.notes", "k")).is_err()
+        assert pi.count(s.content(3)?, "version") == 2 && pi.count(s.content(3, 5)?, "version") == 1
+    }
+}
+
+test "a history-free document is removed completely and invalid drafts never commit" {
+    provide { std.sys.Host } {
+        let s = open()?
+        defer Store.close(move s)
+        let d = notes("none")?
+        let draft = s.draft(d, "pi.notes", "k")?
+        assert s.commit([draft.save(d)?])?.seq == 1
+        let current = s.draft(d, "pi.notes", "k")?
+        current.value = pi.obj([("body", pi.number(4))])
+        assert (try current.save(d)).is_err()
+        let _ = s.commit([current.retire()])?
+        assert s.find(current.address, 1)?.is_null() && s.content(current.id, 1)?.is_null()
+    }
+}

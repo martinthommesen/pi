@@ -1,0 +1,97 @@
+namespace pi.store
+
+pub struct Query {
+    table: str,
+    filter: std.json.Value = .Null,
+    order: Vec<str> = [],
+    desc: bool = false,
+}
+
+priv fn order_for(t: Table, q: Query) -> Vec<str> fails { pi.core.Error } {
+    let order = q.order.clone()
+    for k in t.key { if !order.contains(k) { order.push(k.clone()) } }
+    fields(t.columns, pi.strings(order), false)?
+}
+
+priv fn direction(q: Query) -> str { if q.desc { "desc" } else { "asc" } }
+
+priv fn cursor(q: Query, order: Vec<str>, raw: std.json.Value) -> str {
+    let values = Vec.new<std.json.Value>()
+    for field in order { values.push(pi.field(raw, field)) }
+    let v = pi.obj([("t", .Str(q.table.clone())), ("o", pi.strings(order)), ("d", .Str(direction(q))), ("v", pi.array(move values))])
+    std.enc.base64_str(v.encode(), .UrlNoPad)
+}
+
+priv fn cursor_terms(
+    t: Table, q: Query, order: Vec<str>, after: str, mut params: Vec<std.json.Value>,
+) -> str fails { pi.core.Error } {
+    let .Ok(bytes) = try std.enc.base64_decode_vec(after, .UrlNoPad) else { fail invalid("Invalid cursor") }
+    let .Ok(v) = try std.json.Value.parse_bytes(bytes.view_of()) else { fail invalid("Invalid cursor data") }
+    let values = pi.field(v, "v")
+    if pi.text(v, "t") != t.name || pi.text(v, "d") != direction(q) || pi.field(v, "o") != pi.strings(order) || pi.items(values).len != order.len() {
+        fail invalid("Cursor does not belong to this table order")
+    }
+    let cmp = if q.desc { "<" } else { ">" }
+    let alternatives = Vec.new<str>()
+    for i in 0..order.len() {
+        let terms = Vec.new<str>()
+        for j in 0..i + 1 {
+            let op = if i == j { cmp } else { "=" }
+            let item = pi.items(values)[j].clone()
+            scalar(column(t, order[j])?, item, order[j])?
+            params.push(item)
+            terms.push("r0.${quote(order[j])}$op?")
+        }
+        alternatives.push("(${std.text.join(terms, " AND ")})")
+    }
+    "(${std.text.join(alternatives, " OR ")})"
+}
+
+priv fn page(
+    mut db: pi.sqlite.Connection, catalog: Map<str, Table>, q: Query, limit: u64, after: str,
+) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error } {
+    if limit == 0 || limit > MAX { fail invalid("Invalid page limit") }
+    let .Some(t) = catalog.get_view(q.table) else { fail invalid("Unknown table ${q.table}") }
+    let order = order_for(t, q)?
+    let params = Vec.new<std.json.Value>()
+    let terms = Vec.new<str>()
+    if !q.filter.is_null() { terms.push(condition(catalog, t, q.filter, mut params)?) }
+    if !after.is_empty() { terms.push(cursor_terms(t, q, order, after, mut params)?) }
+    let sql = "SELECT * FROM ${quote(t.name)} AS r0"
+    if !terms.is_empty() { sql.push(" WHERE ${std.text.join(terms, " AND ")}") }
+    let sort = Vec.new<str>()
+    for key in order { sort.push("r0.${quote(key)} ${direction(q)}") }
+    sql.push(" ORDER BY ${std.text.join(sort, ",")} LIMIT ?")
+    params.push(pi.number(limit + 1))
+    let rows = db.rows(sql, params)?
+    let items = Vec.new<std.json.Value>()
+    for i in 0..pi.min(rows.len(), limit) { items.push(decode(t, rows[i])?) }
+    let result = pi.obj([("items", pi.array(move items))])
+    if rows.len() > limit {
+        result = pi.extend(move result, [("next", .Str(cursor(q, order, rows[limit - 1])))])
+    }
+    result
+}
+
+/// Read a stable page. Cursors are portable between the native and reference clients for the same order.
+pub fn Store.page(mut s: Store, q: Query, limit: u64 = 100, after: str = "")
+    -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
+{
+    page(mut s.db, s.catalog, q, limit, after)?
+}
+
+priv fn count(mut db: pi.sqlite.Connection, catalog: Map<str, Table>, q: Query)
+    -> u64 needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let .Some(t) = catalog.get_view(q.table) else { fail invalid("Unknown table ${q.table}") }
+    let params = Vec.new<std.json.Value>()
+    let sql = "SELECT count(*) AS total FROM ${quote(t.name)} AS r0"
+    if !q.filter.is_null() { sql.push(" WHERE ${condition(catalog, t, q.filter, mut params)?}") }
+    let rows = db.rows(sql, params)?
+    if rows.len() != 1 { fail invalid("Invalid count result") }
+    integer(rows[0], "total", 0)?
+}
+
+pub fn Store.count(mut s: Store, q: Query) -> u64 needs { std.sys.Fs } fails { pi.core.Error } {
+    count(mut s.db, s.catalog, q)?
+}

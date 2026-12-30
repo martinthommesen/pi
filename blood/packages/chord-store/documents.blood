@@ -1,0 +1,94 @@
+namespace pi.store
+
+pub struct Document {
+    name: str,
+    version: u64,
+    fingerprint: str,
+    initial: std.json.Value,
+    keyed: bool,
+    checkpoint: u64,
+    history: str,
+    migrate: Option<fn(move std.json.Value, u64) -> Result<std.json.Value, pi.core.Error>> = .None,
+    priv validator: pi.schema.Validator,
+}
+
+pub struct DocumentScope {
+    name: str = "chord",
+    host: str = "",
+}
+
+pub struct Draft {
+    address: Address,
+    id: u64 = 0,
+    revision: u64 = 0,
+    stored_version: u64 = 0,
+    deltas: u64 = 0,
+    value: std.json.Value,
+}
+
+/// A persisted document starts with a validated object and periodically writes a new base.
+pub fn document(
+    name: str, version: u64, schema: std.json.Value, move initial: std.json.Value, keyed: bool = false,
+    checkpoint: u64 = 50, history: str = "none",
+) -> Document fails { pi.core.Error } {
+    if !pi.contract.valid_name(name) || version == 0 || version > MAX || !initial.is_object() ||
+        (history != "none" && history != "latest" && history != "rewindable") { fail invalid("Invalid document $name") }
+    let validator = pi.schema.compile(schema)?
+    let snapshot = pi.contract.snapshot(schema)?
+    if snapshot.bytes || !validator.check(initial) { fail invalid("Invalid initial value for $name") }
+    Document {
+        name: name.clone(), version, fingerprint: pi.contract.fingerprint(snapshot.normal), initial,
+        keyed, checkpoint, history: history.clone(), validator,
+    }
+}
+
+/// Begin a draft for an absent address. A newly created record at the same address will fence this draft.
+pub fn Document.initial_draft(d: Document, owner: str, key: str = "", scope: DocumentScope = DocumentScope {})
+    -> Draft fails { pi.core.Error }
+{
+    if !pi.contract.valid_name(owner) || d.keyed == key.is_empty() || key.contains("\x00") { fail invalid("Invalid key for ${d.name}") }
+    let a = Address { owner: owner.clone(), scope: scope.name.clone(), kind: d.name.clone(), key: key.clone(), host: scope.host.clone() }
+    Draft { address: a, value: d.initial.clone() }
+}
+
+pub fn Store.draft(mut s: Store, d: Document, owner: str, key: str = "", scope: DocumentScope = DocumentScope {})
+    -> Draft needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let draft = d.initial_draft(owner, key, scope)?
+    let r = find(mut s.db, draft.address, MAX)?
+    if r.is_null() { return draft }
+    let loaded = load(mut s.db, r, MAX)?
+    let v = pi.count(r, "version")
+    if d.history != pi.text(r, "history") || v > d.version || (v == d.version && pi.text(r, "fingerprint") != d.fingerprint) {
+        fail conflict("Document declaration mismatch for ${d.name}")
+    }
+    let value = pi.field(loaded, "value")
+    if v < d.version {
+        let .Some(f) = d.migrate else { fail invalid("Missing migration for ${d.name} at version $v") }
+        value = match f(move value, v) { .Ok(x) => x, .Err(e) => fail e }
+    }
+    if !value.is_object() || !d.validator.check(value) { fail invalid("Invalid stored value for ${d.name}") }
+    draft.id = pi.count(r, "id")
+    draft.revision = pi.count(r, "revision")
+    draft.stored_version = v
+    draft.deltas = pi.count(loaded, "deltasSinceBase")
+    draft.value = move value
+    draft
+}
+
+/// Build one save for the final draft. Commit the returned value together with related table edits.
+pub fn Draft.save(draft: Draft, d: Document) -> std.json.Value fails { pi.core.Error } {
+    if draft.address.kind != d.name || !draft.value.is_object() || !d.validator.check(draft.value) {
+        fail invalid("Invalid draft for ${d.name}")
+    }
+    pi.obj([
+        ("kind", .Str("save")), ("address", draft.address.wire()), ("id", pi.number(draft.id)),
+        ("revision", pi.number(draft.revision)), ("history", .Str(d.history.clone())),
+        ("version", pi.number(d.version)), ("fingerprint", .Str(d.fingerprint.clone())),
+        ("base", .Bool(draft.deltas >= d.checkpoint)), ("value", draft.value.clone()),
+    ])
+}
+
+pub fn Draft.retire(draft: Draft) -> std.json.Value {
+    pi.obj([("kind", .Str("retire")), ("address", draft.address.wire()), ("id", pi.number(draft.id)), ("revision", pi.number(draft.revision))])
+}

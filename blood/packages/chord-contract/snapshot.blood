@@ -16,6 +16,11 @@ pub fn snapshot(schema: std.json.Value, path: str = "schema", arguments: bool = 
 /// Portable shape identifier used in contract handshakes and stored document schemas.
 pub fn fingerprint(normal: std.json.Value) -> str {
     let text = pi.obj([("normalFormVersion", pi.number(2)), ("value", normal.clone())]).encode()
+    hash64(text)
+}
+
+/// Chord's portable two-word identifier for normal forms, table declarations and query cursors.
+pub fn hash64(text: str) -> str {
     let low = 0x811c9dc5u64
     let high = 0xcbf29ce4u64
     for i in 0..text.len {

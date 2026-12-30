@@ -1,0 +1,52 @@
+namespace pi.chord_cli
+
+priv fn store(op: str, path: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } fails { pi.core.Error, std.sys.IoError } {
+    if op == "export" {
+        let s = pi.store.open(path, .None, true)?
+        defer pi.store.Store.close(move s)
+        std.sys.Stdio.write_out(pi.store.jsonl(s.archive()?))?
+        return
+    }
+    let bytes = std.sys.Stdio.read_all_bytes(268435456)?
+    if op == "import" {
+        let parts = pi.store.parse_lines(bytes.view_of())?
+        let s = pi.store.open(path)?
+        defer pi.store.Store.close(move s)
+        s.restore(parts)?
+        return
+    }
+    let .Ok(requests) = try std.json.Value.parse_bytes(bytes.view_of()) else { fail pi.core.Error { message: "Expected store commands" } }
+    if !requests.is_array() { fail pi.core.Error { message: "Expected a JSON array of commands" } }
+    let s = pi.store.open(path)?
+    defer pi.store.Store.close(move s)
+    let replies = Vec.new<std.json.Value>()
+    for request in pi.items(requests) { replies.push(execute(mut s, request)?) }
+    std.sys.Stdio.write_out("${pi.array(move replies).encode()}\n")?
+}
+
+priv fn execute(mut s: pi.store.Store, r: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error } {
+    let table = pi.text(r, "table")
+    let q = pi.store.Query {
+        table: table.clone(), filter: pi.field(r, "where"), order: pi.string_list(pi.field(r, "order")), desc: pi.flag(r, "desc"),
+    }
+    match pi.text(r, "method") {
+        "meta" => pi.obj([("lastSeq", pi.number(s.meta.seq)), ("nextId", pi.number(s.meta.next_id)), ("tables", pi.strings(s.names()))])
+        "define" => {
+            let t = pi.store.define(pi.text(r, "owner"), table, pi.field(r, "definition"))?
+            let definition = t.record()
+            let _ = s.prepare(move t)?
+            definition
+        }
+        "get" => s.get(table, pi.field(r, "key"))? ?? .Null
+        "commit" => {
+            let writes = pi.field(r, "writes")
+            if !writes.is_array() { fail pi.core.Error { message: "Expected writes" } }
+            s.commit(pi.items(writes).to_vec(), pi.count(r, "expected", pi.store.MAX))?.wire()
+        }
+        "document" => s.content(pi.count(r, "id"), pi.count(r, "at", pi.store.MAX))?
+        "page" => s.page(q, pi.count(r, "limit", 100), pi.text(r, "after"))?
+        "count" => pi.number(s.count(q)?)
+        "outbox" => pi.array(s.outbox(pi.count(r, "after"), pi.count(r, "limit", 100))?)
+        _ => fail pi.core.Error { message: "Unknown store command" }
+    }
+}

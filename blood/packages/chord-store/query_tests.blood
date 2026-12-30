@@ -1,0 +1,37 @@
+namespace pi.store
+
+test "compound cursors use key tie breaks and validation, prefix binds literal wildcard characters" {
+    provide { std.sys.Host } {
+        let s = open()?
+        defer Store.close(move s)
+        let name = "pi.notes:edits"
+        let _ = s.prepare(sample()?)?
+        let _ = s.commit([
+            put(name, edit("a", 1)), put(name, edit("b", 2)), put(name, edit("c", 2)),
+            put(name, edit("%d", 4)), put(name, edit("é", 2)),
+        ])?
+        let q = Query {
+            table: name.clone(), order: ["at"], desc: true,
+            filter: json(r#"{"and":[{"inArray":["at",[1,2,4]]},{"not":{"prefix":["path","src/%"]}},{"eq":["done",false]}]}"#)?,
+        }
+        assert s.count(q)? == 4
+        let first = s.page(q, 2)?
+        let rows = pi.field(first, "items")
+        assert pi.items(rows).len == 2 && pi.text(pi.items(rows)[0], "id") == "é" && pi.text(pi.items(rows)[1], "id") == "c"
+        let cursor = pi.text(first, "next")
+        assert !cursor.is_empty()
+        let second = s.page(q, 2, cursor)?
+        let rest = pi.field(second, "items")
+        assert pi.items(rest).len == 2 && pi.text(pi.items(rest)[0], "id") == "b" && pi.text(pi.items(rest)[1], "id") == "a"
+        assert !pi.has(second, "next")
+        q.desc = false
+        assert (try s.page(q, 2, cursor)).is_err()
+        assert (try s.page(q, 2, "invalid!")).is_err()
+        q.filter = json(r#"{"exists":["pi.notes:edits",[["id","id"]],{"gte":["at",2]}]}"#)?
+        assert s.count(q)? == 4
+        q.filter = json(r#"{"exists":["pi.notes:edits",[["at","at"]],null]}"#)?
+        assert (try s.count(q)).is_err()
+        q.filter = json(r#"{"isNull":"meta"}"#)?
+        assert (try s.count(q)).is_err()
+    }
+}

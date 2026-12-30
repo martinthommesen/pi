@@ -1,0 +1,129 @@
+// Stored records and revision chains are shared by keyed documents, job runs and session adapters.
+namespace pi.store
+
+pub struct Address {
+    owner: str,
+    kind: str,
+    scope: str = "chord",
+    key: str = "",
+    host: str = "",
+}
+
+pub fn Address.wire(a: Address) -> std.json.Value {
+    let v = pi.obj([("owner", .Str(a.owner.clone())), ("namespace", .Str(a.scope.clone())), ("kind", .Str(a.kind.clone()))])
+    if !a.key.is_empty() { v = pi.extend(move v, [("key", .Str(a.key.clone()))]) }
+    if !a.host.is_empty() { v = pi.extend(move v, [("host", .Str(a.host.clone()))]) }
+    v
+}
+
+priv fn address(v: std.json.Value) -> Address fails { pi.core.Error } {
+    let a = Address {
+        owner: string(v, "owner")?, kind: string(v, "kind")?, scope: string(v, "namespace")?,
+        key: if pi.has(v, "key") { string(v, "key")? } else { "" },
+        host: if pi.has(v, "host") { string(v, "host")? } else { "" },
+    }
+    if !pi.contract.valid_name(a.owner) || !pi.contract.valid_name(a.kind) || a.scope.is_empty() || (pi.has(v, "key") && a.key.is_empty()) {
+        fail invalid("Invalid document address")
+    }
+    a
+}
+
+priv fn record(row: std.json.Value) -> std.json.Value {
+    let v = pi.without(row, ["created_at", "retired_at", "meta", "host", "key"])
+    v = pi.extend(move v, [("createdAt", pi.field(row, "created_at"))])
+    if !pi.field(row, "retired_at").is_null() { v = pi.extend(move v, [("retiredAt", pi.field(row, "retired_at"))]) }
+    if !pi.text(row, "key").is_empty() { v = pi.extend(move v, [("key", pi.field(row, "key"))]) }
+    for k in ["host", "meta"] {
+        if !pi.field(row, k).is_null() { v = pi.extend(move v, [(k.clone(), pi.field(row, k))]) }
+    }
+    v
+}
+
+priv fn find(mut db: pi.sqlite.Connection, a: Address, at: u64)
+    -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let sql = "SELECT * FROM chord_documents WHERE owner=? AND namespace=? AND kind=? AND key=?"
+    let params: Vec<std.json.Value> = [.Str(a.owner.clone()), .Str(a.scope.clone()), .Str(a.kind.clone()), .Str(a.key.clone())]
+    if at == MAX { sql.push(" AND retired_at IS NULL") }
+    else {
+        sql.push(" AND created_at<=? AND (retired_at IS NULL OR retired_at>?) ORDER BY created_at DESC LIMIT 1")
+        params.push(pi.number(at))
+        params.push(pi.number(at))
+    }
+    let rows = db.rows(sql, params)?
+    if rows.is_empty() { return .Null }
+    let r = record(rows[0])
+    if a.host != pi.text(r, "host") { fail invalid("Document belongs to another host") }
+    r
+}
+
+pub fn Store.find(mut s: Store, a: Address, at: u64 = MAX) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error } {
+    find(mut s.db, a, at)?
+}
+
+pub fn Store.keys(mut s: Store, owner: str, scope: str, kind: str) -> Vec<str> needs { std.sys.Fs } fails { pi.core.Error } {
+    let keys = Vec.new<str>()
+    let rows = s.db.rows("SELECT key FROM chord_documents WHERE owner=? AND namespace=? AND kind=? AND retired_at IS NULL ORDER BY key",
+        [.Str(owner.clone()), .Str(scope.clone()), .Str(kind.clone())])?
+    for row in rows { keys.push(string(row, "key")?) }
+    keys
+}
+
+priv fn at_id(mut db: pi.sqlite.Connection, id: u64) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error } {
+    let records = db.rows("SELECT * FROM chord_documents WHERE id=?", [pi.number(id)])?
+    if records.is_empty() { return .Null }
+    record(records[0])
+}
+
+priv fn load(mut db: pi.sqlite.Connection, r: std.json.Value, at: u64)
+    -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let id = pi.count(r, "id")
+    if id == 0 || pi.count(r, "createdAt") > at || (pi.has(r, "retiredAt") && pi.count(r, "retiredAt") <= at) { return .Null }
+    let bases = db.rows("SELECT seq,version,content FROM chord_revisions WHERE document_id=? AND kind='base' AND seq<=? ORDER BY seq DESC LIMIT 1",
+        [pi.number(id), pi.number(at)])?
+    if bases.is_empty() { fail invalid("No retained base for document $id") }
+    let version = integer(bases[0], "version")?
+    let base = integer(bases[0], "seq")?
+    let value = json(string(bases[0], "content")?)?
+    let deltas = db.rows("SELECT kind,version,content FROM chord_revisions WHERE document_id=? AND seq>? AND seq<=? ORDER BY seq",
+        [pi.number(id), pi.number(base), pi.number(at)])?
+    for row in deltas {
+        if pi.text(row, "kind") != "delta" || pi.count(row, "version") != version { fail invalid("Invalid delta chain for document $id") }
+        let ops = pi.delta.parse(json(string(row, "content")?)?)?
+        value = pi.delta.apply_owned(move value, ops)?
+    }
+    pi.obj([("record", r.clone()), ("value", value), ("version", pi.number(version)), ("deltasSinceBase", pi.number(deltas.len()))])
+}
+
+pub fn Store.content(mut s: Store, id: u64, at: u64 = MAX) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error } {
+    let r = at_id(mut s.db, id)?
+    load(mut s.db, r, at)?
+}
+
+priv fn insert_record(mut db: pi.sqlite.Connection, r: std.json.Value) needs { std.sys.Fs } fails { pi.core.Error } {
+    closed(r, ["id","owner","kind","namespace","key","host","history","createdAt","retiredAt","meta","version","revision","fingerprint"])?
+    let a = address(r)?
+    let history = string(r, "history")?
+    if history != "rewindable" && history != "none" && history != "latest" { fail invalid("Unknown history $history") }
+    let created = integer(r, "createdAt")?
+    if pi.has(r, "retiredAt") && (history == "none" || integer(r, "retiredAt")? <= created) { fail invalid("Invalid retirement") }
+    if pi.has(r, "meta") { let _ = string(r, "meta")? }
+    let sql = "INSERT INTO chord_documents(id,owner,namespace,kind,key,history,created_at,retired_at,meta,revision,version,fingerprint,host) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)"
+    let _ = db.run(sql, [
+        pi.number(integer(r, "id")?), .Str(a.owner.clone()), .Str(a.scope.clone()), .Str(a.kind.clone()), .Str(a.key.clone()),
+        .Str(history), pi.number(created), pi.field(r, "retiredAt"), pi.field(r, "meta"),
+        pi.number(integer(r, "revision")?), pi.number(integer(r, "version")?), .Str(string(r, "fingerprint")?), pi.field(r, "host"),
+    ])?
+}
+
+priv fn insert_revision(mut db: pi.sqlite.Connection, id: u64, seq: u64, content: std.json.Value)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let kind = string(content, "kind")?
+    let field = if kind == "base" { "value" } else { "ops" }
+    if (kind != "base" && kind != "delta") || !pi.has(content, field) { fail invalid("Invalid revision content") }
+    let data = pi.field(content, field)
+    let _ = db.run("INSERT INTO chord_revisions(document_id,seq,kind,version,content) VALUES(?,?,?,?,?)",
+        [pi.number(id), pi.number(seq), .Str(kind), pi.number(integer(content, "version")?), .Str(data.encode())])?
+}

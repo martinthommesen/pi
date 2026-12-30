@@ -73,7 +73,7 @@ def main():
     sessions()
     harness()
     subprocess.run(["node", VITEST, "--run", "test/storage.test.ts", "test/evals.test.ts", "test/chord-link.test.ts",
-                    "test/contracts.test.ts"], cwd=ROOT / "blood", timeout=240, check=True)
+                    "test/contracts.test.ts", "test/chord-store.test.ts"], cwd=ROOT / "blood", timeout=300, check=True)
     daemon = ROOT / "blood" / "bin" / ("pi-env.exe" if os.name == "nt" else "pi-env")
     if not daemon.is_file():
         raise FileNotFoundError(f"Build {daemon} with scripts/check.py first")

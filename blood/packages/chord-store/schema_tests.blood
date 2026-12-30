@@ -1,0 +1,36 @@
+namespace pi.store
+
+test "initial metadata and outbox floor are consistent across empty pages" {
+    provide { std.sys.Host } {
+        let s = open(":memory:", .Some(true))?
+        defer Store.close(move s)
+        assert s.meta.seq == 0 && s.meta.next_id == 2 && s.meta.floor == 0
+        assert s.meta.outbox && s.outbox(0, 1)?.is_empty()
+        assert (try s.outbox(1, 1)).is_err() && (try s.trim(1)).is_err()
+        assert s.names().is_empty()
+    }
+}
+
+priv fn sample() -> Table fails { pi.core.Error } {
+    define("pi.notes", "edits", json(r#"{
+        "version":1,
+        "columns":{
+            "id":{"type":"str"},
+            "path":{"type":"str"},
+            "at":{"type":"int"},
+            "done":{"type":"bool","default":false},
+            "meta":{"type":"json","optional":true,"version":1,"schema":{"type":"object","properties":{"size":{"type":"integer"}},"required":["size"],"additionalProperties":false}}
+        },
+        "key":["id"],"indexes":{"by_path":["path","at"],"by_done":["done"]}
+    }"#)?)?
+}
+
+test "catalog records validate names, fingerprints, scalar defaults and indexes" {
+    let t = sample()?
+    assert pi.schema.equal(recorded(t.name, t.record())?.record(), t.record())
+    let base = json(r#"{"version":1,"columns":{"id":{"type":"int"}},"key":["id"]}"#)?
+    assert (try define("x", "bad:name", base)).is_err()
+    assert (try define("a", "table", pi.extend(base.clone(), [("columns", json(r#"{"id":{"type":"int"},"ID":{"type":"bool"}}"#)?)]))).is_err()
+    let changed = pi.extend(t.record(), [("fingerprint", .Str("oops"))])
+    assert (try recorded(t.name, changed)).is_err()
+}

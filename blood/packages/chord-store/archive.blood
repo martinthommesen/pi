@@ -1,0 +1,80 @@
+// Chord archive v1, ordered by table and primary key, then document id and sequence.
+namespace pi.store
+
+pub fn jsonl(parts: Vec<std.json.Value>) -> str {
+    let text = ""
+    for part in parts { text.push(part.encode()); text.push("\n") }
+    text
+}
+
+pub fn parse_lines(bytes: [u8]) -> Vec<std.json.Value> fails { pi.core.Error } {
+    let .Ok(text) = try std.text.from_utf8_slice(bytes) else { fail invalid("Archive is not UTF-8") }
+    let parts = Vec.new<std.json.Value>()
+    let n = 0u64
+    for line in text.split("\n") {
+        n += 1
+        if line.trim().is_empty() { continue }
+        let .Ok(part) = try std.json.Value.parse(line) else { fail invalid("Archive line $n is not JSON") }
+        parts.push(part)
+    }
+    parts
+}
+
+priv fn export_document(mut db: pi.sqlite.Connection, r: std.json.Value, mut parts: Vec<std.json.Value>)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let id = pi.count(r, "id")
+    parts.push(pi.obj([("kind", .Str("document.create")), ("record", r.clone())]))
+    let revisions = db.rows("SELECT seq,kind,version,content FROM chord_revisions WHERE document_id=? ORDER BY seq", [pi.number(id)])?
+    for revision in revisions {
+        let payload = json(string(revision, "content")?)?
+        let field = if pi.text(revision, "kind") == "base" { "value" } else { "ops" }
+        let content = pi.obj([("kind", pi.field(revision, "kind")), ("version", pi.field(revision, "version")), (field, payload)])
+        parts.push(pi.obj([
+            ("kind", .Str("document.revision")), ("id", pi.number(id)), ("seq", pi.field(revision, "seq")), ("content", content),
+        ]))
+    }
+}
+
+priv fn collect(mut s: Store, host: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { pi.core.Error } {
+    let manifest = pi.obj([
+        ("kind", .Str("manifest")), ("format", pi.number(1)), ("schema", pi.number(SCHEMA)),
+        ("lastSeq", pi.number(s.meta.seq)), ("nextId", pi.number(s.meta.next_id)),
+    ])
+    if !host.is_empty() { manifest = pi.extend(move manifest, [("host", .Str(host.clone()))]) }
+    let parts: Vec<std.json.Value> = [manifest]
+    for name in s.names() {
+        let .Some(t) = s.catalog.get_view(name) else { continue }
+        let sql = "SELECT * FROM ${quote(name)}"
+        let params = Vec.new<std.json.Value>()
+        if !host.is_empty() {
+            let matched = for k in pi.keys(t.columns) {
+                if pi.has(pi.field(t.columns, k), "host") {
+                    sql.push(" WHERE ${quote(k)}=?")
+                    params.push(.Str(host.clone()))
+                    break true
+                }
+            } else { false }
+            if !matched { continue }
+        }
+        parts.push(definition(t))
+        sql.push(" ORDER BY ${identifiers(t.key)}")
+        for row in s.db.rows(sql, params)? { parts.push(export_row(t, row)?) }
+        for k in pi.keys(t.indexes) { parts.push(index_write(t, k)) }
+    }
+    let rows = if host.is_empty() { s.db.rows("SELECT * FROM chord_documents ORDER BY id")? }
+        else { s.db.rows("SELECT * FROM chord_documents WHERE host=? AND retired_at IS NULL ORDER BY id", [.Str(host.clone())])? }
+    for row in rows { export_document(mut s.db, record(row), mut parts)? }
+    let count = parts.len() - 1
+    parts.push(pi.obj([("kind", .Str("end")), ("writes", pi.number(count))]))
+    parts
+}
+
+/// Collect a consistent snapshot. An optional host address restricts the export to records it owns.
+pub fn Store.archive(mut s: Store, host: str = "") -> Vec<std.json.Value> needs { std.sys.Fs } fails { pi.core.Error } {
+    if s.read_only { return collect(mut s, host)? }
+    s.db.script("BEGIN")?
+    let result = try collect(mut s, host)
+    s.db.script("ROLLBACK")?
+    match move result { .Ok(parts) => parts, .Err(e) => fail e }
+}

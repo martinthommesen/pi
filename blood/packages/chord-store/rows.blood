@@ -1,0 +1,100 @@
+namespace pi.store
+
+priv fn check_json(t: Table, k: str, v: std.json.Value) fails { pi.core.Error } {
+    if t.validators.get_view(k) is .Some(check) && !check.check(v) { fail invalid("Invalid JSON cell ${t.name}.$k") }
+}
+
+priv fn decode(t: Table, raw: std.json.Value, preserve: bool = false) -> std.json.Value fails { pi.core.Error } {
+    let cells = Vec.new<(str, std.json.Value)>()
+    for k in pi.keys(t.columns) {
+        let col = pi.field(t.columns, k)
+        let value = pi.field(raw, k)
+        if value.is_null() && pi.flag(col, "optional") { continue }
+        let kind = pi.text(col, "type")
+        if kind == "json" {
+            value = json(string(raw, k)?)?
+            let from = integer(raw, version_col(k))?
+            let version = pi.count(col, "version")
+            if from > version { fail invalid("Newer cell version $from at $k") }
+            if !preserve && from < version {
+                let .Some(f) = t.converters.lookup(k) else { fail invalid("Missing JSON migration for $k") }
+                value = match f(move value, from) { .Ok(x) => x, .Err(e) => fail e }
+            }
+            if !preserve { check_json(t, k, value)? }
+        } else {
+            if kind == "bool" {
+                let number = integer(raw, k, 0)?
+                if number > 1 { fail invalid("Invalid boolean value at $k") }
+                value = .Bool(number == 1)
+            }
+            scalar(kind, value, k)?
+        }
+        cells.push((k.clone(), value))
+    }
+    pi.obj(move cells)
+}
+
+priv fn put_part(t: Table, move row: std.json.Value, move columns: std.json.Value, version: u64) -> std.json.Value {
+    pi.obj([("kind", .Str("put")), ("table", .Str(t.name.clone())), ("row", row), ("version", pi.number(version)), ("columns", columns)])
+}
+
+/// Export preserves per-cell and eager row versions even when the runtime knows how to upgrade them.
+priv fn export_row(t: Table, raw: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    let row = decode(t, raw, true)?
+    let versions = Vec.new<(str, std.json.Value)>()
+    for k in pi.keys(row) {
+        if pi.text(pi.field(t.columns, k), "type") == "json" { versions.push((k.clone(), pi.field(raw, version_col(k)))) }
+    }
+    put_part(t, move row, pi.obj(move versions), integer(raw, "$$v")?)
+}
+
+priv fn put_row(
+    mut db: pi.sqlite.Connection, t: Table, row: std.json.Value, recorded_versions: std.json.Value = .Null,
+    stamp: u64 = 0, insert_only: bool = false,
+) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error } {
+    closed(row, pi.keys(t.columns).to_vec())?
+    let names = Vec.new<str>()
+    let params = Vec.new<std.json.Value>()
+    let values = Vec.new<(str, std.json.Value)>()
+    let versions = Vec.new<(str, std.json.Value)>()
+    let version = if stamp == 0 { t.version } else { stamp }
+    if version > t.version { fail invalid("Future row version $version") }
+    for k in pi.keys(t.columns) {
+        let col = pi.field(t.columns, k)
+        let kind = pi.text(col, "type")
+        let given = pi.has(row, k)
+        let present = given || (pi.has(col, "default") && stamp == 0)
+        let value = if given { pi.field(row, k) } else { pi.field(col, "default") }
+        names.push(k.clone())
+        if !present {
+            if !pi.flag(col, "optional") { fail invalid("Missing column ${t.name}.$k") }
+            params.push(.Null)
+            if kind == "json" { names.push(version_col(k)); params.push(.Null) }
+            continue
+        }
+        if kind == "json" {
+            let current = pi.count(col, "version")
+            let v = if stamp == 0 { current } else { integer(recorded_versions, k)? }
+            if v > current { fail invalid("Future JSON version in column $k") }
+            if v == current { check_json(t, k, value)? }
+            params.push(.Str(value.encode()))
+            names.push(version_col(k))
+            params.push(pi.number(v))
+            versions.push((k.clone(), pi.number(v)))
+        } else {
+            scalar(kind, value, k)?
+            params.push(value.clone())
+        }
+        values.push((k.clone(), value))
+    }
+    let stamps = pi.obj(move versions)
+    if stamp != 0 && !pi.schema.equal(stamps, recorded_versions) { fail invalid("Invalid JSON column versions") }
+    names.push("$$v")
+    params.push(pi.number(version))
+    let command = if insert_only { "INSERT" } else { "INSERT OR REPLACE" }
+    let placeholders = Vec.new<str>()
+    for _ in names { placeholders.push("?") }
+    let sql = "$command INTO ${quote(t.name)} (${identifiers(names)}) VALUES (${std.text.join(placeholders, ",")})"
+    let _ = db.run(sql, params)?
+    put_part(t, pi.obj(move values), move stamps, version)
+}

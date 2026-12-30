@@ -1,0 +1,32 @@
+namespace pi.store
+
+test "archive round trips with retained history and validated JSON, malformed input rolls back even after table DDL" {
+    provide { std.sys.Host } {
+        let source = open()?
+        defer Store.close(move source)
+        let target = open(":memory:", .Some(true))?
+        defer Store.close(move target)
+        let _ = source.prepare(sample()?)?
+        let d = notes()?
+        let draft = source.draft(d, "pi.notes", "test")?
+        let row = pi.extend(edit("first", 10), [("meta", pi.obj([("size", pi.number(6))]))])
+        let _ = source.commit([put("pi.notes:edits", row), draft.save(d)?])?
+        let live = source.draft(d, "pi.notes", "test")?
+        live.value = pi.obj([("body", .Str("saved"))])
+        let _ = source.commit([live.save(d)?])?
+        let parts = source.archive()?
+        let decoded = parse_lines(jsonl(parts))?
+        assert parts == decoded
+        let bad = decoded.clone()
+        let last = bad.len() - 1
+        bad[last] = pi.obj([("kind", .Str("end")), ("writes", pi.number(0))])
+        assert (try target.restore(bad)).is_err()
+        assert target.meta.seq == 0 && target.names().is_empty()
+        assert (try parse_lines([0xffu8])).is_err()
+        target.restore(decoded)?
+        assert target.meta.seq == 3 && target.meta.floor == 3 && target.meta.next_id == 3
+        assert pi.schema.equal(pi.array(target.archive()?), pi.array(parts.clone()))
+        assert (try target.restore(parts)).is_err()
+        assert target.draft(d, "pi.notes", "test")?.value == live.value
+    }
+}

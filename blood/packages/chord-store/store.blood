@@ -1,0 +1,107 @@
+namespace pi.store
+
+@derive(Copy)
+pub struct Meta {
+    seq: u64 = 0,
+    next_id: u64 = 2,
+    outbox: bool = false,
+    floor: u64 = 0,
+}
+
+pub linear struct Store {
+    priv db: pi.sqlite.Connection,
+    meta: Meta,
+    read_only: bool = false,
+    priv catalog: Map<str, Table> = Map.new<str, Table>(),
+}
+
+/// One owner per connection. With no outbox preference the stored setting survives reopen.
+pub fn open(path: str = ":memory:", outbox: Option<bool> = .None, read_only: bool = false)
+    -> Store needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    if read_only && outbox.is_some() { fail invalid("Read-only open cannot change outbox settings") }
+    let s = Store { db: pi.sqlite.open(path, read_only)?, meta: Meta {}, read_only }
+    match try initialize(mut s, outbox) {
+        .Ok(_) => move s
+        .Err(e) => { s.close(); fail e }
+    }
+}
+
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    let Store { db, .. } = move s
+    db.close()
+}
+
+priv fn initialize(mut s: Store, outbox: Option<bool>) needs { std.sys.Fs } fails { pi.core.Error } {
+    if s.read_only {
+        let version = s.db.rows("SELECT version FROM chord_store_schema WHERE singleton=1")?
+        if version.len() != 1 || pi.count(version[0], "version") != SCHEMA { fail invalid("Unsupported store schema") }
+    } else {
+        s.db.script("BEGIN IMMEDIATE")?
+        migrate(mut s.db)?
+    }
+    let rows = s.db.rows("SELECT last_seq,next_id,outbox,outbox_floor FROM chord_meta WHERE singleton=1")?
+    if rows.len() != 1 { fail invalid("Missing Chord metadata") }
+    let meta = Meta {
+        seq: integer(rows[0], "last_seq", 0)?, next_id: integer(rows[0], "next_id")?,
+        outbox: integer(rows[0], "outbox", 0)? == 1, floor: integer(rows[0], "outbox_floor", 0)?,
+    }
+    if meta.next_id < 2 || meta.floor > meta.seq { fail invalid("Invalid Chord metadata") }
+    if outbox is .Some(enabled) && enabled != meta.outbox {
+        meta.outbox = enabled
+        meta.floor = meta.seq
+        s.db.script("DELETE FROM chord_outbox")?
+        let _ = s.db.run("UPDATE chord_meta SET outbox=?,outbox_floor=? WHERE singleton=1", [.Bool(enabled), pi.number(meta.floor)])?
+    }
+    for row in s.db.rows("SELECT name,definition FROM chord_tables")? {
+        let name = string(row, "name")?
+        let def = json(string(row, "definition")?)?
+        let t = recorded(name, def)?
+        s.catalog.insert(name, t)
+    }
+    if !s.read_only { s.db.script("COMMIT")? }
+    s.meta = meta
+}
+
+pub fn Store.table(s: Store, name: str) -> view Table from { s } fails { pi.core.Error } {
+    let .Some(t) = s.catalog.get_view(name) else { fail invalid("Unknown table $name") }
+    t
+}
+
+pub fn Store.names(s: Store) -> Vec<str> {
+    let names = s.catalog.keys()
+    names.sort()
+    names
+}
+
+/// Each read is a contiguous page of commits after the supplied position.
+pub fn Store.outbox(mut s: Store, after: u64, limit: u64) -> Vec<std.json.Value> needs { std.sys.Fs } fails { pi.core.Error } {
+    if !s.meta.outbox || after < s.meta.floor || after > s.meta.seq || limit == 0 || limit > MAX {
+        fail invalid("Outbox unavailable at $after")
+    }
+    let result = Vec.new<std.json.Value>()
+    let rows = s.db.rows("SELECT seq,format,next_id,writes FROM chord_outbox WHERE seq>? ORDER BY seq LIMIT ?", [pi.number(after), pi.number(limit)])?
+    for row in rows {
+        if pi.count(row, "format") != 1 || pi.count(row, "seq") != after + result.len() + 1 { fail invalid("Unsupported or incomplete outbox") }
+        result.push(pi.obj([("seq", pi.field(row, "seq")), ("nextId", pi.field(row, "next_id")), ("writes", json(string(row, "writes")?)?)]))
+    }
+    if result.len() != pi.min(limit, s.meta.seq - after) { fail invalid("Missing outbox entries") }
+    result
+}
+
+/// Advance the outbox floor only after both the deletion and metadata update commit.
+pub fn Store.trim(mut s: Store, through: u64) needs { std.sys.Fs } fails { pi.core.Error } {
+    if !s.meta.outbox || through > s.meta.seq { fail invalid("Invalid outbox trim") }
+    if through <= s.meta.floor { return }
+    s.db.script("BEGIN IMMEDIATE")?
+    match try truncate(mut s.db, through) {
+        .Ok(_) => { s.meta.floor = through }
+        .Err(e) => fail rollback(mut s.db, e)
+    }
+}
+
+priv fn truncate(mut db: pi.sqlite.Connection, through: u64) needs { std.sys.Fs } fails { pi.core.Error } {
+    let _ = db.run("DELETE FROM chord_outbox WHERE seq<=?", [pi.number(through)])?
+    let _ = db.run("UPDATE chord_meta SET outbox_floor=? WHERE singleton=1", [pi.number(through)])?
+    db.script("COMMIT")?
+}
