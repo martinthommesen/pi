@@ -1,0 +1,55 @@
+namespace pi.agent
+
+test "incremental arguments show partial values and keep completed values" {
+    let args = arguments_new()
+    assert arguments_snapshot(args) == pi.obj([])
+    let value = arguments_append(mut args, "{\"a\":\"h")
+    assert value == pi.obj([("a", .Str("h"))])
+    value = arguments_append(mut args, "i\",\"n\":1")
+    assert pi.text(value, "a") == "hi" && pi.count(value, "n") == 1
+    value = arguments_append(mut args, "2,\"ok\":tru")
+    assert pi.count(value, "n") == 12 && pi.flag(value, "ok")
+    value = arguments_append(mut args, "e,\"items\":[1,2,{\"deep\":fal")
+    let items = pi.items(pi.field(value, "items"))
+    assert items.len() == 3
+    assert items[0].as_u64() == .Some(1) && items[1].as_u64() == .Some(2)
+    assert pi.field(items[2], "deep").as_bool() == .Some(false)
+    value = arguments_append(mut args, "se}],\"x\":null}")
+    assert value == std.json.Value.parse(
+        r#"{"a":"hi","n":12,"ok":true,"items":[1,2,{"deep":false}],"x":null}"#,
+    )?
+}
+
+test "incremental arguments decode unicode escapes and tolerate malformed text" {
+    let args = arguments_new()
+    let value = arguments_append(mut args, r#"{"text":"\u4f60"#)
+    assert pi.text(value, "text") == "你"
+    value = arguments_append(mut args, r#"好\ud83d\ude00"}"#)
+    assert pi.text(value, "text") == "你好😀"
+    args = arguments_new()
+    value = arguments_append(mut args, r#"{"a":1 "b":"x"#)
+    assert pi.count(value, "a") == 1 && pi.text(value, "b") == "x"
+    value = arguments_append(mut args, r#"", "bad":truX, "c":[3,]}"#)
+    assert !pi.has(value, "bad")
+    assert pi.items(pi.field(value, "c")).len == 1
+}
+
+test "incremental arguments keep lone high surrogate order before raw text" {
+    let args = arguments_new()
+    let value = arguments_append(mut args, r#"{"a":"\ud83dX"}"#)
+    assert pi.text(value, "a") == "\u{fffd}X"
+    args = arguments_new()
+    let _ = arguments_append(mut args, r#"{"a":"\ud83d"#)
+    value = arguments_append(mut args, r#"X"}"#)
+    assert pi.text(value, "a") == "\u{fffd}X"
+}
+
+test "incremental arguments preserve an earlier duplicate key when a later scalar is invalid" {
+    let args = arguments_new()
+    let value = arguments_append(mut args, r#"{"a":1,"a":NaN}"#)
+    assert pi.count(value, "a") == 1
+    args = arguments_new()
+    let _ = arguments_append(mut args, r#"{"a":1,"a":x"#)
+    value = arguments_append(mut args, "}")
+    assert pi.count(value, "a") == 1
+}

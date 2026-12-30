@@ -1,0 +1,633 @@
+// Stream assistant events through a server that owns provider credentials.
+namespace pi.agent
+
+pub struct ProxyOptions {
+    auth_token: str,
+    proxy_url: str,
+    options: pi.ai.Options = pi.ai.Options {},
+    extra: std.json.Value = .Null,
+}
+
+/// Settings kept on a Client while its Agent runs turns through the proxy.
+pub struct ProxyConfig {
+    auth_token: str,
+    proxy_url: str,
+    extra: std.json.Value = .Null,
+}
+
+priv struct Block {
+    index: u64,
+    kind: str,
+    text: str = "",
+    signature: Option<str> = .None,
+    id: str = "",
+    name: str = "",
+    args: Arguments = arguments_new(),
+    final_args: Option<std.json.Value> = .None,
+    snapshot_args: Option<std.json.Value> = .None,
+    extra: std.json.Value = .Null,
+    arg_len: u64 = 0,
+    snapshot_len: u64 = 0,
+    closed: bool = false,
+}
+
+pub linear struct ProxyStream {
+    pub code: str = "",
+    priv model: pi.ai.Model,
+    priv timestamp: u64,
+    priv stop_reason: str = "pending",
+    priv error_message: str = "",
+    priv has_error_message: bool = false,
+    priv provider_thinking_level: std.json.Value = .Null,
+    priv has_provider_thinking_level: bool = false,
+    priv usage: std.json.Value = .Null,
+    priv has_usage: bool = true,
+    priv content: Vec<Block> = [],
+    priv events: Vec<std.json.Value> = [],
+    priv decoder: pi.http.Events = pi.http.Events.new(16777216),
+    priv transport: Vec<pi.http.Transfer> = [],
+    priv status: u64 = 0,
+    priv collecting_error: bool = false,
+    priv error_body: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv saw_terminal: bool = false,
+    priv terminal: bool = false,
+    priv pending_delta: bool = false,
+    priv pending_index: u64 = 0,
+    priv pending_text: str = "",
+}
+
+priv fn zero_usage() -> std.json.Value {
+    pi.obj([
+        ("input", pi.number(0)), ("output", pi.number(0)),
+        ("cacheRead", pi.number(0)), ("cacheWrite", pi.number(0)), ("totalTokens", pi.number(0)),
+        ("cost", pi.obj([
+            ("input", pi.number(0)), ("output", pi.number(0)),
+            ("cacheRead", pi.number(0)), ("cacheWrite", pi.number(0)), ("total", pi.number(0)),
+        ])),
+    ])
+}
+
+priv fn status_text(status: u64) -> str {
+    match status {
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        402 => "Payment Required"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        406 => "Not Acceptable"
+        408 => "Request Timeout"
+        409 => "Conflict"
+        410 => "Gone"
+        411 => "Length Required"
+        412 => "Precondition Failed"
+        413 => "Payload Too Large"
+        415 => "Unsupported Media Type"
+        418 => "I'm a Teapot"
+        421 => "Misdirected Request"
+        422 => "Unprocessable Entity"
+        423 => "Locked"
+        425 => "Too Early"
+        426 => "Upgrade Required"
+        428 => "Precondition Required"
+        429 => "Too Many Requests"
+        431 => "Request Header Fields Too Large"
+        451 => "Unavailable For Legal Reasons"
+        500 => "Internal Server Error"
+        501 => "Not Implemented"
+        502 => "Bad Gateway"
+        503 => "Service Unavailable"
+        504 => "Gateway Timeout"
+        505 => "HTTP Version Not Supported"
+        506 => "Variant Also Negotiates"
+        507 => "Insufficient Storage"
+        508 => "Loop Detected"
+        510 => "Not Extended"
+        511 => "Network Authentication Required"
+        529 => "Overloaded"
+        _ => ""
+    }
+}
+
+priv fn proxy_model(model: pi.ai.Model) -> std.json.Value {
+    let value = model.describe()
+    if !model.headers.is_null() { value = pi.extend(move value, [("headers", model.headers.clone())]) }
+    value
+}
+
+priv fn proxy_context(context: pi.ai.Context) -> std.json.Value {
+    let normalized = pi.ai.normalize(context)
+    let messages = Vec.new<std.json.Value>()
+    if !normalized.system.is_empty() || !normalized.tools.is_empty() {
+        messages.push(pi.ai.system(normalized.system, normalized.tools, 0))
+    }
+    for message in normalized.messages { messages.push(message.clone()) }
+    pi.obj([("messages", pi.array(move messages))])
+}
+
+priv fn proxy_options(options: pi.ai.Options, extra: std.json.Value) -> std.json.Value {
+    let value = pi.obj([])
+    if options.temperature is .Some(temp) {
+        value = pi.extend(move value, [("temperature", pi.decimal(temp))])
+    }
+    if options.max_tokens > 0 { value = pi.extend(move value, [("maxTokens", pi.number(options.max_tokens))]) }
+    if !options.thinking.is_empty() {
+        value = pi.extend(move value, [("reasoning", .Str(options.thinking.clone()))])
+    }
+    if !options.cache.is_empty() {
+        value = pi.extend(move value, [("cacheRetention", .Str(options.cache.clone()))])
+    }
+    if !options.session_id.is_empty() {
+        value = pi.extend(move value, [("sessionId", .Str(options.session_id.clone()))])
+    }
+    if !options.headers.is_null() {
+        value = pi.extend(move value, [("headers", options.headers.clone())])
+    }
+    if extra is .Object { value = pi.merge(move value, extra) }
+    value
+}
+
+/// Build the POST request a proxy server receives for this model, context and options.
+pub fn proxy_request(model: pi.ai.Model, context: pi.ai.Context, options: ProxyOptions) -> pi.http.Request {
+    let body = pi.obj([
+        ("model", proxy_model(model)),
+        ("context", proxy_context(context)),
+        ("options", proxy_options(options.options, options.extra)),
+    ])
+    let request = pi.http.Request {
+        url: "${options.proxy_url}/api/stream", method: "POST", decompress: true,
+    }
+    request.json(body)
+    request.set("Authorization", "Bearer ${options.auth_token}")
+    request
+}
+
+priv fn find_block(blocks: Vec<Block>, index: u64) -> Option<u64> {
+    for i in 0..blocks.len() { if blocks[i].index == index { return .Some(i) } }
+    .None
+}
+
+priv fn set_block(mut blocks: Vec<Block>, index: u64, move block: Block) {
+    for i in 0..blocks.len() {
+        if blocks[i].index == index {
+            blocks[i] = move block
+            return
+        }
+    }
+    blocks.push(move block)
+}
+
+priv fn block_json(block: Block) -> std.json.Value {
+    if block.kind == "text" {
+        let value = pi.obj([("type", .Str("text")), ("text", .Str(block.text.clone()))])
+        if block.signature is .Some(signature) {
+            return pi.extend(move value, [("textSignature", .Str(signature.clone()))])
+        }
+        return value
+    }
+    if block.kind == "thinking" {
+        let value = pi.obj([("type", .Str("thinking")), ("thinking", .Str(block.text.clone()))])
+        if block.signature is .Some(signature) {
+            return pi.extend(move value, [("thinkingSignature", .Str(signature.clone()))])
+        }
+        return value
+    }
+    let arguments = if block.final_args is .Some(value) { value.clone() } else { arguments_snapshot(block.args) }
+    let value = pi.obj([
+        ("type", .Str("toolCall")), ("id", .Str(block.id.clone())),
+        ("name", .Str(block.name.clone())), ("arguments", arguments),
+    ])
+    if block.extra is .Object { return pi.merge(move value, block.extra) }
+    value
+}
+
+/// The current assistant message assembled from proxy events so far.
+pub fn ProxyStream.message(s: ProxyStream) -> std.json.Value {
+    let blocks = Vec.new<std.json.Value>()
+    for block in s.content { blocks.push(block_json(block)) }
+    let fields = Vec.new<(str, std.json.Value)>()
+    fields.push(("role", .Str("assistant")))
+    fields.push(("stopReason", .Str(s.stop_reason.clone())))
+    fields.push(("content", pi.array(move blocks)))
+    fields.push(("api", .Str(s.model.api.clone())))
+    fields.push(("provider", .Str(s.model.provider.clone())))
+    fields.push(("model", .Str(s.model.id.clone())))
+    if s.has_usage { fields.push(("usage", s.usage.clone())) }
+    fields.push(("timestamp", pi.number(s.timestamp)))
+    if s.has_error_message { fields.push(("errorMessage", .Str(s.error_message.clone()))) }
+    if s.has_provider_thinking_level {
+        fields.push(("providerThinkingLevel", s.provider_thinking_level.clone()))
+    }
+    pi.obj(move fields)
+}
+
+/// Take the assistant events accumulated since the last call.
+pub fn ProxyStream.take_events(mut s: ProxyStream) -> Vec<std.json.Value> {
+    std.mem.replace(mut s.events, Vec.new<std.json.Value>())
+}
+
+pub fn ProxyStream.complete(s: ProxyStream) -> bool { s.terminal }
+
+priv fn ProxyStream.flush_pending(mut s: ProxyStream, full: bool) {
+    if !s.pending_delta { return }
+    s.pending_delta = false
+    let index = s.pending_index
+    let delta = s.pending_text.clone()
+    s.pending_text = ""
+    let .Some(slot) = find_block(s.content, index) else { return }
+    // JSON values own their strings, so large argument snapshots refresh geometrically.
+    // Between refreshes the previous snapshot is shown, never an empty regression.
+    // The last delta is flushed in full before toolcall_end, a terminal event or an error.
+    let gap = pi.max(16384, s.content[slot].snapshot_len)
+    let snapshot = full || s.content[slot].snapshot_args.is_none() ||
+        s.content[slot].arg_len <= 4096 ||
+        s.content[slot].arg_len - s.content[slot].snapshot_len >= gap
+    let shown = if snapshot {
+        let value = arguments_snapshot(s.content[slot].args)
+        s.content[slot].snapshot_len = s.content[slot].arg_len
+        s.content[slot].snapshot_args = .Some(value.clone())
+        value
+    } else {
+        s.content[slot].snapshot_args.clone() ?? pi.obj([])
+    }
+    s.content[slot].final_args = .Some(shown)
+    let partial = s.message()
+    s.content[slot].final_args = .None
+    s.events.push(pi.obj([
+        ("type", .Str("toolcall_delta")), ("contentIndex", pi.number(index)),
+        ("delta", .Str(delta)), ("partial", partial),
+    ]))
+}
+
+priv fn ProxyStream.emit_snapshot(mut s: ProxyStream, index: u64) {
+    let .Some(slot) = find_block(s.content, index) else { return }
+    if s.content[slot].kind != "toolCall" { return }
+    if s.content[slot].snapshot_args is .Some(_) && s.content[slot].snapshot_len == s.content[slot].arg_len {
+        return
+    }
+    let value = arguments_snapshot(s.content[slot].args)
+    s.content[slot].snapshot_len = s.content[slot].arg_len
+    s.content[slot].snapshot_args = .Some(value.clone())
+    s.content[slot].final_args = .Some(value)
+    let partial = s.message()
+    s.content[slot].final_args = .None
+    s.events.push(pi.obj([
+        ("type", .Str("toolcall_delta")), ("contentIndex", pi.number(index)),
+        ("delta", .Str("")), ("partial", partial),
+    ]))
+}
+
+priv fn ProxyStream.emit_snapshots(mut s: ProxyStream) {
+    for i in 0..s.content.len() {
+        let index = s.content[i].index
+        s.emit_snapshot(index)
+    }
+}
+
+priv fn ProxyStream.fail_reason(mut s: ProxyStream, reason: str, message: str) {
+    if s.terminal { return }
+    s.flush_pending(true)
+    s.stop_reason = reason.clone()
+    s.error_message = message.clone()
+    s.has_error_message = true
+    s.saw_terminal = true
+    s.terminal = true
+    let partial = s.message()
+    s.events.push(pi.obj([
+        ("type", .Str("error")), ("reason", .Str(reason.clone())), ("error", partial),
+    ]))
+}
+
+/// Stop the stream locally; the next close releases its transport.
+pub fn ProxyStream.cancel(mut s: ProxyStream, reason: str = "Request aborted by user") {
+    if s.terminal { return }
+    s.code = "aborted"
+    s.fail_reason("aborted", reason)
+}
+
+/// Close the transport and return the final assistant message.
+pub fn ProxyStream.close(move s: ProxyStream) -> std.json.Value needs { std.sys.Net, std.sys.Process } {
+    let message = s.message()
+    let ProxyStream { transport, .. } = move s
+    Vec.drain_with<pi.http.Transfer>(move transport) { move transfer => transfer.close() }
+    message
+}
+
+priv fn event_index(value: std.json.Value) -> u64 fails { pi.core.Error } {
+    let .Some(index) = pi.field(value, "contentIndex").as_u64() else {
+        fail pi.core.Error { code: "EPROTO", message: "Missing content index" }
+    }
+    index
+}
+
+priv fn ProxyStream.apply(mut s: ProxyStream, value: std.json.Value) -> Option<std.json.Value> fails { pi.core.Error } {
+    let kind = pi.text(value, "type")
+    if s.pending_delta {
+        let same_delta = kind == "toolcall_delta" &&
+            pi.field(value, "contentIndex").as_u64() == .Some(s.pending_index)
+        if !same_delta {
+            s.flush_pending(kind == "toolcall_end" || kind == "done" || kind == "error")
+        }
+    }
+    match kind {
+        "start" => {
+            let partial = s.message()
+            .Some(pi.obj([("type", .Str("start")), ("partial", partial)]))
+        }
+        "text_start" => {
+            let index = event_index(value)?
+            set_block(mut s.content, index, Block { index, kind: "text" })
+            let partial = s.message()
+            .Some(pi.obj([
+                ("type", .Str("text_start")), ("contentIndex", pi.number(index)), ("partial", partial),
+            ]))
+        }
+        "text_delta" => {
+            let index = event_index(value)?
+            let .Some(slot) = find_block(s.content, index) else {
+                fail pi.core.Error { code: "EPROTO", message: "Received text_delta for non-text content" }
+            }
+            if s.content[slot].kind != "text" {
+                fail pi.core.Error { code: "EPROTO", message: "Received text_delta for non-text content" }
+            }
+            let delta = pi.text(value, "delta")
+            s.content[slot].text.push(delta.clone())
+            let partial = s.message()
+            .Some(pi.obj([
+                ("type", .Str("text_delta")), ("contentIndex", pi.number(index)),
+                ("delta", .Str(delta)), ("partial", partial),
+            ]))
+        }
+        "text_end" => {
+            let index = event_index(value)?
+            let .Some(slot) = find_block(s.content, index) else {
+                fail pi.core.Error { code: "EPROTO", message: "Received text_end for non-text content" }
+            }
+            if s.content[slot].kind != "text" {
+                fail pi.core.Error { code: "EPROTO", message: "Received text_end for non-text content" }
+            }
+            if pi.has(value, "contentSignature") {
+                s.content[slot].signature = .Some(pi.text(value, "contentSignature"))
+            } else { s.content[slot].signature = .None }
+            let content = s.content[slot].text.clone()
+            let partial = s.message()
+            .Some(pi.obj([
+                ("type", .Str("text_end")), ("contentIndex", pi.number(index)),
+                ("content", .Str(content)), ("partial", partial),
+            ]))
+        }
+        "thinking_start" => {
+            let index = event_index(value)?
+            set_block(mut s.content, index, Block { index, kind: "thinking" })
+            let partial = s.message()
+            .Some(pi.obj([
+                ("type", .Str("thinking_start")), ("contentIndex", pi.number(index)), ("partial", partial),
+            ]))
+        }
+        "thinking_delta" => {
+            let index = event_index(value)?
+            let .Some(slot) = find_block(s.content, index) else {
+                fail pi.core.Error { code: "EPROTO", message: "Received thinking_delta for non-thinking content" }
+            }
+            if s.content[slot].kind != "thinking" {
+                fail pi.core.Error { code: "EPROTO", message: "Received thinking_delta for non-thinking content" }
+            }
+            let delta = pi.text(value, "delta")
+            s.content[slot].text.push(delta.clone())
+            let partial = s.message()
+            .Some(pi.obj([
+                ("type", .Str("thinking_delta")), ("contentIndex", pi.number(index)),
+                ("delta", .Str(delta)), ("partial", partial),
+            ]))
+        }
+        "thinking_end" => {
+            let index = event_index(value)?
+            let .Some(slot) = find_block(s.content, index) else {
+                fail pi.core.Error { code: "EPROTO", message: "Received thinking_end for non-thinking content" }
+            }
+            if s.content[slot].kind != "thinking" {
+                fail pi.core.Error { code: "EPROTO", message: "Received thinking_end for non-thinking content" }
+            }
+            if pi.has(value, "contentSignature") {
+                s.content[slot].signature = .Some(pi.text(value, "contentSignature"))
+            } else { s.content[slot].signature = .None }
+            let content = s.content[slot].text.clone()
+            let partial = s.message()
+            .Some(pi.obj([
+                ("type", .Str("thinking_end")), ("contentIndex", pi.number(index)),
+                ("content", .Str(content)), ("partial", partial),
+            ]))
+        }
+        "toolcall_start" => {
+            let index = event_index(value)?
+            let id = pi.text(value, "id")
+            let name = pi.text(value, "toolName")
+            set_block(mut s.content, index, Block { index, kind: "toolCall", id, name })
+            let partial = s.message()
+            .Some(pi.obj([
+                ("type", .Str("toolcall_start")), ("contentIndex", pi.number(index)), ("partial", partial),
+            ]))
+        }
+        "toolcall_delta" => {
+            let index = event_index(value)?
+            let .Some(slot) = find_block(s.content, index) else {
+                fail pi.core.Error { code: "EPROTO", message: "Received toolcall_delta for non-toolCall content" }
+            }
+            if s.content[slot].kind != "toolCall" || s.content[slot].closed {
+                fail pi.core.Error { code: "EPROTO", message: "Received toolcall_delta for non-toolCall content" }
+            }
+            let delta = pi.text(value, "delta")
+            let length = delta.len
+            arguments_feed(mut s.content[slot].args, delta.clone())
+            s.content[slot].arg_len += length
+            if s.pending_delta && s.pending_index == index {
+                s.pending_text.push(delta)
+            } else {
+                s.pending_delta = true
+                s.pending_index = index
+                s.pending_text = delta
+            }
+            .None
+        }
+        "toolcall_end" => {
+            let index = event_index(value)?
+            s.emit_snapshot(index)
+            let .Some(slot) = find_block(s.content, index) else { return .None }
+            if s.content[slot].kind != "toolCall" { return .None }
+            let tool = pi.field(value, "toolCall")
+            if pi.has(tool, "id") { s.content[slot].id = pi.text(tool, "id") }
+            if pi.has(tool, "name") { s.content[slot].name = pi.text(tool, "name") }
+            if pi.has(tool, "arguments") {
+                s.content[slot].final_args = .Some(pi.field(tool, "arguments"))
+            }
+            s.content[slot].extra = pi.without(tool, ["type", "id", "name", "arguments"])
+            s.content[slot].closed = true
+            let tool_call = block_json(s.content[slot])
+            let partial = s.message()
+            .Some(pi.obj([
+                ("type", .Str("toolcall_end")), ("contentIndex", pi.number(index)),
+                ("toolCall", tool_call), ("partial", partial),
+            ]))
+        }
+        "done" => {
+            s.emit_snapshots()
+            s.stop_reason = pi.text(value, "reason")
+            if pi.has(value, "usage") {
+                s.usage = pi.field(value, "usage")
+                s.has_usage = true
+            }
+            if pi.has(value, "providerThinkingLevel") {
+                s.provider_thinking_level = pi.field(value, "providerThinkingLevel")
+                s.has_provider_thinking_level = true
+            }
+            s.saw_terminal = true
+            s.terminal = true
+            let message = s.message()
+            .Some(pi.obj([
+                ("type", .Str("done")), ("reason", .Str(s.stop_reason.clone())), ("message", message),
+            ]))
+        }
+        "error" => {
+            s.emit_snapshots()
+            let reason = pi.text(value, "reason", "error")
+            s.stop_reason = reason.clone()
+            if pi.has(value, "errorMessage") {
+                s.error_message = pi.text(value, "errorMessage")
+                s.has_error_message = true
+            }
+            if pi.has(value, "usage") {
+                s.usage = pi.field(value, "usage")
+                s.has_usage = true
+            }
+            if pi.has(value, "providerThinkingLevel") {
+                s.provider_thinking_level = pi.field(value, "providerThinkingLevel")
+                s.has_provider_thinking_level = true
+            }
+            s.saw_terminal = true
+            s.terminal = true
+            let partial = s.message()
+            .Some(pi.obj([
+                ("type", .Str("error")), ("reason", .Str(reason)), ("error", partial),
+            ]))
+        }
+        _ => .None
+    }
+}
+
+priv fn ProxyStream.accept_value(mut s: ProxyStream, value: std.json.Value) fails { pi.core.Error } {
+    if s.terminal { return }
+    let applied = s.apply(value)?
+    if applied is .Some(event) { s.events.push(event) }
+}
+
+priv fn ProxyStream.accept_events(mut s: ProxyStream, events: Vec<pi.http.Event>) fails { pi.core.Error } {
+    for event in events {
+        if s.terminal { break }
+        let data = event.data.trim()
+        if data.is_empty() { continue }
+        match try std.json.Value.parse(data) {
+            .Ok(value) => s.accept_value(value)?,
+            .Err(e) => {
+                if !data.contains("\n") {
+                    fail pi.core.Error {
+                        code: "EPROTO", message: "Invalid JSON in proxy event: ${e.format()}",
+                    }
+                }
+                for line in data.split("\n") {
+                    if s.terminal { break }
+                    let part = line.trim()
+                    if part.is_empty() { continue }
+                    let value = match try std.json.Value.parse(part) {
+                        .Ok(value) => value,
+                        .Err(line_error) => fail pi.core.Error {
+                            code: "EPROTO", message: "Invalid JSON in proxy event: ${line_error.format()}",
+                        },
+                    }
+                    s.accept_value(value)?
+                }
+            }
+        }
+    }
+}
+
+/// Poll the proxy transport. Returns true once a terminal event or error is available.
+pub fn ProxyStream.poll(mut s: ProxyStream, wait_ns: u64 = 0) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if s.terminal { return true }
+    if s.transport.is_empty_linear() {
+        s.code = "EPROTO"
+        s.fail_reason("error", "Connection closed by proxy server before the response completed")
+        return true
+    }
+    let chunk = match try s.transport[0].poll(wait_ns) {
+        .Ok(chunk) => chunk,
+        .Err(e) => {
+            s.code = e.code.clone()
+            s.fail_reason(if s.stop_reason == "aborted" { "aborted" } else { "error" }, e.message)
+            return true
+        }
+    }
+    if chunk.head is .Some(head) {
+        s.status = head.status
+        if head.status < 200 || head.status >= 300 {
+            s.collecting_error = true
+            s.error_body.clear()
+        }
+    }
+    if s.collecting_error {
+        if s.error_body.len() + chunk.data.len() > 16777216 {
+            s.code = "${s.status}"
+            s.fail_reason("error", "Proxy error: ${s.status} ${status_text(s.status)}")
+            return true
+        }
+        s.error_body.push_bytes(chunk.data.view_of())
+        if chunk.done {
+            let message = "Proxy error: ${s.status} ${status_text(s.status)}"
+            let body = std.text.from_utf8_lossy(s.error_body.view_of())
+            if (try std.json.Value.parse(body)) is .Ok(value) {
+                let detail = pi.text(value, "error")
+                if !detail.is_empty() { message = "Proxy error: $detail" }
+            }
+            s.code = "${s.status}"
+            s.fail_reason("error", message)
+            return true
+        }
+        return false
+    }
+    let ended = try {
+        let events = s.decoder.feed(chunk.data.view_of(), chunk.done)?
+        s.accept_events(events)?
+        s.terminal || chunk.done
+    } catch { pi.core.Error { code, message } => {
+        s.code = code
+        s.fail_reason(if s.stop_reason == "aborted" { "aborted" } else { "error" }, message)
+        return true
+    } }
+    if s.terminal { return true }
+    if chunk.done {
+        if !s.saw_terminal {
+            s.code = "EPROTO"
+            s.fail_reason("error", "Connection closed by proxy server before the response completed")
+        }
+        return true
+    }
+    let _ = ended
+    s.flush_pending(false)
+    false
+}
+
+/// Open a proxy stream. Request and protocol failures are encoded as an error event.
+pub fn stream_proxy(model: pi.ai.Model, context: pi.ai.Context, options: ProxyOptions) -> ProxyStream
+    needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock }
+{
+    let request = proxy_request(model, context, options)
+    let timestamp = pi.now()
+    let stream = ProxyStream { model: model.clone(), timestamp, usage: zero_usage() }
+    match try pi.http.start(request) {
+        .Ok(transfer) => stream.transport.push_linear(move transfer),
+        .Err(e) => {
+            stream.code = e.code.clone()
+            stream.fail_reason("error", e.message)
+        }
+    }
+    stream
+}
