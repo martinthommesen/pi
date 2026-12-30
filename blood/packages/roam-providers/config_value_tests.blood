@@ -1,0 +1,56 @@
+namespace pi.providers
+
+priv fn config_map(pairs: Vec<(str, str)>) -> Map<str, str> {
+    let map = Map.new<str, str>()
+    for pair in pairs { map.insert(pair.0.clone(), pair.1.clone()) }
+    map
+}
+
+priv fn config_resolved(text: str, pairs: Vec<(str, str)>) -> Resolved {
+    let ref = parse_config_value(text)
+    let .Template { parts } = ref else { assert false; return .Missing { names: Vec.new<str>() } }
+    resolve_template(parts, config_map(pairs))
+}
+
+test "configured values read a leading ! as a command and variables in order once" {
+    let command = parse_config_value("!cat /run/agenix/anthropic")
+    assert command is .Command { command: "cat /run/agenix/anthropic" }
+    let ref = parse_config_value("Bearer $$TOKEN-$${TEAM}x$$TOKEN")
+    assert variables_of(ref) == ["TOKEN", "TEAM"]
+    assert variables_of(parse_config_value("!echo $$TOKEN")).is_empty()
+}
+
+test "configured templates resolve literals, escapes and variables as pi does" {
+    let cases: Vec<(str, Vec<(str, str)>, str)> = [
+        ("sk-literal", Vec.new<(str, str)>(), "sk-literal"),
+        ("$$KEY", [("KEY", "v")], "v"),
+        ("$${KEY}", [("KEY", "v")], "v"),
+        ("a$${KEY}b", [("KEY", "v")], "avb"),
+        ("$$KEY_2x", [("KEY_2x", "v")], "v"),
+        ("$$$$KEY", [("KEY", "v")], "$$KEY"),
+        ("$$!x", Vec.new<(str, str)>(), "!x"),
+        ("cost $$5", Vec.new<(str, str)>(), "cost $$5"),
+        ("$${not valid}", Vec.new<(str, str)>(), "$${not valid}"),
+        ("$${UNCLOSED", Vec.new<(str, str)>(), "$${UNCLOSED"),
+        ("trailing $$", Vec.new<(str, str)>(), "trailing $$"),
+    ]
+    for case in cases {
+        let (text, vars, value) = case.clone()
+        assert config_resolved(text, vars) is .Value { value: got } && got == value
+    }
+}
+
+test "configured templates name each unset or empty variable missing once" {
+    let resolved = config_resolved("$$A-$$B-$$A", [("B", "")])
+    let .Missing { names } = resolved else { assert false; return }
+    assert names == ["A", "B"]
+}
+
+test "configured references are commands and variable templates, not escapes alone" {
+    assert is_reference("!pass show key")
+    assert is_reference("$$KEY")
+    assert is_reference("x-$${KEY}")
+    assert !is_reference("plain")
+    assert !is_reference("$$$$5 and $$!")
+    assert !is_reference("cost $$5")
+}

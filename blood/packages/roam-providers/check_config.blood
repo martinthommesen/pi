@@ -1,0 +1,443 @@
+// One value-free check for a provider configuration, shared by app edits and models.json entries.
+namespace pi.providers
+
+pub const COMPATIBLE_APIS: [str; 5] = [
+    "openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai", "mistral-conversations",
+]
+
+@derive(Show, Eq)
+pub enum ProviderKind {
+    BuiltIn { provider_type: str },
+    Compatible,
+}
+
+@derive(Show, Eq, Copy)
+pub enum CheckFrom { App, File { admin: bool } }
+
+@derive(Show, Eq)
+pub enum Checked {
+    Ok { config: std.json.Value, ignored_oauth: bool },
+    Refused { reason: str },
+}
+
+pub fn is_compatible_api(api: str) -> bool {
+    for known in COMPATIBLE_APIS { if api == known { return true } }
+    false
+}
+
+/// The chat APIs a built-in provider streams; compatible APIs are allowed separately by the check.
+pub fn builtin_apis(provider_type: str) -> Vec<str> {
+    let names: Vec<str> = match provider_type {
+        "amazon-bedrock" => ["bedrock-converse-stream"]
+        "ant-ling" | "baseten" | "cerebras" | "cloudflare-workers-ai" | "deepseek" | "groq" | "huggingface" |
+        "kimi-coding" | "moonshotai" | "moonshotai-cn" | "nvidia" | "qwen-token-plan" | "qwen-token-plan-cn" |
+        "qwen-token-plan-individual" | "qwen-token-plan-individual-cn" | "together" | "xiaomi" |
+        "xiaomi-token-plan-ams" | "xiaomi-token-plan-cn" | "xiaomi-token-plan-sgp" | "zai" |
+        "zai-coding-cn" => ["openai-completions"]
+        "opencode" | "opencode-go" => ["anthropic-messages", "google-generative-ai", "openai-completions", "openai-responses"]
+        "anthropic" | "minimax" | "minimax-cn" => ["anthropic-messages"]
+        "azure" => ["azure-openai-responses", "openai-completions"]
+        "cloudflare-ai-gateway" | "github-copilot" => ["anthropic-messages", "openai-completions", "openai-responses"]
+        "fireworks" | "openrouter" => ["anthropic-messages", "openai-completions"]
+        "google" => ["google-generative-ai"]
+        "google-ai-ultra" => ["google-interactions"]
+        "google-vertex" => ["google-vertex"]
+        "meta" => ["openai-responses"]
+        "mistral" => ["mistral-conversations"]
+        "openai" => ["openai-responses"]
+        "openai-codex" => ["openai-codex-responses"]
+        "radius" => ["pi-messages"]
+        "vercel-ai-gateway" => ["anthropic-messages"]
+        "xai" => ["openai-responses"]
+        _ => []
+    }
+    let result = Vec.new<str>()
+    for name in names { result.push(name.clone()) }
+    result
+}
+
+pub fn is_builtin_provider(provider_type: str) -> bool {
+    match provider_type {
+        "amazon-bedrock" | "ant-ling" | "anthropic" | "azure" | "baseten" | "cerebras" |
+        "cloudflare-ai-gateway" | "cloudflare-workers-ai" | "deepseek" | "fireworks" | "github-copilot" |
+        "google" | "google-ai-ultra" | "google-vertex" | "groq" | "huggingface" | "kimi-coding" | "meta" |
+        "minimax" | "minimax-cn" | "mistral" | "moonshotai" | "moonshotai-cn" | "nvidia" | "openai" |
+        "openai-codex" | "opencode" | "opencode-go" | "openrouter" | "qwen-token-plan" |
+        "qwen-token-plan-cn" | "qwen-token-plan-individual" | "qwen-token-plan-individual-cn" | "radius" |
+        "together" | "typesafe" | "vercel-ai-gateway" | "xai" | "xiaomi" | "xiaomi-token-plan-ams" |
+        "xiaomi-token-plan-cn" | "xiaomi-token-plan-sgp" | "zai" | "zai-coding-cn" => true
+        _ => false
+    }
+}
+
+pub fn builtin_provider_name(provider_type: str) -> str {
+    match provider_type {
+        "amazon-bedrock" => "Amazon Bedrock"
+        "ant-ling" => "Ant Ling"
+        "anthropic" => "Anthropic"
+        "azure" => "Azure"
+        "baseten" => "Baseten"
+        "cerebras" => "Cerebras"
+        "cloudflare-ai-gateway" => "Cloudflare AI Gateway"
+        "cloudflare-workers-ai" => "Cloudflare Workers AI"
+        "deepseek" => "DeepSeek"
+        "fireworks" => "Fireworks"
+        "github-copilot" => "GitHub Copilot"
+        "google" => "Google"
+        "google-ai-ultra" => "Google AI Ultra plan"
+        "google-vertex" => "Google Vertex AI"
+        "groq" => "Groq"
+        "huggingface" => "Hugging Face"
+        "kimi-coding" => "Kimi For Coding"
+        "meta" => "Meta"
+        "minimax" => "MiniMax"
+        "minimax-cn" => "MiniMax CN"
+        "mistral" => "Mistral"
+        "moonshotai" => "Moonshot AI"
+        "moonshotai-cn" => "Moonshot AI CN"
+        "nvidia" => "NVIDIA"
+        "openai" => "OpenAI"
+        "openai-codex" => "OpenAI Codex"
+        "opencode" => "OpenCode Zen"
+        "opencode-go" => "OpenCode Go"
+        "openrouter" => "OpenRouter"
+        "qwen-token-plan" => "Qwen Token Plan Team"
+        "qwen-token-plan-cn" => "Qwen Token Plan Team CN"
+        "qwen-token-plan-individual" => "Qwen Token Plan Individual"
+        "qwen-token-plan-individual-cn" => "Qwen Token Plan Individual CN"
+        "radius" => "Radius"
+        "together" => "Together"
+        "typesafe" => "TypeSafe"
+        "vercel-ai-gateway" => "Vercel AI Gateway"
+        "xai" => "xAI"
+        "xiaomi" => "Xiaomi"
+        "xiaomi-token-plan-ams" => "Xiaomi Token Plan AMS"
+        "xiaomi-token-plan-cn" => "Xiaomi Token Plan CN"
+        "xiaomi-token-plan-sgp" => "Xiaomi Token Plan SGP"
+        "zai" => "Z.AI"
+        "zai-coding-cn" => "Z.AI Coding CN"
+        _ => provider_type.clone()
+    }
+}
+
+/// Whether `name` may name a models.json provider: 1 to 200 characters, no control character.
+pub fn valid_provider_name(name: str) -> bool {
+    if name.is_empty() || name.len > 200 { return false }
+    for i in 0..name.len {
+        let c = name.byte(i)
+        if c < 32 || c == 127 { return false }
+    }
+    true
+}
+
+/// Whether `address` is an http or https URL with a host, without echoing the address in a refusal.
+pub fn is_http_address(address: str) -> bool {
+    let parsed: Result<std.url.Url, std.Malformed> = try { .Ok(std.url.parse(address)?) } catch { e => .Err(e) }
+    match parsed {
+        .Ok(url) => (url.scheme == "http" || url.scheme == "https") && !url.host.is_empty()
+        .Err(_) => false
+    }
+}
+
+priv fn min_string() -> std.json.Value {
+    pi.extend(pi.schema.string(), [("minLength", pi.number(1))])
+}
+
+priv fn positive_number() -> std.json.Value {
+    pi.extend(pi.schema.num(), [("exclusiveMinimum", pi.number(0))])
+}
+
+priv fn positive_int() -> std.json.Value {
+    pi.extend(pi.schema.integer(), [("minimum", pi.number(1))])
+}
+
+priv fn string_map_schema() -> std.json.Value { pi.schema.map(pi.schema.string()) }
+
+priv fn any_object_schema() -> std.json.Value { pi.schema.map(pi.obj([])) }
+
+priv fn compat_schema() -> std.json.Value {
+    pi.obj([("type", .Str("object")), ("additionalProperties", .Bool(true))])
+}
+
+priv fn thinking_level_map_schema() -> std.json.Value {
+    let value = pi.schema.union([pi.schema.string(), pi.schema.nul()])
+    let fields = Vec.new<pi.schema.Field>()
+    for level in ["off", "minimal", "low", "medium", "high", "xhigh", "max"] {
+        fields.push(pi.schema.opt(level, value.clone()))
+    }
+    pi.schema.obj(move fields, true)
+}
+
+priv fn prompt_cache_schema() -> std.json.Value {
+    pi.schema.obj([
+        pi.schema.opt("short", positive_number()),
+        pi.schema.opt("long", positive_number()),
+    ], true)
+}
+
+priv fn resize_schema() -> std.json.Value {
+    let quality = pi.extend(pi.schema.integer(), [("minimum", pi.number(1)), ("maximum", pi.number(100))])
+    pi.schema.obj([
+        pi.schema.opt("maxWidth", positive_int()),
+        pi.schema.opt("maxHeight", positive_int()),
+        pi.schema.opt("maxBytes", positive_int()),
+        pi.schema.opt("jpegQuality", quality),
+    ], true)
+}
+
+priv fn image_limits_schema() -> std.json.Value {
+    pi.schema.obj([
+        pi.schema.opt("resize", resize_schema()),
+        pi.schema.opt("maxPerMessage", positive_int()),
+        pi.schema.opt("maxPerRequest", positive_int()),
+    ], true)
+}
+
+priv fn input_limits_schema() -> std.json.Value {
+    pi.schema.obj([
+        pi.schema.opt("maxRequestBytes", positive_int()),
+        pi.schema.opt("images", image_limits_schema()),
+    ], true)
+}
+
+priv fn cost_tier_schema() -> std.json.Value {
+    pi.schema.obj([
+        pi.schema.field("inputTokensAbove", pi.schema.num()),
+        pi.schema.field("input", pi.schema.num()),
+        pi.schema.field("output", pi.schema.num()),
+        pi.schema.field("cacheRead", pi.schema.num()),
+        pi.schema.field("cacheWrite", pi.schema.num()),
+    ], true)
+}
+
+priv fn cost_schema(partial: bool) -> std.json.Value {
+    let fields = Vec.new<pi.schema.Field>()
+    for name in ["input", "output", "cacheRead", "cacheWrite"] {
+        if partial { fields.push(pi.schema.opt(name, pi.schema.num())) }
+        else { fields.push(pi.schema.field(name, pi.schema.num())) }
+    }
+    fields.push(pi.schema.opt("imageOutput", pi.schema.num()))
+    fields.push(pi.schema.opt("tiers", pi.schema.arr(cost_tier_schema())))
+    pi.schema.obj(move fields, true)
+}
+
+priv fn sampling_by_level_schema() -> std.json.Value {
+    let fields = Vec.new<pi.schema.Field>()
+    for level in ["off", "minimal", "low", "medium", "high", "xhigh", "max"] {
+        fields.push(pi.schema.opt(level, any_object_schema()))
+    }
+    pi.schema.obj(move fields, true)
+}
+
+priv fn model_schema() -> std.json.Value {
+    let modality = pi.schema.one_of([.Str("text"), .Str("image")])
+    pi.schema.obj([
+        pi.schema.field("id", min_string()),
+        pi.schema.opt("name", min_string()),
+        pi.schema.opt("api", min_string()),
+        pi.schema.opt("baseUrl", min_string()),
+        pi.schema.opt("reasoning", pi.schema.boolean()),
+        pi.schema.opt("thinkingLevelMap", thinking_level_map_schema()),
+        pi.schema.opt("input", pi.schema.arr(modality)),
+        pi.schema.opt("inputLimits", input_limits_schema()),
+        pi.schema.opt("cost", cost_schema(false)),
+        pi.schema.opt("promptCache", prompt_cache_schema()),
+        pi.schema.opt("contextWindow", positive_number()),
+        pi.schema.opt("maxTokens", positive_number()),
+        pi.schema.opt("samplingParams", any_object_schema()),
+        pi.schema.opt("samplingParamsByThinkingLevel", sampling_by_level_schema()),
+        pi.schema.opt("headers", string_map_schema()),
+        pi.schema.opt("compat", compat_schema()),
+    ], true)
+}
+
+priv fn override_schema() -> std.json.Value {
+    let modality = pi.schema.one_of([.Str("text"), .Str("image")])
+    pi.schema.obj([
+        pi.schema.opt("name", min_string()),
+        pi.schema.opt("reasoning", pi.schema.boolean()),
+        pi.schema.opt("thinkingLevelMap", thinking_level_map_schema()),
+        pi.schema.opt("input", pi.schema.arr(modality)),
+        pi.schema.opt("inputLimits", input_limits_schema()),
+        pi.schema.opt("cost", cost_schema(true)),
+        pi.schema.opt("promptCache", prompt_cache_schema()),
+        pi.schema.opt("contextWindow", positive_number()),
+        pi.schema.opt("maxTokens", positive_number()),
+        pi.schema.opt("samplingParams", any_object_schema()),
+        pi.schema.opt("samplingParamsByThinkingLevel", sampling_by_level_schema()),
+        pi.schema.opt("headers", string_map_schema()),
+        pi.schema.opt("compat", compat_schema()),
+    ], true)
+}
+
+priv fn provider_schema() -> std.json.Value {
+    pi.schema.obj([
+        pi.schema.opt("name", min_string()),
+        pi.schema.opt("baseUrl", min_string()),
+        pi.schema.opt("apiKey", min_string()),
+        pi.schema.opt("api", min_string()),
+        pi.schema.opt("oauth", pi.schema.lit(.Str("radius"))),
+        pi.schema.opt("headers", string_map_schema()),
+        pi.schema.opt("compat", compat_schema()),
+        pi.schema.opt("authHeader", pi.schema.boolean()),
+        pi.schema.opt("models", pi.schema.arr(model_schema())),
+        pi.schema.opt("modelOverrides", pi.schema.map(override_schema())),
+    ], true)
+}
+
+/// A value-free reason when `config` is not shaped like pi's provider entry, else none.
+pub fn schema_problem(config: std.json.Value) -> Option<str> {
+    if !config.is_object() { return .Some("The configuration must be a JSON object.") }
+    let compiled: Result<pi.schema.Validator, pi.core.Error> =
+        try { .Ok(pi.schema.compile(provider_schema())?) } catch { e => .Err(e) }
+    let check = match compiled {
+        .Ok(validator) => validator
+        .Err(_) => return .Some("The configuration schema could not be read.")
+    }
+    if check.check(config) { return .None }
+    .Some("The configuration does not match Pi's provider schema.")
+}
+
+priv fn has_credential_field(value: std.json.Value) -> bool {
+    if !value.is_object() { return false }
+    pi.has(value, "apiKey") || pi.has(value, "oauth")
+}
+
+priv fn references_only_plain(headers: std.json.Value) -> bool {
+    if headers.is_null() { return true }
+    for key in pi.keys(headers) {
+        let value = pi.field(headers, key)
+        if value.as_str() is .Some(text) && is_reference(text) { return false }
+    }
+    true
+}
+
+priv fn has_any_override(overrides: std.json.Value) -> bool {
+    overrides.is_object() && pi.keys(overrides).len > 0
+}
+
+priv fn common_model_problem(config: std.json.Value) -> Option<str> {
+    let models = pi.items(pi.field(config, "models"))
+    let overrides = pi.field(config, "modelOverrides")
+    for model in models {
+        if has_credential_field(model) { return .Some("A model cannot hold a credential.") }
+        if !references_only_plain(pi.field(model, "headers")) {
+            return .Some("A model's headers take plain values only.")
+        }
+    }
+    for key in pi.keys(overrides) {
+        let override = pi.field(overrides, key)
+        if has_credential_field(override) { return .Some("A model override cannot hold a credential.") }
+        if !references_only_plain(pi.field(override, "headers")) {
+            return .Some("A model override's headers take plain values only.")
+        }
+    }
+    let seen = Set.new<str>()
+    let position = 0u64
+    for model in models {
+        position += 1
+        let id = pi.text(model, "id")
+        if seen.contains(id.clone()) {
+            return .Some("Model number ${position} is listed twice.")
+        }
+        seen.insert(id)
+    }
+    .None
+}
+
+/// A value-free reason when `config` is not a valid app-made configuration, else none.
+pub fn app_config_problem(config: std.json.Value) -> Option<str> {
+    match schema_problem(config) {
+        .Some(reason) => return .Some(reason)
+        .None => ()
+    }
+    if pi.has(config, "apiKey") || pi.has(config, "oauth") || pi.has(config, "headers") {
+        return .Some("The app's configuration cannot hold a key, oauth or provider headers.")
+    }
+    common_model_problem(config)
+}
+
+/// Checks `config` as a provider of `kind`, from an app edit or a models.json entry.
+pub fn check_config(kind: ProviderKind, config: std.json.Value, from: CheckFrom) -> Checked {
+    match schema_problem(config) {
+        .Some(reason) => return .Refused { reason }
+        .None => ()
+    }
+    if from is .App {
+        if pi.has(config, "apiKey") || pi.has(config, "oauth") || pi.has(config, "headers") {
+            return .Refused { reason: "The app's configuration cannot hold a key, oauth or provider headers." }
+        }
+    }
+    if from is .File { admin } && admin && pi.has(config, "apiKey") && !is_reference(pi.text(config, "apiKey")) {
+        return .Refused { reason: "An administrator's key must read a variable or run a command." }
+    }
+    match common_model_problem(config) {
+        .Some(reason) => return .Refused { reason }
+        .None => ()
+    }
+    let models = pi.items(pi.field(config, "models"))
+    let overrides = pi.field(config, "modelOverrides")
+    match kind {
+        .BuiltIn { provider_type } => {
+            if provider_type == "radius" {
+                if pi.has(config, "baseUrl") || pi.has(config, "api") {
+                    return .Refused { reason: "Radius's route cannot be configured." }
+                }
+                for model in models {
+                    if pi.has(model, "baseUrl") || pi.has(model, "api") {
+                        return .Refused { reason: "Radius's route cannot be configured." }
+                    }
+                }
+            }
+            if from is .File && models.len() == 0 && !pi.has(config, "baseUrl") && !pi.has(config, "headers") &&
+                !pi.has(config, "compat") && !has_any_override(overrides) && !pi.has(config, "apiKey") &&
+                !pi.has(config, "authHeader") {
+                return .Refused { reason: "The entry is empty." }
+            }
+            let apis = builtin_apis(provider_type)
+            for model in models {
+                let own_api = pi.text(model, "api")
+                let api = if !own_api.is_empty() { own_api } else { pi.text(config, "api") }
+                if !api.is_empty() && !apis.contains(api) && !is_compatible_api(api) {
+                    return .Refused { reason: "A model uses an API this provider does not speak." }
+                }
+            }
+        }
+        .Compatible => {
+            let top_api = pi.text(config, "api")
+            let top_base = pi.text(config, "baseUrl")
+            if pi.has(config, "baseUrl") && !is_http_address(top_base) {
+                return .Refused { reason: "The address must be an http or https URL." }
+            }
+            if from is .File && models.len() == 0 {
+                return .Refused { reason: "Lists no models." }
+            }
+            if !top_api.is_empty() && !is_compatible_api(top_api) {
+                return .Refused { reason: "The API is not one a compatible endpoint speaks." }
+            }
+            for model in models {
+                let own_api = pi.text(model, "api")
+                let api = if !own_api.is_empty() { own_api } else { pi.text(config, "api") }
+                if api.is_empty() || !is_compatible_api(api) {
+                    return .Refused { reason: "The API is not one a compatible endpoint speaks." }
+                }
+                let own_base = pi.text(model, "baseUrl")
+                let base = if !own_base.is_empty() { own_base } else { pi.text(config, "baseUrl") }
+                if base.is_empty() {
+                    return .Refused { reason: "A model needs an address." }
+                }
+                if pi.has(model, "baseUrl") && !is_http_address(base) {
+                    return .Refused { reason: "The address must be an http or https URL." }
+                }
+            }
+            if from is .App && models.len() == 0 {
+                if top_api.is_empty() { return .Refused { reason: "The API is not one a compatible endpoint speaks." } }
+                if top_base.is_empty() { return .Refused { reason: "A model needs an address." } }
+            }
+        }
+    }
+    if from is .File && pi.has(config, "oauth") {
+        return .Ok { config: pi.without(config, ["oauth"]), ignored_oauth: true }
+    }
+    .Ok { config: config.clone(), ignored_oauth: false }
+}

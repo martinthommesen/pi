@@ -1,0 +1,76 @@
+// A configured key command: run once per request through pi.shell_env's bounded runner,
+// in the server user's home folder with the server's environment, output trimmed and value-free failures.
+namespace pi.providers
+
+pub const COMMAND_TIMEOUT_MS: u64 = 10_000
+pub const COMMAND_MAX_BYTES: u64 = 64 * 1024
+
+@derive(Show, Eq, Copy)
+pub enum CommandFailure {
+    Exit { code: Option<u64> },
+    Start,
+    Long,
+    Much,
+    Empty,
+}
+
+@derive(Show, Eq)
+pub enum CommandResult {
+    Value { value: str },
+    Failed { why: CommandFailure },
+    Stopped,
+}
+
+/// The fixed texts a key command's runner failures carry; no command or output is included.
+pub fn command_texts() -> pi.shell_env.ProgramTexts {
+    pi.shell_env.ProgramTexts {
+        start: "providers: a key command could not start",
+        long: "providers: a key command took too long",
+        much: "providers: a key command printed too much",
+        stopped: "providers: a key command was stopped",
+    }
+}
+
+/// Runs key command `command` once for one request, stopped when `cancel` ends first.
+pub fn run_key_command(command: str, move cancel: Option<std.tasks.CancelSource>) -> CommandResult
+    needs { std.sys.Process, std.sys.Clock, std.sys.Env }
+{
+    run_key_command_with(command, move cancel, COMMAND_TIMEOUT_MS, COMMAND_MAX_BYTES)
+}
+
+priv fn run_key_command_with(
+    command: str, move cancel: Option<std.tasks.CancelSource>, timeout_ms: u64, max_bytes: u64,
+) -> CommandResult needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let file = ""
+    let args = Vec.new<str>()
+    if std.os.target() is .Windows {
+        file = "cmd.exe"
+        args.push("/d")
+        args.push("/s")
+        args.push("/c")
+        args.push(command.clone())
+    } else {
+        file = "/bin/sh"
+        args.push("-c")
+        args.push(command.clone())
+    }
+    let options = pi.shell_env.ProgramOptions {
+        env: std.sys.Env.vars(), cwd: std.sys.home_dir() ?? ".", timeout_ms, max_bytes,
+        cancel, texts: command_texts(),
+    }
+    let result = try pi.shell_env.run_program(file, args.view_of(), move options)
+    match result {
+        .Err(failed) => match failed.reason {
+            .Stopped => .Stopped
+            .Start => .Failed { why: .Start }
+            .Long => .Failed { why: .Long }
+            .Much => .Failed { why: .Much }
+        }
+        .Ok(output) => {
+            let code = pi.shell_env.exit_code(output.exit)
+            if code != .Some(0u64) { return .Failed { why: .Exit { code } } }
+            let value = std.text.from_utf8_lossy(output.stdout.view_of()).trim()
+            if value.is_empty() { .Failed { why: .Empty } } else { .Value { value: value.clone() } }
+        }
+    }
+}

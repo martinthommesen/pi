@@ -1,0 +1,303 @@
+namespace pi.shell_env
+
+priv fn cleanup_login(path: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.remove_tree(path)).is_err() { assert false }
+}
+
+priv fn workspace_login() -> str needs { std.sys.Fs, std.sys.Random, std.sys.Env } fails { std.sys.IoError, std.os.Errno } {
+    let raw = std.sys.Random.bytes(8)?
+    let dir = std.path.join_in(std.path.host_flavor(), std.sys.temp_dir(), "pi-shell-env-login-${std.enc.hex_str(raw.view_of())}")
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    dir
+}
+
+priv fn join_login(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+priv fn write_text_login(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, text)?
+}
+
+priv fn write_exe_login(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o755)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.of_str(text)
+    std.sys.Fs.write_all(fd, bytes.view_of())?
+}
+
+priv fn names(values: [str]) -> Set<str> {
+    let set = Set.new<str>()
+    for value in values { let _ = set.insert(value.clone()) }
+    set
+}
+
+priv fn fake_shell_script_login() -> str {
+    r#"#!/bin/sh
+printf '%s\n' "$@" >> "$FAKE_LOG"
+printf '%s' "$PS4" > "$FAKE_PS4"
+case " $* " in *" -i "*) if [ "$FAKE_FAIL_INTERACTIVE" = "1" ]; then exit 0; fi;; esac
+for last; do :; done
+export OPENAI_API_KEY=sk-one
+export ANTHROPIC_API_KEY=sk-ant
+export UNASKED=secret-other
+eval "$last"
+if [ -n "$FAKE_TRACE" ]; then printf '%s\n' "$FAKE_TRACE" >&2; fi
+echo 'some error' >&2
+"#
+}
+
+priv fn fake_setup_login(dir: str, shell_name: str, extra_env: Vec<(str, str)>) -> ShellSetup needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bin = join_login(dir, "bin")
+    std.sys.Fs.create_dir_mode(bin, 0o700)?
+    let shell = join_login(bin, shell_name)
+    write_exe_login(shell, fake_shell_script_login())?
+    let env = Vec.new<(str, str)>()
+    env.push(("PATH", "/usr/bin:/bin"))
+    env.push(("HOME", dir.clone()))
+    env.push(("FAKE_LOG", join_login(dir, "args.log")))
+    env.push(("FAKE_PS4", join_login(dir, "ps4.log")))
+    for pair in extra_env { env.push(pair.clone()) }
+    ShellSetup { platform: "linux", shell, home: dir.clone(), env }
+}
+
+priv fn log_lines_login(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let lines = Vec.new<str>()
+    match try std.sys.Fs.read(path) {
+        .Ok(bytes) => {
+            for line in std.text.from_utf8_lossy(bytes.view_of()).split("\n") {
+                if !line.is_empty() { lines.push(line.clone()) }
+            }
+        }
+        .Err(_) => ()
+    }
+    lines
+}
+
+test "the shell environment is only the terminal variables present" {
+    let env: Vec<(str, str)> = [
+        ("HOME", "/Users/ann"), ("USER", "ann"), ("SHELL", "/bin/zsh"), ("PATH", "/usr/bin"),
+        ("LANG", "de_DE.UTF-8"), ("TMPDIR", "/tmp/ann"), ("OPENAI_API_KEY", "sk-server"),
+        ("ZDOTDIR", "/Users/ann/.zsh"), ("XDG_CONFIG_HOME", "/Users/ann/cfg"),
+    ]
+    let picked = login_shell_env(env)
+    assert picked.len() == 8
+    assert picked[0].0 == "HOME" && picked[1].0 == "USER" && picked[2].0 == "SHELL"
+    assert picked[3].0 == "PATH" && picked[4].0 == "LANG" && picked[5].0 == "TMPDIR"
+    assert picked[6].0 == "ZDOTDIR" && picked[7].0 == "XDG_CONFIG_HOME"
+    for pair in picked { assert pair.0 != "OPENAI_API_KEY" }
+}
+
+test "the zsh trace names sourced files once, absolute only, and skips process pipes" {
+    let trace = "+/a/.zshenv:1> <sourcetrace>\n+/a/b:c.zsh:1> <sourcetrace>\n+/a/.zshenv:1> <sourcetrace>\nx\n+/proc/self/fd/13:1> <sourcetrace>\n+/dev/fd/12:1> <sourcetrace>\n+/devices/rc:1> <sourcetrace>\n+relative:1> <sourcetrace>"
+    let files = zsh_sourced(trace)
+    assert files.len() == 3
+    assert files[0] == "/a/.zshenv" && files[1] == "/a/b:c.zsh" && files[2] == "/devices/rc"
+}
+
+test "registry parsing and expansion take the user's value over the system's, names in any case" {
+    let user = "\nHKEY_CURRENT_USER\\Environment\r\n    OPENAI_API_KEY    REG_SZ    sk-user\r\n    Path    REG_EXPAND_SZ    %USERPROFILE%\\bin\r\n    KEY_HOME    REG_EXPAND_SZ    %USERPROFILE%\\keys;%UNKNOWN%\r\n    EMPTY    REG_SZ    \r\n"
+    let system = "\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment\r\n    OPENAI_API_KEY    REG_SZ    sk-system\r\n    ANTHROPIC_API_KEY    REG_SZ    sk-ant-system\r\n"
+    let parsed_user = parse_registry(user)
+    assert parsed_user.len() == 4
+    let .Some(empty) = parsed_user.lookup("EMPTY") else { assert false; return }
+    assert empty.value == ""
+    let .Some(path) = parsed_user.lookup("PATH") else { assert false; return }
+    assert path.kind == "REG_EXPAND_SZ" && path.name == "Path"
+    let values = registry_values(
+        names(["OPENAI_API_KEY", "anthropic_api_key", "KEY_HOME"]),
+        parsed_user, parse_registry(system), [("USERPROFILE", "C:\\Users\\ann")],
+    )
+    assert values.lookup("OPENAI_API_KEY") == .Some("sk-user")
+    assert values.lookup("anthropic_api_key") == .Some("sk-ant-system")
+    assert values.lookup("KEY_HOME") == .Some("C:\\Users\\ann\\keys;%UNKNOWN%")
+}
+
+test "known startup files follow ZDOTDIR and XDG_CONFIG_HOME and exclude Linux session files" {
+    let setup = ShellSetup {
+        platform: "linux", shell: "/bin/zsh", home: "/Users/ann",
+        env: [("HOME", "/Users/ann"), ("ZDOTDIR", "/Users/ann/.zsh"), ("XDG_CONFIG_HOME", "/Users/ann/cfg")],
+    }
+    let zsh = known_files("zsh", setup)
+    assert zsh.files.contains("/Users/ann/.zsh/.zshrc")
+    let fish = known_files("fish", setup)
+    assert fish.files.contains("/Users/ann/cfg/fish/config.fish")
+    assert fish.folders.contains("/Users/ann/cfg/fish/conf.d")
+    assert !fish.files.contains("/etc/environment")
+    assert !fish.folders.contains("/Users/ann/cfg/environment.d")
+}
+
+test "empty SHELL falls back to the account shell and empty ZDOTDIR/XDG_CONFIG_HOME are unset" {
+    let env: Vec<(str, str)> = [
+        ("HOME", "/Users/ann"), ("USER", "ann"), ("SHELL", ""), ("ZDOTDIR", ""), ("XDG_CONFIG_HOME", ""),
+    ]
+    let setup = ShellSetup { platform: "linux", shell: "/bin/zsh", home: "/Users/ann", env: env.clone() }
+    let zsh = known_files("zsh", setup)
+    assert zsh.files.contains("/Users/ann/.zshrc")
+    let fish = known_files("fish", setup)
+    assert fish.files.contains("/Users/ann/.config/fish/config.fish")
+    assert fish.folders.contains("/Users/ann/.config/fish/conf.d")
+    let picked = login_shell_env(env)
+    for pair in picked {
+        assert pair.0 != "SHELL" && pair.0 != "ZDOTDIR" && pair.0 != "XDG_CONFIG_HOME"
+    }
+    let passwd = "root:x:0:0:root:/root:/bin/sh\nann:x:501:20::/home/ann:/bin/bash\n"
+    assert parse_passwd_shell(passwd, "ann", .None) == .Some("/bin/bash")
+    assert parse_passwd_shell(passwd, "", .Some(501u32)) == .Some("/bin/bash")
+    assert parse_passwd_shell(passwd, "missing", .Some(999u32)).is_none()
+    assert parse_dscl_shell("UserShell: /bin/zsh\n") == .Some("/bin/zsh")
+    assert unix_account_shell("linux", env, passwd, "", .Some(501u32)) == "/bin/bash"
+    assert unix_account_shell("darwin", [("USER", "ann")], "", "UserShell: /bin/zsh\n", .Some(501u32)) == "/bin/zsh"
+    assert unix_account_shell("linux", [("SHELL", "/bin/fish")], passwd, "", .Some(501u32)) == "/bin/fish"
+    assert unix_account_shell("linux", [("USER", "ann")], "", "", .Some(501u32)) == "/bin/sh"
+}
+
+test "system shell setup resolves the account shell when SHELL is missing or empty" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let vars = std.sys.Env.vars()
+        let user = ""
+        for pair in vars {
+            if pair.0 == "USER" || pair.0 == "LOGNAME" {
+                if user.is_empty() { user = pair.1.clone() }
+            }
+        }
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", "/Users/ann")
+            if !user.is_empty() { std.sys.Env.Test.set("USER", user) }
+            std.sys.Env.Test.set("SHELL", "")
+            let setup = system_shell_setup()
+            assert !setup.shell.is_empty() && setup.shell.starts_with("/")
+            std.sys.Env.Test.set("SHELL", "/bin/fish")
+            assert system_shell_setup().shell == "/bin/fish"
+        }
+    }
+}
+
+test "return command writes only valid names then done" {
+    let command = return_command(["OPENAI_API_KEY", "BAD;NAME"], "/tmp/out")
+    assert command.contains("command printenv OPENAI_API_KEY > '/tmp/out/0'")
+    assert command.contains("printf '' > '/tmp/out/done'")
+    assert !command.contains("BAD;NAME")
+}
+
+test "a real /bin/sh reads a startup file, values with newlines whole, and logs no value" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let dir = workspace_login()?
+        defer cleanup_login(dir)
+        let profile = join_login(dir, ".profile")
+        write_text_login(profile, "echo 'hello from .profile'\nexport OPENAI_API_KEY=sk-profile\nexport ANTHROPIC_API_KEY='two\nlines'\n")?
+        let setup = ShellSetup {
+            platform: "linux", shell: "/bin/sh", home: dir.clone(),
+            env: [("PATH", "/usr/bin:/bin"), ("HOME", dir.clone())],
+        }
+        let read = read_login_shell(names(["OPENAI_API_KEY", "ANTHROPIC_API_KEY"]), setup)?
+        let .Shell { values, files, .. } = read else { assert false; return }
+        assert values.lookup("OPENAI_API_KEY") == .Some("sk-profile")
+        assert values.lookup("ANTHROPIC_API_KEY") == .Some("two\nlines")
+        assert files.contains(profile.clone())
+    }
+}
+
+test "a startup file that redirects all output still returns values through private files" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let dir = workspace_login()?
+        defer cleanup_login(dir)
+        write_text_login(join_login(dir, ".profile"), r#"exec >>"$HOME/log" 2>&1
+export OPENAI_API_KEY=sk-never-logged
+"#)?
+        let setup = ShellSetup {
+            platform: "linux", shell: "/bin/sh", home: dir.clone(),
+            env: [("PATH", "/usr/bin:/bin"), ("HOME", dir.clone())],
+        }
+        let read = read_login_shell(names(["OPENAI_API_KEY"]), setup)?
+        let .Shell { values, .. } = read else { assert false; return }
+        assert values.lookup("OPENAI_API_KEY") == .Some("sk-never-logged")
+        let log = std.text.from_utf8_lossy(std.sys.Fs.read(join_login(dir, "log"))?.view_of())
+        assert !log.contains("sk-never-logged")
+    }
+}
+
+test "zsh is traced as an interactive login shell first, with only asked values and no value in paths" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let dir = workspace_login()?
+        defer cleanup_login(dir)
+        let trace = "+/Users/ann/.zshenv:1> <sourcetrace>\n+/Users/ann/.config/secrets.zsh:1> <sourcetrace>"
+        let setup = fake_setup_login(dir, "zsh", [("FAKE_TRACE", trace)])?
+        let read = read_login_shell(names(["OPENAI_API_KEY"]), setup)?
+        let .Shell { values, files, .. } = read else { assert false; return }
+        assert values.len() == 1
+        assert values.lookup("OPENAI_API_KEY") == .Some("sk-one")
+        assert files.contains("/Users/ann/.config/secrets.zsh")
+        assert files.contains(join_login(dir, ".zshrc"))
+        let args = log_lines_login(join_login(dir, "args.log"))
+        assert args.len() == 8
+        assert args[0] == "-o" && args[1] == "SOURCE_TRACE" && args[2] == "-o" && args[3] == "PROMPT_SUBST"
+        assert args[4] == "-l" && args[5] == "-i" && args[6] == "-c"
+        assert log_lines_login(join_login(dir, "ps4.log"))[0] == r#"+${${(%):-%x}:a}:%i> "#
+        assert !args[7].contains("secret-other")
+    }
+}
+
+test "a failed interactive shell falls back to a login shell, and both failing is a fixed error" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let dir = workspace_login()?
+        defer cleanup_login(dir)
+        let setup = fake_setup_login(dir, "zsh", [("FAKE_FAIL_INTERACTIVE", "1")])?
+        let read = read_login_shell(names(["ANTHROPIC_API_KEY"]), setup)?
+        let .Shell { values, .. } = read else { assert false; return }
+        assert values.lookup("ANTHROPIC_API_KEY") == .Some("sk-ant")
+        let args = log_lines_login(join_login(dir, "args.log"))
+        let interactive = false
+        let login = false
+        for arg in args {
+            if arg == "-i" { interactive = true }
+            if arg == "-l" { login = true }
+        }
+        assert interactive && login
+        let broken = ShellSetup {
+            platform: "linux", shell: "/no/such/shell", home: dir.clone(),
+            env: [("PATH", "/usr/bin:/bin")],
+        }
+        let result = try read_login_shell(names(["OPENAI_API_KEY"]), broken)
+        let .Err(error) = result else { assert false; return }
+        assert error.message == "shell-env: the login shell could not be read"
+    }
+}
+
+test "bash runs untraced, nushell is skipped, and fish conf.d snippets are watched" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let dir = workspace_login()?
+        defer cleanup_login(dir)
+        let bash = fake_setup_login(dir, "bash", Vec.new<(str, str)>())?
+        let read = read_login_shell(names(["OPENAI_API_KEY"]), bash)?
+        let .Shell { .. } = read else { assert false; return }
+        let args = log_lines_login(join_login(dir, "args.log"))
+        assert args[0] == "-l" && args[1] == "-i" && args[2] == "-c"
+        assert log_lines_login(join_login(dir, "ps4.log"))[0] != r#"+${${(%):-%x}:a}:%i> "#
+        let nu_dir = join_login(dir, "nu")
+        std.sys.Fs.create_dir_mode(nu_dir, 0o700)?
+        let nu = fake_setup_login(nu_dir, "nu", Vec.new<(str, str)>())?
+        let skipped = read_login_shell(names(["OPENAI_API_KEY"]), nu)?
+        assert skipped is .Skipped { shell: "nu" }
+        let fish_dir = join_login(dir, "fish")
+        std.sys.Fs.create_dir_mode(fish_dir, 0o700)?
+        let conf = join_login(fish_dir, ".config/fish/conf.d")
+        std.sys.Fs.make_dir_all(join_login(conf, "sub"))?
+        write_text_login(join_login(conf, "keys.fish"), "set -gx OPENAI_API_KEY sk-fish\n")?
+        write_text_login(join_login(conf, "notes.txt"), "not sourced\n")?
+        write_text_login(join_login(conf, "sub/deep.fish"), "not sourced\n")?
+        let fish = fake_setup_login(fish_dir, "fish", Vec.new<(str, str)>())?
+        let fish_read = read_login_shell(names(["OPENAI_API_KEY"]), fish)?
+        let .Shell { files, folders, .. } = fish_read else { assert false; return }
+        assert files.contains(join_login(conf, "keys.fish"))
+        assert !files.contains(join_login(conf, "notes.txt"))
+        assert !files.contains(join_login(conf, "sub/deep.fish"))
+        assert folders.contains(conf)
+    }
+}

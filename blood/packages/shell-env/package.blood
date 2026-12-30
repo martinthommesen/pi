@@ -1,0 +1,8 @@
+Package {
+    name: "pi.shell_env"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "pi.core" }
+        Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }
+    ]
+}

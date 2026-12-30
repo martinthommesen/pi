@@ -1,0 +1,66 @@
+// The identity of a provider's key source for its own catalog binding: never the key text,
+// only a digest with where its requests go, or a stored secret's opaque token.
+namespace pi.providers
+
+@derive(Show, Eq, Copy)
+pub enum KeyFrom { Secret, ConfigValue, None }
+
+@derive(Show, Eq, Copy)
+pub enum KeySourceKind { Secret, ConfigValue, File, None }
+
+pub struct KeyRoute {
+    pub base_url: Option<str> = .None,
+    pub api: Option<str> = .None,
+}
+
+/// The digest of a key value's or file key's text: identifies it without holding it.
+pub fn key_digest(text: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(text))
+}
+
+/// The key source identity of `from`: a stored secret's token, or a digest at the route's address and API; empty for none.
+pub fn key_source_of(from: KeySourceKind, token: str, digest: str, route: KeyRoute) -> str {
+    match from {
+        .Secret => token.clone()
+        .None => ""
+        .ConfigValue => "config-value:${digest}@${route_base(route)} ${route_api(route)}"
+        .File => "file:${digest}@${route_base(route)} ${route_api(route)}"
+    }
+}
+
+priv fn route_base(route: KeyRoute) -> str {
+    match route.base_url {
+        .Some(value) => value.clone()
+        .None => ""
+    }
+}
+
+priv fn route_api(route: KeyRoute) -> str {
+    match route.api {
+        .Some(value) => value.clone()
+        .None => ""
+    }
+}
+
+/// Whether catalog key source `source` is a key value's or a file key's, not a stored secret's token.
+pub fn is_key_value_source(source: str) -> bool {
+    source.starts_with("file:") || source.starts_with("config-value:")
+}
+
+/// A `KeyFrom` as its wire text.
+pub fn key_from_text(from: KeyFrom) -> str {
+    match from {
+        .Secret => "secret"
+        .ConfigValue => "config-value"
+        .None => "none"
+    }
+}
+
+/// Parses a `KeyFrom` wire text; an unknown text is no key.
+pub fn parse_key_from(text: str) -> KeyFrom {
+    match text {
+        "secret" => .Secret
+        "config-value" => .ConfigValue
+        _ => .None
+    }
+}

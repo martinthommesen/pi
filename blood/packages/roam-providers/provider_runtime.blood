@@ -1,0 +1,195 @@
+// In-memory provider objects over persisted/edited configurations: effective app or kept file setup, variable follower
+// names kept in step with edits and models.json updates, and request resolution against the live shell environment.
+namespace pi.providers
+
+pub struct ProviderRuntime {
+    priv configs: Map<str, ProviderKeyConfig> = Map.new<str, ProviderKeyConfig>(),
+    priv kept: Map<str, FileProvider> = Map.new<str, FileProvider>(),
+    priv pending: Set<str> = Set.new<str>(),
+    priv file_texts: Vec<str> = [],
+    priv variables: ProviderVariables = ProviderVariables.new(),
+    priv revision: u64 = 1,
+}
+
+pub fn ProviderRuntime.new() -> ProviderRuntime { ProviderRuntime {} }
+
+/// Updates `provider`'s app configuration and the variables its key/header values read.
+pub fn ProviderRuntime.put_config(mut r: ProviderRuntime, provider: str, config: ProviderKeyConfig) {
+    r.configs.insert(provider.clone(), ProviderKeyConfig {
+        revision: config.revision.clone(), key_from: config.key_from, key_value: config.key_value.clone(),
+        headers: config.headers.clone(), auth_header: config.auth_header, failed_at: config.failed_at,
+        problem: config.problem.clone(), connection: config.connection.clone(), models: config.models.clone(),
+        overrides: config.overrides.clone(),
+    })
+    r.refresh_sources()
+}
+
+/// Removes `provider`'s app configuration and refreshes followed variables.
+pub fn ProviderRuntime.remove_config(mut r: ProviderRuntime, provider: str) {
+    let _ = r.configs.remove(provider)
+    r.refresh_sources()
+}
+
+/// `provider`'s app configuration, if any.
+pub fn ProviderRuntime.config(r: ProviderRuntime, provider: str) -> Option<ProviderKeyConfig> {
+    r.configs.lookup(provider)
+}
+
+/// Whether `provider`'s kept file entry is pending or invalid.
+pub fn ProviderRuntime.pending(r: ProviderRuntime, provider: str) -> bool {
+    r.pending.contains(provider)
+}
+
+/// `provider`'s effective configuration: its kept file entry when present, else its app configuration.
+pub fn ProviderRuntime.effective(r: ProviderRuntime, provider: str) -> Option<ProviderKeyConfig> {
+    if r.pending.contains(provider.clone()) { return .None }
+    if r.kept.lookup(provider.clone()) is .Some(entry) { return .Some(entry.config()) }
+    r.configs.lookup(provider)
+}
+
+/// Applies a parsed models.json: kept providers are replaced, and their file keys/headers join the followed variables.
+pub fn ProviderRuntime.apply_file(mut r: ProviderRuntime, parsed: ParsedModels) {
+    let old = r.kept.keys_view().to_vec()
+    r.kept.clear()
+    r.pending.clear()
+    for provider in parsed.entries {
+        r.kept.insert(provider.key.clone(), provider.clone())
+    }
+    for problem in parsed.problems {
+        r.pending.insert(problem.key.clone())
+    }
+    for key in old {
+        if !r.kept.contains(key.clone()) && !r.pending.contains(key.clone()) { r.pending.insert(key.clone()) }
+    }
+    r.file_texts = file_values(parsed.entries)
+    r.refresh_sources()
+}
+
+/// Applies a models file watch event; invalid or unreadable entries become pending, never serving old data.
+pub fn ProviderRuntime.apply_event(mut r: ProviderRuntime, event: ModelsFileEvent) -> bool {
+    match event {
+        .Changed { entries, problems, generation: _ } => {
+            let old = r.kept.keys_view().to_vec()
+            r.kept.clear()
+            r.pending.clear()
+            for problem in problems {
+                r.pending.insert(problem.key.clone())
+            }
+            for provider in entries {
+                let _ = r.pending.remove(provider.key.clone())
+                r.kept.insert(provider.key.clone(), provider.clone())
+            }
+            for key in old {
+                if !r.kept.contains(key.clone()) && !r.pending.contains(key.clone()) { r.pending.insert(key.clone()) }
+            }
+            r.file_texts = file_values(entries)
+            r.refresh_sources()
+            true
+        }
+        .Failed { message: _, generation: _ } => {
+            let old = r.kept.keys_view().to_vec()
+            for key in old { r.pending.insert(key.clone()) }
+            r.kept.clear()
+            r.file_texts = Vec.new<str>()
+            r.refresh_sources()
+            false
+        }
+    }
+}
+
+/// Recomputes the followed names from app key values, app header values and models.json entries.
+pub fn ProviderRuntime.refresh_sources(mut r: ProviderRuntime) {
+    let key_values = Vec.new<str>()
+    let header_values = Vec.new<str>()
+    for config in r.configs.values_view() {
+        if config.key_from is .ConfigValue { key_values.push(config.key_value.clone()) }
+        for header in config.headers {
+            if header.kind is .ConfigValue { header_values.push(header.value.clone()) }
+        }
+    }
+    let sources = ProviderSources {
+        key_values, header_values, file_values: r.file_texts.clone(),
+    }
+    r.variables.sync_sources(sources)
+}
+
+/// The current follower registration for `pi.shell_env.ShellEnv.follow`.
+pub fn ProviderRuntime.follower_spec(r: ProviderRuntime) -> pi.shell_env.FollowerSpec {
+    r.variables.follower_spec(r.revision)
+}
+
+/// The variables currently followed, sorted.
+pub fn ProviderRuntime.variable_names(r: ProviderRuntime) -> Vec<str> { r.variables.names() }
+
+/// Registers the runtime's follower with `shell` at `revision`, applying immediate calls.
+pub fn ProviderRuntime.sync_shell(
+    mut r: ProviderRuntime, mut shell: pi.shell_env.ShellEnv, revision: u64 = 1,
+) -> Vec<pi.shell_env.FollowerCall> needs { std.sys.Fs, std.sys.Process } {
+    r.revision = revision
+    r.variables.sync_shell(mut shell, revision)
+}
+
+/// Applies a shell-env tick's follower calls.
+pub fn ProviderRuntime.apply_tick(mut r: ProviderRuntime, tick: pi.shell_env.ShellEnvTick) {
+    r.variables.apply_tick(tick)
+}
+
+/// Resolves `provider`'s effective configuration for one request, recording a problem on app configs.
+pub fn ProviderRuntime.resolve(
+    mut r: ProviderRuntime, provider: str, move cancel: Option<std.tasks.CancelSource>,
+    expected_revision: Option<str> = .None, provider_type: str = "",
+) -> RequestOutcome needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if r.pending.contains(provider.clone()) {
+        match move cancel {
+            .Some(source) => std.tasks.CancelSource.close(move source)
+            .None => ()
+        }
+        return .Refused { error: pi.core.Error { code: "pi.providers.kept-pending", message: "providers: the provider's configuration is pending" } }
+    }
+    let kind = if !provider_type.is_empty() {
+        provider_type
+    } else if r.kept.lookup(provider.clone()) is .Some(entry) {
+        entry.provider_type.clone()
+    } else { "" }
+    let .Some(found) = r.effective(provider) else {
+        match move cancel {
+            .Some(source) => std.tasks.CancelSource.close(move source)
+            .None => ()
+        }
+        return .Refused { error: pi.core.Error { code: "pi.providers.no-provider", message: "providers: no model provider ${provider}" } }
+    }
+    let working = found.clone()
+    let outcome = resolve_configured_request(mut working, r.variables, move cancel, expected_revision, kind)
+    if !r.kept.contains(provider.clone()) {
+        r.configs.insert(provider.clone(), working)
+    }
+    outcome
+}
+
+/// The key source identity of `provider`'s effective setup at its current route.
+pub fn ProviderRuntime.key_source(r: ProviderRuntime, provider: str, token: str, file_key: Option<str>) -> str {
+    let .Some(config) = r.effective(provider) else { return "" }
+    let route = config.route()
+    let key_route = KeyRoute { base_url: route.base_url.clone(), api: route.api.clone() }
+    if file_key is .Some(text) {
+        return key_source_of(.File, token, key_digest(text), key_route)
+    }
+    match config.key_from {
+        .Secret => key_source_of(.Secret, token, "", key_route)
+        .None => key_source_of(.None, token, "", key_route)
+        .ConfigValue => key_source_of(.ConfigValue, token, key_digest(config.key_value), key_route)
+    }
+}
+
+/// Composes `provider`'s base models with its effective configuration.
+pub fn ProviderRuntime.compose(
+    r: ProviderRuntime, provider: str, provider_type: str, base: Vec<std.json.Value>,
+) -> ComposeOutcome {
+    if r.pending.contains(provider.clone()) {
+        return .Failed { reason: "The provider's configuration is pending." }
+    }
+    match r.effective(provider) {
+        .Some(config) => compose_models(provider_type, base, config)
+        .None => .Models { models: base.clone() }
+    }
+}

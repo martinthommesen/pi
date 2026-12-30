@@ -1,0 +1,172 @@
+// The shell environment server object: follows the union of its followers' variables and
+// tells each follower values, changes, failures and stops in order. Values stay in memory.
+namespace pi.shell_env
+
+pub struct FollowerSpec {
+    pub follower: str,
+    pub revision: u64 = 1,
+    pub names: Vec<str>,
+}
+
+pub enum FollowerCall {
+    Changed { follower: str, name: str, value: Option<str> },
+    NotFollowed { follower: str, names: Vec<str> },
+}
+
+pub struct ShellEnvTick {
+    pub calls: Vec<FollowerCall>,
+    pub logs: Vec<str>,
+}
+
+priv struct Subscription {
+    revision: u64,
+    names: Set<str>,
+}
+
+pub linear struct ShellEnv {
+    priv watch: EnvWatch,
+    priv subs: Map<str, Subscription> = Map.new<str, Subscription>(),
+    priv known: Map<str, Option<str>> = Map.new<str, Option<str>>(),
+    priv stopped: bool = false,
+    priv unread: bool = false,
+    priv ended: bool = false,
+}
+
+/// A new server object with no followers and no OS handles open.
+pub fn ShellEnv.new(setup: ShellSetup) -> ShellEnv {
+    ShellEnv { watch: EnvWatch.new(setup) }
+}
+
+/// Replaces the follower set: new or replaced entries hear their start, changed names hear
+/// already-read values, removed names are forgotten, and the watch follows the union.
+pub fn ShellEnv.follow(mut s: ShellEnv, followers: Vec<FollowerSpec>) -> Vec<FollowerCall> needs { std.sys.Fs, std.sys.Process } {
+    let calls = Vec.new<FollowerCall>()
+    if s.ended { return calls }
+    let next = Map.new<str, FollowerSpec>()
+    for spec in followers {
+        if !next.contains(spec.follower.clone()) { next.insert(spec.follower.clone(), spec.clone()) }
+    }
+    let current = s.subs.keys_view().to_vec()
+    for name in current {
+        if !next.contains(name.clone()) {
+            let _ = s.subs.remove(name.clone())
+            continue
+        }
+        let .Some(spec) = next.lookup(name.clone()) else { continue }
+        let .Some(existing) = s.subs.lookup(name.clone()) else { continue }
+        if existing.revision != spec.revision {
+            let _ = s.subs.remove(name.clone())
+        }
+    }
+    for follower in next.keys_view().to_vec() {
+        let .Some(spec) = next.lookup(follower.clone()) else { continue }
+        let incoming = to_set(spec.names)
+        if s.subs.lookup(follower.clone()) is .Some(existing) {
+            let before = existing.names
+            let newly = Set.new<str>()
+            for name in incoming.items_view() {
+                if !before.contains(name.clone()) { newly.insert(name.clone()) }
+            }
+            let mut_existing = Subscription { revision: existing.revision, names: incoming }
+            s.subs.insert(follower.clone(), move mut_existing)
+            for name in newly.items_view() {
+                if s.known.lookup(name.clone()) is .Some(value) && !s.stopped && !s.unread {
+                    calls.push(.Changed { follower: follower.clone(), name: name.clone(), value })
+                }
+            }
+            if (s.stopped || s.unread) && !newly.is_empty() {
+                calls.push(.NotFollowed { follower: follower.clone(), names: names_list(s.subs.lookup(follower.clone())) })
+            }
+        } else {
+            let names = to_set(spec.names)
+            s.subs.insert(follower.clone(), Subscription { revision: spec.revision, names: names.clone() })
+            if s.stopped || s.unread {
+                calls.push(.NotFollowed { follower: follower.clone(), names: names_list(s.subs.lookup(follower.clone())) })
+            } else {
+                calls.push(.NotFollowed { follower: follower.clone(), names: Vec.new<str>() })
+                for name in spec.names {
+                    if s.known.lookup(name.clone()) is .Some(value) {
+                        calls.push(.Changed { follower: follower.clone(), name: name.clone(), value })
+                    }
+                }
+            }
+        }
+    }
+    let union = Set.new<str>()
+    for subscription in s.subs.values_view() {
+        for name in subscription.names.items_view() { union.insert(name.clone()) }
+    }
+    for name in s.known.keys_view().to_vec() {
+        if !union.contains(name.clone()) { let _ = s.known.remove(name) }
+    }
+    if !s.stopped { s.watch.follow(union) }
+    calls
+}
+
+priv fn to_set(names: Vec<str>) -> Set<str> {
+    let set = Set.new<str>()
+    for name in names { let _ = set.insert(name.clone()) }
+    set
+}
+
+priv fn names_list(subscription: Option<Subscription>) -> Vec<str> {
+    let names = Vec.new<str>()
+    if subscription is .Some(value) {
+        for name in value.names.items_view() { names.push(name.clone()) }
+    }
+    names
+}
+
+/// Drains watch work: values go only to followers naming them, and failures/stops reach every follower.
+pub fn ShellEnv.pump(mut s: ShellEnv, now: u64) -> ShellEnvTick
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env, std.os.Libc }
+{
+    let calls = Vec.new<FollowerCall>()
+    let logs = Vec.new<str>()
+    if s.ended || s.stopped { return ShellEnvTick { calls, logs } }
+    let events = s.watch.pump(now)
+    for event in events {
+        match event {
+            .Changed { name, value } => {
+                s.known.insert(name.clone(), value.clone())
+                let wanted = name.clone()
+                for follower in s.subs.keys_view().to_vec() {
+                    if s.subs.lookup(follower.clone()) is .Some(subscription) && subscription.names.contains_str(wanted) {
+                        calls.push(.Changed { follower: follower.clone(), name: wanted.clone(), value: value.clone() })
+                    }
+                }
+            }
+            .Unread { line } => {
+                s.unread = true
+                s.known.clear()
+                logs.push(line.clone())
+                for follower in s.subs.keys_view().to_vec() {
+                    let subscription = s.subs.lookup(follower.clone())
+                    calls.push(.NotFollowed { follower: follower.clone(), names: names_list(subscription) })
+                }
+            }
+            .Resumed => {
+                s.unread = false
+                for follower in s.subs.keys_view().to_vec() {
+                    calls.push(.NotFollowed { follower: follower.clone(), names: Vec.new<str>() })
+                }
+            }
+            .Stopped { reason: _, line } => {
+                s.stopped = true
+                s.known.clear()
+                logs.push(line.clone())
+                for follower in s.subs.keys_view().to_vec() {
+                    let subscription = s.subs.lookup(follower.clone())
+                    calls.push(.NotFollowed { follower: follower.clone(), names: names_list(subscription) })
+                }
+            }
+        }
+    }
+    ShellEnvTick { calls, logs }
+}
+
+/// Ends the server object and closes its file and registry handles.
+pub fn ShellEnv.close(move s: ShellEnv) needs { std.sys.Fs, std.sys.Process } {
+    let ShellEnv { watch, .. } = move s
+    EnvWatch.close(move watch)
+}

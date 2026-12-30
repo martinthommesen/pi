@@ -1,0 +1,54 @@
+namespace pi.providers
+
+test "provider contracts declare the Roam v1 shapes and validate their wire arguments" {
+    let keys = contract(KEYS)?
+    assert keys.fingerprint == "8dacbaea2f3c0339" && keys.remote
+    let .Some(set_key) = keys.find("setKey") else { assert false; return }
+    assert keys.members[set_key].accepts(std.json.Value.parse(r#"{"provider":"p","value":"$KEY","revision":"r1"}"#)?)
+    assert !keys.members[set_key].accepts(std.json.Value.parse(r#"{"provider":"p","value":"","revision":"r1"}"#)?)
+    assert !keys.members[set_key].accepts(std.json.Value.parse(r#"{"provider":"p","value":"$KEY"}"#)?)
+    let .Some(set_header) = keys.find("setHeader") else { assert false; return }
+    assert keys.members[set_header].accepts(std.json.Value.parse(r#"{"provider":"p","name":"X-Token","value":null,"revision":"r1"}"#)?)
+    assert !keys.members[set_header].accepts(std.json.Value.parse(r#"{"provider":"p","name":"","value":null,"revision":"r1"}"#)?)
+    let .Some(values) = keys.find("values") else { assert false; return }
+    assert keys.members[values].accepts(std.json.Value.parse(r#"{"provider":"p"}"#)?)
+
+    let models = contract(MODEL_PROVIDER_MODELS)?
+    assert models.fingerprint == "2c35e69d242c8b38" && models.remote
+    assert models.find("models") is .Some(_) && models.find("providerName") is .Some(_)
+
+    let variables = contract(PROVIDER_VARIABLES)?
+    assert variables.fingerprint == "31951f5afc3e19e5" && !variables.remote
+    let .Some(read) = variables.find("read") else { assert false; return }
+    assert variables.members[read].accepts(std.json.Value.parse(r#"{"names":["KEY"]}"#)?)
+    assert !variables.members[read].accepts(std.json.Value.parse(r#"{"names":[1]}"#)?)
+
+    let setup = contract(PROVIDER_SETUP)?
+    assert setup.fingerprint == "8693e098695cf31f" && !setup.remote
+    assert setup.find("setup") is .Some(_)
+}
+
+test "wire shapes stay value-free and carry resolved auth only in request auth" {
+    assert pi.text(refreshed_at_json(.None), "kind") == "none"
+    assert pi.text(refreshed_at_json(.Never), "kind") == "never"
+    assert pi.count(refreshed_at_json(.Refreshed { at: 42 }), "at") == 42
+    assert pi.text(catalog_json(.Listed), "kind") == "listed"
+    let failed = catalog_json(.Failed {
+        message: pi.obj([("namespace", .Str("pi.providers")), ("key", .Str("boom")), ("params", pi.array([]))]),
+        details: "details",
+    })
+    assert pi.text(failed, "kind") == "failed" && pi.text(pi.field(failed, "message"), "key") == "boom"
+    let info = provider_info_json("anthropic", "Anthropic", "api_key", .SignedIn, .Listed)
+    assert pi.text(info, "providerType") == "anthropic" && pi.text(info, "status") == "signedIn"
+    assert pi.text(pi.field(info, "catalog"), "kind") == "listed"
+    let access = pi.ai.Access {
+        key: "sk-fake", source: "configured key", bearer: false,
+        headers: pi.obj([("X-Token", .Str("token"))]),
+    }
+    let auth = request_auth_json(access)
+    assert pi.text(pi.field(auth, "auth"), "apiKey") == "sk-fake"
+    assert pi.text(pi.field(pi.field(auth, "auth"), "headers"), "X-Token") == "token"
+    assert pi.text(auth, "source") == "configured key"
+    let view = model_view_json(pi.obj([("name", .Str("M"))]), .None, true)
+    assert pi.flag(view, "custom") && pi.field(view, "catalog").is_null()
+}

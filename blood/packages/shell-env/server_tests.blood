@@ -1,0 +1,199 @@
+namespace pi.shell_env
+
+priv fn cleanup_server(path: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.remove_tree(path)).is_err() { assert false }
+}
+
+priv fn workspace_server() -> str needs { std.sys.Fs, std.sys.Random, std.sys.Env } fails { std.sys.IoError, std.os.Errno } {
+    let raw = std.sys.Random.bytes(8)?
+    let dir = std.path.join_in(std.path.host_flavor(), std.sys.temp_dir(), "pi-shell-env-server-${std.enc.hex_str(raw.view_of())}")
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    dir
+}
+
+priv fn join_server(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+priv fn write_server(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, text)?
+}
+
+priv fn setup_server(dir: str) -> ShellSetup {
+    ShellSetup {
+        platform: "linux", shell: "/bin/sh", home: dir.clone(),
+        env: [("PATH", "/usr/bin:/bin"), ("HOME", dir.clone())],
+    }
+}
+
+priv fn spec(follower: str, revision: u64, names: Vec<str>) -> FollowerSpec {
+    FollowerSpec { follower: follower.clone(), revision, names: names.clone() }
+}
+
+priv fn append_calls(mut seen: Vec<FollowerCall>, calls: Vec<FollowerCall>) {
+    for call in calls { seen.push(call.clone()) }
+}
+
+priv fn same_names(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    for name in a {
+        let found = false
+        for other in b { if name == other { found = true } }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn has_changed(calls: [FollowerCall], follower: str, name: str, want: Option<str>) -> bool {
+    for call in calls {
+        if call is .Changed { follower: got_follower, name: got_name, value }
+            && got_follower == follower && got_name == name && value == want { return true }
+    }
+    false
+}
+
+priv fn has_not_followed(calls: [FollowerCall], follower: str, names: [str]) -> bool {
+    for call in calls {
+        if call is .NotFollowed { follower: got_follower, names: got_names }
+            && got_follower == follower && same_names(got_names, names) { return true }
+    }
+    false
+}
+
+priv fn wait_call(mut s: ShellEnv, mut seen: Vec<FollowerCall>, follower: str, name: str, want: Option<str>) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env, std.os.Libc }
+{
+    for _ in 0..100 {
+        let tick = s.pump(std.sys.Clock.now())
+        for call in tick.calls { seen.push(call.clone()) }
+        if has_changed(seen.view_of(), follower, name, want) { return true }
+        std.time.sleep(std.time.millis(20))
+    }
+    false
+}
+
+priv fn wait_not_followed(mut s: ShellEnv, mut seen: Vec<FollowerCall>, follower: str, names: Vec<str>) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env, std.os.Libc }
+{
+    for _ in 0..100 {
+        let tick = s.pump(std.sys.Clock.now())
+        for call in tick.calls { seen.push(call.clone()) }
+        if has_not_followed(seen.view_of(), follower, names.view_of()) { return true }
+        std.time.sleep(std.time.millis(20))
+    }
+    false
+}
+
+test "followers hear only their names, a late follower hears an already-read value, and changes reach both" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = workspace_server()?
+        defer cleanup_server(dir)
+        let profile = join_server(dir, ".profile")
+        write_server(profile, "export OPENAI_API_KEY=sk-1\nexport GEMINI_API_KEY=g-1\n")?
+        let s = ShellEnv.new(setup_server(dir))
+        defer s.close()
+        let seen = Vec.new<FollowerCall>()
+        append_calls(mut seen, s.follow([spec("test.a", 1, ["OPENAI_API_KEY"])]))
+        append_calls(mut seen, s.pump(std.sys.Clock.now()).calls)
+        assert has_changed(seen.clone(), "test.a", "OPENAI_API_KEY", .Some("sk-1"))
+        assert !has_changed(seen.clone(), "test.a", "GEMINI_API_KEY", .Some("g-1"))
+        let late = s.follow([spec("test.a", 1, ["OPENAI_API_KEY"]), spec("test.b", 1, ["OPENAI_API_KEY"])])
+        assert has_not_followed(late.clone(), "test.b", Vec.new<str>())
+        assert has_changed(late, "test.b", "OPENAI_API_KEY", .Some("sk-1"))
+        write_server(profile, "export OPENAI_API_KEY=sk-2\nexport GEMINI_API_KEY=g-2\n")?
+        assert wait_call(mut s, mut seen, "test.a", "OPENAI_API_KEY", .Some("sk-2"))
+        assert wait_call(mut s, mut seen, "test.b", "OPENAI_API_KEY", .Some("sk-2"))
+        assert !has_changed(seen.clone(), "test.a", "GEMINI_API_KEY", .Some("g-2"))
+        let c_calls = s.follow([spec("test.a", 1, ["OPENAI_API_KEY"]), spec("test.b", 1, ["OPENAI_API_KEY"]), spec("test.c", 1, ["GEMINI_API_KEY"])])
+        let after = s.pump(std.sys.Clock.now()).calls
+        append_calls(mut seen, c_calls)
+        append_calls(mut seen, after)
+        assert has_changed(seen, "test.c", "GEMINI_API_KEY", .Some("g-2"))
+    }
+}
+
+test "a variable nobody follows is forgotten, and a replaced follower is told the value already read" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = workspace_server()?
+        defer cleanup_server(dir)
+        let profile = join_server(dir, ".profile")
+        write_server(profile, "export OPENAI_API_KEY=sk-1\n")?
+        let s = ShellEnv.new(setup_server(dir))
+        defer s.close()
+        let seen = Vec.new<FollowerCall>()
+        append_calls(mut seen, s.follow([spec("test.a", 1, ["OPENAI_API_KEY"])]))
+        append_calls(mut seen, s.pump(std.sys.Clock.now()).calls)
+        let replaced = s.follow([spec("test.a", 2, ["OPENAI_API_KEY"])])
+        assert has_not_followed(replaced.clone(), "test.a", Vec.new<str>())
+        assert has_changed(replaced, "test.a", "OPENAI_API_KEY", .Some("sk-1"))
+        let _ = s.follow(Vec.new<FollowerSpec>())
+        write_server(profile, "export OPENAI_API_KEY=sk-2\n")?
+        let before = s.pump(std.sys.Clock.now()).calls
+        assert before.is_empty()
+        let again = Vec.new<FollowerCall>()
+        append_calls(mut again, s.follow([spec("test.a", 3, ["OPENAI_API_KEY"])]))
+        append_calls(mut again, s.pump(std.sys.Clock.now()).calls)
+        assert has_changed(again, "test.a", "OPENAI_API_KEY", .None) == false
+        assert has_changed(again, "test.a", "OPENAI_API_KEY", .Some("sk-2"))
+    }
+}
+
+test "a read failure while watched stops every follower, never replays old values, and a good read resumes" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = workspace_server()?
+        defer cleanup_server(dir)
+        let profile = join_server(dir, ".profile")
+        write_server(profile, "export OPENAI_API_KEY=sk-1\n")?
+        let s = ShellEnv.new(setup_server(dir))
+        defer s.close()
+        let seen = Vec.new<FollowerCall>()
+        append_calls(mut seen, s.follow([spec("test.a", 1, ["OPENAI_API_KEY"])]))
+        append_calls(mut seen, s.pump(std.sys.Clock.now()).calls)
+        write_server(profile, "exit 1\n")?
+        assert wait_not_followed(mut s, mut seen, "test.a", ["OPENAI_API_KEY"])
+        let before_new = seen.len()
+        let b_calls = s.follow([spec("test.a", 1, ["OPENAI_API_KEY"]), spec("test.b", 1, ["OPENAI_API_KEY"])])
+        append_calls(mut seen, b_calls)
+        assert has_not_followed(seen[before_new..seen.len()].to_vec(), "test.b", ["OPENAI_API_KEY"])
+        assert !has_changed(seen[before_new..seen.len()].to_vec(), "test.b", "OPENAI_API_KEY", .Some("sk-1"))
+        write_server(profile, "export OPENAI_API_KEY=sk-3\n")?
+        assert wait_call(mut s, mut seen, "test.a", "OPENAI_API_KEY", .Some("sk-3"))
+        assert wait_call(mut s, mut seen, "test.b", "OPENAI_API_KEY", .Some("sk-3"))
+        assert wait_not_followed(mut s, mut seen, "test.a", Vec.new<str>())
+        assert wait_not_followed(mut s, mut seen, "test.b", Vec.new<str>())
+    }
+}
+
+test "a watch stopped after two failures tells later followers they are not followed until a reload" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = workspace_server()?
+        defer cleanup_server(dir)
+        let bad = ShellSetup {
+            platform: "linux", shell: "/no/such/shell", home: dir.clone(), env: [("PATH", "/usr/bin:/bin")],
+        }
+        let s = ShellEnv.new(bad)
+        defer s.close()
+        let seen = Vec.new<FollowerCall>()
+        append_calls(mut seen, s.follow([spec("test.a", 1, ["OPENAI_API_KEY"])]))
+        let tick = s.pump(std.sys.Clock.now())
+        append_calls(mut seen, tick.calls)
+        assert tick.logs.len() == 1 && tick.logs[0].contains("the login shell could not be read")
+        assert has_not_followed(seen.clone(), "test.a", ["OPENAI_API_KEY"])
+        let later = s.follow([spec("test.a", 1, ["OPENAI_API_KEY"]), spec("test.b", 1, ["GEMINI_API_KEY"])])
+        assert has_not_followed(later, "test.b", ["GEMINI_API_KEY"])
+        let empty = s.pump(std.sys.Clock.now())
+        assert empty.calls.is_empty() && empty.logs.is_empty()
+        let profile = join_server(dir, ".profile")
+        write_server(profile, "export OPENAI_API_KEY=sk-reload\n")?
+        let reloaded = ShellEnv.new(setup_server(dir))
+        defer reloaded.close()
+        let calls = Vec.new<FollowerCall>()
+        append_calls(mut calls, reloaded.follow([spec("test.a", 1, ["OPENAI_API_KEY"])]))
+        append_calls(mut calls, reloaded.pump(std.sys.Clock.now()).calls)
+        assert has_changed(calls, "test.a", "OPENAI_API_KEY", .Some("sk-reload"))
+    }
+}

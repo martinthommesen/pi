@@ -1,0 +1,374 @@
+namespace pi.shell_env
+
+priv fn cleanup_watch(path: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.remove_tree(path)).is_err() { assert false }
+}
+
+priv fn workspace_watch() -> str needs { std.sys.Fs, std.sys.Random, std.sys.Env } fails { std.sys.IoError, std.os.Errno } {
+    let raw = std.sys.Random.bytes(8)?
+    let dir = std.path.join_in(std.path.host_flavor(), std.sys.temp_dir(), "pi-shell-env-watch-${std.enc.hex_str(raw.view_of())}")
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    dir
+}
+
+priv fn join_watch(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+priv fn write_watch(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, text)?
+}
+
+priv fn set_of_watch(values: [str]) -> Set<str> {
+    let set = Set.new<str>()
+    for value in values { let _ = set.insert(value.clone()) }
+    set
+}
+
+priv fn sh_setup(dir: str) -> ShellSetup {
+    ShellSetup {
+        platform: "linux", shell: "/bin/sh", home: dir.clone(),
+        env: [("PATH", "/usr/bin:/bin"), ("HOME", dir.clone())],
+    }
+}
+
+priv fn append_events(mut seen: Vec<WatchEvent>, events: Vec<WatchEvent>) {
+    for event in events { seen.push(event.clone()) }
+}
+
+priv fn changed_is(events: [WatchEvent], name: str, want: Option<str>) -> bool {
+    for event in events {
+        if event is .Changed { name: got_name, value } && got_name == name && value == want { return true }
+    }
+    false
+}
+
+priv fn has_kind(events: [WatchEvent], kind: str) -> bool {
+    for event in events {
+        let found = if kind == "unread" { event is .Unread { .. } }
+            else if kind == "resumed" { event is .Resumed }
+            else if kind == "stopped" { event is .Stopped { .. } }
+            else { false }
+        if found { return true }
+    }
+    false
+}
+
+priv fn wait_changed(mut w: EnvWatch, mut seen: Vec<WatchEvent>, name: str, want: Option<str>) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env, std.os.Libc }
+{
+    for _ in 0..100 {
+        let events = w.pump(std.sys.Clock.now())
+        for event in events { seen.push(event.clone()) }
+        if changed_is(seen.view_of(), name, want) { return true }
+        std.time.sleep(std.time.millis(20))
+    }
+    false
+}
+
+priv fn wait_kind(mut w: EnvWatch, mut seen: Vec<WatchEvent>, kind: str) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env, std.os.Libc }
+{
+    for _ in 0..100 {
+        let events = w.pump(std.sys.Clock.now())
+        for event in events { seen.push(event.clone()) }
+        if has_kind(seen.view_of(), kind) { return true }
+        std.time.sleep(std.time.millis(20))
+    }
+    false
+}
+
+priv fn drain_unrelated(mut w: EnvWatch)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env, std.os.Libc }
+{
+    for _ in 0..10 {
+        let _ = w.pump(std.sys.Clock.now())
+        std.time.sleep(std.time.millis(20))
+    }
+}
+
+priv fn utf16le_ascii(bytes: Vec<u8>) -> str {
+    let low = Vec.new<u8>()
+    let at = 0u64
+    while at + 1 < bytes.len() {
+        low.push(bytes[at])
+        at += 2
+    }
+    std.text.from_utf8_lossy(low.view_of())
+}
+
+test "the first read tells every followed variable, then a file change reads only what changed" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = workspace_watch()?
+        defer cleanup_watch(dir)
+        let profile = join_watch(dir, ".profile")
+        write_watch(profile, "export OPENAI_API_KEY=sk-1\n")?
+        let w = EnvWatch.new(sh_setup(dir))
+        defer w.close()
+        w.follow(set_of_watch(["OPENAI_API_KEY", "ANTHROPIC_API_KEY"]))
+        let seen = Vec.new<WatchEvent>()
+        append_events(mut seen, w.pump(std.sys.Clock.now()))
+        assert changed_is(seen.clone(), "OPENAI_API_KEY", .Some("sk-1"))
+        assert changed_is(seen.clone(), "ANTHROPIC_API_KEY", .None)
+        let before = seen.len()
+        write_watch(profile, "export OPENAI_API_KEY=sk-2\n")?
+        assert wait_changed(mut w, mut seen, "OPENAI_API_KEY", .Some("sk-2"))
+        let mut_count = 0u64
+        for i in before..seen.len() {
+            if seen[i] is .Changed { name: got, value: _ } && got == "ANTHROPIC_API_KEY" { mut_count += 1 }
+        }
+        assert mut_count == 0
+    }
+}
+
+test "a read failure while watched says unread once, and the next good read tells every value then resumed" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = workspace_watch()?
+        defer cleanup_watch(dir)
+        let profile = join_watch(dir, ".profile")
+        write_watch(profile, "export OPENAI_API_KEY=sk-1\n")?
+        let w = EnvWatch.new(sh_setup(dir))
+        defer w.close()
+        w.follow(set_of_watch(["OPENAI_API_KEY", "GEMINI_API_KEY"]))
+        let seen = Vec.new<WatchEvent>()
+        append_events(mut seen, w.pump(std.sys.Clock.now()))
+        write_watch(profile, "exit 1\n")?
+        assert wait_kind(mut w, mut seen, "unread")
+        let before = seen.len()
+        write_watch(profile, "export OPENAI_API_KEY=sk-3\n")?
+        assert wait_kind(mut w, mut seen, "resumed")
+        assert changed_is(seen[before..seen.len()].to_vec(), "OPENAI_API_KEY", .Some("sk-3"))
+        let resumed_at = {
+            let at = 0u64
+            for i in before..seen.len() { if seen[i] is .Resumed { at = i } }
+            at
+        }
+        let value_at = {
+            let at = 0u64
+            for i in before..seen.len() {
+                if seen[i] is .Changed { name: got, value: _ } && got == "OPENAI_API_KEY" { at = i }
+            }
+            at
+        }
+        assert value_at < resumed_at
+        let unread_logs = {
+            let count = 0u64
+            for event in seen.clone() {
+                if event is .Unread { line } && line == "shell-env: the login shell could not be read" { count += 1 }
+            }
+            count
+        }
+        assert unread_logs == 1
+    }
+}
+
+test "a first read that fails starts over once, then stops with one fixed log line" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = workspace_watch()?
+        defer cleanup_watch(dir)
+        let setup = ShellSetup {
+            platform: "linux", shell: "/no/such/shell", home: dir.clone(), env: [("PATH", "/usr/bin:/bin")],
+        }
+        let w = EnvWatch.new(setup)
+        defer w.close()
+        w.follow(set_of_watch(["OPENAI_API_KEY"]))
+        let seen = w.pump(std.sys.Clock.now())
+        let stopped = 0u64
+        for event in seen {
+            if event is .Stopped { reason, line } {
+                stopped += 1
+                assert reason is .Unread
+                assert line == "shell-env: the login shell could not be read; changes of the followed variables are not picked up until the shell environment plugin starts again (a reload or the server's start)"
+            }
+        }
+        assert stopped == 1
+    }
+}
+
+test "a shell that is not read stops at once with its name" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = workspace_watch()?
+        defer cleanup_watch(dir)
+        let setup = ShellSetup {
+            platform: "linux", shell: "/opt/homebrew/bin/nu", home: dir.clone(), env: [("PATH", "/usr/bin:/bin")],
+        }
+        let w = EnvWatch.new(setup)
+        defer w.close()
+        w.follow(set_of_watch(["OPENAI_API_KEY"]))
+        let seen = w.pump(std.sys.Clock.now())
+        let stopped = 0u64
+        for event in seen {
+            if event is .Stopped { reason, line } {
+                stopped += 1
+                assert reason is .Skipped { shell: "nu" }
+                assert line.contains("the login shell nu is not read")
+            }
+        }
+        assert stopped == 1
+    }
+}
+
+test "folder roots use the nearest existing parent and stamps compare field by field" {
+    provide { std.sys.Host } {
+        let dir = workspace_watch()?
+        defer cleanup_watch(dir)
+        let missing = join_watch(join_watch(dir, ".config"), "fish")
+        assert folder_root(missing) is .Ok { value } && value == dir
+        std.sys.Fs.make_dir_all(join_watch(missing, "conf.d"))?
+        assert folder_root(missing) is .Ok { value: got } && got == missing
+        write_watch(join_watch(missing, "conf.d/keys.fish"), "set -gx A 1\n")?
+        let folder = stamp_of(join_watch(missing, "conf.d"))
+        let .Folder { entries } = folder else { assert false; return }
+        assert entries.len() == 1 && entries[0] == "keys.fish"
+        let file = join_watch(missing, "conf.d/keys.fish")
+        let first = stamp_of(file)
+        let second = stamp_of(file)
+        assert same_stamp(first, second)
+        write_watch(file, "set -gx A 2\n")?
+        assert !same_stamp(first, stamp_of(join_watch(missing, "conf.d/keys.fish")))
+        assert same_optional_stamp(.None, .None) && !same_optional_stamp(.None, .Some(.None))
+    }
+}
+
+test "the registry helper script reads no value and its command is encoded UTF-16LE PowerShell" {
+    let script = registry_watch_script()
+    assert script.contains("RegNotifyChangeKeyValue")
+    assert script.contains("[Microsoft.Win32.Registry]::CurrentUser")
+    assert script.contains("SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment")
+    assert !script.contains("SYSTEM\\\\CurrentControlSet")
+    assert !script.contains("GetValue") && !script.contains("Get-ItemProperty") && !script.contains("GetEnvironmentVariable")
+    assert !script.contains("Start-Sleep")
+    let args = registry_watch_args()
+    assert args.len() == 5 && args[0] == "powershell.exe" && args[1] == "-NoProfile"
+    assert args[2] == "-NonInteractive" && args[3] == "-EncodedCommand"
+    let decoded = std.enc.base64_decode_vec(args[4].clone(), .Standard)?
+    assert decoded.len() == script.len * 2
+    assert decoded[0] == 36u8 && decoded[1] == 0u8
+    let runtime = utf16le_ascii(decoded)
+    assert runtime == script
+    assert runtime.contains("SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment")
+}
+
+test "losing the last follower resets all watch state, including retry and retrace state" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = workspace_watch()?
+        defer cleanup_watch(dir)
+        let profile = join_watch(dir, ".profile")
+        write_watch(profile, "export OPENAI_API_KEY=sk-1\n")?
+        let w = EnvWatch.new(sh_setup(dir))
+        defer w.close()
+        w.follow(set_of_watch(["OPENAI_API_KEY"]))
+        let seen = Vec.new<WatchEvent>()
+        append_events(mut seen, w.pump(std.sys.Clock.now()))
+        write_watch(profile, "export OPENAI_API_KEY=sk-2\n")?
+        assert wait_changed(mut w, mut seen, "OPENAI_API_KEY", .Some("sk-2"))
+        w.retried = true
+        w.retrace = true
+        w.want_compare = true
+        w.want_read = true
+        w.unread = true
+        w.settle_until = .Some(123u64)
+        w.follow(set_of_watch([]))
+        assert w.names.is_empty() && w.roots.is_empty() && w.root_ids.is_empty() && w.targets.is_empty()
+        assert w.traced.is_none() && w.stamps.is_empty() && w.changed_last.is_empty()
+        assert w.settle_until.is_none() && !w.want_read && !w.want_compare && !w.retrace
+        assert !w.unread && !w.retried && !w.ended
+        assert w.last.is_empty()
+
+        let bad = EnvWatch.new(ShellSetup {
+            platform: "linux", shell: "/no/such/shell", home: dir.clone(), env: [("PATH", "/usr/bin:/bin")],
+        })
+        defer bad.close()
+        bad.follow(set_of_watch(["OPENAI_API_KEY"]))
+        let stopped = bad.pump(std.sys.Clock.now())
+        assert has_kind(stopped, "stopped") && bad.retried && bad.ended
+        bad.follow(set_of_watch([]))
+        assert !bad.retried && !bad.ended && !bad.want_read && !bad.want_compare && !bad.retrace
+    }
+}
+
+test "unrelated sibling changes are not relevant and do not delay updates" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = workspace_watch()?
+        defer cleanup_watch(dir)
+        let profile = join_watch(dir, ".profile")
+        let sibling = join_watch(dir, ".other")
+        write_watch(profile, "export OPENAI_API_KEY=sk-1\n")?
+        let w = EnvWatch.new(sh_setup(dir))
+        defer w.close()
+        w.follow(set_of_watch(["OPENAI_API_KEY"]))
+        let seen = Vec.new<WatchEvent>()
+        append_events(mut seen, w.pump(std.sys.Clock.now()))
+        assert relevant(w, profile)
+        assert relevant(w, dir)
+        assert !relevant(w, sibling)
+        write_watch(sibling, "unrelated\n")?
+        drain_unrelated(mut w)
+        assert w.settle_until.is_none() && !w.want_compare
+        let temp = join_watch(dir, ".profile.tmp")
+        write_watch(temp, "export OPENAI_API_KEY=sk-2\n")?
+        std.sys.Fs.rename(temp, profile)?
+        assert wait_changed(mut w, mut seen, "OPENAI_API_KEY", .Some("sk-2"))
+    }
+}
+
+test "watch paths retain unchanged roots and retrace when a root directory is replaced" {
+    provide { std.sys.Host } {
+        let dir = workspace_watch()?
+        defer cleanup_watch(dir)
+        let a = join_watch(dir, "a")
+        let b = join_watch(dir, "b")
+        std.sys.Fs.create_dir_mode(a, 0o700)?
+        std.sys.Fs.create_dir_mode(b, 0o700)?
+        let file_a = join_watch(a, ".profile")
+        let file_b = join_watch(b, ".profile")
+        write_watch(file_a, "export OPENAI_API_KEY=sk-a\n")?
+        write_watch(file_b, "export OPENAI_API_KEY=sk-b\n")?
+        let w = EnvWatch.new(sh_setup(dir))
+        defer w.close()
+        let .Ok(_) = watch_paths(mut w, [file_a.clone()], []) else { assert false; return }
+        let .Some(id_a) = w.roots.lookup(a) else { assert false; return }
+        let .Ok(_) = watch_paths(mut w, [file_a.clone(), file_b], []) else { assert false; return }
+        assert w.roots.lookup(a) == .Some(id_a)
+        let moved = join_watch(dir, "a-old")
+        std.sys.Fs.rename(a, moved)?
+        std.sys.Fs.create_dir_mode(a, 0o700)?
+        write_watch(file_a, "export OPENAI_API_KEY=sk-new\n")?
+        let .Ok(stamps) = watch_paths(mut w, [file_a], []) else { assert false; return }
+        assert w.roots.lookup(a) is .Some(_)
+        assert w.roots.lookup(b).is_none()
+        assert w.root_ids.lookup(a) is .Some(_)
+        let .Some(stamp) = stamps.lookup(join_watch(a, ".profile")) else { assert false; return }
+        assert stamp is .File { .. }
+    }
+}
+
+test "replacing a watched home directory retraces and reads its new startup file" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = workspace_watch()?
+        defer cleanup_watch(dir)
+        let home = join_watch(dir, "home")
+        std.sys.Fs.create_dir_mode(home, 0o700)?
+        write_watch(join_watch(home, ".profile"), "export OPENAI_API_KEY=sk-old\n")?
+        let setup = ShellSetup {
+            platform: "linux", shell: "/bin/sh", home: home.clone(),
+            env: [("PATH", "/usr/bin:/bin"), ("HOME", home.clone())],
+        }
+        let w = EnvWatch.new(setup)
+        defer w.close()
+        w.follow(set_of_watch(["OPENAI_API_KEY"]))
+        let seen = Vec.new<WatchEvent>()
+        append_events(mut seen, w.pump(std.sys.Clock.now()))
+        assert changed_is(seen.clone(), "OPENAI_API_KEY", .Some("sk-old"))
+        std.sys.Fs.rename(home, join_watch(dir, "home-old"))?
+        std.sys.Fs.create_dir_mode(home, 0o700)?
+        write_watch(join_watch(home, ".profile"), "export OPENAI_API_KEY=sk-new\n")?
+        assert wait_changed(mut w, mut seen, "OPENAI_API_KEY", .Some("sk-new"))
+    }
+}

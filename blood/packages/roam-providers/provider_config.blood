@@ -1,0 +1,616 @@
+// Revision-bound configured keys and headers for one model provider: key value/header edits bind to a
+// configuration revision, problems remember the revision they were met at, and status/source info stay value-free.
+namespace pi.providers
+
+pub const NO_CONFIG: str = ""
+
+@derive(Show, Eq, Copy)
+pub enum ProviderStatus { SignedIn, SignInAgain }
+
+@derive(Show, Eq)
+pub enum LoginSourceInfo {
+    Stored,
+    ConfigValue { where_file: bool, variables: Vec<str>, command: bool },
+    None,
+}
+
+pub struct KeyRowInfo {
+    pub key_from: KeyFrom,
+    pub key_variables: Vec<str>,
+    pub key_command: bool,
+    pub key_digest: str,
+}
+
+pub struct ProblemRecord {
+    pub problem: KeyProblem,
+    pub revision: str,
+}
+
+pub struct ProviderKeyConfig {
+    pub revision: str = NO_CONFIG,
+    pub key_from: KeyFrom = .Secret,
+    pub key_value: str = "",
+    pub headers: Vec<StoredHeader> = [],
+    pub auth_header: bool = false,
+    pub failed_at: u64 = 0,
+    pub problem: Option<ProblemRecord> = .None,
+    pub connection: std.json.Value = .Null,
+    pub models: Vec<std.json.Value> = [],
+    pub overrides: Map<str, std.json.Value> = Map.new<str, std.json.Value>(),
+}
+
+pub enum RequestOutcome {
+    Access { access: pi.ai.Access },
+    Problem { problem: KeyProblem },
+    Waiting { names: Vec<str> },
+    Cancelled,
+    Stale,
+    Refused { error: pi.core.Error },
+}
+
+/// A new provider configuration with no revision, a stored key source, and no problem.
+pub fn ProviderKeyConfig.new() -> ProviderKeyConfig { ProviderKeyConfig { connection: pi.obj([]) } }
+
+pub struct RouteModel {
+    pub model: str,
+    pub base_url: Option<str> = .None,
+    pub api: Option<str> = .None,
+}
+
+pub struct Route {
+    pub base_url: Option<str> = .None,
+    pub api: Option<str> = .None,
+    pub models: Vec<RouteModel> = [],
+}
+
+/// The wire shape of `Route`.
+pub fn route_json(route: Route) -> std.json.Value {
+    let fields = Vec.new<(str, std.json.Value)>()
+    if route.base_url is .Some(url) { fields.push(("baseUrl", .Str(url.clone()))) }
+    if route.api is .Some(api) { fields.push(("api", .Str(api.clone()))) }
+    let models = Vec.new<std.json.Value>()
+    for model in route.models {
+        let item = Vec.new<(str, std.json.Value)>()
+        item.push(("model", .Str(model.model.clone())))
+        if model.base_url is .Some(url) { item.push(("baseUrl", .Str(url.clone()))) }
+        if model.api is .Some(api) { item.push(("api", .Str(api.clone()))) }
+        models.push(pi.obj(move item))
+    }
+    fields.push(("models", pi.array(move models)))
+    pi.obj(move fields)
+}
+
+/// Parses a `Route` wire object.
+pub fn route_from_json(value: std.json.Value) -> Route {
+    let base_url = optional_text(value, "baseUrl")
+    let api = optional_text(value, "api")
+    let models = Vec.new<RouteModel>()
+    for item in pi.items(pi.field(value, "models")) {
+        models.push(RouteModel {
+            model: pi.text(item, "model"),
+            base_url: optional_text(item, "baseUrl"),
+            api: optional_text(item, "api"),
+        })
+    }
+    Route { base_url, api, models }
+}
+
+fn optional_text(value: std.json.Value, key: str) -> Option<str> {
+    if value.get_view(key) is .Some(found) && found.as_str() is .Some(text) && !text.is_empty() {
+        return .Some(text.clone())
+    }
+    .None
+}
+
+/// The route of a configuration entry: its own address/API and each model's where it differs.
+pub fn route_of_entry(entry: std.json.Value) -> Route {
+    let base_url = optional_text(entry, "baseUrl")
+    let api = optional_text(entry, "api")
+    let models = Vec.new<RouteModel>()
+    for model in pi.items(pi.field(entry, "models")) {
+        let id = pi.text(model, "id")
+        let own_base = optional_text(model, "baseUrl")
+        let own_api = optional_text(model, "api")
+        let base: Option<str> = if own_base == base_url { Option.None } else { own_base }
+        let model_api: Option<str> = if own_api == api { Option.None } else { own_api }
+        if base.is_some() || model_api.is_some() {
+            models.push(RouteModel { model: id, base_url: base, api: model_api })
+        }
+    }
+    Route { base_url, api, models }
+}
+
+/// The wire shape of a stored configuration row.
+pub fn stored_header_json(header: StoredHeader) -> std.json.Value {
+    pi.obj([
+        ("name", .Str(header.name.clone())),
+        ("kind", .Str(if header.kind is .Plain { "plain" } else { "config-value" })),
+        ("value", .Str(header.value.clone())),
+    ])
+}
+
+/// Parses one stored header row.
+pub fn stored_header_from_json(value: std.json.Value) -> StoredHeader {
+    StoredHeader {
+        name: pi.text(value, "name"),
+        kind: if pi.text(value, "kind") == "config-value" { .ConfigValue } else { .Plain },
+        value: pi.text(value, "value"),
+    }
+}
+
+/// A map of JSON values as an object, keys in map order.
+pub fn map_json(values: Map<str, std.json.Value>) -> std.json.Value {
+    let fields = Vec.new<(str, std.json.Value)>()
+    for pair in values.entries() { fields.push((pair.0.clone(), pair.1.clone())) }
+    pi.obj(move fields)
+}
+
+/// A JSON object as a map; other values become an empty map.
+pub fn object_map(value: std.json.Value) -> Map<str, std.json.Value> {
+    let result = Map.new<str, std.json.Value>()
+    if value.is_object() {
+        for key in pi.keys(value) { result.insert(key.clone(), pi.field(value, key)) }
+    }
+    result
+}
+
+/// This configuration's connection object.
+pub fn connection_of(c: ProviderKeyConfig) -> std.json.Value {
+    if c.connection.is_object() { c.connection.clone() } else { pi.obj([]) }
+}
+
+priv fn entry_parts(
+    connection: std.json.Value, models: Vec<std.json.Value>, overrides: Map<str, std.json.Value>,
+) -> std.json.Value {
+    let fields = Vec.new<(str, std.json.Value)>()
+    for key in pi.keys(connection) {
+        if key != "models" && key != "modelOverrides" {
+            fields.push((key.clone(), pi.field(connection, key)))
+        }
+    }
+    if !models.is_empty() { fields.push(("models", pi.array(models.clone()))) }
+    if !overrides.is_empty() { fields.push(("modelOverrides", map_json(overrides))) }
+    pi.obj(move fields)
+}
+
+/// This configuration as pi's provider entry, without key or provider headers.
+pub fn entry_of(c: ProviderKeyConfig) -> std.json.Value {
+    entry_parts(connection_of(c), c.models, c.overrides)
+}
+
+/// The route this configuration gives requests.
+pub fn ProviderKeyConfig.route(c: ProviderKeyConfig) -> Route {
+    route_of_entry(entry_of(c))
+}
+
+priv fn own_routes(route: Route) -> Map<str, RouteModel> {
+    let out = Map.new<str, RouteModel>()
+    for model in route.models {
+        let base: Option<str> = if model.base_url == route.base_url { Option.None } else { model.base_url.clone() }
+        let api: Option<str> = if model.api == route.api { Option.None } else { model.api.clone() }
+        if base.is_some() || api.is_some() {
+            out.insert(model.model.clone(), RouteModel { model: model.model.clone(), base_url: base, api })
+        }
+    }
+    out
+}
+
+/// Whether two routes send requests to the same places, models in any order.
+pub fn same_route(a: Route, b: Route) -> bool {
+    if a.base_url != b.base_url || a.api != b.api { return false }
+    let left = own_routes(a)
+    let right = own_routes(b)
+    if left.len() != right.len() { return false }
+    for pair in left.entries() {
+        let one = pair.1
+        let .Some(other) = right.lookup(pair.0.clone()) else { return false }
+        if one.base_url != other.base_url || one.api != other.api { return false }
+    }
+    true
+}
+
+priv fn invalid_config(message: str) -> pi.core.Error {
+    pi.core.Error { code: "invalid/args", message: "providers: $message" }
+}
+
+priv fn remove_field(value: std.json.Value, name: str) -> std.json.Value {
+    pi.without(value, [name.clone()])
+}
+
+/// Changes connection fields (`null` clears one) under a new revision, dropping any request problem.
+pub fn ProviderKeyConfig.set_connection(
+    mut c: ProviderKeyConfig, patch: std.json.Value,
+) -> str needs { std.sys.Random } fails { pi.core.Error } {
+    if !patch.is_object() { fail invalid_config("a connection patch must be an object") }
+    let connection = connection_of(c)
+    let auth_header = c.auth_header
+    for key in pi.keys(patch) {
+        if key != "baseUrl" && key != "api" && key != "compat" && key != "authHeader" {
+            fail invalid_config("a connection patch has an unknown field")
+        }
+        let value = pi.field(patch, key)
+        if value.is_null() {
+            connection = remove_field(connection, key)
+            if key == "authHeader" { auth_header = false }
+        } else {
+            if key == "baseUrl" {
+                let text = value.as_str() ?? ""
+                if text.is_empty() || text.len > 2000 { fail invalid_config("baseUrl must be a non-empty string") }
+            } else if key == "api" {
+                let text = value.as_str() ?? ""
+                if text.is_empty() || text.len > 100 { fail invalid_config("api must be a non-empty string") }
+            } else if key == "compat" {
+                if !value.is_object() { fail invalid_config("compat must be an object") }
+            } else if key == "authHeader" {
+                if value.as_bool().is_none() { fail invalid_config("authHeader must be a boolean") }
+                auth_header = value.as_bool() ?? false
+            }
+            connection = pi.extend(connection, [(key.clone(), value.clone())])
+        }
+    }
+    match app_config_problem(entry_parts(connection, c.models, c.overrides)) {
+        .Some(reason) => fail invalid_config(reason)
+        .None => ()
+    }
+    let next = pi.uuid()?
+    c.connection = connection
+    c.auth_header = auth_header
+    c.revision = next.clone()
+    c.problem = .None
+    next
+}
+
+/// Sets or removes custom model `model` under a new revision, dropping any request problem.
+pub fn ProviderKeyConfig.set_model(
+    mut c: ProviderKeyConfig, model: str, definition: Option<std.json.Value>,
+) -> str needs { std.sys.Random } fails { pi.core.Error } {
+    if definition is .Some(value) {
+        if !value.is_object() { fail invalid_config("a model definition must be an object") }
+        if pi.text(value, "id") != model { fail invalid_config("a model's id must match the model named") }
+        if pi.has(value, "apiKey") || pi.has(value, "oauth") {
+            fail invalid_config("a model cannot hold a credential")
+        }
+        let headers = pi.field(value, "headers")
+        if headers.is_object() {
+            for key in pi.keys(headers) {
+                let header = pi.field(headers, key)
+                if header.as_str() is .Some(text) && is_reference(text) {
+                    fail invalid_config("a model's headers take plain values only")
+                }
+            }
+        }
+    }
+    let out = Vec.new<std.json.Value>()
+    let replaced = false
+    for existing in c.models {
+        if pi.text(existing, "id") == model {
+            if !replaced && definition is .Some(value) { out.push(value.clone()) }
+            replaced = true
+        } else { out.push(existing.clone()) }
+    }
+    if !replaced && definition is .Some(value) { out.push(value.clone()) }
+    match app_config_problem(entry_parts(c.connection, out, c.overrides)) {
+        .Some(reason) => fail invalid_config(reason)
+        .None => ()
+    }
+    let next = pi.uuid()?
+    c.models = out
+    c.revision = next.clone()
+    c.problem = .None
+    next
+}
+
+/// Changes one model's override field by field (`null` removes a field) under a new revision.
+pub fn ProviderKeyConfig.set_override(
+    mut c: ProviderKeyConfig, model: str, patch: std.json.Value,
+) -> str needs { std.sys.Random } fails { pi.core.Error } {
+    if !patch.is_object() { fail invalid_config("an override patch must be an object") }
+    if pi.has(patch, "apiKey") || pi.has(patch, "oauth") { fail invalid_config("an override cannot hold a credential") }
+    let headers = pi.field(patch, "headers")
+    if headers.is_object() {
+        for key in pi.keys(headers) {
+            let header = pi.field(headers, key)
+            if header.as_str() is .Some(text) && is_reference(text) {
+                fail invalid_config("a model override's headers take plain values only")
+            }
+        }
+    }
+    let base = match c.overrides.lookup(model.clone()) {
+        .Some(found) => if found.is_object() { found.clone() } else { pi.obj([]) }
+        .None => pi.obj([])
+    }
+    let next_override = base.clone()
+    let mut_base = next_override
+    for key in pi.keys(patch) {
+        let value = pi.field(patch, key)
+        if value.is_null() { mut_base = remove_field(mut_base, key) }
+        else { mut_base = pi.extend(mut_base, [(key.clone(), value.clone())]) }
+    }
+    let mut_overrides = c.overrides.clone()
+    if pi.keys(mut_base).len == 0 { let _ = mut_overrides.remove(model.clone()) }
+    else { mut_overrides.insert(model.clone(), mut_base) }
+    match app_config_problem(entry_parts(c.connection, c.models, mut_overrides)) {
+        .Some(reason) => fail invalid_config(reason)
+        .None => ()
+    }
+    let next = pi.uuid()?
+    c.overrides = mut_overrides
+    c.revision = next.clone()
+    c.problem = .None
+    next
+}
+
+/// Replaces the configuration with pi's provider entry (key and headers absent) at `expected_revision`.
+pub fn ProviderKeyConfig.replace_config(
+    mut c: ProviderKeyConfig, kind: ProviderKind, entry: std.json.Value, expected_revision: str,
+) -> str needs { std.sys.Random } fails { pi.core.Error } {
+    if c.revision != expected_revision { fail changed_meanwhile() }
+    match check_config(kind, entry, .App) {
+        .Refused { reason } => fail invalid_config(reason)
+        .Ok { config, ignored_oauth: _ } => {
+            let connection = pi.without(config, ["models", "modelOverrides"])
+            let models = Vec.new<std.json.Value>()
+            if config.is_object() {
+                for model in pi.items(pi.field(config, "models")) { models.push(model.clone()) }
+            }
+            let overrides = object_map(pi.field(config, "modelOverrides"))
+            let next = pi.uuid()?
+            c.connection = connection
+            c.models = models
+            c.overrides = overrides
+            c.auth_header = pi.flag(connection_of(c), "authHeader", false)
+            c.revision = next.clone()
+            c.problem = .None
+            next
+        }
+    }
+}
+
+/// One configured header as Configure shows it: a plain value, or variables/command without its text.
+pub fn header_shown_json(header: StoredHeader) -> std.json.Value {
+    if header.kind is .Plain {
+        return pi.obj([("name", .Str(header.name.clone())), ("kind", .Str("plain")), ("value", .Str(header.value.clone()))])
+    }
+    let ref = parse_config_value(header.value)
+    pi.obj([
+        ("name", .Str(header.name.clone())),
+        ("kind", .Str("config-value")),
+        ("variables", pi.strings(variables_of(ref))),
+        ("command", .Bool(ref is .Command { .. })),
+    ])
+}
+
+/// The configuration as Configure shows it: connection, headers, models, overrides, problems and revision.
+pub fn ProviderKeyConfig.config_view(c: ProviderKeyConfig) -> std.json.Value {
+    let connection = connection_of(c)
+    if c.auth_header && !pi.has(connection, "authHeader") {
+        connection = pi.extend(connection, [("authHeader", .Bool(true))])
+    }
+    let headers = Vec.new<std.json.Value>()
+    for header in c.headers { headers.push(header_shown_json(header)) }
+    pi.obj([
+        ("connection", connection),
+        ("headers", pi.array(move headers)),
+        ("models", pi.array(c.models.clone())),
+        ("modelOverrides", map_json(c.overrides)),
+        ("problems", pi.array(Vec.new<std.json.Value>())),
+        ("revision", .Str(c.revision.clone())),
+    ])
+}
+
+/// A stored configuration row as the server's wire shape (`StoredConfig`).
+pub fn stored_config_json(provider: str, c: ProviderKeyConfig) -> std.json.Value {
+    let headers = Vec.new<std.json.Value>()
+    for header in c.headers { headers.push(stored_header_json(header)) }
+    pi.obj([
+        ("provider", .Str(provider.clone())),
+        ("connection", connection_of(c)),
+        ("headers", pi.array(move headers)),
+        ("models", pi.array(c.models.clone())),
+        ("overrides", map_json(c.overrides)),
+        ("revision", .Str(c.revision.clone())),
+    ])
+}
+
+/// The status everyone let in sees: a failed sign-in or no key source needs sign-in; a key value stays signed in.
+pub fn ProviderKeyConfig.status(c: ProviderKeyConfig) -> ProviderStatus {
+    if c.failed_at > 0 || c.key_from is .None { .SignInAgain } else { .SignedIn }
+}
+
+/// The status as its wire text.
+pub fn status_text(status: ProviderStatus) -> str {
+    match status {
+        .SignedIn => "signedIn"
+        .SignInAgain => "signInAgain"
+    }
+}
+
+/// Where the key comes from, with only variables and whether it runs a command, never the key text.
+pub fn source_info_from_text(where_file: bool, text: str) -> LoginSourceInfo {
+    let ref = parse_config_value(text)
+    .ConfigValue {
+        where_file,
+        variables: variables_of(ref),
+        command: ref is .Command { .. },
+    }
+}
+
+/// The key source info of a configured provider; a file key (when present) wins over the owner's key.
+pub fn ProviderKeyConfig.source_info(c: ProviderKeyConfig, file_key: Option<str> = .None) -> LoginSourceInfo {
+    if file_key is .Some(text) { return source_info_from_text(true, text) }
+    match c.key_from {
+        .ConfigValue => source_info_from_text(false, c.key_value),
+        .None => .None,
+        .Secret => .Stored,
+    }
+}
+
+/// The wire shape of `LoginSourceInfo`.
+pub fn login_source_json(info: LoginSourceInfo) -> std.json.Value {
+    match info {
+        .Stored => pi.obj([("kind", .Str("stored"))])
+        .None => pi.obj([("kind", .Str("none"))])
+        .ConfigValue { where_file, variables, command } => pi.obj([
+            ("kind", .Str("config-value")),
+            ("where", .Str(if where_file { "file" } else { "app" })),
+            ("variables", pi.strings(variables)),
+            ("command", .Bool(command)),
+        ])
+    }
+}
+
+/// The value-free key row fields for a key source: variables, command flag and text digest.
+pub fn key_row_info(key_from: KeyFrom, key_value: str) -> KeyRowInfo {
+    if key_from is .ConfigValue {
+        let ref = parse_config_value(key_value)
+        return KeyRowInfo {
+            key_from,
+            key_variables: variables_of(ref),
+            key_command: ref is .Command { .. },
+            key_digest: key_digest(key_value),
+        }
+    }
+    KeyRowInfo { key_from, key_variables: Vec.new<str>(), key_command: false, key_digest: "" }
+}
+
+/// The current key row fields of this configuration.
+pub fn ProviderKeyConfig.row_info(c: ProviderKeyConfig) -> KeyRowInfo {
+    key_row_info(c.key_from, c.key_value)
+}
+
+/// Sets the key to a `$NAME`/`!command` value while the configuration is at `expected_revision`;
+/// answers the new revision, drops any problem, and clears a failed sign-in.
+pub fn ProviderKeyConfig.set_key_value(
+    mut c: ProviderKeyConfig, key_value: str, expected_revision: str,
+) -> str needs { std.sys.Random } fails { pi.core.Error } {
+    if c.revision != expected_revision { fail changed_meanwhile() }
+    if !is_reference(key_value) { fail key_value_literal() }
+    let next = pi.uuid()?
+    c.revision = next.clone()
+    c.key_from = .ConfigValue
+    c.key_value = key_value.clone()
+    c.failed_at = 0
+    c.problem = .None
+    next
+}
+
+/// Sets or removes a config-value header while at `expected_revision`; answers the new revision and drops any problem.
+pub fn ProviderKeyConfig.set_header_value(
+    mut c: ProviderKeyConfig, name: str, value: Option<str>, expected_revision: str,
+) -> str needs { std.sys.Random } fails { pi.core.Error } {
+    if c.revision != expected_revision { fail changed_meanwhile() }
+    if value is .Some(text) && !is_reference(text) { fail key_value_literal() }
+    let next = pi.uuid()?
+    c.revision = next.clone()
+    c.headers = replace_header(c.headers, name, value, .ConfigValue)
+    c.problem = .None
+    next
+}
+
+/// Sets or removes a plain header while at `expected_revision`; answers the new revision and drops any problem.
+pub fn ProviderKeyConfig.set_plain_header(
+    mut c: ProviderKeyConfig, name: str, value: Option<str>, expected_revision: str,
+) -> str needs { std.sys.Random } fails { pi.core.Error } {
+    if c.revision != expected_revision { fail changed_meanwhile() }
+    if value is .Some(text) && is_reference(text) { fail key_value_literal() }
+    let next = pi.uuid()?
+    c.revision = next.clone()
+    c.headers = replace_header(c.headers, name, value, .Plain)
+    c.problem = .None
+    next
+}
+
+priv fn changed_meanwhile() -> pi.core.Error {
+    pi.core.Error { code: "pi.providers.changed-meanwhile", message: "Changed meanwhile: reload." }
+}
+
+priv fn key_value_literal() -> pi.core.Error {
+    pi.core.Error { code: "pi.providers.key-value-literal", message: "A key value must read a variable or run a command." }
+}
+
+priv fn replace_header(
+    headers: Vec<StoredHeader>, name: str, value: Option<str>, kind: StoredHeaderKind,
+) -> Vec<StoredHeader> {
+    let out = Vec.new<StoredHeader>()
+    let replaced = false
+    for header in headers {
+        if std.text.eq_ignore_ascii_case(header.name, name) {
+            if !replaced && value is .Some(text) {
+                out.push(StoredHeader { name: name.clone(), kind, value: text.clone() })
+            }
+            replaced = true
+        } else { out.push(header.clone()) }
+    }
+    if !replaced && value is .Some(text) {
+        out.push(StoredHeader { name: name.clone(), kind, value: text.clone() })
+    }
+    out
+}
+
+/// The problem kept for the last failed resolution, with the revision it was met at.
+pub fn ProviderKeyConfig.problem(c: ProviderKeyConfig) -> Option<ProblemRecord> {
+    match c.problem {
+        .Some(record) => .Some(ProblemRecord { problem: record.problem.clone(), revision: record.revision.clone() }),
+        .None => .None
+    }
+}
+
+priv fn record_problem(mut c: ProviderKeyConfig, problem: KeyProblem) {
+    c.problem = .Some(ProblemRecord { problem: problem.clone(), revision: c.revision.clone() })
+}
+
+priv fn config_cancel(cancel: Option<std.tasks.CancelSource>) -> Option<std.tasks.CancelSource> {
+    if cancel is .Some(source) { .Some(source.share()) } else { .None }
+}
+
+priv fn close_config_cancel(move cancel: Option<std.tasks.CancelSource>) {
+    match move cancel {
+        .Some(source) => std.tasks.CancelSource.close(move source)
+        .None => ()
+    }
+}
+
+/// Resolves this configuration's key and headers for one request. A request bound to another revision is
+/// refused before its key command runs; a problem is kept with this revision and cleared by the next success.
+pub fn resolve_configured_request(
+    mut c: ProviderKeyConfig, variables: ProviderVariables, move cancel: Option<std.tasks.CancelSource>,
+    expected_revision: Option<str> = .None, provider_type: str = "",
+) -> RequestOutcome needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    defer close_config_cancel(move cancel)
+    if expected_revision is .Some(revision) && c.revision != revision { return .Stale }
+    if c.key_from is .None {
+        return .Refused { error: pi.core.Error { code: "pi.providers.sign-in-again", message: "providers: sign-in required" } }
+    }
+    if c.key_from is .Secret {
+        return .Refused { error: pi.core.Error { code: "pi.providers.stored-credential", message: "providers: a stored credential is required" } }
+    }
+    let before = c.revision.clone()
+    let key = ""
+    match resolve_value(c.key_value, variables, config_cancel(cancel)) {
+        .Value { value } => key = value
+        .Problem { problem } => {
+            record_problem(mut c, problem)
+            return .Problem { problem }
+        }
+        .Waiting { names } => return .Waiting { names }
+        .Cancelled => return .Cancelled
+    }
+    let headers = Vec.new<(str, str)>()
+    match resolve_headers(c.headers.clone(), variables, config_cancel(cancel)) {
+        .Headers { headers: got } => headers = got
+        .Problem { problem } => {
+            record_problem(mut c, problem)
+            return .Problem { problem }
+        }
+        .Waiting { names } => return .Waiting { names }
+        .Cancelled => return .Cancelled
+    }
+    if c.revision != before { return .Stale }
+    match try configured_access_for(provider_type, key, ConfiguredAuth { bearer: false, auth_header: c.auth_header }, headers) {
+        .Ok(parts) => {
+            c.problem = .None
+            .Access { access: parts.access }
+        }
+        .Err(error) => .Refused { error }
+    }
+}

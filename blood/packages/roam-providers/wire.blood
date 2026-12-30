@@ -1,0 +1,99 @@
+// Value-free wire shapes for provider objects: model summaries and views, catalog state, prompt cache and request auth.
+namespace pi.providers
+
+@derive(Show, Eq, Copy)
+pub enum RefreshedAt {
+    None,
+    Never,
+    Refreshed { at: u64 },
+}
+
+/// The wire shape of `ModelsRefreshedAt`.
+pub fn refreshed_at_json(when: RefreshedAt) -> std.json.Value {
+    match when {
+        .None => pi.obj([("kind", .Str("none"))])
+        .Never => pi.obj([("kind", .Str("never"))])
+        .Refreshed { at } => pi.obj([("kind", .Str("refreshed")), ("at", pi.number(at))])
+    }
+}
+
+pub enum CatalogState {
+    Listed,
+    Failed { message: std.json.Value, details: str },
+}
+
+/// The wire shape of `ModelCatalog`.
+pub fn catalog_json(state: CatalogState) -> std.json.Value {
+    match state {
+        .Listed => pi.obj([("kind", .Str("listed"))])
+        .Failed { message, details } => pi.obj([
+            ("kind", .Str("failed")), ("message", message.clone()), ("details", .Str(details.clone())),
+        ])
+    }
+}
+
+/// A value-free `ModelProviderInfo`.
+pub fn provider_info_json(
+    provider_type: str, provider_name: str, method: str, status: ProviderStatus, catalog: CatalogState,
+) -> std.json.Value {
+    pi.obj([
+        ("providerType", .Str(provider_type.clone())),
+        ("providerName", .Str(provider_name.clone())),
+        ("method", .Str(method.clone())),
+        ("status", .Str(status_text(status))),
+        ("catalog", catalog_json(catalog)),
+    ])
+}
+
+/// A provider-resolved request auth: its access, optional base URL and provider environment.
+pub struct RequestAuthParts {
+    pub access: pi.ai.Access,
+    pub base_url: str = "",
+    pub env: Map<str, str> = Map.new<str, str>(),
+}
+
+/// One request's `RequestAuth` from resolved parts: key, headers, address, environment and source.
+pub fn request_auth_parts_json(parts: RequestAuthParts) -> std.json.Value {
+    let access = parts.access
+    let mut_headers = if access.headers.is_object() { access.headers.clone() } else { pi.obj([]) }
+    if !access.account.is_empty() {
+        let mut_has_account = false
+        for key in pi.keys(mut_headers) {
+            if std.text.eq_ignore_ascii_case(key, "chatgpt-account-id") { mut_has_account = true }
+        }
+        if !mut_has_account {
+            mut_headers = pi.extend(mut_headers, [("chatgpt-account-id", .Str(access.account.clone()))])
+        }
+    }
+    let auth_fields = Vec.new<(str, std.json.Value)>()
+    if !access.key.is_empty() { auth_fields.push(("apiKey", .Str(access.key.clone()))) }
+    if pi.keys(mut_headers).len > 0 { auth_fields.push(("headers", mut_headers)) }
+    if !parts.base_url.is_empty() { auth_fields.push(("baseUrl", .Str(parts.base_url.clone()))) }
+    let fields = Vec.new<(str, std.json.Value)>()
+    fields.push(("auth", pi.obj(move auth_fields)))
+    if !parts.env.is_empty() {
+        let env_fields = Vec.new<(str, std.json.Value)>()
+        for pair in parts.env.entries() { env_fields.push((pair.0.clone(), .Str(pair.1.clone()))) }
+        fields.push(("env", pi.obj(move env_fields)))
+    }
+    if !access.source.is_empty() { fields.push(("source", .Str(access.source.clone()))) }
+    pi.obj(move fields)
+}
+
+/// One request's `RequestAuth` from a resolved access: key, headers and source, never a credential in metadata.
+pub fn request_auth_json(access: pi.ai.Access) -> std.json.Value {
+    request_auth_parts_json(RequestAuthParts { access: access.clone() })
+}
+
+/// A configured model's summary plus its effective/catalog fields and whether it is custom (`ModelView`).
+pub fn model_view_json(effective: std.json.Value, catalog: Option<std.json.Value>, custom: bool) -> std.json.Value {
+    let catalog_value: std.json.Value = match catalog {
+        .Some(found) => found.clone()
+        .None => std.json.Value.Null
+    }
+    pi.obj([
+        ("effective", effective.clone()),
+        ("catalog", catalog_value),
+        ("custom", .Bool(custom)),
+    ])
+}

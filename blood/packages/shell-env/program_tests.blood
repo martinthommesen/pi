@@ -1,0 +1,112 @@
+namespace pi.shell_env
+
+priv fn texts() -> ProgramTexts {
+    ProgramTexts {
+        start: "test: could not start",
+        long: "test: took too long",
+        much: "test: printed too much",
+        stopped: "test: stopped",
+    }
+}
+
+priv fn options(cwd: str, timeout_ms: u64, max_bytes: u64) -> ProgramOptions {
+    ProgramOptions {
+        env: [("PATH", "/usr/bin:/bin")], cwd: cwd.clone(), timeout_ms, max_bytes, cancel: .None, texts: texts(),
+    }
+}
+
+priv fn cleanup(path: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.remove_tree(path)).is_err() { assert false }
+}
+
+priv fn workspace() -> str needs { std.sys.Fs, std.sys.Random, std.sys.Env } fails { std.sys.IoError, std.os.Errno } {
+    let raw = std.sys.Random.bytes(8)?
+    let dir = std.path.join_in(std.path.host_flavor(), std.sys.temp_dir(), "pi-shell-env-run-${std.enc.hex_str(raw.view_of())}")
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    dir
+}
+
+priv fn expect_much(dir: str, command: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let opts = options(dir, 5_000, 1024)
+    let result = try run_program("/bin/sh", ["-c", command.clone()], move opts)
+    let .Err(failed) = result else { return false }
+    failed.reason == .Much && failed.message == texts().much
+}
+
+test "program run captures outputs and exit code, in its folder with input closed" {
+    provide { std.sys.Host } {
+        let dir = workspace()?
+        defer cleanup(dir)
+        let args = ["-c", "pwd; read line || echo \"no input\" >&2; printf out; printf err >&2; exit 3"]
+        let opts = options(dir, 5_000, 1024)
+        let output = run_program("/bin/sh", args, move opts)?
+        assert exit_code(output.exit) == .Some(3u64)
+        assert std.text.from_utf8_lossy(output.stdout.view_of()) == "${std.sys.Fs.resolve(dir)?}\nout"
+        assert std.text.from_utf8_lossy(output.stderr.view_of()) == "no input\nerr"
+    }
+}
+
+test "program run refuses too much output on either stream with the caller's fixed text" {
+    provide { std.sys.Host } {
+        let dir = workspace()?
+        defer cleanup(dir)
+        assert expect_much(dir, "head -c 4096 /dev/zero; sleep 30")
+        assert expect_much(dir, "head -c 4096 /dev/zero >&2; sleep 30")
+    }
+}
+
+test "program run kills a program at the deadline and returns only the caller's text" {
+    provide { std.sys.Host } {
+        let dir = workspace()?
+        defer cleanup(dir)
+        let started = std.sys.Clock.now()
+        let opts = options(dir, 200, 1024)
+        let result = try run_program(
+            "/bin/sh", ["-c", "trap '' TERM; echo sk-secret-output; sleep 30"], move opts,
+        )
+        let .Err(failed) = result else { assert false; return }
+        assert failed.reason == .Long && failed.message == texts().long
+        assert !failed.message.contains("sk-secret-output")
+        assert std.sys.Clock.now() - started < 5_000_000_000u64
+    }
+}
+
+test "program run refuses a cancelled run, a missing program and a NUL argument with fixed text" {
+    provide { std.sys.Host } {
+        let dir = workspace()?
+        defer cleanup(dir)
+        let source = std.tasks.CancelSource.new()
+        source.cancel()
+        let handle = source.share()
+        let stopped = ProgramOptions {
+            env: [("PATH", "/usr/bin:/bin")], cwd: dir.clone(), timeout_ms: 5_000, max_bytes: 1024,
+            cancel: .Some(handle), texts: texts(),
+        }
+        let result = try run_program("/bin/sh", ["-c", "true"], move stopped)
+        let .Err(failed) = result else { assert false; return }
+        assert failed.reason == .Stopped && failed.message == texts().stopped
+        source.close()
+        let no_args: Vec<str> = Vec.new<str>()
+        let missing_opts = options(dir, 5_000, 1024)
+        let missing = try run_program("/no/such/program", no_args.view_of(), move missing_opts)
+        let .Err(start) = missing else { assert false; return }
+        assert start.reason == .Start && start.message == texts().start
+        let nul_opts = options(dir, 5_000, 1024)
+        let nul = try run_program("/bin/sh", ["-c", "true\x00"], move nul_opts)
+        let .Err(bad) = nul else { assert false; return }
+        assert bad.reason == .Start && bad.message == texts().start
+    }
+}
+
+test "program run uses exactly the supplied environment" {
+    provide { std.sys.Host } {
+        let dir = workspace()?
+        defer cleanup(dir)
+        let opts = ProgramOptions {
+            env: [("FOO", "one")], cwd: dir.clone(), timeout_ms: 5_000, max_bytes: 1024, cancel: .None, texts: texts(),
+        }
+        let output = run_program("/bin/sh", ["-c", r#"printf '%s:%s' "$FOO" "${BAR-unset}""#], move opts)?
+        assert std.text.from_utf8_lossy(output.stdout.view_of()) == "one:unset"
+        assert output.stderr.is_empty()
+    }
+}

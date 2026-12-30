@@ -1,0 +1,112 @@
+namespace pi.providers
+
+priv fn compose_json(provider: str, base_json: str, entry_json: str) -> ComposeOutcome {
+    let base = Vec.new<std.json.Value>()
+    let base_value = match try std.json.Value.parse(base_json) { .Ok(value) => value, .Err(_) => std.json.Value.Null }
+    for item in pi.items(base_value) { base.push(item.clone()) }
+    let entry_value = match try std.json.Value.parse(entry_json) { .Ok(value) => value, .Err(_) => std.json.Value.Null }
+    compose_entry(provider, base.view_of(), entry_value)
+}
+
+priv fn composed_models(outcome: ComposeOutcome) -> Vec<std.json.Value> {
+    match outcome {
+        .Models { models } => models.clone()
+        .Failed { reason: _ } => Vec.new<std.json.Value>()
+    }
+}
+
+test "composition keeps base models without config and applies connection with nested compat" {
+    let base = r#"[{"id":"sonnet","name":"SONNET","api":"anthropic-messages","provider":"anthropic","baseUrl":"https://api.anthropic.com","reasoning":true,"input":["text","image"],"cost":{"input":3,"output":15,"cacheRead":0.3,"cacheWrite":3.75},"contextWindow":200000,"maxTokens":64000,"headers":{"anthropic-beta":"x"},"compat":{"openRouterRouting":{"order":["a"]}}}]"#
+    let same = compose_json("anthropic", base, r#"{}"#)
+    let models = composed_models(same)
+    assert models.len() == 1 && pi.text(models[0], "baseUrl") == "https://api.anthropic.com"
+    let changed = composed_models(compose_json("anthropic", base, r#"{"baseUrl":"https://proxy.example/anthropic","compat":{"openRouterRouting":{"only":["b"]},"supportsStore":false}}"#))
+    assert pi.text(changed[0], "baseUrl") == "https://proxy.example/anthropic"
+    let compat = pi.field(changed[0], "compat")
+    assert pi.flag(compat, "supportsStore") == false
+    let routing = pi.field(compat, "openRouterRouting")
+    assert pi.string_list(pi.field(routing, "order")) == ["a"]
+    assert pi.string_list(pi.field(routing, "only")) == ["b"]
+    assert pi.text(pi.field(changed[0], "headers"), "anthropic-beta") == "x"
+}
+
+test "custom models upsert by id with defaults, drop headers, and refused models name only their id" {
+    let base = r#"[
+        {"id":"resp","name":"RESP","api":"openai-responses","provider":"openai","baseUrl":"https://responses.example","reasoning":true,"input":["text"],"cost":{"input":1,"output":2,"cacheRead":0,"cacheWrite":0},"contextWindow":100000,"maxTokens":1000},
+        {"id":"comp","name":"COMP","api":"openai-completions","provider":"openai","baseUrl":"https://completions.example","reasoning":true,"input":["text"],"cost":{"input":1,"output":2,"cacheRead":0,"cacheWrite":0},"contextWindow":100000,"maxTokens":1000}
+    ]"#
+    let entry = r#"{"models":[
+        {"id":"resp","contextWindow":1000,"headers":{"x-model":"m"}},
+        {"id":"a"},
+        {"id":"b","api":"openai-responses"},
+        {"id":"c","api":"google-generative-ai"}
+    ]}"#
+    let models = composed_models(compose_json("openai", base, entry))
+    assert models.len() == 5
+    let resp = models[0]
+    assert pi.count(resp, "contextWindow") == 1000
+    assert pi.text(resp, "api") == "openai-responses"
+    assert pi.text(resp, "baseUrl") == "https://responses.example"
+    assert !pi.has(resp, "headers")
+    assert pi.text(models[2], "api") == "openai-completions" && pi.text(models[2], "baseUrl") == "https://completions.example"
+    assert pi.text(models[3], "api") == "openai-responses" && pi.text(models[3], "baseUrl") == "https://responses.example"
+    assert pi.text(models[4], "api") == "google-generative-ai" && pi.text(models[4], "baseUrl") == "https://completions.example"
+    assert pi.count(models[2], "contextWindow", 7) == 128000 && pi.count(models[2], "maxTokens", 7) == 16384
+    assert pi.string_list(pi.field(models[2], "input")) == ["text"]
+    assert !pi.has(models[2], "compat")
+    let failed = compose_json("compatible", r#"[]"#, r#"{"baseUrl":"https://x.example","models":[{"id":"m"}]}"#)
+    let .Failed { reason } = failed else { assert false; return }
+    assert reason.contains("m") && !reason.contains("https://")
+    let no_address = compose_json("compatible", r#"[]"#, r#"{"api":"openai-completions","models":[{"id":"m"}]}"#)
+    assert no_address is .Failed { .. }
+}
+
+test "a replaced model's API changes the next custom model's defaults" {
+    let base = r#"[
+        {"id":"a","name":"A","api":"openai-completions","provider":"x","baseUrl":"https://a.example","reasoning":false,"input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":1000,"maxTokens":100},
+        {"id":"b","name":"B","api":"openai-completions","provider":"x","baseUrl":"https://b.example","reasoning":false,"input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":1000,"maxTokens":100}
+    ]"#
+    let entry = r#"{"models":[{"id":"a","api":"anthropic-messages","baseUrl":"https://moved.example"},{"id":"c","api":"openai-completions"}]}"#
+    let models = composed_models(compose_json("x", base, entry))
+    assert models.len() == 3 && pi.text(models[2], "baseUrl") == "https://b.example"
+}
+
+test "overrides apply last field by field and unknown ids are ignored" {
+    let base = r#"[{"id":"sonnet","name":"SONNET","api":"anthropic-messages","provider":"anthropic","baseUrl":"https://api.anthropic.com","reasoning":true,"input":["text"],"cost":{"input":3,"output":15,"cacheRead":0,"cacheWrite":0},"contextWindow":200000,"maxTokens":64000,"headers":{"anthropic-beta":"x"}}]"#
+    let entry = r#"{
+        "models":[{"id":"custom","api":"anthropic-messages","baseUrl":"https://c.example"}],
+        "modelOverrides":{
+            "custom":{"name":"Custom","cost":{"input":1}},
+            "sonnet":{"promptCache":{"long":3600},"samplingParamsByThinkingLevel":{"high":{"top_p":1}}},
+            "unknown":{"contextWindow":1}
+        }
+    }"#
+    let models = composed_models(compose_json("anthropic", base, entry))
+    assert models.len() == 2 && pi.text(models[1], "name") == "Custom"
+    assert pi.real(pi.field(models[1], "cost"), "input") == 1.0
+    assert pi.real(pi.field(models[1], "cost"), "output") == 0.0
+    assert pi.count(pi.field(models[0], "promptCache"), "long") == 3600
+    assert pi.real(pi.field(pi.field(models[0], "samplingParamsByThinkingLevel"), "high"), "top_p") == 1.0
+    assert pi.text(pi.field(models[0], "headers"), "anthropic-beta") == "x"
+}
+
+test "model summaries, views, sorting and revisions follow composed definitions" {
+    let model = std.json.Value.parse(r#"{"id":"m","name":"Model M","api":"openai-completions","baseUrl":"https://x.example","reasoning":true,"thinkingLevelMap":{"low":null,"xhigh":"extended"},"input":["text"],"cost":{"input":1,"output":2,"cacheRead":0.5,"cacheWrite":0.25},"contextWindow":4096,"maxTokens":512}"#)?
+    let info = model_info(model)
+    assert pi.text(info, "model") == "m" && pi.text(info, "name") == "Model M"
+    assert pi.string_list(pi.field(info, "thinkingLevels")) == ["off", "minimal", "medium", "high", "xhigh"]
+    assert pi.real(pi.field(info, "cost"), "cacheWrite") == 0.25
+    let view = model_view_json(model_fields(model), .Some(model_fields(model)), false)
+    assert pi.flag(view, "custom") == false && pi.text(pi.field(view, "catalog"), "api") == "openai-completions"
+    let custom = model_view(model, .None, true)
+    assert pi.flag(custom, "custom") && pi.field(custom, "catalog").is_null()
+    let a = std.json.Value.parse(r#"{"model":"b","name":"Same","reasoning":false,"thinkingLevels":[],"contextWindow":1,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0}}"#)?
+    let b = std.json.Value.parse(r#"{"model":"a","name":"Same","reasoning":false,"thinkingLevels":[],"contextWindow":1,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0}}"#)?
+    let c = std.json.Value.parse(r#"{"model":"c","name":"Alpha","reasoning":false,"thinkingLevels":[],"contextWindow":1,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0}}"#)?
+    let sorted = sorted_model_infos([a.clone(), b.clone(), c.clone()])
+    assert pi.text(sorted[0], "model") == "c" && pi.text(sorted[1], "model") == "a" && pi.text(sorted[2], "model") == "b"
+    assert model_revision(model) == model_revision(model)
+    let changed = pi.extend(model.clone(), [("contextWindow", pi.number(8192))])
+    assert model_revision(model) != model_revision(changed)
+    assert defined_revision([a.clone()]) == defined_revision([a.clone()]) && defined_revision([a.clone()]) != defined_revision([b.clone()])
+}

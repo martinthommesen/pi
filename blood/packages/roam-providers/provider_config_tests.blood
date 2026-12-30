@@ -1,0 +1,220 @@
+namespace pi.providers
+
+priv fn cfg_list(values: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    for value in values { out.push(value.clone()) }
+    out
+}
+
+priv fn cfg_cleanup(path: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.remove_tree(path)).is_err() { assert false }
+}
+
+priv fn cfg_workspace() -> str needs { std.sys.Fs, std.sys.Random, std.sys.Env } fails { std.sys.IoError, std.os.Errno } {
+    let raw = std.sys.Random.bytes(8)?
+    let dir = std.path.join_in(std.path.host_flavor(), std.sys.temp_dir(), "pi-providers-config-${std.enc.hex_str(raw.view_of())}")
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    dir
+}
+
+priv fn cfg_vars(present: Vec<(str, str)>, stopped: Vec<str>) -> ProviderVariables {
+    let pv = ProviderVariables.new()
+    let names = Vec.new<str>()
+    for pair in present { names.push(pair.0.clone()) }
+    for name in stopped { names.push(name.clone()) }
+    pv.sync_names(names)
+    for pair in present {
+        pv.apply_call(.Changed { follower: VARIABLES_FOLLOWER, name: pair.0.clone(), value: .Some(pair.1.clone()) })
+    }
+    if !stopped.is_empty() {
+        pv.apply_call(.NotFollowed { follower: VARIABLES_FOLLOWER, names: stopped.clone() })
+    }
+    pv
+}
+
+priv fn cfg_count_lines(path: str) -> u64 needs { std.sys.Fs } {
+    let count = 0u64
+    match try std.sys.Fs.read(path) {
+        .Ok(bytes) => for line in std.text.from_utf8_lossy(bytes.view_of()).split("\n") {
+            if !line.is_empty() { count += 1 }
+        }
+        .Err(_) => ()
+    }
+    count
+}
+
+priv fn cfg_request(
+    c: ProviderKeyConfig, vars: ProviderVariables, move cancel: Option<std.tasks.CancelSource>,
+    expected: Option<str> = .None,
+) -> (ProviderKeyConfig, RequestOutcome) needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let work = c.clone()
+    let outcome = resolve_configured_request(mut work, vars, move cancel, expected)
+    (work, outcome)
+}
+
+test "revision-bound key and header edits refuse stale revisions and literals, and clear problems" {
+    provide { std.sys.Host } {
+        let c = ProviderKeyConfig.new()
+        assert c.revision == NO_CONFIG && c.status() is .SignedIn
+        assert c.source_info() is .Stored
+        let r1 = c.set_key_value("$$OWNER_KEY", c.revision.clone())?
+        assert r1 != NO_CONFIG && c.revision == r1
+        assert c.key_from is .ConfigValue && c.key_value == "$$OWNER_KEY"
+        let info = c.row_info()
+        assert info.key_from is .ConfigValue && info.key_variables == cfg_list(["OWNER_KEY"])
+        assert !info.key_command && info.key_digest == key_digest("$$OWNER_KEY")
+        let .ConfigValue { where_file: _, variables: got_vars, command: _ } = c.source_info() else { assert false; return }
+        assert got_vars == cfg_list(["OWNER_KEY"])
+        let stale = try c.set_key_value("$$OTHER", NO_CONFIG.clone())
+        let .Err(error) = stale else { assert false; return }
+        assert error.code == "pi.providers.changed-meanwhile"
+        let literal = try c.set_key_value("plain", r1)
+        let .Err(literal_error) = literal else { assert false; return }
+        assert literal_error.code == "pi.providers.key-value-literal"
+        let r2 = c.set_header_value("X-Token", .Some("$$TOKEN"), r1)?
+        assert r2 != r1 && c.headers.len() == 1 && c.headers[0].kind is .ConfigValue
+        let stale_header = try c.set_header_value("X-Token", .Some("$$OTHER"), r1)
+        assert stale_header.is_err()
+        let literal_header = try c.set_header_value("X-Token", .Some("plain"), r2)
+        assert literal_header.is_err()
+        let r3 = c.set_header_value("X-Token", .None, r2)?
+        assert c.headers.is_empty() && r3 != r2
+        let r4 = c.set_plain_header("X-Plain", .Some("plain"), r3)?
+        assert c.headers.len() == 1 && c.headers[0].kind is .Plain
+        let bad_plain = try c.set_plain_header("X-Plain", .Some("$$REF"), r4)
+        assert bad_plain.is_err()
+        c.failed_at = 1
+        assert c.status() is .SignInAgain
+        c.failed_at = 0
+        c.key_from = .None
+        assert c.status() is .SignInAgain
+        let command = ProviderKeyConfig.new()
+        let _ = command.set_key_value("!echo fake-key", command.revision.clone())?
+        let command_info = command.row_info()
+        assert command_info.key_command && command_info.key_variables.is_empty()
+        assert command_info.key_digest == key_digest("!echo fake-key")
+        assert command.source_info() is .ConfigValue { where_file: false, command: true, .. }
+    }
+}
+
+test "source info and login source wire shapes stay value-free for app and file keys" {
+    provide { std.sys.Host } {
+    let file = source_info_from_text(true, "!cat /run/fake-key")
+    let json = login_source_json(file)
+    assert pi.text(json, "kind") == "config-value" && pi.text(json, "where") == "file"
+    assert pi.flag(json, "command") && pi.string_list(pi.field(json, "variables")).is_empty()
+    assert !json.encode().contains("fake-key")
+    let app = source_info_from_text(false, "Bearer $$TOKEN")
+    let app_json = login_source_json(app)
+    assert pi.text(app_json, "where") == "app" && !pi.flag(app_json, "command")
+    assert pi.string_list(pi.field(app_json, "variables")) == cfg_list(["TOKEN"])
+    assert pi.text(login_source_json(.Stored), "kind") == "stored"
+    assert pi.text(login_source_json(.None), "kind") == "none"
+    let c = ProviderKeyConfig.new()
+    c.set_key_value("$$OWNER", c.revision.clone())?
+    assert c.source_info(.Some("$$FILE_KEY")) is .ConfigValue { where_file: true, .. }
+    }
+}
+
+test "configured request resolves key and headers, keeps a value-free problem at its revision, and clears it on success" {
+    provide { std.sys.Host } {
+        let c = ProviderKeyConfig.new()
+        let r1 = c.set_key_value("$$OWNER_KEY", c.revision.clone())?
+        let _ = c.set_header_value("X-Token", .Some("$$TOKEN"), r1)?
+        let vars = cfg_vars([("OWNER_KEY", "sk-owner"), ("TOKEN", "h")], Vec.new<str>())
+        let (checked, resolved) = cfg_request(c, vars, .None)
+        let .Access { access } = resolved else { assert false; return }
+        assert access.key == "sk-owner" && pi.text(access.headers, "X-Token") == "h"
+        assert c.problem().is_none()
+
+        let missing = ProviderKeyConfig.new()
+        let _ = missing.set_key_value("$$NOPE", missing.revision.clone())?
+        let vars_missing = cfg_vars(Vec.new<(str, str)>(), Vec.new<str>())
+        vars_missing.sync_names(cfg_list(["NOPE"]))
+        vars_missing.apply_call(.Changed { follower: VARIABLES_FOLLOWER, name: "NOPE", value: .None })
+        let (missing_checked, problem) = cfg_request(missing, vars_missing, .None)
+        let .Problem { problem: missing_problem } = problem else { assert false; return }
+        assert missing_problem.kind is .Missing && missing_problem.variables == cfg_list(["NOPE"])
+        assert problem_code(missing_problem) == "pi.providers.key-missing"
+        let .Some(record) = missing_checked.problem() else { assert false; return }
+        assert record.revision == missing.revision && record.problem.kind is .Missing
+        assert missing.status() is .SignedIn
+        let vars_fixed = cfg_vars([("NOPE", "sk-now")], Vec.new<str>())
+        let (missing_fixed, fixed) = cfg_request(missing, vars_fixed, .None)
+        assert fixed is .Access { .. }
+        assert missing_fixed.problem().is_none()
+
+        let stopped_vars = cfg_vars(Vec.new<(str, str)>(), cfg_list(["OWNER_KEY"]))
+        let (stopped_c, stopped) = cfg_request(c, stopped_vars, .None)
+        let .Problem { problem: stopped_problem } = stopped else { assert false; return }
+        assert stopped_problem.kind is .Stopped && problem_code(stopped_problem) == "pi.providers.key-stopped"
+        assert stopped_c.status() is .SignedIn
+
+        let header = ProviderKeyConfig.new()
+        let r = header.set_key_value("$$OWNER_KEY", header.revision.clone())?
+        let _ = header.set_header_value("X-Token", .Some("$$HDR"), r)?
+        let vars_header = cfg_vars([("OWNER_KEY", "sk-owner")], Vec.new<str>())
+        vars_header.sync_names(cfg_list(["OWNER_KEY", "HDR"]))
+        vars_header.apply_call(.Changed { follower: VARIABLES_FOLLOWER, name: "HDR", value: .None })
+        let (header_checked, header_problem) = cfg_request(header, vars_header, .None)
+        let .Problem { problem: hp } = header_problem else { assert false; return }
+        assert hp.place is .Header && hp.header == .Some("X-Token") && hp.variables == cfg_list(["HDR"])
+        assert header_checked.problem().is_some()
+        let _ = header_checked.set_header_value("X-Token", .None, header_checked.revision.clone())?
+        assert header_checked.problem().is_none()
+
+        let pending = ProviderKeyConfig.new()
+        let _ = pending.set_key_value("$$LATE", pending.revision.clone())?
+        let vars_pending = ProviderVariables.new()
+        vars_pending.sync_names(cfg_list(["LATE"]))
+        let (pending_wait, waiting) = cfg_request(pending, vars_pending, .None)
+        assert waiting is .Waiting { names } && names == cfg_list(["LATE"])
+        vars_pending.apply_call(.Changed { follower: VARIABLES_FOLLOWER, name: "LATE", value: .Some("sk-late") })
+        let (pending_ok, ok) = cfg_request(pending_wait, vars_pending, .None)
+        assert ok is .Access { .. } && pending_ok.problem().is_none()
+    }
+}
+
+test "request revision is checked before a command runs, and authHeader requires a key" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let dir = cfg_workspace()?
+        defer cfg_cleanup(dir)
+        let counter = std.path.join_in(std.path.host_flavor(), dir, "runs")
+        let c = ProviderKeyConfig.new()
+        let r1 = c.set_key_value("!echo x >> '$counter'; echo sk-cmd", c.revision.clone())?
+        let vars = cfg_vars(Vec.new<(str, str)>(), Vec.new<str>())
+        let (stale_c, stale) = cfg_request(c, vars, .None, .Some(NO_CONFIG))
+        assert stale is .Stale && stale_c.revision == r1
+        assert !std.sys.Fs.exists(counter)?
+        let (first_c, first) = cfg_request(c, vars, .None, .Some(r1.clone()))
+        assert first is .Access { access } && access.key == "sk-cmd" && first_c.problem().is_none()
+        assert cfg_count_lines(counter) == 1
+        let (_, again) = cfg_request(first_c, vars, .None, .Some(r1.clone()))
+        assert again is .Access { .. }
+        assert cfg_count_lines(counter) == 2
+
+        let source = std.tasks.CancelSource.new()
+        source.cancel()
+        let (_, stopped) = cfg_request(c, cfg_vars(Vec.new<(str, str)>(), Vec.new<str>()), .Some(source.share()))
+        source.close()
+        assert stopped is .Cancelled
+
+        let auth = ProviderKeyConfig.new()
+        auth.auth_header = true
+        let (_, refused) = cfg_request(auth, cfg_vars(Vec.new<(str, str)>(), Vec.new<str>()), .None)
+        let .Refused { error } = refused else { assert false; return }
+        assert error.code == "pi.providers.stored-credential"
+        let missing = ProviderKeyConfig.new()
+        missing.key_from = .None
+        let (_, no_key) = cfg_request(missing, cfg_vars(Vec.new<(str, str)>(), Vec.new<str>()), .None)
+        let .Refused { error: no_key_error } = no_key else { assert false; return }
+        assert no_key_error.code == "pi.providers.sign-in-again"
+        let _ = c.set_key_value("$$KEY", r1)?
+        c.auth_header = true
+        let vars_key = cfg_vars([("KEY", "sk-key")], Vec.new<str>())
+        let (_, access) = cfg_request(c, vars_key, .None)
+        let .Access { access } = access else { assert false; return }
+        assert !access.bearer && pi.text(access.headers, "Authorization") == "Bearer sk-key"
+    }
+}

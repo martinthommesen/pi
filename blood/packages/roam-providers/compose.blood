@@ -1,0 +1,330 @@
+// A provider's models composed with its configuration in pi's order: connection, custom models, then overrides.
+// Definitions stay plain JSON; configured headers are never put into a definition.
+namespace pi.providers
+
+@derive(Show, Eq)
+pub enum ComposeOutcome {
+    Models { models: Vec<std.json.Value> },
+    Failed { reason: str },
+}
+
+pub const NESTED_COMPAT: [str; 4] = [
+    "openRouterRouting", "vercelGatewayRouting", "chatTemplateKwargs", "chatTemplateArgs",
+]
+
+pub const THINKING_ORDER: [str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+
+priv fn zero_cost() -> std.json.Value {
+    pi.obj([
+        ("input", pi.number(0)), ("output", pi.number(0)),
+        ("cacheRead", pi.number(0)), ("cacheWrite", pi.number(0)),
+    ])
+}
+
+priv fn nonempty(value: std.json.Value, key: str) -> str {
+    let text = pi.text(value, key)
+    if text.is_empty() { return text }
+    text
+}
+
+priv fn merge_objects(base: std.json.Value, override: std.json.Value) -> std.json.Value {
+    if !override.is_object() { return base.clone() }
+    if !base.is_object() { return override.clone() }
+    pi.merge(base.clone(), override)
+}
+
+/// `override` over `base`, nested routing/chat-template records merged one level deeper.
+pub fn merge_compat(base: std.json.Value, override: std.json.Value) -> std.json.Value {
+    if !override.is_object() { return base.clone() }
+    if !base.is_object() { return override.clone() }
+    let merged = pi.merge(base.clone(), override)
+    let mut_merged = merged
+    for key in NESTED_COMPAT {
+        let below = pi.field(base, key)
+        let above = pi.field(override, key)
+        if below.is_object() || above.is_object() {
+            mut_merged = pi.extend(mut_merged, [(key.clone(), merge_objects(below, above))])
+        }
+    }
+    mut_merged
+}
+
+priv fn with_connection(model: std.json.Value, entry: std.json.Value) -> std.json.Value {
+    let base = pi.text(entry, "baseUrl")
+    let base_url = if base.is_empty() { pi.text(model, "baseUrl") } else { base }
+    let compat = if pi.has(entry, "compat") {
+        merge_compat(pi.field(model, "compat"), pi.field(entry, "compat"))
+    } else { pi.field(model, "compat").clone() }
+    let changed_base = base_url != pi.text(model, "baseUrl")
+    let changed_compat = compat.encode() != pi.field(model, "compat").encode()
+    if !changed_base && !changed_compat { return model.clone() }
+    let mut_model = model.clone()
+    if changed_base { mut_model = pi.extend(mut_model, [("baseUrl", .Str(base_url))]) }
+    if changed_compat { mut_model = pi.extend(mut_model, [("compat", compat)]) }
+    mut_model
+}
+
+priv fn find_default(models: [std.json.Value], id: str, api: str) -> Option<std.json.Value> {
+    for model in models { if pi.text(model, "id") == id { return .Some(model.clone()) } }
+    if !api.is_empty() {
+        for model in models { if pi.text(model, "api") == api { return .Some(model.clone()) } }
+    }
+    for model in models { if pi.text(model, "api") == "openai-completions" { return .Some(model.clone()) } }
+    if models.len() > 0 { return .Some(models[0].clone()) }
+    .None
+}
+
+priv fn custom_model(
+    provider_type: str, definition: std.json.Value, entry: std.json.Value, defaults: Option<std.json.Value>,
+) -> ComposeOutcome {
+    let id = pi.text(definition, "id")
+    let default_api = match defaults { .Some(model) => pi.text(model, "api"), .None => "" }
+    let default_base = match defaults { .Some(model) => pi.text(model, "baseUrl"), .None => "" }
+    let api = if !nonempty(definition, "api").is_empty() { nonempty(definition, "api") }
+        else if !nonempty(entry, "api").is_empty() { nonempty(entry, "api") }
+        else { default_api }
+    if api.is_empty() { return .Failed { reason: "Model $id has no API." } }
+    let base_url = if !nonempty(definition, "baseUrl").is_empty() { nonempty(definition, "baseUrl") }
+        else if !nonempty(entry, "baseUrl").is_empty() { nonempty(entry, "baseUrl") }
+        else { default_base }
+    if base_url.is_empty() { return .Failed { reason: "Model $id has no address." } }
+    let name = if !nonempty(definition, "name").is_empty() { nonempty(definition, "name") } else { id.clone() }
+    let input = if pi.has(definition, "input") { pi.field(definition, "input").clone() }
+        else { pi.strings(["text"]) }
+    let cost = if pi.has(definition, "cost") && pi.field(definition, "cost").is_object() {
+        pi.field(definition, "cost").clone()
+    } else { zero_cost() }
+    let fields = Vec.new<(str, std.json.Value)>()
+    fields.push(("id", .Str(id.clone())))
+    fields.push(("name", .Str(name.clone())))
+    fields.push(("api", .Str(api.clone())))
+    fields.push(("provider", .Str(provider_type.clone())))
+    fields.push(("baseUrl", .Str(base_url.clone())))
+    fields.push(("reasoning", .Bool(pi.flag(definition, "reasoning", false))))
+    fields.push(("input", input))
+    fields.push(("cost", cost))
+    fields.push(("contextWindow", pi.number(pi.count(definition, "contextWindow", 128000))))
+    fields.push(("maxTokens", pi.number(pi.count(definition, "maxTokens", 16384))))
+    let compat = merge_compat(pi.field(entry, "compat"), pi.field(definition, "compat"))
+    if compat.is_object() { fields.push(("compat", compat)) }
+    for key in ["thinkingLevelMap", "inputLimits", "promptCache", "samplingParams", "samplingParamsByThinkingLevel"] {
+        if pi.has(definition, key) && !pi.field(definition, key).is_null() {
+            fields.push((key.clone(), pi.field(definition, key).clone()))
+        }
+    }
+    .Models { models: [pi.obj(move fields)] }
+}
+
+priv fn merge_input_limits(base: std.json.Value, override: std.json.Value) -> std.json.Value {
+    if !override.is_object() { return base.clone() }
+    if !base.is_object() { return override.clone() }
+    let merged = pi.merge(base.clone(), override)
+    if pi.has(override, "images") && pi.field(override, "images").is_object() {
+        let resize_base = pi.field(pi.field(base, "images"), "resize")
+        let resize_override = pi.field(pi.field(override, "images"), "resize")
+        let merged_images = pi.merge(pi.field(base, "images").clone(), pi.field(override, "images").clone())
+        if pi.has(pi.field(override, "images"), "resize") {
+            let resize = merge_objects(resize_base, resize_override)
+            return pi.extend(merged, [("images", pi.extend(merged_images, [("resize", resize)]))])
+        }
+        return pi.extend(merged, [("images", merged_images)])
+    }
+    merged
+}
+
+priv fn merge_sampling_by_level(base: std.json.Value, override: std.json.Value) -> std.json.Value {
+    if !override.is_object() { return base.clone() }
+    if !base.is_object() { return override.clone() }
+    let merged = base.clone()
+    let mut_merged = merged
+    for level in THINKING_ORDER {
+        if pi.has(override, level) {
+            let value = pi.field(override, level)
+            if value.is_object() {
+                mut_merged = pi.extend(mut_merged, [(level.clone(), merge_objects(pi.field(base, level), value))])
+            } else { mut_merged = pi.extend(mut_merged, [(level.clone(), value.clone())]) }
+        }
+    }
+    mut_merged
+}
+
+/// `model` with an override's fields; unknown ids are ignored, and headers never enter a definition.
+pub fn apply_override(model: std.json.Value, override: std.json.Value) -> std.json.Value {
+    if !override.is_object() { return model.clone() }
+    let mut_model = model.clone()
+    if pi.has(override, "name") && pi.field(override, "name").as_str().is_some() {
+        mut_model = pi.extend(mut_model, [("name", pi.field(override, "name"))])
+    }
+    if pi.has(override, "reasoning") && pi.field(override, "reasoning").as_bool().is_some() {
+        mut_model = pi.extend(mut_model, [("reasoning", pi.field(override, "reasoning"))])
+    }
+    if pi.has(override, "thinkingLevelMap") && pi.field(override, "thinkingLevelMap").is_object() {
+        let mapping = merge_objects(pi.field(model, "thinkingLevelMap"), pi.field(override, "thinkingLevelMap"))
+        mut_model = pi.extend(mut_model, [("thinkingLevelMap", mapping)])
+    }
+    if pi.has(override, "input") && (pi.field(override, "input") is .List { .. }) {
+        mut_model = pi.extend(mut_model, [("input", pi.field(override, "input"))])
+    }
+    if pi.has(override, "inputLimits") && pi.field(override, "inputLimits").is_object() {
+        let limits = merge_input_limits(pi.field(model, "inputLimits"), pi.field(override, "inputLimits"))
+        mut_model = pi.extend(mut_model, [("inputLimits", limits)])
+    }
+    if pi.has(override, "cost") && pi.field(override, "cost").is_object() {
+        let base_cost = if pi.field(model, "cost").is_object() { pi.field(model, "cost") } else { zero_cost() }
+        let cost = pi.merge(base_cost, pi.field(override, "cost"))
+        mut_model = pi.extend(mut_model, [("cost", cost)])
+    }
+    if pi.has(override, "promptCache") && pi.field(override, "promptCache").is_object() {
+        let cache = merge_objects(pi.field(model, "promptCache"), pi.field(override, "promptCache"))
+        mut_model = pi.extend(mut_model, [("promptCache", cache)])
+    }
+    if pi.has(override, "contextWindow") && pi.field(override, "contextWindow").as_f64().is_some() {
+        mut_model = pi.extend(mut_model, [("contextWindow", pi.field(override, "contextWindow"))])
+    }
+    if pi.has(override, "maxTokens") && pi.field(override, "maxTokens").as_f64().is_some() {
+        mut_model = pi.extend(mut_model, [("maxTokens", pi.field(override, "maxTokens"))])
+    }
+    if pi.has(override, "samplingParams") && pi.field(override, "samplingParams").is_object() {
+        let params = merge_objects(pi.field(model, "samplingParams"), pi.field(override, "samplingParams"))
+        mut_model = pi.extend(mut_model, [("samplingParams", params)])
+    }
+    if pi.has(override, "samplingParamsByThinkingLevel") && pi.field(override, "samplingParamsByThinkingLevel").is_object() {
+        let params = merge_sampling_by_level(
+            pi.field(model, "samplingParamsByThinkingLevel"), pi.field(override, "samplingParamsByThinkingLevel"),
+        )
+        mut_model = pi.extend(mut_model, [("samplingParamsByThinkingLevel", params)])
+    }
+    if pi.has(override, "compat") && pi.field(override, "compat").is_object() {
+        let compat = merge_compat(pi.field(model, "compat"), pi.field(override, "compat"))
+        mut_model = pi.extend(mut_model, [("compat", compat)])
+    }
+    mut_model
+}
+
+/// Composes base models with a provider entry (connection, custom models, overrides).
+pub fn compose_entry(provider_type: str, base: [std.json.Value], entry: std.json.Value) -> ComposeOutcome {
+    let config = if entry.is_object() { entry.clone() } else { pi.obj([]) }
+    let models = Vec.new<std.json.Value>()
+    for model in base { models.push(with_connection(model, config)) }
+    for definition in pi.items(pi.field(config, "models")) {
+        let id = pi.text(definition, "id")
+        if id.is_empty() { return .Failed { reason: "A custom model has no id." } }
+        let own_api = nonempty(definition, "api")
+        let api = if !own_api.is_empty() { own_api } else { pi.text(config, "api") }
+        let defaults = find_default(models.view_of(), id, api)
+        match custom_model(provider_type, definition, config, defaults) {
+            .Failed { reason } => return .Failed { reason }
+            .Models { models: made } => {
+                let replaced = for i in 0..models.len() {
+                    if pi.text(models[i], "id") == id {
+                        models[i] = made[0].clone()
+                        break true
+                    }
+                } else { false }
+                if !replaced { models.push(made[0].clone()) }
+            }
+        }
+    }
+    let overrides = pi.field(config, "modelOverrides")
+    if overrides.is_object() {
+        for i in 0..models.len() {
+            let id = pi.text(models[i], "id")
+            let override = pi.field(overrides, id)
+            if override.is_object() { models[i] = apply_override(models[i].clone(), override) }
+        }
+    }
+    .Models { models }
+}
+
+/// Composes base models with a stored configuration.
+pub fn compose_models(provider_type: str, base: Vec<std.json.Value>, config: ProviderKeyConfig) -> ComposeOutcome {
+    compose_entry(provider_type, base.view_of(), entry_of(config))
+}
+
+/// A model's thinking levels in Pi's order.
+pub fn thinking_levels(model: std.json.Value) -> Vec<str> {
+    let levels = Vec.new<str>()
+    if !pi.flag(model, "reasoning", false) {
+        levels.push("off")
+        return levels
+    }
+    let mapping = pi.field(model, "thinkingLevelMap")
+    for key in THINKING_ORDER {
+        if pi.has(mapping, key) {
+            if pi.field(mapping, key).as_str().is_some() { levels.push(key.clone()) }
+        } else if key != "xhigh" && key != "max" { levels.push(key.clone()) }
+    }
+    if levels.is_empty() { levels.push("off") }
+    levels
+}
+
+/// `model` as pickers and Settings show it (`ModelInfo`).
+pub fn model_info(model: std.json.Value) -> std.json.Value {
+    let id = pi.text(model, "id")
+    let name = if pi.text(model, "name").is_empty() { id.clone() } else { pi.text(model, "name") }
+    let cost = if pi.field(model, "cost").is_object() { pi.field(model, "cost") } else { zero_cost() }
+    pi.obj([
+        ("model", .Str(id)),
+        ("name", .Str(name)),
+        ("reasoning", .Bool(pi.flag(model, "reasoning", false))),
+        ("thinkingLevels", pi.strings(thinking_levels(model))),
+        ("contextWindow", pi.decimal(pi.real(model, "contextWindow", 128000.0))),
+        ("cost", pi.obj([
+            ("input", pi.decimal(pi.real(cost, "input", 0.0))),
+            ("output", pi.decimal(pi.real(cost, "output", 0.0))),
+            ("cacheRead", pi.decimal(pi.real(cost, "cacheRead", 0.0))),
+            ("cacheWrite", pi.decimal(pi.real(cost, "cacheWrite", 0.0))),
+        ])),
+    ])
+}
+
+/// `model`'s fields as Settings shows them (`ModelFields`), without headers.
+pub fn model_fields(model: std.json.Value) -> std.json.Value {
+    let cost = if pi.field(model, "cost").is_object() { pi.field(model, "cost") } else { zero_cost() }
+    let input = if pi.field(model, "input") is .List { .. } { pi.field(model, "input") } else { pi.strings(["text"]) }
+    let fields = Vec.new<(str, std.json.Value)>()
+    fields.push(("name", .Str(pi.text(model, "name", pi.text(model, "id")))))
+    fields.push(("api", .Str(pi.text(model, "api"))))
+    fields.push(("reasoning", .Bool(pi.flag(model, "reasoning", false))))
+    fields.push(("input", input))
+    fields.push(("contextWindow", pi.decimal(pi.real(model, "contextWindow", 128000.0))))
+    fields.push(("maxTokens", pi.decimal(pi.real(model, "maxTokens", 16384.0))))
+    fields.push(("cost", cost))
+    for key in ["thinkingLevelMap", "promptCache", "compat"] {
+        if pi.has(model, key) && !pi.field(model, key).is_null() {
+            fields.push((key.clone(), pi.field(model, key).clone()))
+        }
+    }
+    pi.obj(move fields)
+}
+
+/// One model as Settings shows it (`ModelView`): effective fields, catalog fields (none: custom), custom flag.
+pub fn model_view(model: std.json.Value, catalog: Option<std.json.Value>, custom: bool) -> std.json.Value {
+    let base: std.json.Value = match catalog { .Some(found) => model_fields(found), .None => std.json.Value.Null }
+    pi.obj([
+        ("effective", model_fields(model)),
+        ("catalog", base),
+        ("custom", .Bool(custom)),
+    ])
+}
+
+/// Model summaries sorted by name then id, as every model list orders them.
+pub fn sorted_model_infos(infos: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out = infos.clone()
+    out.sort_by { a, b =>
+        let by_name = pi.text(a, "name").cmp(pi.text(b, "name"))
+        if by_name != .Equal { return by_name }
+        pi.text(a, "model").cmp(pi.text(b, "model"))
+    }
+    out
+}
+
+/// A stable revision for a composed model definition: changes when its fields change.
+pub fn model_revision(model: std.json.Value) -> str {
+    std.enc.hex_32(std.crypto.sha256(model.encode()))
+}
+
+/// A stable revision for a composed model list, changes when any definition changes.
+pub fn defined_revision(models: Vec<std.json.Value>) -> str {
+    std.enc.hex_32(std.crypto.sha256(pi.array(models.clone()).encode()))
+}

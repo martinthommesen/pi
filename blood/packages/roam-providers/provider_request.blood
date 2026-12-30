@@ -1,0 +1,275 @@
+// Resolving configured keys and headers for one request: templates read the followed login-shell variables,
+// commands run once per request, and failures are value-free key problems.
+namespace pi.providers
+
+pub const REQUEST_BUDGET_MS: u64 = 15_000
+
+@derive(Show, Eq, Copy)
+pub enum KeyProblemPlace { Key, Header }
+
+@derive(Show, Eq, Copy)
+pub enum KeyProblemKind { Missing, Failed, Stopped }
+
+@derive(Show, Eq)
+pub struct KeyProblem {
+    pub place: KeyProblemPlace,
+    pub header: Option<str>,
+    pub kind: KeyProblemKind,
+    pub variables: Vec<str>,
+}
+
+@derive(Show, Eq)
+pub enum ValueOutcome {
+    Value { value: str },
+    Problem { problem: KeyProblem },
+    Waiting { names: Vec<str> },
+    Cancelled,
+}
+
+@derive(Show, Eq)
+pub enum HeadersOutcome {
+    Headers { headers: Vec<(str, str)> },
+    Problem { problem: KeyProblem },
+    Waiting { names: Vec<str> },
+    Cancelled,
+}
+
+@derive(Show, Eq, Copy)
+pub enum StoredHeaderKind { Plain, ConfigValue }
+
+@derive(Show, Eq)
+pub struct StoredHeader {
+    pub name: str,
+    pub kind: StoredHeaderKind,
+    pub value: str,
+}
+
+/// The wire shape of `KeyProblem` from the providers contract: in, optional header, kind, variables.
+pub fn key_problem_json(problem: KeyProblem) -> std.json.Value {
+    let fields = Vec.new<(str, std.json.Value)>()
+    fields.push(("in", .Str(if problem.place is .Key { "key" } else { "header" })))
+    if problem.header is .Some(name) { fields.push(("header", .Str(name.clone()))) }
+    let kind = match problem.kind {
+        .Missing => "missing"
+        .Failed => "failed"
+        .Stopped => "stopped"
+    }
+    fields.push(("kind", .Str(kind.clone())))
+    fields.push(("variables", pi.strings(problem.variables)))
+    pi.obj(move fields)
+}
+
+/// The refusal code of a key problem: `pi.providers.key-stopped`, `key-missing` or `key-failed`.
+pub fn problem_code(problem: KeyProblem) -> str {
+    match problem.kind {
+        .Stopped => "pi.providers.key-stopped"
+        .Missing => "pi.providers.key-missing"
+        .Failed => "pi.providers.key-failed"
+    }
+}
+
+/// A value-free message for a key problem, naming variables or a header but never a value or command.
+pub fn problem_message(problem: KeyProblem) -> str {
+    if problem.kind is .Stopped { return "The login shell's variables cannot be read now." }
+    let names = ""
+    for name in problem.variables {
+        if !names.is_empty() { names.push(", ") }
+        names.push("$$${name}")
+    }
+    let where = match problem.header {
+        .Some(header) => " for header ${header}"
+        .None => ""
+    }
+    match problem.kind {
+        .Missing => if names.is_empty() {
+            "A required environment variable is missing${where}."
+        } else { "Missing environment variable(s)${where}: ${names}" }
+        .Failed => "The command${where} failed."
+        .Stopped => "The login shell's variables cannot be read now."
+    }
+}
+
+/// A key problem as a provider refusal error with its stable code and value-free message.
+pub fn problem_refusal(problem: KeyProblem) -> pi.core.Error {
+    pi.core.Error { code: problem_code(problem), message: problem_message(problem) }
+}
+
+/// Resolves configured `text` for one request: a command runs once, a template reads followed variables.
+/// Pending variables yield Waiting; a cancelled command yields Cancelled.
+pub fn resolve_value(
+    text: str, variables: ProviderVariables, move cancel: Option<std.tasks.CancelSource>,
+) -> ValueOutcome needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let ref = parse_config_value(text)
+    match ref {
+        .Command { command } => match run_key_command(command, move cancel) {
+            .Value { value } => .Value { value }
+            .Failed { .. } => .Problem {
+                problem: KeyProblem { place: .Key, header: .None, kind: .Failed, variables: Vec.new<str>() },
+            }
+            .Stopped => .Cancelled
+        }
+        .Template { parts } => {
+            close_cancel(move cancel)
+            let names = variables_of_parts(parts)
+            if names.is_empty() {
+                return template_outcome(resolve_template(parts, Map.new<str, str>()), .Key, .None)
+            }
+            let wait = variables.read_wait(names)
+            match variables.poll_read(mut wait) {
+                .None => .Waiting { names }
+                .Some(answer) => {
+                    if !answer.stopped.is_empty() {
+                        return .Problem {
+                            problem: KeyProblem { place: .Key, header: .None, kind: .Stopped, variables: answer.stopped },
+                        }
+                    }
+                    template_outcome(resolve_template(parts, answer.values), .Key, .None)
+                }
+            }
+        }
+    }
+}
+
+priv fn close_cancel(move cancel: Option<std.tasks.CancelSource>) {
+    match move cancel {
+        .Some(source) => std.tasks.CancelSource.close(move source)
+        .None => ()
+    }
+}
+
+priv fn template_outcome(resolved: Resolved, place: KeyProblemPlace, header: Option<str>) -> ValueOutcome {
+    match resolved {
+        .Value { value } => .Value { value: value.clone() }
+        .Missing { names } => .Problem {
+            problem: KeyProblem { place, header: header.clone(), kind: .Missing, variables: names.clone() },
+        }
+    }
+}
+
+/// Resolves configured headers in order; a plain header stays as typed and the first failing header is reported.
+pub fn resolve_headers(
+    headers: [StoredHeader], variables: ProviderVariables, move cancel: Option<std.tasks.CancelSource>,
+) -> HeadersOutcome needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    defer close_cancel(move cancel)
+    let resolved = Vec.new<(str, str)>()
+    for header in headers {
+        if header.kind is .Plain {
+            resolved.push((header.name.clone(), header.value.clone()))
+            continue
+        }
+        let handle: Option<std.tasks.CancelSource> = if cancel is .Some(source) { Option.Some(source.share()) } else { Option.None }
+        match resolve_value(header.value, variables, move handle) {
+            .Value { value } => resolved.push((header.name.clone(), value))
+            .Problem { problem } => return .Problem {
+                problem: KeyProblem {
+                    place: .Header, header: .Some(header.name.clone()), kind: problem.kind, variables: problem.variables,
+                },
+            }
+            .Waiting { names } => return .Waiting { names }
+            .Cancelled => return .Cancelled
+        }
+    }
+    .Headers { headers: resolved }
+}
+
+/// Merges headers case-insensitively: each overlay name replaces any earlier spelling of that name.
+pub fn merge_headers(base: Vec<(str, str)>, overlay: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    for pair in base { put_header(mut out, pair.0, pair.1) }
+    for pair in overlay { put_header(mut out, pair.0, pair.1) }
+    out
+}
+
+priv fn put_header(mut out: Vec<(str, str)>, name: str, value: str) {
+    let lower = std.text.ascii_lower_str(name)
+    for i in 0..out.len() {
+        if std.text.ascii_lower_str(out[i].0) == lower {
+            out[i] = (name.clone(), value.clone())
+            return
+        }
+    }
+    out.push((name.clone(), value.clone()))
+}
+
+@derive(Show, Eq, Copy)
+pub struct ConfiguredAuth {
+    pub bearer: bool = false,
+    pub auth_header: bool = false,
+}
+
+priv fn put_optional_header(mut out: Vec<(str, Option<str>)>, name: str, value: Option<str>) {
+    let lower = std.text.ascii_lower_str(name)
+    for i in 0..out.len() {
+        if std.text.ascii_lower_str(out[i].0) == lower {
+            out[i] = (name.clone(), value.clone())
+            return
+        }
+    }
+    out.push((name.clone(), value.clone()))
+}
+
+priv fn header_fields(headers: Vec<(str, Option<str>)>) -> std.json.Value {
+    let fields = Vec.new<(str, std.json.Value)>()
+    for pair in headers {
+        if pair.1 is .Some(value) { fields.push((pair.0.clone(), .Str(value.clone()))) }
+        else { fields.push((pair.0.clone(), .Null)) }
+    }
+    pi.obj(move fields)
+}
+
+priv fn auth_header_error() -> pi.core.Error {
+    pi.core.Error { code: "pi.providers.auth-header", message: "providers: authHeader requires a resolved key" }
+}
+
+priv fn key_not_enough_error() -> pi.core.Error {
+    pi.core.Error { code: "pi.providers.key-not-enough", message: "providers: the key needs more provider settings" }
+}
+
+/// One request's `pi.ai.Access` from resolved key, configured headers and authHeader:
+/// authHeader adds `Authorization: Bearer <key>` over the headers and refuses an empty key.
+pub fn configured_access(
+    key: str, auth: ConfiguredAuth, headers: Vec<(str, str)>,
+) -> pi.ai.Access fails { pi.core.Error } {
+    let out = Vec.new<(str, Option<str>)>()
+    for pair in headers { put_optional_header(mut out, pair.0, .Some(pair.1.clone())) }
+    if auth.auth_header {
+        if key.is_empty() { fail auth_header_error() }
+        put_optional_header(mut out, "Authorization", .Some("Bearer ${key}"))
+    }
+    pi.ai.Access {
+        key: key.clone(), source: "configured key", bearer: auth.bearer, headers: header_fields(out),
+    }
+}
+
+/// One request's provider-resolved auth from a configured key, headers and authHeader. Cloudflare's
+/// key auth needs its account (and gateway) environment values; its gateway auth uses its own header.
+pub fn configured_access_for(
+    provider_type: str, key: str, auth: ConfiguredAuth, headers: Vec<(str, str)>,
+) -> RequestAuthParts needs { std.sys.Env } fails { pi.core.Error } {
+    let out = Vec.new<(str, Option<str>)>()
+    let env = Map.new<str, str>()
+    let mut_access_key = key.clone()
+    if provider_type == "cloudflare-workers-ai" || provider_type == "cloudflare-ai-gateway" {
+        let account = std.sys.Env.var("CLOUDFLARE_ACCOUNT_ID") ?? ""
+        if account.is_empty() { fail key_not_enough_error() }
+        env.insert("CLOUDFLARE_ACCOUNT_ID", account)
+        if provider_type == "cloudflare-ai-gateway" {
+            let gateway = std.sys.Env.var("CLOUDFLARE_GATEWAY_ID") ?? ""
+            if gateway.is_empty() { fail key_not_enough_error() }
+            env.insert("CLOUDFLARE_GATEWAY_ID", gateway)
+            put_optional_header(mut out, "cf-aig-authorization", .Some("Bearer ${key}"))
+            put_optional_header(mut out, "Authorization", .None)
+            put_optional_header(mut out, "x-api-key", .None)
+            mut_access_key = ""
+        }
+    }
+    for pair in headers { put_optional_header(mut out, pair.0, .Some(pair.1.clone())) }
+    if auth.auth_header {
+        if mut_access_key.is_empty() { fail auth_header_error() }
+        put_optional_header(mut out, "Authorization", .Some("Bearer ${key}"))
+    }
+    let access = pi.ai.Access {
+        key: mut_access_key, source: "configured key", bearer: auth.bearer, headers: header_fields(out),
+    }
+    RequestAuthParts { access, env }
+}
