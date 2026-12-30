@@ -1,0 +1,131 @@
+// Pi editor commands on Blood's grapheme-aware, undoable text document.
+namespace pi.tui
+
+pub struct Editor {
+    priv input: tui.TextInputState = tui.TextInputState.multiline(),
+    priv history: Vec<str> = [],
+    priv position: u64 = 0,
+    priv draft: str = "",
+    priv killed: str = "",
+}
+
+pub fn Editor.new() -> Editor { Editor {} }
+pub fn Editor.text(e: Editor) -> str { e.input.text() }
+pub fn Editor.caret(e: Editor) -> u64 { e.input.caret() }
+pub fn Editor.empty(e: Editor) -> bool { e.input.is_empty() }
+
+pub fn Editor.set(mut e: Editor, move text: str) {
+    e.input.set_text(move text)
+    e.position = e.history.len()
+}
+
+pub fn Editor.paste(mut e: Editor, text: str) {
+    let _ = e.input.paste(text)
+    e.position = e.history.len()
+}
+
+pub fn Editor.remember(mut e: Editor, value: str) {
+    if value.trim().is_empty() { return }
+    if e.history.is_empty() || e.history[e.history.len() - 1] != value { e.history.push(value.clone()) }
+    if e.history.len() > 1000 { let _ = e.history.try_remove(0) }
+    e.position = e.history.len()
+}
+
+pub fn Editor.submit(mut e: Editor) -> str {
+    let text = e.input.text()
+    e.remember(text)
+    e.input.clear()
+    e.draft = ""
+    text
+}
+
+priv fn history(mut e: Editor, previous: bool) {
+    if e.history.is_empty() { return }
+    if e.position == e.history.len() { e.draft = e.input.text() }
+    if previous {
+        if e.position == 0 { return }
+        e.position -= 1
+    } else {
+        if e.position == e.history.len() { return }
+        e.position += 1
+    }
+    let next = if e.position == e.history.len() { e.draft.clone() } else { e.history[e.position].clone() }
+    e.input.set_text(move next)
+}
+
+priv fn key(mut e: Editor, code: u32, mods: u8 = 0) {
+    let _ = e.input.handle_key(tui.KeyEvent { code, mods })
+}
+
+priv fn erase_to(mut e: Editor, code: u32, mods: u8 = 0) {
+    let from = e.caret()
+    key(mut e, code, mods)
+    let to = e.caret()
+    if from == to { return }
+    let low = pi.min(from, to)
+    let high = pi.max(from, to)
+    e.killed = e.text()[low..high].clone()
+    let _ = e.input.replace_range(low, high, "")
+}
+
+pub fn Editor.edit(mut e: Editor, action: str, ev: terminal.Event) -> bool {
+    match action {
+        "tui.editor.historyPrevious" => history(mut e, true)
+        "tui.editor.historyNext" => history(mut e, false)
+        "tui.editor.cursorUp" => {
+            let (_, row) = e.input.cursor_coords()
+            if row == 0 { history(mut e, true) } else { key(mut e, terminal.KEY_UP) }
+        }
+        "tui.editor.cursorDown" => {
+            let (_, row) = e.input.cursor_coords()
+            if row + 1 == e.input.line_count() { history(mut e, false) } else { key(mut e, terminal.KEY_DOWN) }
+        }
+        "tui.editor.cursorLeft" => key(mut e, terminal.KEY_LEFT)
+        "tui.editor.cursorRight" => key(mut e, terminal.KEY_RIGHT)
+        "tui.editor.cursorWordLeft" => key(mut e, terminal.KEY_LEFT, terminal.MOD_CTRL)
+        "tui.editor.cursorWordRight" => key(mut e, terminal.KEY_RIGHT, terminal.MOD_CTRL)
+        "tui.editor.cursorLineStart" => key(mut e, terminal.KEY_HOME)
+        "tui.editor.cursorLineEnd" => key(mut e, terminal.KEY_END)
+        "tui.editor.deleteCharBackward" => key(mut e, terminal.KEY_BACKSPACE)
+        "tui.editor.deleteCharForward" => key(mut e, terminal.KEY_DELETE)
+        "tui.editor.deleteWordBackward" => erase_to(mut e, terminal.KEY_LEFT, terminal.MOD_CTRL)
+        "tui.editor.deleteWordForward" => erase_to(mut e, terminal.KEY_RIGHT, terminal.MOD_CTRL)
+        "tui.editor.deleteToLineStart" => erase_to(mut e, terminal.KEY_HOME)
+        "tui.editor.deleteToLineEnd" => erase_to(mut e, terminal.KEY_END)
+        "tui.editor.yank" => { let _ = e.input.insert(e.killed) }
+        "tui.editor.undo" => key(mut e, 'z', terminal.MOD_CTRL)
+        "tui.editor.redo" => key(mut e, 'z', terminal.MOD_CTRL | terminal.MOD_SHIFT)
+        "tui.input.newLine" => { let _ = e.input.insert("\n") }
+        "" => {
+            let .Key { code, mods, kind, .. } = ev else { return false }
+            if kind == terminal.KEY_RELEASE || (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) != 0 { return false }
+            // Never pass unbound control chords to the widget's default keymap.
+            if code < 32 || code == 127 || (code >= terminal.KEY_INSERT && code < 57450) || code >= 0x110000 || code == terminal.KEY_ENTER ||
+                code == terminal.KEY_ESCAPE || code == terminal.KEY_TAB || code == terminal.KEY_BACKSPACE { return false }
+            let _ = e.input.handle_key(tui.KeyEvent { code, mods, kind })
+        }
+        _ => return false
+    }
+    true
+}
+
+pub fn Editor.complete(mut e: Editor, from: u64, text: str) {
+    if from <= e.caret() { let _ = e.input.replace_range(from, e.input.caret(), text) }
+}
+
+test "the editor restores the current draft after history and undoes a grapheme deletion" {
+    let e = Editor.new()
+    e.paste("first")
+    assert e.submit() == "first"
+    e.paste("draft")
+    assert e.edit("tui.editor.cursorUp", .None) && e.text() == "first"
+    assert e.edit("tui.editor.cursorDown", .None) && e.text() == "draft"
+    e.paste(" a\u{301}")
+    assert e.edit("tui.editor.deleteCharBackward", .None)
+    assert e.text() == "draft "
+    assert e.edit("tui.editor.undo", .None)
+    assert e.text() == "draft a\u{301}"
+    e.set("old")
+    e.complete(0, "next")
+    assert e.text() == "next"
+}

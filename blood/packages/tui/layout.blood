@@ -1,0 +1,221 @@
+// Shared scrollback, prompt and completion layout. The footer and input take
+// priority in a short terminal. A zero scroll offset always follows new output.
+namespace pi.tui
+
+pub struct Page {
+    title: str = "",
+    model: str = "",
+    footer: str = "",
+    status: str = "",
+    placeholder: str = "",
+    prompt: str = "›",
+    scroll: u64 = 0,
+    visible: u64 = 0,
+    top: u64 = 0,
+    selected: Option<u64> = .None,
+    choices: Vec<str> = [],
+    choice: u64 = 0,
+    light: bool = false,
+    scrollbar: bool = true,
+}
+
+pub fn Page.new() -> Page { Page {} }
+
+priv fn color(tone: Tone, light: bool) -> terminal.Style {
+    let fg: terminal.Color = match tone {
+        .Accent | .Header => if light { terminal.rgb(105, 63, 169) } else { terminal.rgb(191, 157, 244) }
+        .Thinking | .Muted | .Tool => if light { terminal.rgb(87, 92, 103) } else { terminal.rgb(157, 166, 179) }
+        .Warning => if light { terminal.rgb(138, 84, 0) } else { terminal.rgb(225, 191, 108) }
+        .Error => if light { terminal.rgb(168, 44, 38) } else { terminal.rgb(248, 129, 122) }
+        .Good => if light { terminal.rgb(8, 112, 74) } else { terminal.rgb(117, 206, 161) }
+        .Selected | .User => if light { terminal.rgb(27, 48, 70) } else { terminal.rgb(229, 239, 250) }
+        .Text => .Default
+    }
+    let bg: terminal.Color = match tone {
+        .User | .Selected => if light { terminal.rgb(222, 235, 251) } else { terminal.rgb(38, 57, 78) }
+        _ => .Default
+    }
+    let attr = match tone {
+        .Header | .Selected => terminal.ATTR_BOLD
+        .Thinking => terminal.ATTR_ITALIC
+        _ => terminal.ATTR_NONE
+    }
+    terminal.style_full(fg, bg, attr)
+}
+
+priv fn row(mut grid: terminal.Grid, y: u64, line: Line, selected: bool, light: bool) {
+    if y >= grid.rows || grid.cols == 0 { return }
+    let tone = if selected { Tone.Selected } else { line.tone }
+    let style = color(tone, light)
+    if tone == .Selected || tone == .User {
+        let _ = terminal.put_str(mut grid, 0, y, std.text.repeat(" ", grid.cols), style)
+    }
+    let x = if grid.cols < 4 { 0u64 } else { 1u64 }
+    if line.spans.is_empty() {
+        let _ = terminal.put_str_clipped(mut grid, x, y, grid.cols - x, line.text, style)
+    } else {
+        for span in line.spans {
+            if x >= grid.cols { break }
+            let pen = terminal.style_full(span.color, style.bg, span.attr)
+            x = terminal.put_str_clipped(mut grid, x, y, grid.cols - x, span.text, pen)
+        }
+    }
+}
+
+priv fn bar(mut grid: terminal.Grid, y: u64, left: str, right: str, light: bool) {
+    if y >= grid.rows || grid.cols < 3 { return }
+    let available = grid.cols - 2
+    let tail = ui.tokens.fit(terminal.sanitize_visible(right), available * 2 / 3, .Left)
+    let cells = width(tail)
+    let head = ui.tokens.fit(terminal.sanitize_visible(left), available - pi.min(available, cells + 1), .Middle)
+    let _ = terminal.put_str(mut grid, 1, y, head, color(.Header, light))
+    if !tail.is_empty() {
+        let _ = terminal.put_str(mut grid, grid.cols - 1 - cells, y, tail, color(.Muted, light))
+    }
+}
+
+priv struct Draft {
+    lines: Vec<str> = [],
+    caret_row: u64 = 0,
+    caret_col: u64 = 0,
+}
+
+priv fn draft(e: Editor, columns: u64) -> Draft {
+    let d = Draft {}
+    let text = e.text()
+    let caret = e.caret()
+    let start = 0u64
+    while start <= text.len {
+        let pos = start
+        let line = ui.tokens.next_wrapped_line(text, pi.max(1, columns), mut start)
+        if caret >= pos && caret < start {
+            d.caret_row = d.lines.len()
+            d.caret_col = ui.tokens.str_width_range_with(text, pos, pi.min(line.end, caret), .Unicode, 0)
+        }
+        d.lines.push(text[pos..line.end].clone())
+        if start <= pos { break }
+    }
+    if d.caret_col >= columns && caret == text.len {
+        d.lines.push("")
+        d.caret_row += 1
+        d.caret_col = 0
+    }
+    d
+}
+
+priv fn draw_editor(mut grid: terminal.Grid, y: u64, d: Draft, height: u64, page: Page) {
+    if y >= grid.rows || height == 0 { return }
+    let x = if grid.cols < 6 { 0u64 } else { 3u64 }
+    let first = pi.max(d.caret_row + 1, height) - height
+    if x != 0 { let _ = terminal.put_str(mut grid, 1, y, page.prompt, color(.Header, page.light)) }
+    for i in 0..height {
+        if i + first >= d.lines.len() || y + i >= grid.rows { break }
+        let line = d.lines[i + first]
+        if line.is_empty() && d.lines.len() == 1 && !page.placeholder.is_empty() {
+            let _ = terminal.put_str_clipped(mut grid, x, y, grid.cols - x, page.placeholder, color(.Muted, page.light))
+        } else {
+            let _ = terminal.put_str_clipped(mut grid, x, y + i, grid.cols - x, line, color(.Text, page.light))
+        }
+    }
+    let column = pi.min(grid.cols - 1, x + d.caret_col)
+    terminal.set_cursor(mut grid, column, pi.min(grid.rows - 1, y + d.caret_row - first), true)
+}
+
+pub fn render(mut grid: terminal.Grid, mut page: Page, transcript: Lines, editor: Editor) {
+    terminal.clear(mut grid)
+    if grid.rows == 0 || grid.cols == 0 { terminal.hide_cursor(mut grid); return }
+    let cols = if grid.cols > 5 { grid.cols - 4 } else { grid.cols }
+    let input = draft(editor, cols)
+    let input_h = pi.max(1, pi.min(input.lines.len(), grid.rows / 3))
+    let footer = if grid.rows > 2 { 1u64 } else { 0u64 }
+    let rule = if grid.rows > 3 { 1u64 } else { 0u64 }
+    let header = if grid.rows > 5 { 1u64 } else { 0u64 }
+    let choice_h = pi.min(pi.min(page.choices.len(), 6), grid.rows / 3)
+    let bottom = grid.rows - footer - input_h
+    let choices = bottom - pi.min(choice_h, bottom)
+    let stop = choices - pi.min(choices, rule)
+    let visible = stop - pi.min(stop, header)
+    page.visible = visible
+    let maximum = pi.max(transcript.rows.len(), visible) - visible
+    page.scroll = pi.min(page.scroll, maximum)
+    page.top = maximum - page.scroll
+    if header > 0 { bar(mut grid, 0, page.title, page.model, page.light) }
+    let n = pi.min(visible, transcript.rows.len())
+    for i in 0..n {
+        let idx = i + page.top
+        row(mut grid, header + i, transcript.rows[idx], page.selected == .Some(idx), page.light)
+    }
+    if page.scrollbar && maximum > 0 && visible > 1 {
+        let thumb = pi.max(1, visible * visible / transcript.rows.len())
+        let start = (visible - thumb) * page.top / maximum
+        for i in 0..visible {
+            let style = if i >= start && i < start + thumb { Tone.Accent } else { Tone.Muted }
+            let glyph = if style == .Accent { "┃" } else { "│" }
+            let _ = terminal.put_str(mut grid, grid.cols - 1, header + i, glyph, color(style, page.light))
+        }
+    }
+    if rule > 0 {
+        let _ = terminal.put_str(mut grid, 0, stop, std.text.repeat("─", grid.cols), color(.Accent, page.light))
+        if !page.status.is_empty() && grid.cols > 6 {
+            let label = " ${terminal.sanitize_visible(page.status)} "
+            let _ = terminal.put_str_fit(mut grid, 2, stop, grid.cols - 4, label, color(.Muted, page.light), .Right)
+        }
+    }
+    let base = pi.max(page.choice + 1, choice_h) - choice_h
+    for i in 0..choice_h {
+        let index = i + base
+        if index >= page.choices.len() { break }
+        let line = Line { text: terminal.sanitize_visible(page.choices[index]), tone: .Muted }
+        row(mut grid, choices + i, line, index == page.choice, page.light)
+    }
+    draw_editor(mut grid, bottom, input, input_h, page)
+    if footer > 0 { bar(mut grid, grid.rows - 1, page.footer, if page.scroll > 0 { "↑ ${page.scroll}" } else { "" }, page.light) }
+}
+
+pub fn Page.scroll_to(mut p: Page, length: u64, target: u64) {
+    let start = pi.max(p.visible / 3, target) - p.visible / 3
+    p.scroll = pi.max(start + p.visible, length) - (start + p.visible)
+}
+
+pub fn Page.move_view(mut p: Page, lines: Lines, action: str, wheel: u64 = 3) {
+    let limit = pi.max(lines.rows.len(), p.visible) - p.visible
+    let step = pi.max(1, p.visible - pi.min(2, p.visible))
+    match action {
+        "tui.altScreen.pageUp" => p.scroll = pi.min(limit, p.scroll + step)
+        "tui.altScreen.pageDown" => p.scroll -= pi.min(step, p.scroll)
+        "tui.altScreen.lineUp" => p.scroll = pi.min(limit, p.scroll + wheel)
+        "tui.altScreen.lineDown" => p.scroll -= pi.min(wheel, p.scroll)
+        "tui.altScreen.top" => p.scroll = limit
+        "tui.altScreen.bottom" => p.scroll = 0
+        "tui.altScreen.previousPrompt" | "tui.altScreen.nextPrompt" => {
+            let previous = action == "tui.altScreen.previousPrompt"
+            let target = if previous { 0u64 } else { limit }
+            for i in 0..lines.rows.len() {
+                if lines.rows[i].anchor != "prompt" { continue }
+                if previous && i < p.top { target = i }
+                else if !previous && i > p.top { target = i; break }
+            }
+            p.scroll = limit - pi.min(target, limit)
+        }
+        _ => ()
+    }
+}
+
+test "small screens and multiline editor keep cursor on screen at every height" {
+    let page = Page { title: "Pi", model: "demo", choices: ["a","b","c"], status: "Ready" }
+    let transcript = Lines.new(14)
+    transcript.text("above\nsecond\nthird\nfourth\nfifth")
+    let editor = Editor.new()
+    editor.paste("longer than a single line\n末尾")
+    for i in 1..22 {
+        let grid = terminal.new_grid(i, i)
+        render(mut grid, mut page, transcript, editor)
+        assert terminal.verify_invariants(grid)
+        assert grid.cursor_visible && grid.cursor_col < i && grid.cursor_row < i
+    }
+    page.visible = 2
+    page.scroll_to(transcript.rows.len(), 1)
+    assert page.scroll > 0
+    page.move_view(transcript, "tui.altScreen.bottom")
+    assert page.scroll == 0
+}

@@ -2,6 +2,8 @@
 namespace pi.env
 
 pub shareable extern service Pipe {
+    fn foreground(fd: i32) -> i32 = "tcgetpgrp"
+    fn proc_name(pid: i32, @ptr mut buf: [u8], size: u32) -> i32 = "proc_name"
     fn subreaper(option: i32, enabled: u64, arg3: u64, arg4: u64, arg5: u64) -> i32 = "prctl"
     fn reap(pid: i32, mut status: i32, options: i32) -> i32 = "waitpid"
     fn handle(id: i32) -> u64 = "GetStdHandle"

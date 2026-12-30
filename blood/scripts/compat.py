@@ -12,7 +12,7 @@ from rpc_test import Client
 ROOT = Path(__file__).resolve().parents[2]
 VITEST = ROOT / "node_modules" / "vitest" / "dist" / "cli.js"
 ENV_TESTS = [
-    "conformance", "differential", "remote-abort", "remote", "file-search", "process", "http",
+    "conformance", "differential", "remote-abort", "remote", "file-search", "process", "http", "terminal",
 ]
 
 
@@ -45,8 +45,8 @@ def main():
     if not daemon.is_file():
         raise FileNotFoundError(f"Build {daemon} with scripts/check.py first")
     subprocess.run(
-        ["node", VITEST, "--run", "test/http.test.ts"], cwd=ROOT / "blood",
-        env={**os.environ, "PI_ENV_DAEMON": str(daemon)}, timeout=90, check=True,
+        ["node", VITEST, "--run", "test/http.test.ts", "test/interactive.test.ts"], cwd=ROOT / "blood",
+        env={**os.environ, "PI_ENV_DAEMON": str(daemon)}, timeout=180, check=True,
     )
     # Git Bash subprocesses hold their working directories open on Windows.
     # Avoid overlapping teardown of the command and process suites there.

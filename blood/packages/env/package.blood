@@ -1,10 +1,11 @@
 Package {
     name: "pi.env"
-    ffi: Ffi { symbols: ["GetStdHandle", "PeekNamedPipe", "MoveFileExW", "GetLastError", "prctl", "waitpid"] }
+    ffi: Ffi { symbols: ["GetStdHandle", "PeekNamedPipe", "MoveFileExW", "GetLastError", "prctl", "waitpid", "tcgetpgrp", "proc_name"] }
     deps: [
         Dep { name: "pi.core" }
         Dep { name: "pi.http" }
         Dep { name: "walk", source: .Blood, allow_ffi: true, caps: [.Fs, .Env] }
         Dep { name: "fuzzy", source: .Blood }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
     ]
 }

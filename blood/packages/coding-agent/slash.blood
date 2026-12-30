@@ -1,0 +1,184 @@
+namespace pi.coding
+
+priv fn ui_history(mut ui: Ui, rt: Runtime) {
+    ui.editor = pi.tui.Editor.new()
+    for msg in rt.agent.context.messages {
+        if pi.text(msg, "role") == "user" { ui.editor.remember(pi.ai.message_text(msg)) }
+        if pi.text(msg, "role") == "bashExecution" {
+            let prefix = if pi.flag(msg, "excludeFromContext") { "!!" } else { "!" }
+            ui.editor.remember("$prefix${pi.text(msg, "command")}")
+        }
+    }
+    ui.page.scroll = 0
+    ui.page.selected = .None
+    ui.query = ""
+    ui.files.clear()
+    dismiss(mut ui)
+    ui.rebuild = true
+}
+
+priv fn pick(mut ui: Ui, rt: Runtime, auth: pi.ai.Credentials, catalog: pi.ai.Catalog, command: str)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env }
+{
+    ui.editor.set("/$command ")
+    complete(mut ui, rt, auth, catalog)
+    if ui.matches.is_empty() { notice(mut ui, "No choices available for /$command", .Warning) }
+    else { ui.status = "↑↓  choose    enter  select    esc  cancel" }
+}
+
+priv fn navigate(mut ui: Ui, mut rt: Runtime, name: str, value: str, catalog: pi.ai.Catalog, a: Args)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Random } fails { pi.core.Error }
+{
+    if name == "tree" {
+        let found = for entry in rt.session.entries { if pi.text(entry, "id") == value { break true } } else { false }
+        if !found { fail invalid("Unknown entry $value") }
+        let target = rt.session.clone()
+        target.leaf = value.clone()
+        rt.switch(move target, catalog)?
+        ui_history(mut ui, rt)
+        notice(mut ui, "At entry $value. The next message will branch from here.", .Good)
+        return
+    }
+    let kind = match name { "new" => "new_session", "resume" | "import" => "switch_session", _ => name.clone() }
+    let cmd = pi.obj([("type", .Str(kind)), ("entryId", .Str(value.clone()))])
+    if name == "resume" || name == "import" {
+        let path = if name == "import" { import_session(rt, value)? } else { lookup_session(rt.config.cwd, rt.session.dir, value)? }
+        if path.is_empty() { fail invalid("Session not found: $value") }
+        cmd = pi.extend(move cmd, [("sessionPath", .Str(path))])
+    }
+    let result = replace_session(mut rt, cmd, catalog, a)?
+    ui_history(mut ui, rt)
+    appearance(mut ui, a, rt.config.values)
+    if name == "fork" { ui.editor.set(pi.text(result, "text")) }
+    notice(mut ui, "Session ${rt.session.id()}", .Good)
+}
+
+priv fn find_text(mut ui: Ui, query: str, previous: bool) {
+    let n = ui.lines.rows.len()
+    let start = if query == ui.query { ui.page.selected ?? n } else { if previous { n } else { pi.max(n, 1) - 1 } }
+    ui.query = query.clone()
+    ui.page.selected = ui.lines.find(query, start, previous)
+    if ui.page.selected is .Some(hit) { ui.page.scroll_to(n, hit) }
+    ui.dirty = true
+}
+
+priv fn command_help(cfg: Config) -> str {
+    let text = "Commands"
+    for pair in builtins() { text.push("\n/${pair.0}   ${pair.1}") }
+    for item in cfg.commands() { text.push("\n/${pi.text(item, "name")}   ${pi.text(item, "description")}") }
+    text.push("\n!command   Run in the shell\n!!command   Keep shell output out of the model context")
+    text
+}
+
+priv fn slash(mut ui: Ui, mut rt: Runtime, mut engine: Engine, a: Args, auth: pi.ai.Credentials, catalog: pi.ai.Catalog,
+              command: str, arg: str) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } fails { pi.core.Error }
+{
+    if arg.is_empty() {
+        match command {
+            "model" | "scoped-models" | "thinking" | "fork" | "tree" | "resume" | "settings" | "trust" => {
+                pick(mut ui, rt, auth, catalog, command)
+                return true
+            }
+            _ => ()
+        }
+    }
+    match command {
+        "quit" | "exit" => ui.quit = true
+        "model" => {
+            let selection = catalog.select(auth, pi.ai.Selection { id: arg.clone() })?
+            if !auth.available(selection.model.provider) { fail invalid("No credentials for ${selection.model.provider}") }
+            let use_level = if arg == selection.model.reference() || arg == selection.model.id { "" } else { selection.thinking.clone() }
+            rt.set_model(selection.model, use_level)?
+            notice(mut ui, "Selected ${rt.agent.model.reference()}", .Good)
+        }
+        "scoped-models" => {
+            let list = if arg == "all" { Vec.new<str>() } else { pi.tools.csv(arg) }
+            save_preference(rt.config, "enabledModels", pi.strings(list))?
+            rt.scoped_models = list
+            notice(mut ui, "Enabled ${scoped(rt, catalog, auth).len()} models for cycling", .Good)
+        }
+        "thinking" => {
+            rt.set_level(arg)?
+            notice(mut ui, "Thinking ${rt.agent.options.thinking}", .Good)
+        }
+        "copy" => {
+            ui.copy = last_text(rt.agent.context.messages)
+            if ui.copy.is_empty() { fail invalid("No answer to copy") }
+        }
+        "session" => notice(mut ui, session_info(rt), .Text)
+        "tools" => {
+            let list = Vec.new<str>()
+            for tool in rt.agent.context.tools { list.push("${pi.text(tool, "name")}   ${pi.text(tool, "description")}") }
+            notice(mut ui, if list.is_empty() { "No tools enabled" } else { std.text.join(list, "\n") }, .Text)
+        }
+        "help" => { notice(mut ui, command_help(rt.config), .Text); ui.page.scroll = 0 }
+        "hotkeys" => notice(mut ui, ui.keys.help(), .Text)
+        "name" => {
+            if arg.is_empty() { notice(mut ui, if rt.session.name.is_empty() { "Session has no name" } else { rt.session.name.clone() }) }
+            else {
+                rt.session.rename(arg)?
+                rt.session.flush()?
+                notice(mut ui, "Named this session ${rt.session.name}", .Good)
+            }
+        }
+        "export" => {
+            let path = if arg.ends_with(".jsonl") { save_jsonl(rt.session, arg)? } else { export_html(rt.session, arg)? }
+            notice(mut ui, "Saved $path", .Good)
+        }
+        "new" | "resume" | "tree" | "clone" | "fork" | "import" => {
+            if rt.busy() { fail invalid("Wait for this turn to finish") }
+            navigate(mut ui, mut rt, command, arg, catalog, a)?
+        }
+        "search" => if arg.is_empty() { ui.editor.set("/search ") } else { find_text(mut ui, arg, false) }
+        "settings" => preference(mut ui, a, mut rt, arg)?
+        "trust" => project_trust(mut ui, a, mut rt, arg)?
+        "reload" => reload(mut ui, a, mut rt)?
+        "compact" => engine.compact(mut rt, arg)?
+        _ => return false
+    }
+    true
+}
+
+priv fn submit(mut ui: Ui, mut rt: Runtime, mut engine: Engine, mut shell: pi.tools.Shell, a: Args, auth: pi.ai.Credentials,
+               catalog: pi.ai.Catalog, text: str, follow: bool)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } fails { pi.core.Error }
+{
+    if text.trim().is_empty() { return }
+    if shell.busy() { fail invalid("Wait for the current shell command or interrupt it") }
+    ui.status = ""
+    ui.note = ""
+    if text.starts_with("/") {
+        let end = std.bytes.find(text, 1, text.len, " ")
+        let command = text[1..end].clone()
+        let arg = text[end..text.len].trim().clone()
+        if slash(mut ui, mut rt, mut engine, a, auth, catalog, command, arg)? { return }
+    }
+    ui.page.scroll = 0
+    ui.page.selected = .None
+    ui.query = ""
+    if text.starts_with("!") {
+        if rt.busy() { fail invalid("Wait for the current turn before running a shell command") }
+        let excluded = text.starts_with("!!")
+        let offset = if excluded { 2u64 } else { 1u64 }
+        let cmd = text[offset..text.len].trim().clone()
+        if cmd.is_empty() { fail invalid("Expected a command after !") }
+        ui.command = pi.obj([("command", .Str(cmd)), ("excludeFromContext", .Bool(excluded))])
+        let spec = pi.tools.shell_spec(rt.tools, "bash", ui.command)?
+        shell.start(spec)?
+        ui.started = std.sys.Clock.now()
+        return
+    }
+    let behavior = if follow { "followUp" } else { "steer" }
+    let cmd = pi.obj([("type", .Str("prompt")), ("message", .Str(text.clone())), ("streamingBehavior", .Str(behavior))])
+    let _ = accept(mut engine, mut rt, cmd)?
+}
+
+test "the codemode-only setting keeps delegated tools out of the model's direct tool list" {
+    let settings = std.json.Value.parse(r#"{"defaultTools":["+codemode"],"codemode":{"mode":"only"}}"#)?
+    let tools = enabled(Args {}, settings)?
+    let visible = exposed(tools, settings)
+    assert visible.len() == 1 && pi.text(visible[0], "name") == "codemode"
+    assert tools.len() > visible.len()
+    assert exposed(tools, .Null).len() == tools.len()
+}

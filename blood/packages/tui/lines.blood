@@ -1,0 +1,119 @@
+// Convert Markdown to styled terminal cells. Escape sequences are consumed here,
+// never forwarded to the host. Long rows wrap at Unicode cell boundaries.
+namespace pi.tui
+
+@derive(Eq, Copy)
+pub enum Tone { Text, Muted, Accent, Header, Warning, Error, Good, User, Tool, Thinking, Selected }
+
+pub struct Span { text: str, attr: terminal.Attr = terminal.ATTR_NONE, color: terminal.Color = .Default }
+
+pub struct Line {
+    text: str,
+    tone: Tone = .Text,
+    spans: Vec<Span> = [],
+    anchor: str = "",
+}
+
+pub struct Lines { rows: Vec<Line> = [], width: u64 }
+
+pub fn Lines.new(width: u64) -> Lines { Lines { width: pi.max(1, width) } }
+
+pub fn width(text: str) -> u64 { ui.tokens.str_width_with(text, .Unicode) }
+
+pub fn Lines.blank(mut lines: Lines) { lines.rows.push(Line { text: "" }) }
+
+pub fn Lines.text(mut lines: Lines, text: str, tone: Tone = .Text, anchor: str = "") {
+    let clean = terminal.sanitize(text.replace("\t", "    "))
+    let at = 0u64
+    while at <= clean.len {
+        let pos = at
+        let row = ui.tokens.next_wrapped_line(clean, lines.width, mut at)
+        let id = if pos == 0 { anchor.clone() } else { "" }
+        lines.rows.push(Line { text: clean[row.start..row.end].clone(), tone, anchor: id })
+        if at <= pos { break }
+    }
+}
+
+priv fn apply_sgr(mut style: terminal.Style, params: str) {
+    for field in params.split(";") {
+        let n = std.num.parse_u64(field) ?? 0
+        let attr = match n {
+            1 | 22 => terminal.ATTR_BOLD
+            2 => terminal.ATTR_DIM
+            3 | 23 => terminal.ATTR_ITALIC
+            4 | 24 => terminal.ATTR_UNDERLINE
+            9 | 29 => terminal.ATTR_STRIKE
+            _ => terminal.ATTR_NONE
+        }
+        if n == 0 { style = terminal.style_fg(.Default) }
+        else if n == 22 { style.attr.bits &= ~(terminal.ATTR_DIM.bits | terminal.ATTR_BOLD.bits) }
+        else if n < 10 { style.attr.bits |= attr.bits }
+        else if n < 30 { style.attr.bits &= ~attr.bits }
+        else if n >= 30 && n <= 37 { style.fg = terminal.ansi((n - 30).to_u8()) }
+        else if n == 39 { style.fg = .Default }
+        else if n >= 90 && n <= 97 { style.fg = terminal.ansi((n - 82).to_u8()) }
+    }
+}
+
+priv fn styled_line(text: str, mut style: terminal.Style) -> Line {
+    let line = Line { text: "" }
+    let at = 0u64
+    while at < text.len {
+        let esc = ansi.find_control(text, at, text.len)
+        if esc > at {
+            let chunk = terminal.sanitize(text[at..esc].clone())
+            line.text.push(chunk)
+            line.spans.push(Span { text: chunk, attr: style.attr, color: style.fg })
+        }
+        if esc == text.len { break }
+        let end = ansi.sequence_end(text, esc)
+        if end > esc + 2 && end <= text.len && text.byte(esc) == 27 && text.byte(esc + 1) == 91 && text.byte(end - 1) == 109 {
+            apply_sgr(mut style, text[esc + 2..end - 1])
+        }
+        at = pi.max(esc + 1, end)
+    }
+    line
+}
+
+pub fn Lines.markdown(mut lines: Lines, source: str) {
+    let safe = terminal.sanitize(source.replace("\t", "    "))
+    let formatted = md.to_ansi(safe, lines.width)
+    let style = terminal.style_fg(.Default)
+    let content = std.text.trim_end(formatted)
+    for raw in content.split("\n") {
+        let line = styled_line(raw, mut style)
+        // Code blocks and table cells can be wider than the requested wrap width.
+        if width(line.text) > lines.width { lines.text(line.text) }
+        else { lines.rows.push(line) }
+    }
+}
+
+pub fn Lines.plain_text(lines: Lines) -> str {
+    let text = ""
+    for row in lines.rows { text.push(row.text); text.push("\n") }
+    text
+}
+
+pub fn Lines.find(lines: Lines, needle: str, from: u64, previous: bool) -> Option<u64> {
+    let n = lines.rows.len()
+    let query = std.text.ascii_lower_str(needle)
+    if query.is_empty() || n == 0 { return .None }
+    for step in 1..n + 1 {
+        let idx = if previous { (from % n + n - step) % n } else { (from % n + step) % n }
+        if std.text.ascii_lower_str(lines.rows[idx].text).contains(query) { return .Some(idx) }
+    }
+    .None
+}
+
+test "wrapping and Markdown preserve graphemes, printable text and line anchors" {
+    let lines = Lines.new(8)
+    lines.text("一二三四五", .User, "prompt")
+    assert lines.rows.len() == 2 && width(lines.rows[0].text) == 8
+    assert lines.rows[1].text == "五" && lines.rows[0].anchor == "prompt"
+    lines.markdown("**Test**\n\nsafe\x1b[2J")
+    assert lines.find("TEST", 0, false).is_some()
+    lines.markdown("**猫**")
+    assert lines.find("猫", 0, false).is_some()
+    let output = lines.plain_text()
+    assert !output.contains("\x1b") && !output.contains("**") && output.contains("safe")
+}

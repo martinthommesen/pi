@@ -12,5 +12,7 @@ Package {
         Dep { name: "md", source: .Blood }
         Dep { name: "html", source: .Blood }
         Dep { name: "yaml", source: .Blood }
+        Dep { name: "pi.tui", caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
     ]
 }

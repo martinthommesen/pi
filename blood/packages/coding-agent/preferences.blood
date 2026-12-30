@@ -1,0 +1,118 @@
+namespace pi.coding
+
+priv fn load_keys(dir: str) -> pi.tui.Bindings needs { std.sys.Fs } fails { pi.core.Error } {
+    pi.tui.bindings(pi.env.read_json(pi.env.join(dir, "keybindings.json"))?)
+}
+
+priv fn appearance(mut ui: Ui, a: Args, settings: std.json.Value) {
+    ui.page.light = a.get("use-theme", pi.text(settings, "theme")) == "light"
+    ui.thinking = !pi.flag(settings, "hideThinkingBlock")
+    ui.page.scrollbar = pi.text(settings, "fullscreenScrollbar") != "hidden"
+    ui.wheel = pi.min(100, pi.max(1, pi.count(settings, "fullscreenWheelScrollLines", 3)))
+    ui.rebuild = true
+    ui.dirty = true
+}
+
+priv fn reload(mut ui: Ui, a: Args, mut rt: Runtime)
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { pi.core.Error }
+{
+    if rt.busy() { fail invalid("Wait for the current turn to finish") }
+    let cfg = config(a, rt.config.dir, rt.config.cwd)?
+    let active = enabled(a, cfg.values)?
+    let system = system_prompt(a, cfg, active)?
+    let keys = load_keys(cfg.dir)?
+    let settings = cfg.values
+    rt.agent.context.tools = exposed(active, settings)
+    rt.active_tools = active
+    rt.agent.context.system = system
+    rt.tools.shell_path = pi.text(settings, "shellPath")
+    rt.tools.command_prefix = pi.text(settings, "shellCommandPrefix")
+    rt.tools.resize = pi.flag(pi.field(settings, "images"), "autoResize", true)
+    rt.auto_compact = pi.flag(pi.field(settings, "compaction"), "enabled", true)
+    let retry = pi.field(settings, "retry")
+    rt.agent.max_retries = if pi.flag(retry, "enabled", true) { pi.min(pi.count(retry, "maxRetries", 3), 50) } else { 0u64 }
+    rt.agent.all_steering = pi.text(settings, "steeringMode") == "all"
+    rt.agent.all_follow_up = pi.text(settings, "followUpMode") == "all"
+    if !a.has("models") { rt.scoped_models = pi.string_list(pi.field(settings, "enabledModels")) }
+    ui.keys = keys
+    ui.files.clear()
+    appearance(mut ui, a, settings)
+    rt.config = cfg
+    if !rt.config.diagnostics.is_empty() { notice(mut ui, std.text.join(rt.config.diagnostics, "\n"), .Warning) }
+    else { notice(mut ui, "Reloaded configuration", .Good) }
+}
+
+priv fn save_preference(cfg: Config, key: str, move value: std.json.Value)
+    needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let path = pi.env.join(cfg.dir, "settings.json")
+    let prior = pi.env.read_json(path)?
+    let next = merge_settings(prior, pi.obj([(key.clone(), value)]))
+    pi.env.save_private(path, "${next.encode()}\n")?
+}
+
+priv fn preference(mut ui: Ui, a: Args, mut rt: Runtime, option: str)
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Random } fails { pi.core.Error }
+{
+    if rt.busy() { fail invalid("Wait for the current turn to finish") }
+    let .Ok(pair) = try std.text.split_once(option, " ") else { fail invalid("Expected /settings <key> <value>") }
+    let key = pair.before.clone()
+    let value = pair.after.trim().clone()
+    let ok = match key {
+        "theme" => value == "dark" || value == "light"
+        "fullscreenScrollbar" => value == "auto" || value == "always" || value == "hidden"
+        "tuiMode" => value == "fullscreen" || value == "regular"
+        "fullscreenExitOutput" => value == "transcript" || value == "resume-hint"
+        "hideThinkingBlock" | "compaction" | "retry" => value == "true" || value == "false"
+        _ => false
+    }
+    if !ok { fail invalid("Unknown setting or value. Choose an option with /settings.") }
+    let saved: std.json.Value = match key {
+        "compaction" | "retry" => pi.obj([("enabled", .Bool(value == "true"))])
+        "hideThinkingBlock" => .Bool(value == "true")
+        _ => .Str(value.clone())
+    }
+    save_preference(rt.config, key, move saved)?
+    reload(mut ui, a, mut rt)?
+    let suffix = if key == "tuiMode" { " on next launch" } else { "" }
+    notice(mut ui, "Saved $key = $value$suffix", .Good)
+}
+
+priv fn project_trust(mut ui: Ui, a: Args, mut rt: Runtime, value: str)
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Random } fails { pi.core.Error }
+{
+    if value != "yes" && value != "no" { fail invalid("Expected /trust yes or /trust no") }
+    if rt.busy() { fail invalid("Wait for the current turn to finish") }
+    let key = if std.os.target() is .Windows { std.text.ascii_lower_str(rt.config.cwd) } else { rt.config.cwd.clone() }
+    let path = pi.env.join(rt.config.dir, "trust.json")
+    let next = pi.extend(pi.env.read_json(path)?, [(key, .Bool(value == "yes"))])
+    pi.env.save_private(path, "${next.encode()}\n")?
+    reload(mut ui, a, mut rt)?
+    let current = if rt.config.trusted { "trusted" } else { "untrusted" }
+    notice(mut ui, "Saved trust decision. This session is $current.", .Good)
+}
+
+priv fn session_info(rt: Runtime) -> str {
+    let data = stats(rt)
+    let tokens = pi.field(data, "tokens")
+    let file = if rt.session.file.is_empty() { "In memory" } else { rt.session.file.clone() }
+    let heading = if rt.session.name.is_empty() { rt.session.id() } else { "${rt.session.name}  ·  ${rt.session.id()}" }
+    "$heading\n$file\n${pi.count(data, "userMessages")} user messages  ·  ${pi.count(data, "assistantMessages")} assistant messages  ·  ${pi.count(data, "toolCalls")} tool calls\nTokens  ${pi.count(tokens, "input")} in  ·  ${pi.count(tokens, "output")} out  ·  ${pi.count(tokens, "cacheRead")} cache read  ·  ${pi.count(tokens, "cacheWrite")} cache write"
+}
+
+priv fn save_jsonl(s: Session, output: str) -> str needs { std.sys.Fs, std.sys.Env } fails { pi.core.Error } {
+    let path = pi.env.resolve(s.cwd(), output)?
+    let contents = "${s.header.encode()}\n"
+    for entry in s.entries { contents.push("${entry.encode()}\n") }
+    if (try pi.env.write_file(path, contents, .CreateNew, true, 0o600)) is .Err(e) { fail pi.env.io_error(e) }
+    path
+}
+
+priv fn import_session(rt: Runtime, path: str) -> str needs { std.sys.Fs, std.sys.Env } fails { pi.core.Error } {
+    let source = open_session(pi.env.resolve(rt.config.cwd, path)?)?
+    let id = source.id()
+    if !session_id_ok(id) || source.cwd().is_empty() { fail invalid("Expected a session ID and working directory") }
+    let dir = session_folder(source.cwd(), rt.config.dir)
+    if !lookup_session(source.cwd(), dir, id, true)?.is_empty() { fail invalid("Session $id already exists") }
+    save_jsonl(source, pi.env.join(dir, "imported_$id.jsonl"))?
+}

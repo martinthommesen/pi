@@ -55,10 +55,14 @@ priv fn help() -> str {
 }
 
 priv fn run(a: Args) -> u8
-    needs { std.sys.Stdio, std.sys.Signals, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, pi.env.Pipe } fails { pi.core.Error, std.sys.IoError }
+    needs { std.sys.Stdio, std.sys.Signals, std.sys.Env, std.sys.Fs, std.os.Libc, terminal.HostSys, std.os.ExitCleanup, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, pi.env.Pipe } fails { pi.core.Error, std.sys.IoError }
 {
     if a.has("version") { std.sys.Stdio.write_out("${pi.core.VERSION}\n")?; return 0 }
-    if a.has("help") { std.sys.Stdio.write_out(help())?; return 0 }
+    if a.has("help") {
+        std.sys.Stdio.write_out(help())?
+        std.sys.Stdio.write_out("  --tui-mode <mode>         fullscreen (default) or regular\n  -r, --resume              Choose a saved session interactively\n")?
+        return 0
+    }
     let cwd = std.sys.Fs.resolve(".")?
     if a.has("cwd") { cwd = pi.env.resolve(cwd, a.get("cwd"))? }
     let dir = agent_dir(a, cwd)?
@@ -83,6 +87,9 @@ priv fn run(a: Args) -> u8
     let engine = Engine.new()
     let code = try {
         if a.get("mode") == "rpc" { rpc_main(a, mut rt, auth, catalog, mut engine, signals) }
+        else if !a.has("print") && a.get("mode", "text") == "text" && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) {
+            interactive(a, mut rt, auth, catalog, mut engine, signals)?
+        }
         else { one_shot(a, mut rt, auth, mut engine, signals)? }
     } catch {
         pi.core.Error { message, .. } => { std.sys.Stdio.eprintln("pi: ${pi.visible(message, true)}"); 1u8 }
@@ -94,7 +101,7 @@ priv fn run(a: Args) -> u8
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Signals, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    provide { std.os.Libc, pi.env.Pipe } {
+    provide { std.os.Libc, pi.env.Pipe, terminal.HostSys, std.os.ExitCleanup } {
         try {
             let args = parse_args(std.os.args())?
             run(args)?

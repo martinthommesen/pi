@@ -131,7 +131,7 @@ priv fn replace_session(mut rt: Runtime, cmd: std.json.Value, catalog: pi.ai.Cat
         let active = enabled(a, cfg.values)?
         let prompt = system_prompt(a, cfg, active)?
         rt.switch(move next, catalog)?
-        rt.agent.context.tools = active.clone()
+        rt.agent.context.tools = exposed(active, cfg.values)
         rt.active_tools = active
         rt.agent.context.system = prompt
         rt.tools.shell_path = pi.text(cfg.values, "shellPath")

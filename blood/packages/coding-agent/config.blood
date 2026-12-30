@@ -135,6 +135,14 @@ priv fn choose(a: Args, settings: std.json.Value, replay: Replay, catalog: pi.ai
     catalog.select(auth, pi.ai.Selection { provider, id, thinking })?
 }
 
+priv fn exposed(active: Vec<std.json.Value>, settings: std.json.Value) -> Vec<std.json.Value> {
+    if pi.text(pi.field(settings, "codemode"), "mode") == "only" {
+        let mode = pi.tools.filter(active, ["codemode"], [])
+        if !mode.is_empty() { return mode }
+    }
+    active.clone()
+}
+
 pub struct Runtime {
     config: Config,
     session: Session,
@@ -164,9 +172,7 @@ pub fn runtime(a: Args, dir: str, cwd: str, catalog: pi.ai.Catalog, auth: pi.ai.
     }
     let active = enabled(a, settings)?
     let system = system_prompt(a, cfg, active)?
-    let expose = if pi.text(pi.field(settings, "codemode"), "mode") == "only" && !pi.tools.filter(active, ["codemode"], []).is_empty() {
-        pi.tools.filter(active, ["codemode"], [])
-    } else { active.clone() }
+    let expose = exposed(active, settings)
     let ctx = pi.ai.Context { system, messages: replay.messages.clone(), tools: expose }
     let opts = pi.ai.Options { session_id: session.id(), thinking: choice.thinking.clone() }
     let agent = pi.agent.Agent.new(choice.model, ctx, opts)

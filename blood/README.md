@@ -20,6 +20,8 @@ The last step builds release executables in `bin/` and runs offline conversation
 
 ## Use
 
+`bin/pi` opens the interactive agent when input and output are terminals. Use `--tui-mode regular` to keep the UI in the current terminal buffer. The default is fullscreen. Type `/` for commands, `@` to complete file names, or `/hotkeys` for your bindings. Run a shell command with `!`. A command starting with `!!` still produces a session record, but Pi omits it from model requests.
+
 ```sh
 bin/pi --list-models --all
 bin/pi --help
@@ -34,6 +36,8 @@ Use a configured provider or a local service described by `models.json`. The def
 
 ## Native components
 
+- `pi.tui` uses Blood's terminal, text editor, fuzzy matching, and Markdown libraries. The terminal and RPC use the same Pi session engine. Interactive tests open Pi through the new daemon and check resizing, input, streamed output, saved sessions and terminal restoration.
+- `pi-env` serves interactive terminals with Blood's [pty package](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/pty). Its Unix backend uses the package's C shim for OS calls. Windows uses ConPTY directly. Terminal lifetime currently follows the connection.
 - `pi.ai` and `pi.agent` implement model selection, requests, streaming, tool validation, retries and the turn loop. Provider tests use fixtures and local services. Live service and subscription compatibility remain unverified.
 - `pi.coding` handles print and JSONL output, attachments, project configuration, and version 3 session files. RPC reads one JSON command per line. Try `{"id":"example","type":"get_state"}`. Responses carry the command ID alongside streamed agent events. The client can interrupt a model or shell, manage queued messages, select models, navigate sessions and export transcripts.
 - The session engine supports manual and threshold compaction, one overflow recovery attempt, and replay of edits and earlier checkpoints. Markdown templates in `prompts/` and skills in `skills/` use Blood's YAML parser. Project resources load after trust approval. Use `--skill` or `--prompt-template` for explicit paths.

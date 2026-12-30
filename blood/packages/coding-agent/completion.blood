@@ -1,0 +1,184 @@
+// All selectors insert ordinary Pi command lines. Typed commands and selected
+// rows take exactly the same path through the session controller.
+namespace pi.coding
+
+priv struct Completion {
+    value: str,
+    label: str,
+    score: i64 = 0,
+    order: u64 = 0,
+}
+
+priv fn builtins() -> Vec<(str, str)> {
+    [
+        ("settings", "Edit preferences"), ("model", "Choose a model"), ("tree", "Switch session branches"),
+        ("thinking", "Set thinking level"), ("scoped-models", "Set models for cycling"),
+        ("export", "Save a session as HTML or JSONL"), ("import", "Import a JSONL session"),
+        ("copy", "Copy the last answer"), ("name", "Name this session"), ("session", "Show session statistics"),
+        ("hotkeys", "Show keyboard shortcuts"), ("fork", "Branch before a user message"),
+        ("clone", "Duplicate this branch"), ("trust", "Remember a project trust decision"),
+        ("new", "Start a new session"), ("compact", "Summarize earlier messages"), ("resume", "Open a saved session"),
+        ("reload", "Refresh settings, keyboard shortcuts, skills, prompts and instructions"),
+        ("tools", "List active tools"), ("search", "Search the transcript"), ("help", "Show commands"), ("quit", "Exit Pi"),
+    ]
+}
+
+priv fn dismiss(mut ui: Ui) {
+    ui.matches.clear()
+    ui.page.choice = 0
+    ui.page.choices.clear()
+    ui.picker = ""
+    ui.replacement = 0
+    ui.dirty = true
+}
+
+priv fn candidate(mut ui: Ui, query: str, value: str, description: str = "", order: u64 = 0) {
+    let label = if description.is_empty() { value.clone() } else { "$value  ·  $description" }
+    let score = pi.tui.score(query, value)
+    if score.is_none() { score = pi.tui.score(query, label) }
+    let .Some(rank) = score else { return }
+    let exact = if !query.is_empty() && query == value { 100000000i64 } else { 0i64 }
+    ui.matches.push(Completion { value: value.clone(), label, score: rank + exact, order })
+}
+
+priv fn short_line(text: str) -> str {
+    let end = pi.min(160, text.len)
+    while !text.is_char_boundary(end) { end -= 1 }
+    terminal.sanitize_visible(text[0..end].clone()).trim()
+}
+
+priv fn branch_choices(mut ui: Ui, rt: Runtime, query: str) {
+    let current = Set.new<str>()
+    for row in rt.session.branch() { current.insert(pi.text(row, "id")) }
+    let i = rt.session.entries.len()
+    while i > 0 {
+        i -= 1
+        let row = rt.session.entries[i]
+        if pi.text(row, "type") != "message" { continue }
+        let msg = pi.field(row, "message")
+        let role = pi.text(msg, "role")
+        if ui.picker == "fork" && role != "user" { continue }
+        let id = pi.text(row, "id")
+        let prefix = if id == rt.session.leaf { "● " } else if current.contains(id) { "│ " } else { "└ " }
+        let body = pi.text(msg, "command", pi.ai.message_text(msg))
+        let desc = if body.is_empty() { pi.text(msg, "toolName") } else { short_line(body) }
+        candidate(mut ui, query, id, "$prefix$role  $desc", rt.session.entries.len() - i)
+    }
+}
+
+priv fn resume_choices(mut ui: Ui, rt: Runtime, query: str) needs { std.sys.Fs } {
+    let .Ok(list) = try std.sys.Fs.list(rt.session.dir) else { return }
+    let names = Vec.new<str>()
+    for e in list { if e.kind == .File && e.name.ends_with(".jsonl") { names.push(e.name.clone()) } }
+    names.sort_by(|a: str, b: str| -> std.Ordering { b.cmp(a) })
+    for i in 0..names.len() {
+        let file = names[i]
+        let path = pi.env.join(rt.session.dir, file)
+        let stem = file[0..file.len - 6].clone()
+        let .Ok(parts) = try std.text.rsplit_once(stem, "_") else { continue }
+        let id = parts.after.clone()
+        let desc = parts.before.clone()
+        if path == rt.session.file { desc.push("  ·  current") }
+        candidate(mut ui, query, id, desc, i)
+    }
+}
+
+priv fn suggestions(mut ui: Ui, rt: Runtime, auth: pi.ai.Credentials, catalog: pi.ai.Catalog, name: str, query: str)
+    needs { std.sys.Env, std.sys.Fs }
+{
+    ui.picker = name.clone()
+    match name {
+        "/" => {
+            for pair in builtins() { candidate(mut ui, query, "/${pair.0}", pair.1) }
+            for item in rt.config.commands() { candidate(mut ui, query, "/${pi.text(item, "name")}", pi.text(item, "description")) }
+        }
+        "model" | "scoped-models" => {
+            for i in catalog.search("", catalog.available(auth), "chat") {
+                let m = catalog.models[i]
+                let desc = if m.reference() == rt.agent.model.reference() { "current" } else { label(m.context_window) }
+                candidate(mut ui, query, m.reference(), desc)
+            }
+        }
+        "thinking" => for level in rt.agent.model.levels() { candidate(mut ui, query, level) }
+        "resume" => resume_choices(mut ui, rt, query)
+        "tree" | "fork" => branch_choices(mut ui, rt, query)
+        "trust" => {
+            candidate(mut ui, query, "yes", "Trust settings and resources in this project")
+            candidate(mut ui, query, "no", "Ignore project settings and resources")
+        }
+        "settings" => {
+            for option in ["theme light", "theme dark", "hideThinkingBlock true", "hideThinkingBlock false",
+                "compaction true", "compaction false", "retry true", "retry false",
+                "fullscreenExitOutput resume-hint", "fullscreenExitOutput transcript",
+                "tuiMode regular", "tuiMode fullscreen", "fullscreenScrollbar hidden", "fullscreenScrollbar auto"] {
+                candidate(mut ui, query, option)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn file_choices(mut ui: Ui, rt: Runtime, query: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if ui.files.is_empty() {
+        let opts = pi.obj([("maxEntries", pi.number(50000)), ("timeoutMs", pi.number(5000))])
+        let .Ok(walker) = try pi.env.walker(rt.config.cwd, opts) else { return }
+        ui.files.push(walker)
+        ui.files[0].advance(256)
+    }
+    ui.picker = "@"
+    let entries = ui.files[0].listing.entries
+    for h in pi.env.search_entries(entries, query, 60) {
+        let entry = entries[h.index]
+        let slash = if entry.kind == .Dir { "/" } else { "" }
+        let path = "@${entry.path}$slash"
+        ui.matches.push(Completion { value: path.clone(), label: path, score: h.score })
+    }
+}
+
+priv fn complete(mut ui: Ui, rt: Runtime, auth: pi.ai.Credentials, catalog: pi.ai.Catalog)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs }
+{
+    dismiss(mut ui)
+    let text = ui.editor.text()
+    let pos = ui.editor.caret()
+    let before = text[0..pos].clone()
+    let word = pos
+    while word > 0 && !std.text.is_ascii_space(before.byte(word - 1)) { word -= 1 }
+    if word < pos && before.byte(word) == 64 {
+        ui.replacement = word
+        file_choices(mut ui, rt, before[word + 1..pos].clone())
+    } else if before.starts_with("/") && !before.contains("\n") {
+        let split = try std.text.split_once(before, " ")
+        if split is .Ok(parts) {
+            ui.replacement = parts.before.len + 1
+            let name = parts.before[1..parts.before.len].clone()
+            suggestions(mut ui, rt, auth, catalog, name, parts.after)
+        } else { suggestions(mut ui, rt, auth, catalog, "/", before) }
+    }
+    if ui.matches.is_empty() { return }
+    ui.matches.sort_by(|a: Completion, b: Completion| -> std.Ordering {
+        if a.score != b.score { return b.score.cmp(a.score) }
+        if a.order != b.order { return a.order.cmp(b.order) }
+        a.label.cmp(b.label)
+    })
+    for m in ui.matches { ui.page.choices.push(m.label.clone()) }
+}
+
+priv fn select_row(mut ui: Ui, tab: bool) {
+    if ui.page.choice >= ui.matches.len() { return }
+    let text = ui.matches[ui.page.choice].value.clone()
+    if (tab && ui.picker == "/") || (ui.picker == "@" && !text.ends_with("/")) { text.push(" ") }
+    ui.editor.complete(ui.replacement, text)
+    dismiss(mut ui)
+}
+
+test "completion replaces only the active file token including Unicode and keeps the suffix" {
+    let ui = Ui { keys: pi.tui.bindings() }
+    ui.editor.set("read @n now")
+    for _ in 0..4 { let _ = ui.editor.edit("tui.editor.cursorLeft", .None) }
+    ui.replacement = 5
+    ui.picker = "@"
+    candidate(mut ui, "n", "@nø/")
+    select_row(mut ui, true)
+    assert ui.editor.text() == "read @nø/ now"
+}

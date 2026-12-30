@@ -1,0 +1,229 @@
+// The terminal drives the same cancellable engine used by --print and RPC.
+// Only this loop reads the TTY. All exits restore the original terminal modes.
+namespace pi.coding
+
+priv fn cancel(mut ui: Ui, mut rt: Runtime, mut engine: Engine, mut shell: pi.tools.Shell)
+    needs { std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Clock } fails { pi.core.Error }
+{
+    if shell.busy() {
+        shell.abort()
+        let _ = record_shell(mut rt, ui.command, shell.output, true)?
+        ui.command = .Null
+        ui.rebuild = true
+    } else if rt.busy() {
+        engine.abort(mut rt)
+        receive(mut ui, engine.events(mut rt)?)
+    }
+    ui.status = "Interrupted"
+    ui.dirty = true
+}
+
+priv fn dequeue(mut ui: Ui, mut rt: Runtime) {
+    let messages = Vec.new<str>()
+    for m in rt.agent.steering { messages.push(pi.ai.message_text(m)) }
+    for m in rt.agent.follow_up { messages.push(pi.ai.message_text(m)) }
+    if messages.is_empty() { ui.status = "No queued messages"; return }
+    if !ui.editor.empty() { messages.push(ui.editor.text()) }
+    rt.agent.clear_queue()
+    ui.editor.set(std.text.join(messages, "\n\n"))
+}
+
+priv fn submit_line(mut ui: Ui, mut rt: Runtime, mut engine: Engine, mut shell: pi.tools.Shell, a: Args,
+                    auth: pi.ai.Credentials, catalog: pi.ai.Catalog, follow: bool)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } fails { pi.core.Error }
+{
+    if !ui.matches.is_empty() {
+        if ui.picker == "@" { select_row(mut ui, true); return }
+        select_row(mut ui, false)
+    }
+    if ui.editor.empty() && !ui.query.is_empty() { find_text(mut ui, ui.query.clone(), follow); return }
+    let line = ui.editor.submit()
+    dismiss(mut ui)
+    if (try submit(mut ui, mut rt, mut engine, mut shell, a, auth, catalog, line, follow)) is .Err(e) {
+        ui.editor.set(line.clone())
+        fail e
+    }
+    receive(mut ui, engine.events(mut rt)?)
+}
+
+priv fn on_key(mut ui: Ui, mut rt: Runtime, mut engine: Engine, mut shell: pi.tools.Shell, a: Args,
+               auth: pi.ai.Credentials, catalog: pi.ai.Catalog, ev: terminal.Event)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.os.Libc } fails { pi.core.Error }
+{
+    if ev is .Key { kind, .. } && kind == terminal.KEY_RELEASE { return }
+    let action = ui.keys.action(ev, !ui.editor.empty())
+    let n = ui.matches.len()
+    ui.status = ""
+    if action != "app.clear" { ui.last_clear = 0 }
+    if n != 0 {
+        if action == "tui.editor.cursorUp" { ui.page.choice = (ui.page.choice + n - 1) % n; return }
+        if action == "tui.editor.cursorDown" { ui.page.choice = (ui.page.choice + 1) % n; return }
+        if action == "tui.input.tab" {
+            select_row(mut ui, true)
+            complete(mut ui, rt, auth, catalog)
+            return
+        }
+        if action == "app.interrupt" {
+            if ui.picker != "@" && ui.picker != "/" { ui.editor.set("") }
+            dismiss(mut ui)
+            return
+        }
+    }
+    match action {
+        "app.interrupt" => {
+            if shell.busy() || rt.busy() { cancel(mut ui, mut rt, mut engine, mut shell)? }
+            else if !ui.query.is_empty() { ui.query = ""; ui.page.selected = .None }
+            else if !ui.note.is_empty() { ui.note = "" }
+            else { ui.page.scroll = 0 }
+        }
+        "app.clear" => {
+            let now = std.sys.Clock.now()
+            if !ui.editor.empty() { ui.editor.set(""); dismiss(mut ui) }
+            else if rt.busy() || shell.busy() { cancel(mut ui, mut rt, mut engine, mut shell)? }
+            else if ui.last_clear != 0 && now - ui.last_clear < 750000000 { ui.quit = true }
+            else { ui.last_clear = now; ui.status = "Press ${ui.keys.label("app.clear")} again to exit" }
+        }
+        "app.exit" => ui.quit = true
+        "app.thinking.cycle" => {
+            let level = rt.cycle_level()?
+            ui.status = if level.is_empty() { "No other thinking levels" } else { "Thinking $level" }
+        }
+        "app.thinking.save" => {
+            save_preference(rt.config, "defaultThinkingLevel", .Str(rt.agent.options.thinking.clone()))?
+            ui.status = "Saved default thinking level"
+        }
+        "app.thinking.toggle" => { ui.thinking = !ui.thinking; ui.rebuild = true }
+        "app.tools.expand" => { ui.expanded = !ui.expanded; ui.rebuild = true }
+        "app.model.select" => pick(mut ui, rt, auth, catalog, "model")
+        "app.model.cycleForward" | "app.model.cycleBackward" => {
+            let result = rt.cycle_model(catalog, auth, action == "app.model.cycleBackward")?
+            if result.is_null() { ui.status = "No other configured models" }
+        }
+        "app.message.copy" => { let _ = slash(mut ui, mut rt, mut engine, a, auth, catalog, "copy", "")? }
+        "app.message.dequeue" => dequeue(mut ui, mut rt)
+        "app.session.new" | "app.session.tree" | "app.session.fork" | "app.session.resume" => {
+            let command = action["app.session.".len..action.len].clone()
+            let _ = slash(mut ui, mut rt, mut engine, a, auth, catalog, command, "")?
+        }
+        "tui.altScreen.search" => { ui.editor.set("/search "); dismiss(mut ui) }
+        "tui.input.submit" | "app.message.followUp" => submit_line(mut ui, mut rt, mut engine, mut shell, a, auth, catalog, action == "app.message.followUp")?
+        "tui.input.tab" => complete(mut ui, rt, auth, catalog)
+        _ => {
+            if action.starts_with("tui.altScreen.") { ui.page.move_view(ui.lines, action, ui.wheel) }
+            else if ui.editor.edit(action, ev) { complete(mut ui, rt, auth, catalog) }
+        }
+    }
+}
+
+priv fn interact(a: Args, mut ui: Ui, mut d: pi.tui.Display, mut rt: Runtime, auth: pi.ai.Credentials, catalog: pi.ai.Catalog,
+                 mut engine: Engine, mut shell: pi.tools.Shell, signals: std.sys.SignalWatcher) -> u8
+    needs { std.sys.Signals, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process, std.os.Libc, terminal.HostSys, std.os.ExitCleanup }
+    fails { pi.core.Error }
+{
+    if a.has("resume") { pick(mut ui, rt, auth, catalog, "resume") }
+    if !a.words.is_empty() || !a.files.is_empty() {
+        let content = initial_content(a, rt.tools, "")?
+        if rt.agent.model.id.is_empty() { ui.editor.set(pi.ai.content_text(content)) }
+        else {
+            engine.prompt(mut rt, pi.ai.user(move content, pi.now()))?
+            for i in 1..a.words.len() { rt.agent.enqueue(pi.ai.user(.Str(a.word(i)), pi.now()), false) }
+            receive(mut ui, engine.events(mut rt)?)
+        }
+    }
+    while !ui.quit {
+        let signal = match try std.sys.Signals.try_recv(signals) {
+            .Ok(s) => s
+            .Err(e) => fail pi.env.io_error(e)
+        }
+        if signal.is_some() {
+            cancel(mut ui, mut rt, mut engine, mut shell)?
+            return 130
+        }
+        if rt.busy() {
+            engine.poll(mut rt, auth)
+            receive(mut ui, engine.events(mut rt)?)
+        }
+        if shell.busy() {
+            if shell.poll() { ui.dirty = true }
+            if !shell.busy() {
+                if !shell.output.status.is_empty() { notice(mut ui, shell.output.status, .Error) }
+                else { let _ = record_shell(mut rt, ui.command, shell.output, false)? }
+                ui.command = .Null
+                ui.rebuild = true
+                ui.dirty = true
+            }
+        }
+        let scanning = ui.picker == "@" && !ui.files.is_empty() && !ui.files[0].done
+        if scanning {
+            ui.files[0].advance(1024)
+            if ui.files[0].done || ui.files[0].listing.entries.len() < 4096 { complete(mut ui, rt, auth, catalog) }
+        }
+        if !ui.copy.is_empty() {
+            let bytes = std.bytes.Bytes.new()
+            let copied = terminal.write_clipboard_target(mut bytes, .Clipboard, ui.copy, d.screen.caps.mux) && d.host.write(bytes.view_of())
+            ui.status = if copied { "Sent to terminal clipboard" } else { "Clipboard unavailable" }
+            ui.copy = ""
+            ui.dirty = true
+        }
+        let busy = rt.busy() || shell.busy()
+        let now = std.sys.Clock.now()
+        let elapsed = now - ui.last_frame
+        if (ui.dirty && (!busy || elapsed >= 16000000)) || (busy && elapsed >= 250000000) || d.screen.dirty {
+            draw(mut ui, rt, shell, mut d.screen.grid, now)
+            if !d.present() { fail invalid("Terminal write failed") }
+        }
+        let delay = if busy || scanning { 4u64 } else { 100u64 }
+        let typed = d.read(delay)
+        for input in typed {
+            if input.closed { ui.quit = true; break }
+            ui.dirty = true
+            match input.event {
+                .Key { .. } => if (try on_key(mut ui, mut rt, mut engine, mut shell, a, auth, catalog, input.event)) is .Err(e) {
+                    ui.page.scroll = 0
+                    notice(mut ui, e.message, .Error)
+                }
+                .Paste { .. } => { ui.editor.paste(input.paste); dismiss(mut ui) }
+                .Mouse { kind, .. } => {
+                    if kind == terminal.MOUSE_SCROLL_UP { ui.page.move_view(ui.lines, "tui.altScreen.lineUp", ui.wheel) }
+                    if kind == terminal.MOUSE_SCROLL_DOWN { ui.page.move_view(ui.lines, "tui.altScreen.lineDown", ui.wheel) }
+                }
+                .Resize { .. } => ui.rebuild = true
+                _ => ()
+            }
+            if ui.quit { break }
+        }
+    }
+    if rt.busy() || shell.busy() { cancel(mut ui, mut rt, mut engine, mut shell)? }
+    0
+}
+
+priv fn interactive(a: Args, mut rt: Runtime, auth: pi.ai.Credentials, catalog: pi.ai.Catalog, mut engine: Engine,
+                    signals: std.sys.SignalWatcher) -> u8
+    needs { std.sys.Stdio, std.sys.Signals, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process, std.os.Libc, terminal.HostSys, std.os.ExitCleanup }
+    fails { pi.core.Error, std.sys.IoError }
+{
+    let ui = Ui { keys: load_keys(rt.config.dir)? }
+    appearance(mut ui, a, rt.config.values)
+    ui_history(mut ui, rt)
+    let fullscreen = a.get("tui-mode", pi.text(rt.config.values, "tuiMode")) != "regular"
+    let outcome = {
+        let display = pi.tui.Display.open(pi.tui.DisplayOptions { fullscreen, light: ui.page.light })?
+        let shell = pi.tools.Shell.new()
+        let code = try interact(a, mut ui, mut display, mut rt, auth, catalog, mut engine, mut shell, signals)
+        let status = display.close()
+        shell.close()
+        if status != 0 { fail invalid("Unable to restore terminal modes") }
+        code
+    }
+    rt.session.flush()?
+    let rc = outcome?
+    if !rt.agent.context.messages.is_empty() {
+        if fullscreen && pi.text(rt.config.values, "fullscreenExitOutput") != "resume-hint" {
+            let lines = pi.tui.Lines.new(ui.lines.width)
+            for msg in rt.agent.context.messages { draw_message(mut lines, msg, ui.expanded, ui.thinking) }
+            std.sys.Stdio.write_out(lines.plain_text())?
+        }
+        if !rt.session.file.is_empty() { std.sys.Stdio.write_out("Resume with pi --session ${pi.visible(rt.session.id())}\n")? }
+    }
+    rc
+}

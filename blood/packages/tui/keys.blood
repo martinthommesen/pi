@@ -1,0 +1,128 @@
+// Bind semantic Pi actions once, then route the same decoded key events in
+// fullscreen, inline and headless sessions. An empty override disables an action.
+namespace pi.tui
+
+pub struct Bindings { priv table: Vec<Binding> = [] }
+
+pub fn score(query: str, target: str) -> Option<i64> { tui.fuzzy_score(query, target) }
+priv struct Binding { action: str, name: str, chord: tui.KeyChord }
+
+priv fn parse_key(name: str) -> Option<tui.KeyChord> {
+    let pieces = std.text.ascii_lower_str(name).split("+")
+    if pieces.is_empty() { return .None }
+    let mods = 0u8
+    for i in 0..pieces.len() - 1 {
+        match pieces[i] {
+            "ctrl" | "control" => mods |= terminal.MOD_CTRL
+            "alt" | "option" => mods |= terminal.MOD_ALT
+            "cmd" | "super" => mods |= terminal.MOD_SUPER
+            "shift" => mods |= terminal.MOD_SHIFT
+            _ => return .None
+        }
+    }
+    let key = pieces[pieces.len() - 1]
+    let code = match key {
+        "enter" | "return" => terminal.KEY_ENTER
+        "escape" | "esc" => terminal.KEY_ESCAPE
+        "tab" => terminal.KEY_TAB
+        "space" => 32u32
+        "delete" => terminal.KEY_DELETE
+        "backspace" => terminal.KEY_BACKSPACE
+        "left" => terminal.KEY_LEFT
+        "right" => terminal.KEY_RIGHT
+        "up" => terminal.KEY_UP
+        "down" => terminal.KEY_DOWN
+        "home" => terminal.KEY_HOME
+        "end" => terminal.KEY_END
+        "pageup" => terminal.KEY_PAGE_UP
+        "pagedown" => terminal.KEY_PAGE_DOWN
+        "insert" => terminal.KEY_INSERT
+        _ => {
+            if key.is_empty() || std.text.scalar_len(key.byte(0)) != key.len { return .None }
+            std.text.scalar_at(key, 0)
+        }
+    }
+    .Some(tui.chord(code, mods))
+}
+
+priv fn register(mut b: Bindings, overrides: std.json.Value, defaults: Vec<(str, str)>) {
+    for pair in defaults {
+        let action = pair.0
+        let keys = pair.1.split(",")
+        if pi.has(overrides, action) {
+            let v = pi.field(overrides, action)
+            if v.as_str() is .Some(s) { keys = [s] } else { keys = pi.string_list(v) }
+        }
+        for name in keys {
+            if parse_key(name) is .Some(chord) { b.table.push(Binding { action: action.clone(), name: name.clone(), chord }) }
+        }
+    }
+}
+
+pub fn bindings(overrides: std.json.Value = .Null) -> Bindings {
+    let b = Bindings {}
+    let windows = std.os.target() is .Windows
+    let app_keybindings: Vec<(str, str)> = [
+        ("app.interrupt", "escape"), ("app.clear", "ctrl+c"), ("app.exit", "ctrl+d"),
+        ("app.thinking.cycle", "shift+tab"), ("app.thinking.save", "ctrl+s"),
+        ("app.model.cycleForward", "ctrl+p"), ("app.model.cycleBackward", if windows { "alt+p" } else { "shift+ctrl+p" }),
+        ("app.model.select", "ctrl+l"), ("app.tools.expand", "ctrl+o"), ("app.thinking.toggle", "ctrl+t"),
+        ("app.editor.external", "ctrl+g"), ("app.message.copy", "ctrl+x"),
+        ("app.message.followUp", if windows { "ctrl+q" } else { "alt+enter" }),
+        ("app.message.dequeue", if windows { "alt+q" } else { "alt+up" }),
+        ("app.clipboard.pasteImage", if windows { "alt+v,ctrl+v" } else { "ctrl+v" }),
+        ("app.session.new", ""), ("app.session.tree", ""), ("app.session.fork", ""), ("app.session.resume", ""),
+    ]
+    let tui_keybindings: Vec<(str, str)> = [
+        ("tui.altScreen.pageUp", "pageUp"), ("tui.altScreen.pageDown", "pageDown"),
+        ("tui.altScreen.top", "ctrl+home"), ("tui.altScreen.bottom", "ctrl+end"),
+        ("tui.altScreen.previousPrompt", "ctrl+shift+up,ctrl+up"), ("tui.altScreen.nextPrompt", "ctrl+shift+down,ctrl+down"),
+        ("tui.altScreen.search", "ctrl+shift+f"), ("tui.altScreen.lineUp", ""), ("tui.altScreen.lineDown", ""),
+        ("tui.editor.historyPrevious", ""), ("tui.editor.historyNext", ""),
+        ("tui.editor.cursorUp", "up"), ("tui.editor.cursorDown", "down"),
+        ("tui.editor.cursorLeft", "left,ctrl+b"), ("tui.editor.cursorRight", "right,ctrl+f"),
+        ("tui.editor.cursorWordLeft", "alt+left,ctrl+left,alt+b"), ("tui.editor.cursorWordRight", "alt+right,ctrl+right,alt+f"),
+        ("tui.editor.cursorLineStart", "home,ctrl+a"), ("tui.editor.cursorLineEnd", "end,ctrl+e"),
+        ("tui.editor.deleteCharBackward", "backspace,shift+backspace"), ("tui.editor.deleteCharForward", "delete,shift+delete,ctrl+d"),
+        ("tui.editor.deleteWordBackward", "ctrl+w,alt+backspace"), ("tui.editor.deleteWordForward", "alt+d,alt+delete"),
+        ("tui.editor.deleteToLineStart", "ctrl+u"), ("tui.editor.deleteToLineEnd", "ctrl+k"),
+        ("tui.editor.yank", "ctrl+y"), ("tui.editor.undo", "ctrl+-,ctrl+z"), ("tui.editor.redo", "ctrl+shift+z"),
+        ("tui.input.newLine", "shift+enter,ctrl+j"), ("tui.input.submit", "enter"), ("tui.input.tab", "tab"),
+    ]
+    register(mut b, overrides, app_keybindings)
+    register(mut b, overrides, tui_keybindings)
+    b
+}
+
+pub fn Bindings.action(b: Bindings, ev: terminal.Event, editing: bool = false) -> str {
+    for binding in b.table {
+        if editing && binding.action == "app.exit" { continue }
+        if tui.matches_chord(binding.chord, ev) { return binding.action.clone() }
+    }
+    ""
+}
+
+pub fn Bindings.label(b: Bindings, action: str) -> str {
+    for binding in b.table { if binding.action == action { return binding.name.clone() } }
+    ""
+}
+
+pub fn Bindings.help(b: Bindings) -> str {
+    let text = ""
+    for key in b.table {
+        if !text.is_empty() { text.push("\n") }
+        text.push("${key.name}  ${key.action}")
+    }
+    text
+}
+
+test "Pi bindings distinguish exit from editing, honor remaps and ignore key releases" {
+    let b = bindings(std.json.Value.parse(r#"{"app.clear":[],"app.interrupt":["alt+q"],"tui.input.submit":"ctrl+enter"}"#)?)
+    assert b.action(.Key { code: 'q', mods: terminal.MOD_ALT, kind: terminal.KEY_PRESS }) == "app.interrupt"
+    assert b.action(.Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }).is_empty()
+    let event = terminal.Event.Key { code: 'd', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+    assert b.action(event) == "app.exit"
+    assert b.action(event, true) == "tui.editor.deleteCharForward"
+    assert b.action(.Key { code: terminal.KEY_ENTER, mods: terminal.MOD_CTRL, kind: terminal.KEY_RELEASE }).is_empty()
+    assert b.label("tui.input.submit") == "ctrl+enter"
+}

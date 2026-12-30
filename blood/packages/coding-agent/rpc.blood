@@ -14,7 +14,13 @@ priv fn shell_end(mut rpc: Rpc, mut rt: Runtime, cancelled: bool)
     needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { std.sys.IoError, pi.core.Error }
 {
     let cmd = std.mem.replace(mut rpc.command, std.json.Value.Null)
-    let output = rpc.shell.output
+    let result = record_shell(mut rt, cmd, rpc.shell.output, cancelled)?
+    json_line(response(cmd, result))?
+}
+
+priv fn record_shell(mut rt: Runtime, cmd: std.json.Value, output: pi.tools.Output, cancelled: bool)
+    -> std.json.Value needs { std.sys.Clock, std.sys.Random, std.sys.Fs } fails { pi.core.Error }
+{
     let details = pi.field(output.result(false), "details")
     let cut = pi.field(details, "truncation")
     let truncated = !cut.is_null()
@@ -27,10 +33,11 @@ priv fn shell_end(mut rpc: Rpc, mut rt: Runtime, cancelled: bool)
     let message = pi.extend(result.clone(), [
         ("role", .Str("bashExecution")), ("command", pi.field(cmd, "command")), ("timestamp", pi.number(pi.now())),
     ])
+    if pi.flag(cmd, "excludeFromContext") { message = pi.extend(move message, [("excludeFromContext", .Bool(true))]) }
     rt.session.append("message", [("message", message.clone())])?
     rt.session.flush()?
     rt.agent.context.messages.push(message)
-    json_line(response(cmd, result))?
+    result
 }
 
 priv fn run_shell(mut rpc: Rpc, mut rt: Runtime) needs {

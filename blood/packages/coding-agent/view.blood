@@ -1,0 +1,200 @@
+// Presentation state owns no session or transport. A resize reflows committed
+// messages, while model deltas replace only the uncommitted tail of the screen.
+namespace pi.coding
+
+priv struct Ui {
+    page: pi.tui.Page = pi.tui.Page.new(),
+    editor: pi.tui.Editor = pi.tui.Editor.new(),
+    keys: pi.tui.Bindings,
+    lines: pi.tui.Lines = pi.tui.Lines.new(1),
+    committed: u64 = 0,
+    rebuild: bool = true,
+    dirty: bool = true,
+    expanded: bool = false,
+    thinking: bool = true,
+    partial: std.json.Value = .Null,
+    progress: std.json.Value = .Null,
+    command: std.json.Value = .Null,
+    note: str = "",
+    tone: pi.tui.Tone = .Muted,
+    status: str = "",
+    query: str = "",
+    matches: Vec<Completion> = [],
+    replacement: u64 = 0,
+    picker: str = "",
+    files: Vec<pi.env.Walker> = [],
+    last_clear: u64 = 0,
+    wheel: u64 = 3,
+    started: u64 = 0,
+    last_frame: u64 = 0,
+    tokens: u64 = 0,
+    quit: bool = false,
+    copy: str = "",
+}
+
+priv fn notice(mut ui: Ui, text: str, tone: pi.tui.Tone = .Muted) {
+    ui.note = text.clone()
+    ui.tone = tone
+    ui.dirty = true
+}
+
+priv fn tool_lines(mut lines: pi.tui.Lines, text: str, failed: bool, expanded: bool, tail: bool = false) {
+    if text.is_empty() { return }
+    let tone = if failed { pi.tui.Tone.Error } else { pi.tui.Tone.Tool }
+    let pieces = text.split("\n")
+    let remaining = if expanded { 0u64 } else { pi.max(pieces.len(), 6) - 6 }
+    let from = if tail { remaining } else { 0u64 }
+    let to = if tail { pieces.len() } else { pieces.len() - remaining }
+    if tail && remaining != 0 { lines.text("… $remaining more lines", .Muted) }
+    for i in from..to {
+        let item = pieces[i]
+        if !expanded && item.len > 512 {
+            let end = 512u64
+            while !item.is_char_boundary(end) { end -= 1 }
+            lines.text("  ${item[0..end]}…", tone)
+        } else { lines.text("  $item", tone) }
+    }
+    if !tail && remaining != 0 { lines.text("  … $remaining more lines", .Muted) }
+}
+
+priv fn draw_message(mut lines: pi.tui.Lines, msg: std.json.Value, expanded: bool, thinking: bool) {
+    let role = pi.text(msg, "role")
+    let compact = role == "toolResult"
+    if !lines.rows.is_empty() && !compact { lines.blank() }
+    if role == "bashExecution" {
+        let excluded = pi.flag(msg, "excludeFromContext")
+        let prefix = if excluded { "!!" } else { "!" }
+        let failed = pi.flag(msg, "cancelled") || pi.count(msg, "exitCode") != 0
+        lines.text("$prefix ${pi.text(msg, "command")}", .Header)
+        tool_lines(mut lines, pi.text(msg, "output"), failed, expanded, true)
+        if pi.flag(msg, "cancelled") { lines.text("Cancelled", .Warning) }
+        else if failed { lines.text("Exit status ${pi.count(msg, "exitCode")}", .Error) }
+        return
+    }
+    if role == "compactionSummary" || role == "branchSummary" {
+        lines.text(if role == "compactionSummary" { "Compacted context" } else { "Branch summary" }, .Header)
+        tool_lines(mut lines, pi.text(msg, "summary"), false, expanded)
+        return
+    }
+    if role == "user" {
+        lines.text("› ${pi.ai.message_text(msg)}", .User, "prompt")
+    } else if compact {
+        let failed = pi.flag(msg, "isError")
+        let name = pi.text(msg, "toolName")
+        lines.text(if failed { "✗ $name" } else { "✓ $name" }, if failed { .Error } else { .Good })
+        tool_lines(mut lines, pi.ai.message_text(msg), failed, expanded, name == "bash" || name == "powershell")
+    }
+    for block in pi.ai.blocks(msg) {
+        match pi.text(block, "type") {
+            "text" => if role != "user" && !compact {
+                let body = pi.text(block, "text")
+                if !body.is_empty() { lines.markdown(body) }
+            }
+            "image" => lines.text("[${pi.text(block, "mimeType", "image")}]", .Muted)
+            "thinking" => if thinking && !pi.flag(block, "redacted") {
+                let body = pi.text(block, "thinking")
+                if !body.is_empty() { lines.text(body, .Thinking) }
+            }
+            "toolCall" => {
+                let name = pi.text(block, "name")
+                let args = pi.field(block, "arguments")
+                let preview = pi.text(args, "path", pi.text(args, "command", pi.text(args, "pattern", pi.text(args, "code"))))
+                let title = if preview.contains("\n") { preview.split("\n")[0].clone() } else { preview.clone() }
+                lines.text("▸ $name $title", .Accent)
+                if expanded { lines.text(args.encode(), .Muted) }
+            }
+            _ => ()
+        }
+    }
+    let error = pi.text(msg, "errorMessage")
+    if !error.is_empty() { lines.text(error, .Error) }
+    else if pi.text(msg, "stopReason") == "aborted" { lines.text("Interrupted", .Warning) }
+}
+
+priv fn receive(mut ui: Ui, move events: Vec<std.json.Value>) needs { std.sys.Clock } {
+    if events.is_empty() { return }
+    ui.dirty = true
+    for e in move events {
+        let kind = pi.text(e, "type")
+        match kind {
+            "agent_start" | "compaction_start" => ui.started = std.sys.Clock.now()
+            "message_update" => ui.partial = pi.field(e, "message")
+            "message_end" => { ui.partial = .Null; ui.rebuild = true }
+            "tool_execution_update" => ui.progress = pi.field(e, "partialResult")
+            "tool_execution_end" => ui.progress = .Null
+            "compaction_end" => {
+                ui.rebuild = true
+                let err = pi.text(e, "errorMessage")
+                if !err.is_empty() { notice(mut ui, err, .Error) }
+                else if !pi.flag(e, "aborted") { notice(mut ui, "Context compacted", .Good) }
+            }
+            "agent_settled" => { ui.partial = .Null; ui.progress = .Null; ui.rebuild = true }
+            _ => ()
+        }
+    }
+}
+
+priv fn draw_body(mut ui: Ui, rt: Runtime, shell: pi.tools.Shell, width: u64) {
+    if ui.rebuild || ui.lines.width != width {
+        ui.lines = pi.tui.Lines.new(width)
+        let messages = rt.agent.context.messages
+        if messages.is_empty() {
+            ui.lines.text("Pi ${pi.core.VERSION}", .Header)
+            ui.lines.text("${ui.keys.label("app.model.select")}  choose model    /  commands    @  files    !  shell", .Muted)
+            if rt.agent.model.id.is_empty() { ui.lines.text("No model selected. Configure a provider to start a conversation.", .Warning) }
+        }
+        for message in messages { draw_message(mut ui.lines, message, ui.expanded, ui.thinking) }
+        ui.committed = ui.lines.rows.len()
+        ui.tokens = estimate(messages)
+        ui.rebuild = false
+    }
+    ui.lines.rows.truncate(ui.committed)
+    if !ui.partial.is_null() { draw_message(mut ui.lines, ui.partial, ui.expanded, ui.thinking) }
+    if !ui.progress.is_null() {
+        tool_lines(mut ui.lines, pi.ai.content_text(pi.field(ui.progress, "content")), false, ui.expanded, true)
+    }
+    if shell.busy() {
+        ui.lines.text("! ${pi.text(ui.command, "command")}", .Header)
+        tool_lines(mut ui.lines, shell.output.text(), false, ui.expanded, true)
+    }
+    for item in rt.agent.steering { ui.lines.text("Steer  ${pi.ai.message_text(item)}", .Accent) }
+    for item in rt.agent.follow_up { ui.lines.text("Follow-up  ${pi.ai.message_text(item)}", .Accent) }
+    if !ui.note.is_empty() { ui.lines.blank(); ui.lines.text(ui.note, ui.tone) }
+}
+
+priv fn draw(mut ui: Ui, rt: Runtime, shell: pi.tools.Shell, mut grid: terminal.Grid, now: u64) {
+    let width = pi.max(3, grid.cols) - 2
+    draw_body(mut ui, rt, shell, width)
+    ui.page.title = if rt.session.name.is_empty() { "π  ${rt.config.cwd}" } else { "π  ${rt.session.name}  ·  ${rt.config.cwd}" }
+    let m = rt.agent.model
+    let level = if rt.agent.options.thinking == "off" { "" } else { "  ·  ${rt.agent.options.thinking}" }
+    ui.page.model = if m.id.is_empty() { "No model" } else { "${m.reference()}$level" }
+    let context = if m.context_window == 0 { "" } else { "  ·  ${label(ui.tokens)}/${label(m.context_window)} context" }
+    let help_key = ui.keys.label("app.tools.expand")
+    let save = if rt.session.file.is_empty() { "  ·  In memory" } else { "" }
+    ui.page.footer = "/help  ·  $help_key tools$context$save"
+    ui.page.status = ui.status.clone()
+    ui.page.placeholder = if rt.busy() { "Steer or queue a follow-up" } else { "Message Pi" }
+    if shell.busy() || rt.busy() {
+        let state = if rt.compacting { "Compacting" } else if shell.busy() { "Shell" }
+            else if rt.agent.phase == .Executing { pi.text(rt.agent.active, "name", "Running tool") }
+            else if rt.agent.phase == .Retry { "Retrying" } else { "Working" }
+        let seconds = (now - pi.min(ui.started, now)) / 1000000000
+        ui.page.status = "$state  ${seconds}s  ·  ${ui.keys.label("app.interrupt")} to interrupt"
+    }
+    if !ui.query.is_empty() {
+        ui.page.status = if ui.page.selected.is_some() { "Found “${ui.query}”" } else { "No matches for “${ui.query}”" }
+    }
+    pi.tui.render(mut grid, mut ui.page, ui.lines, ui.editor)
+    ui.last_frame = now
+    ui.dirty = false
+}
+
+test "rendering a tool result hides long output and preserves the entire expanded result" {
+    let msg = std.json.Value.parse(r#"{"role":"toolResult","toolName":"read","content":[{"type":"text","text":"1\n2\n3\n4\n5\n6\n7\nlast"}]}"#)?
+    let lines = pi.tui.Lines.new(60)
+    draw_message(mut lines, msg, false, true)
+    assert lines.plain_text().contains("2 more lines") && !lines.plain_text().contains("last")
+    draw_message(mut lines, msg, true, true)
+    assert lines.plain_text().contains("last")
+}

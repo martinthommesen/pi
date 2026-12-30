@@ -1,0 +1,89 @@
+// A retained terminal screen, sized in cells. The native terminal package owns
+// raw mode, keyboard negotiation, resize reports and restoration on exit.
+namespace pi.tui
+
+pub struct Input {
+    event: terminal.Event = .None,
+    paste: str = "",
+    closed: bool = false,
+}
+
+pub linear struct Display {
+    host: terminal.Host,
+    screen: terminal.Screen,
+    priv revision: u64 = 0,
+}
+
+@derive(Copy)
+pub struct DisplayOptions { fullscreen: bool = true, light: bool = false }
+
+pub fn Display.open(options: DisplayOptions) -> Display
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env } fails { pi.core.Error }
+{
+    let DisplayOptions { fullscreen, light } = options
+    let inline = if fullscreen { 0u16 } else { 16u16 }
+    let host = terminal.Host.open_options(terminal.HostOptions { inline, mouse: fullscreen })
+    if !host.is_tty() {
+        let _ = host.close()
+        fail pi.core.Error { message: "Cannot open the interactive terminal. Use --print for a single prompt." }
+    }
+    let size = host.size()
+    let theme: ui.tokens.Theme = if light { .Light } else { .Dark }
+    let screen = terminal.Screen.from_caps(terminal.caps_from_env(), theme, size.ws_col, size.ws_row)
+    screen.modes.mouse = fullscreen
+    if !fullscreen {
+        screen.inline = inline
+        terminal.encoder_inline(mut screen.enc)
+        screen.fit(size.ws_col, size.ws_row)
+        terminal.inline_area(mut screen.enc, screen.rows.to_u64())
+    }
+    Display { host: move host, screen }
+}
+
+pub fn Display.close(move display: Display) -> i32 needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let Display { host, .. } = move display
+    host.close()
+}
+
+pub fn Display.present(mut d: Display) -> bool needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    d.revision += 1
+    let n = d.screen.present(d.revision)
+    d.host.show(mut d.screen, n)
+}
+
+pub fn Display.read(mut d: Display, timeout_ms: u64) -> Vec<Input>
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+{
+    let deadline = d.screen.wait_deadline(d.host.now() + timeout_ms * 1000000)
+    d.host.sync_input_deadline(d.screen.wait_deadline(0))
+    let raw: [u8; 8192] = [0u8; 8192]
+    let n = d.host.read(deadline, mut raw)
+    if n < 0 { return [Input { closed: true }] }
+    d.screen.keys_from_host(d.host)
+    let events = Vec.new<Input>()
+    let now = d.host.now()
+    loop {
+        let event = d.screen.read_event_at(raw[0..n.to_u64()], now)
+        if event is .None { break }
+        let paste = ""
+        if event is .Paste { span } {
+            let start = span.off.to_u64()
+            paste = std.text.from_utf8_lossy(d.screen.rx.view_range(start, start + span.len.to_u64()))
+        }
+        events.push(Input { event, paste })
+    }
+    events
+}
+
+test "a bracketed paste survives two reads and keeps control characters out of the screen" {
+    let s = terminal.Screen.new(terminal.Look { theme: .Dark, depth: .Truecolor }, 40, 8)
+    s.keys_from_start()
+    let start = s.read_event_at("\x1b[200~pasted\n", 1)
+    assert start is .None
+    s.keys_from_start()
+    let .Paste { span } = s.read_event_at("text\x1b[201~", 2) else { assert false; return }
+    let offset = span.off.to_u64()
+    let value = std.text.from_utf8_lossy(s.rx.view_range(offset, offset + span.len.to_u64()))
+    assert value == "pasted\ntext"
+    assert !terminal.sanitize("\x1b[2Jhidden").contains("\x1b")
+}

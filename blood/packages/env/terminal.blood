@@ -1,0 +1,181 @@
+// A PTY belongs to one pi-env request until its last output byte has been sent.
+// Queue writes so a blocked shell cannot stall unrelated requests or cancellation.
+namespace pi.env
+
+priv linear struct Console {
+    id: u32,
+    child: pty.Pty,
+    input: std.bytes.Bytes = std.bytes.Bytes.new(),
+    at: u64 = 0,
+}
+
+priv fn tty_size(request: std.json.Value) -> pty.WinSize fails { std.sys.IoError } {
+    let rows = pi.count(request, "rows")
+    let cols = pi.count(request, "cols")
+    if rows < 1 || cols < 1 || rows > 32767 || cols > 32767 { fail std.sys.io(.Invalid, "terminal dimensions") }
+    pty.WinSize.new(rows.to_u16(), cols.to_u16())
+}
+
+priv fn tty_shell(env: std.json.Value) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.os.target() is .Windows {
+        for name in ["pwsh.exe", "powershell.exe"] {
+            if std.sys.which(name, .BinaryOnly) is .Some(path) { return [path] }
+        }
+        return [variable("ComSpec", "cmd.exe")]
+    }
+    let shell = pi.text(env, "SHELL", variable("SHELL", "/bin/sh"))
+    [if shell.is_empty() { "/bin/sh" } else { shell.clone() }, "-l"]
+}
+
+priv fn open_console(request: std.json.Value) -> pty.Pty
+    needs { std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } fails { std.sys.IoError }
+{
+    let env = pi.field(request, "env")
+    let argv = if pi.has(request, "argv") { pi.string_list(pi.field(request, "argv")) } else { tty_shell(env) }
+    let cwd = pi.text(request, "cwd")
+    if argv.is_empty() || cwd.is_empty() { fail std.sys.io(.Invalid, "terminal command or directory") }
+    if std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cwd))?.kind != .Dir { fail std.sys.io(.NotDir, cwd) }
+    let values = Vec.new<(str, str)>()
+    for key in pi.keys(env) {
+        let .Some(value) = pi.field(env, key).as_str() else { fail std.sys.io(.Invalid, "terminal environment") }
+        values.push((key.clone(), value.clone()))
+    }
+    let policy: pty.EnvPolicy = if pi.flag(request, "inheritEnv", true) { .Overlay { set: values } } else { .Clear(values) }
+    let options = pty.SpawnOptions { cwd, env: policy, size: tty_size(request)? }
+    let handle = pty.Pty.spawn(argv[0], argv.view_of()[1..argv.len()], options)?
+    if !(std.os.target() is .Windows) && handle.wait_handle().as_raw_fd() is .Some(fd) {
+        if (try std.os.fcntl_nonblocking(fd, true)) is .Err(_) {
+            let _ = handle.kill_and_close()
+            fail std.sys.io(.Invalid, "terminal input mode")
+        }
+    }
+    handle
+}
+
+priv fn front_name(pid: i32) -> str needs { std.sys.Fs, Pipe } {
+    if std.os.target() is .MacOs {
+        let buf: [u8; 1024] = [0u8; 1024]
+        let n = Pipe.proc_name(pid, mut buf, 1024)
+        if n > 0 && n <= 1024 { return std.text.from_utf8_lossy(buf[0..n.to_u64()]) }
+    }
+    if std.os.target() is .Linux {
+        if (try std.sys.Fs.read("/proc/$pid/comm")) is .Ok(data) { return std.text.from_utf8_lossy(data.view_of()).trim().clone() }
+    }
+    ""
+}
+
+priv fn foreground(p: pty.Pty) -> std.json.Value needs { std.sys.Fs, Pipe } {
+    let unknown = pi.obj([("kind", .Str("unknown"))])
+    if std.os.target() is .Windows { return unknown }
+    let .Some(fd) = p.wait_handle().as_raw_fd() else { return unknown }
+    let pid = Pipe.foreground(fd)
+    if pid <= 0 { return unknown }
+    if pid.to_u32() == p.process_id().raw() { return pi.obj([("kind", .Str("program"))]) }
+    let name = front_name(pid)
+    pi.obj([("kind", .Str("job")), ("pid", pi.number(pid.to_u64())), ("name", if name.is_empty() { .Null } else { .Str(name) })])
+}
+
+priv fn kill_console(move console: Console) needs { pty.PtySys, std.os.Libc } {
+    let Console { child, .. } = move console
+    let _ = child.kill_and_close()
+}
+
+priv fn tty_message(mut consoles: Vec<Console>, f: Frame, op: str) -> Option<Frame>
+    needs { std.sys.Env, std.sys.Fs, pty.PtySys, std.os.Libc, Pipe }
+{
+    if f.kind == CANCEL {
+        for i in 0..consoles.len_linear() {
+            if consoles[i].id != f.id { continue }
+            if move consoles.try_remove(i) is .Some(c) { kill_console(move c) }
+            return .Some(problem(f.id, "aborted", "Terminal closed"))
+        }
+        return .None
+    }
+    if op == "pty" {
+        if pi.has(f.json, "keep") { return .Some(problem(f.id, "not_supported", "Terminal retention is unavailable")) }
+        if consoles.len_linear() >= 256 { return .Some(problem(f.id, "EMFILE", "Too many terminals")) }
+        match try open_console(f.json) {
+            .Err(e) => return .Some(problem(f.id, io_code(e.kind), e.kind.message(), e.path))
+            .Ok(child) => {
+                let pid = child.process_id().raw()
+                consoles.push_linear(Console { id: f.id, child: move child })
+                return .Some(Frame { id: f.id, kind: EVENT, json: pi.obj([("kind", .Str("started")), ("pid", pi.number(pid.to_u64()))]) })
+            }
+        }
+    }
+    let target = pi.count(f.json, "target")
+    for i in 0..consoles.len_linear() {
+        if consoles[i].id.to_u64() != target { continue }
+        if op == "ptyForeground" { return .Some(reply(f.id, foreground(consoles[i].child))) }
+        if op == "ptyResize" {
+            let result = try { consoles[i].child.resize(tty_size(f.json)?)? }
+            if result is .Err(e) { return .Some(problem(f.id, io_code(e.kind), e.kind.message())) }
+        } else if op == "ptyWrite" {
+            if consoles[i].input.len() - consoles[i].at + f.payload.len() > MAX_FRAME {
+                return .Some(problem(f.id, "EAGAIN", "Terminal input queue is full"))
+            }
+            if consoles[i].at > 65536 {
+                consoles[i].input.consume(consoles[i].at)
+                consoles[i].at = 0
+            }
+            consoles[i].input.push_bytes(f.payload.view_of())
+        } else { return .Some(problem(f.id, "not_supported", "Unknown terminal command")) }
+        return .Some(empty(f.id))
+    }
+    .Some(bad_handle(f.id))
+}
+
+priv fn console_step(mut c: Console, mut data: std.bytes.Bytes) -> bool
+    needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError }
+{
+    if c.at < c.input.len() {
+        let end = pi.min(c.input.len(), c.at + 16384)
+        match try c.child.write_some(c.input.view_range(c.at, end)) {
+            .Ok(n) => c.at += n
+            .Err(e) => if e.kind != .WouldBlock { c.at = c.input.len() }
+        }
+        if c.at == c.input.len() { c.input.clear(); c.at = 0 }
+    }
+    if !c.child.is_eof() {
+        match try c.child.read_within(mut data, std.time.Duration { ns: 0 }) {
+            .Ok(_) => ()
+            .Err(e) => if e.kind != .TimedOut && e.kind != .WouldBlock { fail e }
+        }
+    }
+    c.child.is_eof() && c.child.try_wait().is_some()
+}
+
+priv fn tty_exit(status: pty.ExitStatus) -> u64 {
+    if status.code() is .Some(code) { return code.to_u64() }
+    if status.signal() is .Some(sig) { return 128 + sig.to_u64() }
+    1
+}
+
+priv fn run_consoles(mut consoles: Vec<Console>) -> bool
+    needs { std.sys.Stdio, pty.PtySys, std.os.Libc } fails { std.sys.IoError }
+{
+    let activity = false
+    let i = consoles.len_linear()
+    while i > 0 {
+        i -= 1
+        let data = std.bytes.Bytes.new()
+        let id = consoles[i].id
+        let result = try console_step(mut consoles[i], mut data)
+        if !data.is_empty() {
+            activity = true
+            send(Frame { kind: EVENT, id, json: pi.obj([("kind", .Str("output"))]), payload: data.into_vec() })?
+        }
+        if result is .Ok(done) && !done { continue }
+        if move consoles.try_remove(i) is .Some(c) {
+            if result is .Err(e) {
+                kill_console(move c)
+                send(problem(id, io_code(e.kind), e.kind.message()))?
+            } else {
+                let Console { child, .. } = move c
+                let exit = tty_exit(child.close())
+                send(reply(id, pi.obj([("exitCode", pi.number(exit))])))?
+            }
+        }
+    }
+    activity
+}
