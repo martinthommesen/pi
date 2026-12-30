@@ -2,11 +2,10 @@ namespace pi.worker
 
 pub fn Pool.busy(pool: Pool) -> bool { pool.busy || !pool.waits.is_empty() }
 pub fn Pool.changed(pool: Pool) -> bool { pool.changed }
+
 /// Only bound readers receive a presentation event. Nothing is retained for a future connection.
 pub fn Pool.presentations(mut pool: Pool) -> Vec<(str, str)> {
-    let sent = pool.shown.clone()
-    pool.shown.clear()
-    sent
+    std.mem.take(mut pool.shown)
 }
 
 pub fn Pool.acknowledge(mut pool: Pool) { pool.changed = false }

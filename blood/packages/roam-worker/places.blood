@@ -66,14 +66,14 @@ priv fn places(w: pi.things.World, db: pi.store.Store, p: std.json.Value, args: 
     pi.array(move result)
 }
 
-priv fn available_things(w: pi.things.World, db: pi.store.Store, p: std.json.Value, id: str, args: std.json.Value)
+priv fn available_things(w: pi.things.World, db: pi.store.Store, p: std.json.Value, workspace: str, args: std.json.Value)
     -> std.json.Value fails { pi.core.Error }
 {
     let kind = declared(pi.text(args, "kind"))
     if !kind.is_empty() && !w.knows(kind) { fail invalid("Unknown thing kind") }
-    let params = pi.obj([("kind", .Str(kind)), ("workspace", .Str(id.clone())), ("from", .Str(""))])
+    let params = pi.obj([("kind", .Str(kind)), ("workspace", .Str(workspace.clone())), ("from", .Str(""))])
     let list = rows(read_view(w, db, p, "things-list", params)?)
-    let here = pi.text(w.place(db, id)?, "workspace")
+    let here = w.place(db, workspace)?
     let winners = Map.new<str, str>()
     let previous = Map.new<str, str>()
     for row in list {
@@ -90,9 +90,10 @@ priv fn available_things(w: pi.things.World, db: pi.store.Store, p: std.json.Val
         let kind = pi.transcript.agent_name(name)
         let ancestor = pi.text(row, "from")
         let from = if ancestor.is_empty() { "here" } else { "above" }
-        let home = w.place(db, if ancestor.is_empty() { here.clone() } else { ancestor.clone() })?
+        let home = if ancestor.is_empty() { select(here, ["workspace", "name"]) }
+            else { select(w.place(db, ancestor)?, ["workspace", "name"]) }
         let line = pi.extend(select(row, ["thing", "name"]), [
-            ("kind", .Str(kind.clone())), ("from", .Str(from)), ("home", select(home, ["workspace", "name"])),
+            ("kind", .Str(kind.clone())), ("from", .Str(from)), ("home", home),
             ("may", pi.field(row, "ticks")),
         ])
         if name == pi.things.MARKDOWN { line = pi.extend(move line, [("toolsIn", .Str(kind.clone()))]) }
