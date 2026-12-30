@@ -1,0 +1,108 @@
+// Image blocks stay inline. A provider-supplied URL is never fetched by the agent.
+namespace pi.ai
+
+priv fn check_blocks(m: Model, content: std.json.Value, text: bool) fails { pi.core.Error } {
+    let n: u64 = 0
+    for v in pi.items(content) {
+        if text && pi.text(v, "type") == "text" && pi.field(v, "text").as_str().is_some() { continue }
+        if pi.text(v, "type") != "image" || pi.text(v, "data").is_empty() || !pi.text(v, "mimeType").starts_with("image/") {
+            fail settings_error("Expected an image block with data and mimeType")
+        }
+        if !m.accepts_images() { fail settings_error("${m.reference()} does not support image inputs") }
+        n += 1
+    }
+    let limit = pi.field(pi.field(m.metadata, "inputLimits"), "images")
+    if pi.field(limit, "maxPerRequest").as_u64() is .Some(maximum) && n > maximum {
+        fail settings_error("${m.reference()} accepts at most $maximum images")
+    }
+}
+
+priv fn image_reference(block: std.json.Value) -> std.json.Value {
+    pi.obj([("type", .Str("image_url")), ("image_url", pi.obj([("url", .Str(image_url(block)))]))])
+}
+
+priv fn image_body(m: Model, ctx: std.json.Value, opt: Options) -> std.json.Value fails { pi.core.Error } {
+    let input = pi.field(ctx, "input")
+    if pi.items(input).is_empty() { fail settings_error("Expected nonempty input for image generation") }
+    check_blocks(m, input, true)?
+    if m.api == "pi-image" { return pi_model_body(m, pi.obj([("input", input)]), opt) }
+    let chat = m.api == "openrouter-chat-images"
+    let parts = Vec.new<std.json.Value>()
+    let prompt = Vec.new<str>()
+    for item in pi.items(input) {
+        if pi.text(item, "type") == "image" { parts.push(image_reference(item)) }
+        else if chat { parts.push(text_block(pi.text(item, "text"))) }
+        else { prompt.push(pi.text(item, "text")) }
+    }
+    let config = pi.obj([])
+    if !pi.text(opt.extra, "aspectRatio").is_empty() {
+        config = pi.extend(move config, [("aspect_ratio", pi.field(opt.extra, "aspectRatio"))])
+    }
+    if !pi.text(opt.extra, "size").is_empty() {
+        config = pi.extend(move config, [(if chat { "image_size" } else { "resolution" }, pi.field(opt.extra, "size"))])
+    }
+    if !chat {
+        let text = std.text.join(prompt, "\n\n").trim().clone()
+        if text.is_empty() { fail settings_error("Image generation requires a text prompt") }
+        let body = pi.extend(move config, [("model", .Str(m.id.clone())), ("prompt", .Str(text)), ("response_format", .Str("b64_json"))])
+        if !parts.is_empty() { body = pi.extend(move body, [("input_references", pi.array(move parts))]) }
+        return body
+    }
+    let modes: Vec<str> = ["image"]
+    if pi.string_list(pi.field(m.metadata, "output")).contains("text") { modes.push("text") }
+    let messages = pi.array([role_message("user", pi.array(move parts))])
+    let body = pi.obj([("model", .Str(m.id.clone())), ("messages", messages), ("stream", .Bool(false)), ("modalities", pi.strings(modes))])
+    if !pi.keys(config).is_empty() { body = pi.extend(move body, [("image_config", config)]) }
+    body
+}
+
+priv fn inline_image(value: str, mime: str = "") -> std.json.Value fails { pi.core.Error } {
+    if value.starts_with("data:") && (try std.text.split_once(value, ";base64,")) is .Ok(pair) {
+        if pair.before.starts_with("data:image/") && !pair.after.is_empty() { return image_block(pair.before[5..].clone(), pair.after) }
+    } else if mime.starts_with("image/") && !value.is_empty() {
+        return image_block(mime, value)
+    }
+    fail bad_output("Expected inline image data and a media type")
+}
+
+priv fn image_output(m: Model, body: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    let blocks = Vec.new<std.json.Value>()
+    if m.api == "pi-image" {
+        let output = pi.field(body, "output")
+        if !output.is_array() { fail bad_output("Missing image output") }
+        for v in pi.items(output) {
+            if pi.text(v, "type") == "text" && pi.field(v, "text").as_str().is_some() {
+                blocks.push(text_block(pi.text(v, "text")))
+            } else if pi.text(v, "type") == "image" {
+                blocks.push(inline_image(pi.text(v, "data"), pi.text(v, "mimeType"))?)
+            } else { fail bad_output("Invalid image output block") }
+        }
+    } else if m.api == "openrouter-images" {
+        let data = pi.field(body, "data")
+        for item in pi.items(data) {
+            let value = pi.text(item, "b64_json")
+            if !value.is_empty() { blocks.push(inline_image(value, pi.text(item, "media_type").trim())?) }
+        }
+        if blocks.is_empty() { fail bad_output("Provider returned no inline image data") }
+    } else {
+        let choices = pi.field(body, "choices")
+        if pi.items(choices).is_empty() { fail bad_output("Provider returned no choices") }
+        let choice = pi.items(choices)[0]
+        if pi.has(choice, "error") && !pi.field(choice, "error").is_null() {
+            fail bad_output(pi.text(pi.field(choice, "error"), "message", "Image generation failed"))
+        }
+        let finish = pi.text(choice, "finish_reason")
+        if !finish.is_empty() && finish != "stop" && finish != "end" {
+            fail bad_output("Provider finish_reason: $finish")
+        }
+        let message = pi.field(choice, "message")
+        let content = pi.text(message, "content")
+        if !content.is_empty() { blocks.push(text_block(content)) }
+        let images = pi.field(message, "images")
+        for item in pi.items(images) {
+            let url = pi.text(item, "image_url", pi.text(pi.field(item, "image_url"), "url"))
+            if (try inline_image(url)) is .Ok(block) { blocks.push(move block) }
+        }
+    }
+    pi.array(move blocks)
+}

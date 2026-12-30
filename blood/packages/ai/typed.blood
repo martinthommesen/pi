@@ -1,0 +1,169 @@
+// Non-streaming provider protocols. Callers can poll without blocking the UI or other tools.
+namespace pi.ai
+
+priv fn bad_output(message: str) -> pi.core.Error { pi.core.Error { code: "provider", message: message.clone() } }
+
+priv fn pi_model_body(m: Model, move ctx: std.json.Value, opt: Options) -> std.json.Value {
+    let body = pi.obj([("model", .Str(m.id.clone())), ("context", ctx)])
+    let options = pi.obj([])
+    if !opt.session_id.is_empty() { options = pi.extend(move options, [("sessionId", .Str(opt.session_id.clone()))]) }
+    if m.kind == "image" {
+        for k in ["aspectRatio", "size", "metadata"] {
+            if pi.has(opt.extra, k) { options = pi.extend(move options, [(k.clone(), pi.field(opt.extra, k))]) }
+        }
+    }
+    if !pi.keys(options).is_empty() { body = pi.extend(move body, [("options", options)]) }
+    body
+}
+
+/// Build an authenticated, validated image or decision request using the catalog destination.
+pub fn model_request(m: Model, access: Access, ctx: std.json.Value, opt: Options) -> pi.http.Request
+    needs { std.sys.Env } fails { pi.core.Error }
+{
+    let suffix = match m.api {
+        "pi-image" => "/image"
+        "openrouter-images" => "/images"
+        "openrouter-chat-images" => "/chat/completions"
+        "pi-decision" => "/decision"
+        "openai-decisions" => "/decisions"
+        "typesafe-system-one" => "/systemone"
+        "cloudflare-workers-ai-system-one" => "/run"
+        _ => fail settings_error("Unsupported ${m.kind} API ${m.api}")
+    }
+    let image = suffix == "/image" || suffix == "/images" || suffix == "/chat/completions"
+    if m.kind != (if image { "image" } else { "classifier" }) { fail settings_error("Wrong model type for ${m.api}") }
+    let request = pi.http.Request {
+        url: url_suffix(provider_base(m)?, suffix), method: "POST", timeout_ms: opt.timeout_ms, idle_ms: opt.idle_ms, decompress: true,
+    }
+    let payload = if image { image_body(m, ctx, opt)? } else { classifier_body(m, ctx, opt, mut request)? }
+    request.json(payload)
+    request.set("Accept", "application/json")
+    request.set("User-Agent", "pi/${pi.core.VERSION}")
+    add_headers(mut request, m, access, opt)
+    request
+}
+
+priv fn unwrap_result(m: Model, status: u64, body: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    if m.api == "openai-decisions" && status == 504 { fail bad_output("OpenAI Decisions timed out at the gateway. Try a smaller input.") }
+    let err = pi.field(body, "error")
+    if !err.is_null() || status < 200 || status >= 300 || !body.is_object() || !pi.flag(body, "success", true) {
+        let messages = Vec.new<str>()
+        let errors = pi.field(body, "errors")
+        for item in pi.items(errors) { if !pi.text(item, "message").is_empty() { messages.push(pi.text(item, "message")) } }
+        let fallback = if messages.is_empty() { "Unexpected response from ${m.api} (HTTP $status)" } else { std.text.join(messages, ", ") }
+        fail bad_output(pi.text(err, "message", pi.text(body, "error", fallback)))
+    }
+    if m.api != "cloudflare-workers-ai-system-one" { return body.clone() }
+    let value = pi.field(body, "result")
+    if pi.has(value, "answers") { return value }
+    if pi.text(value, "state") != "Completed" { fail bad_output("Cloudflare run did not complete (${pi.text(value, "state")})") }
+    pi.field(value, "result")
+}
+
+priv fn model_usage(m: Model, raw: std.json.Value) -> std.json.Value {
+    if !raw.is_object() { return .Null }
+    if m.api == "pi-image" || m.api == "pi-decision" {
+        let usage = usage_from(raw)
+        if pi.flag(pi.field(raw, "cost"), "totalFromProvider") { usage.billed = pi.field(pi.field(raw, "cost"), "total").as_f64() }
+        return usage.json(m)
+    }
+    let image = m.kind == "image"
+    if !image && !pi.has(raw, "input_tokens") && !pi.has(raw, "output_tokens") { return .Null }
+    let total = pi.count(raw, if image { "prompt_tokens" } else { "input_tokens" })
+    let details = pi.field(raw, if image { "prompt_tokens_details" } else { "input_tokens_details" })
+    let cached = pi.min(total, pi.count(details, "cached_tokens"))
+    let write = pi.min(total, pi.count(details, "cache_write_tokens"))
+    let read = if image { cached - pi.min(write, cached) } else { cached }
+    write = pi.min(write, total - read)
+    let usage = Usage {
+        input: total - read - write, cache_read: read, cache_write: write,
+        output: pi.count(raw, if image { "completion_tokens" } else { "output_tokens" }),
+    }
+    if image {
+        let out = pi.field(raw, "completion_tokens_details")
+        usage.image_output = pi.field(out, "image_tokens").as_u64()
+        usage.reasoning = .Some(pi.count(out, "reasoning_tokens"))
+        usage.total = .Some(pi.max(usage.tokens(), pi.count(raw, "total_tokens")))
+    }
+    if pi.flag(raw, "is_byok") {
+        usage.billed = pi.field(pi.field(raw, "cost_details"), "upstream_inference_cost").as_f64()
+    } else if (m.api == "openrouter-images" || pi.has(raw, "is_byok")) && pi.real(raw, "cost", -1.0) >= 0.0 {
+        usage.billed = pi.field(raw, "cost").as_f64()
+    }
+    usage.json(m)
+}
+
+priv fn envelope(m: Model, timestamp: u64) -> std.json.Value {
+    pi.obj([
+        ("provider", .Str(m.provider.clone())), ("model", .Str(m.id.clone())), ("api", .Str(m.api.clone())),
+        ("timestamp", pi.number(timestamp)), ("stopReason", .Str("stop")),
+    ])
+}
+
+priv fn failed_result(m: Model, move base: std.json.Value, message: str, aborted: bool = false) -> std.json.Value {
+    let image = m.kind == "image"
+    pi.extend(move base, [
+        ("stopReason", .Str(if aborted { "aborted" } else { "error" })), ("errorMessage", .Str(message.clone())),
+        (if image { "output" } else { "answers" }, if image { pi.array([]) } else { pi.obj([]) }),
+    ])
+}
+
+pub fn model_failure(m: Model, timestamp: u64, message: str, aborted: bool = false) -> std.json.Value {
+    failed_result(m, envelope(m, timestamp), message, aborted)
+}
+
+/// Preserve reported usage even for a refusal or a malformed answer.
+pub fn model_result(m: Model, questions: std.json.Value, status: u64, response: std.json.Value, timestamp: u64) -> std.json.Value {
+    let result = envelope(m, timestamp)
+    let body = match try unwrap_result(m, status, response) {
+        .Ok(value) => value
+        .Err(e) => return failed_result(m, move result, e.message)
+    }
+    let usage = model_usage(m, pi.field(body, "usage"))
+    if !usage.is_null() { result = pi.extend(move result, [("usage", usage)]) }
+    let id = pi.text(body, "responseId", pi.text(body, "id"))
+    if !id.is_empty() { result = pi.extend(move result, [("responseId", .Str(id))]) }
+    let image = m.kind == "image"
+    let parsed = if image { try image_output(m, body) } else { try classifier_answers(m, questions, body) }
+    match parsed {
+        .Ok(output) => pi.extend(move result, [(if image { "output" } else { "answers" }, output)])
+        .Err(e) => failed_result(m, move result, e.message)
+    }
+}
+
+pub linear struct ModelCall {
+    priv transfer: pi.http.Transfer,
+    priv model: Model,
+    priv questions: std.json.Value,
+    priv timestamp: u64,
+    priv status: u64 = 0,
+    priv buffer: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+pub fn start_model(m: Model, access: Access, ctx: std.json.Value, opt: Options) -> ModelCall
+    needs { std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Clock } fails { pi.core.Error }
+{
+    let request = model_request(m, access, ctx, opt)?
+    let timestamp = pi.now()
+    let transfer = pi.http.start(request)?
+    ModelCall { transfer: move transfer, model: m.clone(), questions: pi.field(ctx, "questions"), timestamp }
+}
+
+/// A result completes the call. Close on completion or cancellation, including when the parent script exits.
+pub fn ModelCall.poll(mut c: ModelCall, wait_ns: u64 = 0) -> Option<std.json.Value> needs { std.sys.Net, std.sys.Clock } {
+    let chunk = match try c.transfer.poll(wait_ns) {
+        .Ok(value) => value
+        .Err(e) => return .Some(model_failure(c.model, c.timestamp, e.message))
+    }
+    if chunk.head is .Some(head) { c.status = head.status }
+    if c.buffer.len() + chunk.data.len() > 67108864 { return .Some(model_failure(c.model, c.timestamp, "Response exceeds 64 MiB")) }
+    c.buffer.push_bytes(chunk.data.view_of())
+    if !chunk.done { return .None }
+    let response = std.json.Value.parse_bytes(c.buffer.view_of()) ?? .Null
+    .Some(model_result(c.model, c.questions, c.status, response, c.timestamp))
+}
+
+pub fn ModelCall.close(move c: ModelCall) needs { std.sys.Net, std.sys.Process } {
+    let ModelCall { transfer, .. } = move c
+    transfer.close()
+}

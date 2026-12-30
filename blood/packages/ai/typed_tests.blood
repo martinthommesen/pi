@@ -1,0 +1,102 @@
+namespace pi.ai
+
+priv fn typed_fixture(api: str, kind: str = "classifier") -> Model {
+    Model {
+        kind: kind.clone(), id: "fixture", provider: "lab", api: api.clone(), base_url: "https://fixture.test/v1/",
+        metadata: pi.obj([("input", pi.strings(["text", "image"])), ("output", pi.strings(["text", "image"]))]),
+    }
+}
+
+priv fn request_fixture(m: Model, ctx: std.json.Value, suffix: str) -> std.json.Value needs { std.sys.Env } fails { pi.core.Error } {
+    let opt = Options { session_id: "one", extra: pi.obj([("aspectRatio", .Str("3:4")), ("size", .Str("1K")), ("private", .Bool(true))]) }
+    let req = model_request(m, Access { key: "test-key" }, ctx, opt)?
+    assert req.url == "https://fixture.test/v1/$suffix"
+    assert pi.http.find_header(req.headers, "authorization") == "Bearer test-key"
+    let data = std.text.from_utf8_lossy(req.body.view_of())
+    assert !data.contains("test-key") && !data.contains("private")
+    let .Ok(body) = try std.json.Value.parse(data) else { fail settings_error("Invalid payload") }
+    assert pi.text(body, "model") == "fixture"
+    body
+}
+
+test "System One adapts bool and images to assets, data URLs or Cloudflare inputs" {
+    provide { std.sys.Host } {
+        let ctx = std.json.Value.parse(r#"{"state":{"text":"word"},"questions":{"q":{"type":"bool","instructions":"Is this a word?","criteria":{"true":"yes","false":"no"}}},"images":[{"type":"image","mimeType":"image/png","data":"YQ=="}]}"#)?
+        let q = pi.field(ctx, "questions")
+        let m = typed_fixture("typesafe-system-one")
+        let req = model_request(m, Access {}, ctx, Options {})?
+        assert pi.http.find_header(req.headers, "TypeSafe-Danger-Zone-Images") == "true"
+        let payload = request_fixture(m, ctx, "systemone")?
+        assert pi.text(pi.field(pi.field(payload, "assets"), "<image-1>"), "format") == "png"
+        assert pi.text(pi.field(pi.field(payload, "questions"), "q"), "type") == "noul"
+        m.provider = "openrouter"
+        let router = request_fixture(m, ctx, "systemone")?
+        assert !pi.has(router, "assets") && pi.field(router, "state").encode().contains("data:image/png;base64,YQ==")
+        let cf = typed_fixture("cloudflare-workers-ai-system-one")
+        cf.metadata = pi.extend(cf.metadata.clone(), [("compat", pi.obj([("imageInput", .Str("images"))]))])
+        let worker = request_fixture(cf, ctx, "run")?
+        assert pi.field(pi.field(worker, "input"), "images").encode() == r#"["data:image/png;base64,YQ=="]"#
+        let body = std.json.Value.parse(r#"{"success":true,"result":{"state":"Completed","result":{"id":"test","answers":{"q":{"type":"noul","noul":0.9}}}}}"#)?
+        let result = model_result(cf, q, 200, body, 1)
+        assert pi.text(result, "responseId") == "test"
+        assert pi.real(pi.field(pi.field(result, "answers"), "q"), "probability") == 0.9
+        assert pi.text(model_result(cf, q, 200, pi.obj([]), 2), "stopReason") == "error"
+    }
+}
+
+test "OpenAI Decisions matches named answers in any order and accounts for refusals" {
+    provide { std.sys.Host } {
+        let ctx = std.json.Value.parse(r#"{"state":{"x":1},"questions":{"a":{"type":"score","instructions":"rank","criteria":["low","high"]},"b":{"type":"choice","instructions":"pick","criteria":{"x":"one","y":"two"}},"c":{"type":"bool","instructions":"choose","criteria":{"true":"sure","false":"doubt"}}}}"#)?
+        let q = pi.field(ctx, "questions")
+        let m = typed_fixture("openai-decisions")
+        let payload = request_fixture(m, ctx, "decisions")?
+        assert pi.text(payload, "input") == r#"{"x":1}"#
+        assert payload.encode().contains("True means: sure")
+        let body = std.json.Value.parse(r#"{"answers":[{"name":"c","type":"predicate","probability":0.9},{"name":"b","type":"choice","choice":"x","confidence":1,"probabilities":[{"value":"x","probability":1}]},{"name":"a","type":"score","score":0.5,"confidence":0.4}],"usage":{"input_tokens":11,"output_tokens":2,"input_tokens_details":{"cached_tokens":3,"cache_write_tokens":1}}}"#)?
+        let result = model_result(m, q, 200, body, 1)
+        assert pi.text(result, "stopReason") == "stop"
+        assert pi.count(pi.field(result, "usage"), "input") == 7
+        assert pi.count(pi.field(pi.field(pi.field(result, "answers"), "b"), "probabilities"), "x") == 1
+        let refusal = std.json.Value.parse(r#"{"answers":[{"name":"a","type":"refusal"}],"usage":{"input_tokens":6}}"#)?
+        let error = model_result(m, q, 200, refusal, 1)
+        assert pi.text(error, "errorMessage").contains("refused")
+        assert pi.count(pi.field(error, "usage"), "input") == 6
+        assert pi.text(model_result(m, q, 504, .Null, 1), "errorMessage").contains("gateway")
+        let decision = typed_fixture("pi-decision")
+        let native = request_fixture(decision, ctx, "decision")?
+        assert pi.field(native, "context").encode() == ctx.encode()
+        assert pi.keys(pi.field(native, "options")).len == 1
+        let invalid = std.json.Value.parse(r#"{"answers":{"a":{"type":"score","score":2,"confidence":1}}}"#)?
+        assert pi.text(model_result(decision, q, 200, invalid, 1), "errorMessage").contains("out-of-range")
+    }
+}
+
+test "image requests preserve references, requested size and ordered output" {
+    provide { std.sys.Host } {
+        let ctx = std.json.Value.parse(r#"{"input":[{"type":"text","text":"hello"},{"type":"image","mimeType":"image/png","data":"YQ=="},{"type":"text","text":"again"}]}"#)?
+        let m = typed_fixture("openrouter-images", "image")
+        let body = request_fixture(m, ctx, "images")?
+        assert pi.text(body, "prompt") == "hello\n\nagain"
+        assert pi.text(body, "resolution") == "1K"
+        assert pi.items(pi.field(body, "input_references")).len == 1
+        let reply = std.json.Value.parse(r#"{"data":[{"b64_json":"YQ==","media_type":"image/png"},{"b64_json":"data:image/webp;base64,Yg=="}],"usage":{"cost":0.12,"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":6,"cache_write_tokens":2},"completion_tokens":9,"completion_tokens_details":{"image_tokens":8}}}"#)?
+        let result = model_result(m, .Null, 200, reply, 12)
+        let usage = pi.field(result, "usage")
+        assert pi.count(usage, "cacheRead") == 4 && pi.count(usage, "imageOutput") == 8
+        assert pi.real(pi.field(usage, "cost"), "total") == 0.12
+        assert pi.items(pi.field(result, "output")).len == 2
+        m.api = "openrouter-chat-images"
+        let chat = request_fixture(m, ctx, "chat/completions")?
+        assert pi.text(pi.field(chat, "image_config"), "image_size") == "1K"
+        let out = std.json.Value.parse(r#"{"choices":[{"finish_reason":"stop","message":{"content":"ok","images":[{"image_url":"https://example.test"},{"image_url":{"url":"data:image/png;base64,YQ=="}}]}}]}"#)?
+        let blocks = pi.field(model_result(m, .Null, 200, out, 15), "output")
+        assert blocks.encode() == pi.array([text_block("ok"), image_block("image/png", "YQ==")]).encode()
+        m.api = "pi-image"
+        let native = request_fixture(m, ctx, "image")?
+        assert pi.text(pi.field(native, "options"), "aspectRatio") == "3:4"
+        assert pi.field(native, "context").encode() == ctx.encode()
+        assert pi.field(model_result(m, .Null, 200, pi.obj([("output", blocks.clone())]), 16), "output").encode() == blocks.encode()
+        m.metadata = .Null
+        assert (try model_request(m, Access {}, ctx, Options {})).is_err()
+    }
+}

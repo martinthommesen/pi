@@ -1,0 +1,141 @@
+// Pi's choice, score and boolean questions share one representation across decision APIs.
+namespace pi.ai
+
+priv fn questions_in(ctx: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    let input = pi.field(ctx, "questions")
+    if !pi.field(ctx, "state").is_object() || pi.keys(input).is_empty() {
+        fail settings_error("A classifier needs a state object and at least one question")
+    }
+    let fields = Vec.new<(str, std.json.Value)>()
+    for name in pi.keys(input) {
+        let q = pi.field(input, name)
+        let kind = pi.text(q, "type")
+        let criteria = pi.field(q, "criteria")
+        let wrong = settings_error("Invalid $kind question '$name'. Check its instructions and criteria.")
+        if pi.field(q, "instructions").as_str().is_none() { fail wrong }
+        if kind == "score" {
+            if pi.items(criteria).is_empty() { fail wrong }
+            for level in pi.items(criteria) { if level.as_str().is_none() { fail wrong } }
+        } else if kind == "bool" || kind == "choice" {
+            if kind == "bool" && (!pi.has(criteria, "true") || !pi.has(criteria, "false")) { fail wrong }
+            if pi.keys(criteria).is_empty() { fail wrong }
+            for key in pi.keys(criteria) { if pi.field(criteria, key).as_str().is_none() { fail wrong } }
+        } else { fail wrong }
+        fields.push((name.clone(), pi.obj([
+            ("type", .Str(kind)), ("instructions", pi.field(q, "instructions")), ("criteria", criteria),
+        ])))
+    }
+    pi.obj(move fields)
+}
+
+priv fn openai_question(name: str, q: std.json.Value) -> std.json.Value {
+    let kind = pi.text(q, "type")
+    let instructions = pi.text(q, "instructions")
+    let criteria = pi.field(q, "criteria")
+    let extra = pi.obj([])
+    if kind == "bool" {
+        kind = "predicate"
+        let meanings = Vec.new<str>()
+        if !pi.text(criteria, "true").is_empty() { meanings.push("True means: ${pi.text(criteria, "true")}") }
+        if !pi.text(criteria, "false").is_empty() { meanings.push("False means: ${pi.text(criteria, "false")}") }
+        if !meanings.is_empty() { instructions.push("\n\n${std.text.join(meanings, "\n")}") }
+    } else {
+        let parts = Vec.new<std.json.Value>()
+        if kind == "choice" {
+            for label in pi.keys(criteria) {
+                let choice = pi.obj([("value", .Str(label.clone()))])
+                if !pi.text(criteria, label).is_empty() { choice = pi.extend(move choice, [("description", pi.field(criteria, label))]) }
+                parts.push(move choice)
+            }
+        } else {
+            for level in pi.items(criteria) { parts.push(pi.obj([("label", level.clone())])) }
+        }
+        extra = pi.obj([(if kind == "choice" { "choices" } else { "levels" }, pi.array(move parts))])
+    }
+    pi.extend(move extra, [("name", .Str(name.clone())), ("type", .Str(kind)), ("instructions", .Str(instructions))])
+}
+
+priv fn decision_body(m: Model, state: std.json.Value, questions: std.json.Value, images: std.json.Value) -> std.json.Value
+    fails { pi.core.Error }
+{
+    let input = std.json.Value.Str(state.encode())
+    if !pi.items(images).is_empty() {
+        if pi.items(images).len > 128 { fail settings_error("OpenAI Decisions accepts at most 128 images") }
+        let parts: Vec<std.json.Value> = [pi.obj([("type", .Str("input_text")), ("text", input)])]
+        for image in pi.items(images) {
+            parts.push(pi.obj([("type", .Str("input_image")), ("image_url", .Str(image_url(image)))]))
+        }
+        input = pi.array([role_message("user", pi.array(move parts))])
+    }
+    let items = Vec.new<std.json.Value>()
+    for name in pi.keys(questions) { items.push(openai_question(name, pi.field(questions, name))) }
+    pi.obj([("model", .Str(m.id.clone())), ("input", input), ("questions", pi.array(move items))])
+}
+
+priv fn system_one_body(m: Model, state: std.json.Value, questions: std.json.Value, images: std.json.Value, mut request: pi.http.Request)
+    -> std.json.Value fails { pi.core.Error }
+{
+    let cloudflare = m.api == "cloudflare-workers-ai-system-one"
+    let types = Vec.new<(str, std.json.Value)>()
+    for name in pi.keys(questions) {
+        let v = pi.field(questions, name)
+        if pi.text(v, "type") == "bool" { v = pi.extend(move v, [("type", .Str("noul"))]) }
+        types.push((name.clone(), v))
+    }
+    let body = pi.obj([("state", state.clone()), ("questions", pi.obj(move types))])
+    if !pi.items(images).is_empty() {
+        let compat = pi.field(m.metadata, "compat")
+        let router = m.provider == "openrouter" || m.base_url.contains("openrouter.ai/")
+        let clef = cloudflare && m.id.starts_with("@cf/cloudflare/clef")
+        let default_mode = if clef { "images" } else if router { "state-image-urls" } else { "assets" }
+        let mode = pi.text(compat, "imageInput", default_mode)
+        if pi.flag(compat, "sendImageOptInHeader", !cloudflare && !router) { request.set("TypeSafe-Danger-Zone-Images", "true") }
+        let parts = Vec.new<std.json.Value>()
+        let assets = Vec.new<(str, std.json.Value)>()
+        for block in pi.items(images) {
+            let mime = pi.text(block, "mimeType")
+            if mode == "images" {
+                if mime != "image/png" && mime != "image/jpeg" && mime != "image/webp" {
+                    fail settings_error("Expected PNG, JPEG or WebP, received $mime")
+                }
+                parts.push(.Str(image_url(block)))
+            } else if mode == "state-image-urls" {
+                parts.push(image_reference(block))
+            } else if mode == "assets" {
+                let format = match mime {
+                    "image/png" => "png"
+                    "image/jpeg" => "jpeg"
+                    _ => fail settings_error("Expected PNG or JPEG, received $mime")
+                }
+                let key = "<image-${parts.len() + 1}>"
+                parts.push(.Str(key.clone()))
+                assets.push((key, pi.obj([("type", .Str("image")), ("format", .Str(format)), ("data_base64", pi.field(block, "data"))])))
+            } else { fail settings_error("Unknown classifier image transport $mode") }
+        }
+        if mode == "images" { body = pi.extend(move body, [("images", pi.array(move parts))]) }
+        else {
+            parts.push(state.clone())
+            body = pi.extend(move body, [("state", pi.array(move parts))])
+            if !assets.is_empty() { body = pi.extend(move body, [("assets", pi.obj(move assets))]) }
+        }
+    }
+    if cloudflare { return pi.obj([("model", .Str(m.id.clone())), ("input", body)]) }
+    pi.extend(move body, [("model", .Str(m.id.clone()))])
+}
+
+priv fn classifier_body(m: Model, ctx: std.json.Value, opt: Options, mut request: pi.http.Request) -> std.json.Value
+    fails { pi.core.Error }
+{
+    let questions = questions_in(ctx)?
+    let state = pi.field(ctx, "state")
+    let images = pi.field(ctx, "images")
+    if pi.has(ctx, "images") && !images.is_array() { fail settings_error("Expected images to be an array") }
+    check_blocks(m, images, false)?
+    if m.api == "pi-decision" {
+        let context = pi.obj([("state", state), ("questions", questions)])
+        if !pi.items(images).is_empty() { context = pi.extend(move context, [("images", images)]) }
+        return pi_model_body(m, context, opt)
+    }
+    if m.api == "openai-decisions" { return decision_body(m, state, questions, images)? }
+    system_one_body(m, state, questions, images, mut request)?
+}

@@ -1,0 +1,70 @@
+namespace pi.ai
+
+priv fn unit_value(answer: std.json.Value, name: str, limit: f64 = 1.0) -> std.json.Value fails { pi.core.Error } {
+    let value = pi.field(answer, name)
+    let n = value.as_f64() ?? -1.0
+    if n < 0.0 || n > limit { fail bad_output("Missing or out-of-range $name") }
+    value
+}
+
+priv fn probabilities(answer: std.json.Value, labels: std.json.Value, openai: bool) -> std.json.Value fails { pi.core.Error } {
+    let source = pi.field(answer, "probabilities")
+    let parts = Vec.new<(str, std.json.Value)>()
+    let invalid = bad_output("Invalid choice probabilities")
+    if openai {
+        if !source.is_array() { fail invalid }
+        let seen = Set.new<str>()
+        for p in pi.items(source) {
+            let .Some(key) = pi.field(p, "value").as_str() else { fail invalid }
+            if !pi.has(labels, key) || seen.contains(key) { fail invalid }
+            seen.insert(key.clone())
+            parts.push((key.clone(), unit_value(p, "probability")?))
+        }
+    } else {
+        if !source.is_object() { fail invalid }
+        for key in pi.keys(source) {
+            if !pi.has(labels, key) { fail invalid }
+            parts.push((key.clone(), unit_value(source, key)?))
+        }
+    }
+    pi.obj(move parts)
+}
+
+priv fn parse_answer(api: str, name: str, question: std.json.Value, answer: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    let kind = pi.text(question, "type")
+    let criteria = pi.field(question, "criteria")
+    let openai = api == "openai-decisions"
+    let system_one = !openai && api != "pi-decision"
+    let expect = if kind != "bool" { kind.clone() } else if openai { "predicate" } else if system_one { "noul" } else { "bool" }
+    if pi.text(answer, "type") == "refusal" { fail bad_output("Provider refused to answer $name") }
+    if pi.text(answer, "type") != expect { fail bad_output("Missing or invalid $kind answer for $name") }
+    if kind == "bool" {
+        let probability = unit_value(answer, if system_one { "noul" } else { "probability" })?
+        return pi.obj([("type", .Str("bool")), ("probability", probability)])
+    }
+    let result = pi.obj([("type", .Str(kind.clone())), ("confidence", unit_value(answer, "confidence")?)])
+    if kind == "choice" {
+        let label = pi.field(answer, "choice")
+        if label.as_str().is_none() || !pi.has(criteria, pi.text(answer, "choice")) { fail bad_output("Unknown choice for $name") }
+        return pi.extend(move result, [("choice", label), ("probabilities", probabilities(answer, criteria, openai)?)])
+    }
+    let n = pi.max(1, pi.items(criteria).len) - 1
+    pi.extend(move result, [("score", unit_value(answer, "score", n.to_f64())?)])
+}
+
+priv fn classifier_answers(m: Model, questions: std.json.Value, body: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    let by_id = pi.field(body, "answers")
+    if m.api == "openai-decisions" {
+        let named = Vec.new<(str, std.json.Value)>()
+        for answer in pi.items(by_id) {
+            if pi.field(answer, "name").as_str().is_some() { named.push((pi.text(answer, "name"), answer.clone())) }
+        }
+        by_id = pi.obj(move named)
+    }
+    let answers = Vec.new<(str, std.json.Value)>()
+    for name in pi.keys(questions) {
+        let answer = parse_answer(m.api, name, pi.field(questions, name), pi.field(by_id, name))?
+        answers.push((name.clone(), answer))
+    }
+    pi.obj(move answers)
+}
