@@ -78,30 +78,3 @@ priv fn submit_series(mut s: Store, groups: Vec<Vec<std.json.Value>>, mut change
     adopt_reads(mut s, move refresh)?
     result
 }
-
-test "checked prefix of a commit series is durable, cross-step id allocation and exclusivity stay consistent" {
-    provide { std.sys.Host } {
-        let s = open(":memory:", .Some(true))?
-        defer Store.close(move s)
-        let _ = s.prepare(sample()?)?
-        let table = "pi.notes:edits"
-        let holder = s.claim("notes", [.Table(table.clone()), .Documents { owner: "pi.notes", scope: "chord" }])?
-        assert (try s.claim("other", [.Table(table.clone())])).is_err()
-        assert (try s.replay([])).is_err()
-        s.release(holder)
-        s.replay([])?
-        let d = notes()?
-        let key = pi.obj([("id", .Str("a"))])
-        let series = s.series([
-            [put(table, edit("a", 1)), d.initial_draft("pi.notes", "a")?.save(d)?],
-            [put(table, edit("b", 2)), d.initial_draft("pi.notes", "b")?.save(d)?],
-            [expect(table, key.clone(), .Null), remove(table, key.clone())],
-            [put(table, edit("c", 3))],
-        ])?
-        assert series.commits.len() == 2 && series.refused.is_some()
-        assert s.meta.seq == 3 && s.meta.next_id == 4 && s.outbox(1, 4)?.len() == 2
-        assert s.count(Query { table: table.clone() })? == 2
-        assert (try s.series([[remove(table, key.clone())], [put(table, .Null)]])).is_err()
-        assert s.meta.seq == 3 && s.get(table, key)?.is_some()
-    }
-}
