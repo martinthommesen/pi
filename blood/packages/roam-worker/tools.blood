@@ -1,0 +1,106 @@
+// The same native dispatch handles model calls and PsychoScript children, after the harness validates arguments.
+namespace pi.worker
+
+priv const WORKSPACE_TOOLS: str = "pi__things__workspace__"
+
+priv fn catalog(source: str) -> Vec<std.json.Value> fails { pi.core.Error } {
+    let .Ok(rows) = try std.json.Value.parse(source) else { fail invalid("Invalid tool table") }
+    pi.items(rows).to_vec()
+}
+
+priv fn add_tools(mut tools: Vec<str>, w: pi.things.World, db: pi.store.Store, session: str, requested: std.json.Value, kind: str, source: str)
+    fails { pi.core.Error }
+{
+    let config = enabled(w, db, session, kind)?
+    if config.is_null() || !pi.flag(config, "enabled", true) { return }
+    let off = pi.string_list(pi.field(config, "disabled"))
+    let allow = pi.string_list(requested)
+    for row in catalog(source)? {
+        let name = pi.text(row, "name")
+        let words = name.split("__")
+        if words.is_empty() || off.contains(words[words.len() - 1]) { continue }
+        if !requested.is_array() || allow.contains(name) { tools.push(name) }
+    }
+}
+
+priv fn extension() -> pi.harness.Extension fails { pi.core.Error } {
+    let tools = Vec.new<pi.harness.Tool>()
+    for row in catalog(REQUEST_TOOLS)? {
+        let name = pi.text(row, "name")
+        let def = pi.tools.definition(name, pi.text(row, "description"), pi.field(row, "parameters"))
+        tools.push(pi.harness.Tool { definition: def, hosted: true, safe: true, output_schema: pi.field(row, "structuredOutputSchema") })
+    }
+    pi.harness.Extension { name: "roam", tools }
+}
+
+priv fn tool_context(name: str, p: std.json.Value, params: std.json.Value) -> pi.host.Context {
+    pi.host.Context { name: name.clone(), principal: p.clone(), params: params.clone(), identity: "" }
+}
+
+priv fn declared(kind: str) -> str {
+    if !kind.contains("__") { return kind.clone() }
+    std.text.replace(std.text.replace(kind, "__", "."), "_", "-")
+}
+
+priv fn request_tool(w: pi.things.World, mut db: pi.store.Store, session: str, call: pi.harness.Call)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    let verb = call.name[WORKSPACE_TOOLS.len..call.name.len]
+    let args = call.args
+    let params = one("session", session)
+    let principal = pi.extend(params.clone(), [("kind", .Str("worker"))])
+    let read = tool_context("pi.things.session-requests", principal, params)
+    let write = tool_context("pi.things.session-request-writes", principal, params)
+    if verb == "requests" {
+        if pi.has(args, "request") { return w.invoke(mut db, read, "read", args)? }
+        let defaults = pi.obj([("limit", pi.number(20)), ("closed", .Bool(false))])
+        return w.invoke(mut db, read, "page", pi.merge(defaults, args))?
+    }
+    if verb == "withdraw" { return w.invoke(mut db, write, "withdraw", args)? }
+    if verb == "request_schema" { return w.invoke(mut db, read, "requestSchema", one("kind", declared(pi.text(args, "kind"))))? }
+    if verb == "drop_elevation" {
+        let place = pi.text(args, "workspace")
+        let agent = pi.things.agent(session)
+        if w.role(db, agent, place)? == pi.things.ADMIN {
+            let h = tool_context(pi.things.WORKSPACE, agent, one("workspace", place))
+            let _ = w.invoke(mut db, h, "takeBack", pi.obj([("party", agent)]))?
+        }
+        return pi.obj([])
+    }
+    let kind = match verb {
+        "ask" => "pi.things.question"
+        "ask_elevation" => "pi.things.elevation"
+        "request" => "pi.things.thing"
+        _ => fail invalid("No such request tool")
+    }
+    let input = pi.without(args, ["workspace", "why", "to"])
+    if verb == "request" { input = pi.extend(input, [("kind", .Str(declared(pi.text(args, "kind"))))]) }
+    let origin = pi.obj([("conversation", .Str("${call.conversation}")), ("toolCall", .Str(call.call_id.clone()))])
+    let ask = pi.obj([
+        ("type", .Str(kind)), ("input", input), ("origin", origin),
+        ("invocation", .Str("${call.id}")), ("why", .Str(pi.text(args, "why"))),
+    ])
+    for k in ["workspace", "to"] {
+        if pi.has(args, k) { ask = pi.extend(ask, [(k.clone(), pi.field(args, k))]) }
+    }
+    w.invoke(mut db, write, "raise", ask)?
+}
+
+priv fn output(text: str, data: std.json.Value = .Null) -> pi.harness.ToolResult {
+    let value = pi.obj([("content", pi.array([pi.ai.text_block(text)]))])
+    if !data.is_null() { value = pi.extend(value, [("structuredContent", data.clone())]) }
+    pi.harness.ToolResult { output: value, error: data.is_null() }
+}
+
+priv fn dispatch(mut worker: Worker, w: pi.things.World, mut db: pi.store.Store)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    for call in worker.h.calls() {
+        if !worker.h.permits(call.id)? { continue }
+        let result = match try request_tool(w, mut db, worker.session, call) {
+            .Ok(value) => output(value.encode(), value)
+            .Err(why) => output(why.message)
+        }
+        let _ = worker.h.complete(call.id, result)?
+    }
+}

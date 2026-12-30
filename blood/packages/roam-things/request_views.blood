@@ -95,6 +95,11 @@ priv fn project_request(w: World, db: pi.store.Store, p: std.json.Value, row: st
     }
     let value = pick(row, ["request", "type", "workspace", "why", "rule", "atLeast", "raisedAt", "expiresAt", "delivery"])
     value = pi.merge(value, placement(w, db, p, row, here)?)
+    if pi.has(value, "conversation") && pi.text(row, "type") != QUESTION {
+        let c = pi.text(pi.field(value, "conversation"), "key")
+        let card = at(w, db, "request-conversations", pi.obj([("request", .Str(request.clone())), ("conversation", .Str(c))]))?
+        value = pi.merge(value, pick(card, ["delivery"]))
+    }
     value = pi.merge(value, pick(def, ["title", "waiting"]))
     value = pi.extend(value, [
         ("available", .Bool(available)), ("input", input), ("description", .Str(description(row))),

@@ -1,0 +1,74 @@
+// A pending row survives a process crash. The session independently deduplicates each submission by request ID.
+namespace pi.things
+
+pub struct Delivery {
+    session: str,
+    conversation: str,
+    request: str,
+    kind: str,
+    data: std.json.Value,
+}
+
+priv fn pending(row: std.json.Value, origin: std.json.Value, card: bool, kind: str) -> Delivery {
+    let data = pi.obj([("request", pi.field(row, "request"))])
+    if kind != "notice" { data = pi.extend(data, [("toolCall", pi.field(origin, "toolCall"))]) }
+    if !card {
+        let status = pi.field(row, "outcome")
+        data = pi.extend(data, [("status", pi.field(status, "kind"))])
+        let result = pi.field(status, "result")
+        if kind == "settled" && pi.text(status, "kind") == "resolved" && pi.has(result, "text") {
+            data = pi.extend(data, [("answer", pick(result, ["text"]))])
+        }
+    }
+    Delivery {
+        session: pi.text(row, "session"), conversation: pi.text(origin, "conversation"),
+        request: pi.text(row, "request"), kind: kind.clone(), data,
+    }
+}
+
+pub fn World.deliveries(w: World, db: pi.store.Store) -> Vec<Delivery> fails { pi.core.Error } {
+    let result = Vec.new<Delivery>()
+    for row in by(w, db, "requests")? {
+        let session = pi.text(row, "session")
+        let origin = pi.field(row, "origin")
+        if session.is_empty() || !live(w.place(db, session)?) || origin.is_null() { continue }
+        if pi.text(row, "type") == QUESTION {
+            if !pi.has(row, "entry") { result.push(pending(row, origin, true, "raised")) }
+            else if pi.text(row, "delivery") == "pending" { result.push(pending(row, origin, false, "settled")) }
+            continue
+        }
+        for card in by(w, db, "request-conversations", "request", pi.text(row, "request"))? {
+            if pi.text(card, "card") == "pending" { result.push(pending(row, card, true, "card")) }
+            else if pi.text(card, "delivery") == "pending" { result.push(pending(row, card, false, "notice")) }
+        }
+    }
+    result
+}
+
+pub fn World.acknowledge(w: World, mut db: pi.store.Store, item: Delivery, entry: str, ancestors: Vec<str>)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let id = item.request
+    let key = one("request", id)
+    let row = at(w, db, "requests", key)?
+    if row.is_null() || pi.text(row, "session") != item.session { return }
+    let link = item.kind == "notice" || item.kind == "card"
+    let name = if link { "request-conversations" } else { "requests" }
+    if link { key = pi.extend(key, [("conversation", .Str(item.conversation.clone()))]) }
+    let target = if link { at(w, db, name, key)? } else { row.clone() }
+    if target.is_null() { return }
+    let status = if entry.is_empty() { "gone" } else { "delivered" }
+    let fields = pi.obj([])
+    if item.kind == "raised" || item.kind == "card" {
+        if pi.has(target, "entry") || (link && pi.text(target, "card") != "pending") { return }
+        fields = one("entry", entry)
+        if !ancestors.is_empty() { fields = pi.extend(fields, [("ancestors", pi.strings(ancestors))]) }
+        if link { fields = pi.extend(fields, [("card", .Str(status.clone()))]) }
+    } else {
+        if pi.text(target, "delivery") != "pending" { return }
+        fields = one("delivery", status)
+    }
+    let revision = "$id/${db.meta.seq + 1}"
+    if !link { fields = pi.extend(fields, [("revision", .Str(revision.clone()))]) }
+    let _ = db.commit([patch(name, key, fields), change("request-addressees", "request", id, one("revision", revision))])?
+}

@@ -25,6 +25,7 @@ pub linear struct Harness {
     priv runners: Vec<Runner> = [],
     priv scripts: Vec<Script> = [],
     priv remote: Vec<Ticket> = [],
+    priv hosted: Vec<Call> = [],
 }
 
 /// Read credentials and the model catalog once. Only a selected model resolves command-backed credentials.
@@ -98,7 +99,7 @@ pub fn Harness.submit(mut h: Harness, conversation: u64, draft: std.json.Value)
 /// Return whether a poll could make immediate progress without receiving a new submission.
 pub fn Harness.busy(h: Harness) -> bool {
     !h.requests.is_empty_linear() || !h.runners.is_empty_linear() || !h.scripts.is_empty_linear() ||
-        !h.remote.is_empty() || h.servers.connecting || h.checked != h.session.db.store.seq || h.installed != h.host.registry.revision
+        !h.hosted.is_empty() || !h.remote.is_empty() || h.servers.connecting || h.checked != h.session.db.store.seq || h.installed != h.host.registry.revision
 }
 
 /// Advance transports, then reserve ready invocations in ID order. Does not block on a model or shell.

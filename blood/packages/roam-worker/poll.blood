@@ -38,6 +38,13 @@ priv fn revisit(mut pool: Pool, w: pi.things.World, db: pi.store.Store)
         let id = pi.text(row, "session")
         if live(w, db, id)? { let _ = start(mut pool, w, db, id)? }
     }
+    for j in 0..pool.workers.len_linear() { pool.workers[j].mail.clear() }
+    for item in w.deliveries(db)? {
+        if pool.known.contains(item.session) {
+            let j = start(mut pool, w, db, item.session)?
+            pool.workers[j].mail.push(item.clone())
+        }
+    }
     pool.scanned = db.meta.seq
 }
 
@@ -52,7 +59,9 @@ pub fn Pool.poll(mut pool: Pool, w: pi.things.World, mut db: pi.store.Store, mut
         let id = pool.workers[i].session.clone()
         if !live(w, db, id)? { i += 1; continue }
         configure(mut pool.workers[i], w, db)?
+        deliver(mut pool.workers[i], w, mut db)?
         pool.workers[i].h.poll()?
+        dispatch(mut pool.workers[i], w, mut db)?
         if publish(mut pool.workers[i], w, mut db)? { pool.changed = true }
         let busy = pool.workers[i].h.busy()
         if busy { pool.busy = true }

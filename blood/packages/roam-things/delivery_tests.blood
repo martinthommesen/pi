@@ -1,0 +1,32 @@
+namespace pi.things
+
+test "placement survives restart and a stale acknowledgement cannot deliver a different request" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = open(mut db, 10)?
+        let s = session(w, mut db, "")?
+        let worker = request_worker(s, true)
+        let call = pi.obj([("conversation", .Str("1")), ("toolCall", .Str("i"))])
+        let args = ask(pi.obj([("invocation", .Str("10")), ("origin", call)]))
+        let receipt = w.invoke(mut db, worker, "raise", args)?
+        let id = pi.text(receipt, "request")
+        let inbox = sheet(w.owner, id)
+        let pending = w.deliveries(db)?
+        assert pending.len() == 1 && pending[0].kind == "raised"
+        let _ = w.invoke(mut db, inbox, "answer", answer("Coffee"))?
+        let again = open(mut db, 20)?
+        assert again.deliveries(db)?.len() == 1
+        again.acknowledge(mut db, pending[0], "12", [])?
+        let seq = db.meta.seq
+        again.acknowledge(mut db, pending[0], "13", [])?
+        assert db.meta.seq == seq
+        let settled = again.deliveries(db)?
+        assert settled.len() == 1 && settled[0].kind == "settled" && pi.text(pi.field(settled[0].data, "answer"), "text") == "Coffee"
+        again.acknowledge(mut db, settled[0], "14", [])?
+        assert again.deliveries(db)?.is_empty()
+        let view = again.invoke(mut db, inbox, "read", pi.obj([]))?
+        assert pi.text(view, "delivery") == "delivered" && pi.text(pi.field(view, "conversation"), "entry") == "12"
+        assert pi.text(again.invoke(mut db, worker, "raise", args)?, "status") == "resolved" && again.deliveries(db)?.is_empty()
+    }
+}

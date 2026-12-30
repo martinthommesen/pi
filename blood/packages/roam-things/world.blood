@@ -47,6 +47,7 @@ priv fn fields(short: str) -> Vec<str> {
         "invites" => ["workspace", "hash"]
         "requests" => ["workspace", "session", "byKey"]
         "request-addressees" => ["person", "request"]
+        "request-conversations" => ["request"]
         _ => []
     }
 }

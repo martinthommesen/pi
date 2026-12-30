@@ -117,7 +117,11 @@ priv fn invoke(mut h: Harness, task: std.json.Value, tool: Tool, agent: Agent, c
     let name = pi.text(call, "name")
     let settings = h.host.tools.clone()
     if pi.has(agent.settings, "cwd") { settings.cwd = pi.env.resolve(settings.cwd, pi.text(agent.settings, "cwd"))? }
-    if tool.execute.is_some() { custom_tool(mut h, task, tool, agent, call, args, now)? }
+    if tool.hosted {
+        h.hosted.push(Call {
+            id, conversation: pi.count(task, "conversationId"), name: name.clone(), call_id: pi.text(call, "id"), args: args.clone(),
+        })
+    } else if tool.execute.is_some() { custom_tool(mut h, task, tool, agent, call, args, now)? }
     else if tool.handler is .Some(run) {
         let result = run(agent.settings, args)
         settle_tool(mut h, task, call, result, .Null, now)?

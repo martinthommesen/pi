@@ -25,6 +25,7 @@ priv fn toolbox(w: pi.things.World, db: pi.store.Store, session: str, requested:
     if !mode.is_null() && pi.flag(mode, "enabled") && (!requested.is_array() || allow.contains("codemode")) {
         tools.push("codemode")
     }
+    add_tools(mut tools, w, db, session, requested, "pi.harness.places", REQUEST_TOOLS)?
     pi.strings(tools)
 }
 

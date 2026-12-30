@@ -1,0 +1,59 @@
+// The embedding host owns these effects. Only a durable invocation can authorize one.
+namespace pi.harness
+
+pub struct Call {
+    id: u64,
+    conversation: u64,
+    name: str,
+    call_id: str,
+    args: std.json.Value,
+}
+
+/// Collect active calls for tools registered with hosted=true. Check again before starting a delayed effect.
+pub fn Harness.calls(h: Harness) -> Vec<Call> { h.hosted.clone() }
+
+pub fn Harness.permits(h: Harness, id: u64) -> bool fails { pi.core.Error } {
+    for pending in h.hosted {
+        if pending.id != id { continue }
+        if interrupted(h, id)? { return false }
+        let agent = h.agent(pending.conversation)?
+        let .Some(tool) = lookup_tool(agent.tools, pending.name) else { return false }
+        let task = h.session.db.store.lookup("task", id)?
+        let nested = pi.text(pi.field(task, "input"), "kind") == "nested"
+        if !tool.hosted || (nested && !tool.nested) || (!nested && !tool.model) { return false }
+        return pi.schema.compile(pi.field(tool.definition, "parameters"))?.check(pending.args)
+    }
+    false
+}
+
+priv fn forget(mut h: Harness, id: u64) {
+    h.hosted.retain(|call: Call| -> bool { call.id != id })
+}
+
+/// Accept a completion once, on the same task and conversation. Late replies are discarded.
+pub fn Harness.complete(mut h: Harness, id: u64, result: ToolResult) -> bool needs { std.sys.Fs, std.sys.Clock } fails { pi.core.Error } {
+    if !h.permits(id)? { return false }
+    let task = h.session.db.store.lookup("task", id)?
+    let call = call_for(h.session, task)?
+    let agent = h.agent(pi.count(task, "conversationId"))?
+    let .Some(tool) = lookup_tool(agent.tools, pi.text(call, "name")) else { return false }
+    if !result.error && !tool.output_schema.is_null() && !pi.schema.compile(tool.output_schema)?.check(pi.field(result.output, "structuredContent")) {
+        fail_tool(mut h, task, call, "Invalid structured output for ${pi.text(call, "name")}", pi.now(), "invalid_output")?
+    } else {
+        settle_tool(mut h, task, call, result, .Null, pi.now())?
+    }
+    forget(mut h, id)
+    true
+}
+
+priv fn check_calls(mut h: Harness, now: u64) needs { std.sys.Fs } fails { pi.core.Error } {
+    if h.hosted.is_empty() { return }
+    for call in h.calls() {
+        if h.permits(call.id)? { continue }
+        if !interrupted(h, call.id)? {
+            let task = h.session.db.store.lookup("task", call.id)?
+            fail_tool(mut h, task, call_for(h.session, task)?, "Tool no longer available", now, "tool_unavailable")?
+        }
+        forget(mut h, call.id)
+    }
+}

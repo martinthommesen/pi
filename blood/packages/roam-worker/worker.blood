@@ -24,6 +24,7 @@ priv linear struct Worker {
     spend: std.json.Value = .Null,
     activity: Map<u64, Activity> = Map.new<u64, Activity>(),
     last_used: u64 = 0,
+    mail: Vec<pi.things.Delivery> = [],
 }
 
 priv fn invalid(message: str) -> pi.core.Error { pi.host.error("invalid/args", "sessions: $message") }
@@ -96,6 +97,7 @@ priv fn start(mut pool: Pool, w: pi.things.World, db: pi.store.Store, id: str)
     if agent.is_empty() || !live(w, db, id)? { fail denied() }
     let source = pi.uuid()?
     let host = if pool.base is .Some(base) { base.clone() } else { memory()? }
+    host.registry.install(extension()?)?
     let config = configuration(w, db, id, agent, "1")?
     let path = if pool.root.is_empty() { "" } else { backend(pool.root, id)? }
     let session = pi.durable.open(if path.is_empty() { "memory" } else { "sqlite" }, path)?

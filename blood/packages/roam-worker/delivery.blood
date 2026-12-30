@@ -1,0 +1,69 @@
+namespace pi.worker
+
+priv fn ancestors(session: pi.durable.Session, conversation: u64) -> Vec<str> fails { pi.core.Error } {
+    let id = conversation
+    let parents = Vec.new<str>()
+    while id > 0 {
+        let row = session.db.store.lookup("conversation", id)?
+        let parent = pi.count(pi.field(row, "parent"), "conversationId")
+        if parent == 0 || parent >= id { break }
+        parents.push("$parent")
+        id = parent
+    }
+    parents
+}
+
+priv fn notice(item: pi.things.Delivery) -> std.json.Value {
+    let id = "${item.kind}:${item.request}"
+    if item.kind == "raised" || item.kind == "card" {
+        let entry = pi.extend(one("kind", "pi.things.request"), [("data", item.data.clone())])
+        return pi.obj([("type", .Str("write")), ("requestId", .Str(id)), ("entry", entry)])
+    }
+    let question = item.kind == "settled"
+    let noun = if question { "Question" } else { "Request" }
+    let label = if question { "pi.things.reply" } else { "pi.things.request-status" }
+    let content = "$noun status update (JSON): ${pi.without(item.data, ["toolCall"]).encode()}"
+    let entry = pi.extend(one("kind", label), [("data", item.data.clone())])
+    pi.obj([
+        ("type", .Str("input")), ("requestId", .Str(id)), ("whenBusy", .Str("steer")), ("onAbort", .Str("keep")),
+        ("content", .Str(content)), ("entry", entry),
+    ])
+}
+
+priv fn passive(draft: std.json.Value, now: u64) -> std.json.Value {
+    let id = pi.text(draft, "requestId")
+    let user = pi.obj([("role", .Str("user")), ("content", pi.field(draft, "content")), ("timestamp", pi.number(now))])
+    let entry = pi.extend(pi.field(draft, "entry"), [("model", pi.array([user]))])
+    pi.obj([("type", .Str("write")), ("requestId", .Str("$id:passive")), ("entry", entry)])
+}
+
+priv fn admission(mut worker: Worker, c: u64, draft: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock } fails { pi.core.Error }
+{
+    let old = worker.h.session.db.store.by_request(c, pi.text(draft, "requestId"))?
+    if !old.is_null() { return old }
+    worker.h.submit(c, draft)?
+}
+
+priv fn deliver(mut worker: Worker, w: pi.things.World, mut db: pi.store.Store)
+    needs { std.sys.Fs, std.sys.Clock } fails { pi.core.Error }
+{
+    if worker.mail.is_empty() { return }
+    for item in worker.mail.clone() {
+        let c = conversation(worker.h.session, item.conversation) ?? 0
+        let settings = w.agents.conversation(db, worker.agent, item.conversation)?
+        if c == 0 || pi.count(settings, "archived") == 1 {
+            w.acknowledge(mut db, item, "", [])?
+            continue
+        }
+        let draft = notice(item)
+        let record = admission(mut worker, c, draft)?
+        if pi.text(record, "status") == "unanswered" && pi.text(record, "reason") == "run_failed" && !pi.has(record, "entry") {
+            record = admission(mut worker, c, passive(draft, w.now))?
+        }
+        if pi.text(record, "status") == "queued" { continue }
+        let entry = pi.count(record, "entry")
+        let number = if entry > 0 { "$entry" } else { "" }
+        w.acknowledge(mut db, item, number, ancestors(worker.h.session, c)?)?
+    }
+}

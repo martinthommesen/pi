@@ -428,7 +428,7 @@ it(
 			res.write(event({ role: "assistant" }));
 			if (requests.length === 1) {
 				const code =
-					'const file=await tools.read({path:"sample.txt"});text(file);store("answer", 6*7);return load("answer")';
+					'const file=await tools.read({path:"sample.txt"});text(file);store("answer", 6*7);text(await tools.pi__things__workspace__ask({question:"Which branch?",choices:["alpha","beta"]}));return load("answer")';
 				res.write(
 					event({
 						tool_calls: [
@@ -445,6 +445,9 @@ it(
 			} else if (requests.length === 2) {
 				res.write(event({ content: "The answer is 42." }));
 				res.write(event({}, "stop", { prompt_tokens: 42, completion_tokens: 4, total_tokens: 46 }));
+			} else if (requests.length === 4) {
+				res.write(event({ content: "Received beta." }));
+				res.write(event({}, "stop"));
 			} else {
 				res.write(event({ content: "stream is open" }));
 				return;
@@ -521,6 +524,13 @@ it(
 				const result = requests[1]?.messages.find((m) => m.role === "tool");
 				assert.match(JSON.stringify(result), /unique-local-file/);
 				assert.match(JSON.stringify(result), /42/);
+				assert.match(JSON.stringify(result), /open/);
+				const inbox = await client.get(RequestInbox, {}, context, { follow: "all" });
+				const question = (await inbox.actionablePage({ limit: 2 }, context)).rows[0]!;
+				assert.equal(question.description, "Which branch?");
+				assert.equal(question.conversation?.session, session);
+				assert.ok(question.conversation?.entry);
+				inbox.release();
 				const page = await chat.entries({ limit: 2 }, context);
 				assert.equal(page.more, true);
 				assert.equal(page.items.length, 2);
@@ -563,6 +573,42 @@ it(
 				const page = await chat.entries({ limit: 100 }, context);
 				assert.equal(page.items.filter((e) => JSON.stringify(e).includes("read sample")).length, 1);
 				assert.equal(requests.length, 3);
+				const inbox = await client.get(RequestInbox, {}, context, { follow: "all" });
+				const question = (await inbox.actionablePage({ limit: 2 }, context)).rows[0]!;
+				const sheet = withTicks(
+					await client.get(RoamRequest, { request: question.request }, context),
+					"respond",
+					"view",
+				);
+				assert.ok(sheet);
+				await sheet.answer({ answer: { text: "beta" } }, context);
+				await eventually(
+					() => JSON.stringify(chat.view.value).includes("Received beta."),
+					() => chat.view.value,
+				);
+				const settled = await sheet.read({}, context);
+				assert.equal(settled.delivery, "delivered");
+				assert.match(JSON.stringify(requests[3]?.messages.at(-1)), /Question status update/);
+				assert.match(JSON.stringify(requests[3]?.messages.at(-1)), /beta/);
+				sheet.release();
+				inbox.release();
+				chat.release();
+			});
+			await run(dir, async (client) => {
+				const chat = withTicks(
+					await client.get(
+						AgentConversation,
+						{ session: sessionOf(workspace), conversation: ROOT_MAIN },
+						context,
+						{ follow: "all" },
+					),
+					"read",
+				);
+				assert.ok(chat);
+				const page = await chat.entries({ limit: 100 }, context);
+				assert.equal(page.items.filter((e) => JSON.stringify(e).includes("pi.things.reply")).length, 1);
+				assert.equal(page.items.filter((e) => JSON.stringify(e).includes("pi.things.request")).length, 1);
+				assert.equal(requests.length, 4);
 				chat.release();
 			});
 		} finally {

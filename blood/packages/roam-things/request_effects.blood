@@ -14,7 +14,10 @@ priv fn seal(w: World, db: pi.store.Store, row: std.json.Value, outcome: std.jso
     let id = pi.text(row, "request")
     let revision = "$id/${db.meta.seq + 1}"
     let fields = pi.obj([("closedAt", pi.number(pi.max(1, w.now))), ("outcome", outcome.clone()), ("revision", .Str(revision.clone()))])
-    if !pi.text(row, "session").is_empty() { fields = pi.extend(fields, [("delivery", .Str("pending"))]) }
+    if !pi.text(row, "session").is_empty() && pi.text(outcome, "why") != "asker-gone" {
+        if pi.text(row, "type") == QUESTION { fields = pi.extend(fields, [("delivery", .Str("pending"))]) }
+        else { writes.push(change("request-conversations", "request", id, one("delivery", "pending"))) }
+    }
     writes.push(patch("requests", one("request", id), fields))
     for r in by(w, db, "request-addressees", "request", id)? {
         let person = pi.text(r, "person")

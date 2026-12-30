@@ -1,0 +1,40 @@
+namespace pi.harness
+
+priv fn outside() -> Extension {
+    let schema = pi.schema.obj([pi.schema.field("text", pi.schema.string("Question"))])
+    let def = pi.tools.definition("ask", "Ask the host", schema.clone())
+    Extension {
+        name: "outside",
+        tools: [Tool { definition: def, hosted: true, output_schema: schema }],
+        hooks: [Hook { event: "afterTools", handle: after_calls }],
+    }
+}
+
+test "host calls are validated, completable only once, and cancelled before a late response" {
+    provide { std.sys.Host } {
+        for action in ["respond", "abort", "remove"] {
+            let s = pi.durable.open("memory")?
+            let h = open(move s, example_host())?
+            defer Harness.close(move h)
+            h.host.registry.install(outside())?
+            let call = std.json.Value.parse(r#"{"role":"assistant","content":[{"type":"toolCall","id":"a","name":"ask","arguments":{"text":"question"}}],"stopReason":"toolUse","timestamp":17}"#)?
+            let _ = h.submit(1, input("use ask"))?
+            let id = current(h)?
+            let task = claim(mut h, id)?
+            response(mut h, task, call, "", 0, 18, ["ask"])?
+            for _ in 0..5 { h.poll()?; if !h.calls().is_empty() { break } }
+            let calls = h.calls()
+            assert calls.len() == 1 && h.busy()
+            let pending = calls[0]
+            assert pending.conversation == 1 && pending.call_id == "a" && pi.text(pending.args, "text") == "question"
+            let result = ToolResult { output: pi.extend(pi.agent.result("ok"), [("structuredContent", pending.args.clone())]) }
+            assert h.permits(pending.id)?
+            if action == "abort" { let _ = h.session.abort(1, 19)? }
+            if action == "remove" { assert h.host.registry.uninstall("outside")? }
+            assert h.complete(pending.id, result)? == (action == "respond")
+            assert !h.complete(pending.id, result)?
+            for _ in 0..5 { h.poll()?; if h.calls().is_empty() { break } }
+            assert h.calls().is_empty() && !h.permits(pending.id)?
+        }
+    }
+}
