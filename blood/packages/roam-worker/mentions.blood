@@ -4,6 +4,10 @@ namespace pi.worker
 priv const PARTY_MENTION: str = "pi.mentions.party"
 priv const PLACE_MENTION: str = "pi.mentions.workspace"
 priv const FILE_MENTION: str = "pi.files.file"
+priv const MODEL_MENTION: str = "pi.providers.model"
+priv const THINKING_MENTION: str = "pi.providers.thinking"
+priv const NOT_OFFERED_REASON: str = "not offered to this session's agents: no model provider they may use here offers it; a person can give them one that does"
+priv const MODEL_NAME_MAX: u64 = 200
 priv const FILE_SCHEMA: str = r#"{"type":"object","properties":{"machine":{"type":"string","minLength":1,"maxLength":200,"pattern":"^(?!\\.\\.?$)[^/\\\\?#%\\s]+$"},"path":{"type":"string","minLength":1,"maxLength":4096,"pattern":"^(?:/|(?:/(?!\\.\\.?(?:/|$))[^/\\x00]+)+)$|^(?:[A-Za-z]:|\\\\\\\\(?!(?:\\.\\.?|\\?)\\\\)[^\\\\/\\x00]+\\\\(?!\\.\\.?\\\\)[^\\\\/\\x00]+)\\\\(?:(?!\\.\\.?(?:\\\\|$))[^\\\\/\\x00]+(?:\\\\(?!\\.\\.?(?:\\\\|$))[^\\\\/\\x00]+)*)?$"}},"required":["machine","path"],"additionalProperties":false}"#
 
 priv fn fields(subject: std.json.Value, names: Vec<str>) -> bool {
@@ -21,11 +25,24 @@ priv fn valid_file(s: std.json.Value) -> bool {
     check.check(s)
 }
 
+priv fn model_subject(s: std.json.Value) -> bool {
+    if !fields(s, ["provider", "model"]) { return false }
+    let provider = pi.transcript.units(pi.text(s, "provider"))
+    let model = pi.transcript.units(pi.text(s, "model"))
+    provider > 0 && provider <= MODEL_NAME_MAX && model > 0 && model <= MODEL_NAME_MAX
+}
+
+priv fn thinking_subject(s: std.json.Value) -> bool {
+    fields(s, ["level"]) && pi.ai.thinking_level(pi.text(s, "level"))
+}
+
 priv fn valid_subject(kind: str, s: std.json.Value) -> bool {
     if kind == SKILL {
         let n = pi.transcript.units(pi.text(s, "name"))
         return n > 0 && n <= 200 && fields(s, ["name"])
     }
+    if kind == MODEL_MENTION { return model_subject(s) }
+    if kind == THINKING_MENTION { return thinking_subject(s) }
     if kind == FILE_MENTION { return valid_file(s) }
     if kind == PLACE_MENTION { return fields(s, ["workspace"]) }
     if kind == pi.things.MARKDOWN { return fields(s, ["workspace", "thing"]) }
@@ -39,6 +56,11 @@ priv fn file_work(w: pi.things.World, db: pi.store.Store, session: str, machine:
     w.answer(db, pi.things.agent(session), session, machine)?.ticks.contains("work")
 }
 
+priv fn model_offered(w: pi.things.World, provider: str, model: str) -> bool {
+    let .Some(models) = w.models.get_view(provider) else { return false }
+    models.contains(model)
+}
+
 priv fn readable(w: pi.things.World, db: pi.store.Store, session: str, p: std.json.Value, item: std.json.Value,
     skills: Vec<pi.resources.Resource>) -> bool fails { pi.core.Error }
 {
@@ -47,6 +69,8 @@ priv fn readable(w: pi.things.World, db: pi.store.Store, session: str, p: std.js
     if !valid_subject(kind, s) { return false }
     if kind == SKILL { return skill_index(skills, pi.text(s, "name")).is_some() }
     if kind == PARTY_MENTION { return true }
+    if kind == THINKING_MENTION { return true }
+    if kind == MODEL_MENTION { return model_offered(w, pi.text(s, "provider"), pi.text(s, "model")) }
     if kind == PLACE_MENTION { return w.role(db, p, pi.text(s, "workspace"))? > 0 }
     if kind == FILE_MENTION { return file_work(w, db, session, pi.text(s, "machine"))? }
     if kind != pi.things.MARKDOWN { return false }
@@ -247,8 +271,35 @@ priv fn file_expansion(path: str, budget: u64, mut e: pi.transcript.Expansion) n
     }
 }
 
+priv fn bounded(s: str) -> str {
+    let end = 0u64
+    let n = 0u64
+    while end < s.len {
+        let step = std.text.scalar_len(s.byte(end))
+        n += if step == 4 { 2u64 } else { 1u64 }
+        if n > MODEL_NAME_MAX { return "${s[0..end]}…" }
+        end += step
+    }
+    s.clone()
+}
+
+priv fn has_model(names: Vec<(str, str, str)>, provider: str, model: str) -> bool {
+    for (p, m, _) in names {
+        if p == provider && m == model { return true }
+    }
+    false
+}
+
+priv fn model_name(names: Vec<(str, str, str)>, provider: str, model: str) -> str {
+    for (p, m, name) in names {
+        if p == provider && m == model && !name.is_empty() { return name.clone() }
+    }
+    model.clone()
+}
+
 priv fn expand(w: pi.things.World, db: pi.store.Store, session: str, args: std.json.Value,
-    skills: Vec<pi.resources.Resource> = []) -> Vec<pi.transcript.Expansion> needs { std.sys.Fs } fails { pi.core.Error }
+    skills: Vec<pi.resources.Resource> = [], model_names: Vec<(str, str, str)> = [])
+    -> Vec<pi.transcript.Expansion> needs { std.sys.Fs } fails { pi.core.Error }
 {
     let parts = pi.items(pi.field(args, "parts"))
     let count = 0u64
@@ -281,6 +332,22 @@ priv fn expand(w: pi.things.World, db: pi.store.Store, session: str, args: std.j
             let id = pi.text(s, "workspace")
             e.attributes.push(("workspace", id.clone()))
             if read { workspace_excerpt(w, db, p, id, mut e)? }
+        } else if kind == MODEL_MENTION {
+            let provider = pi.text(s, "provider")
+            let id = pi.text(s, "model")
+            e.attributes.push(("provider", provider.clone()))
+            e.attributes.push(("model", id.clone()))
+            if read {
+                if !model_offered(w, provider, id) {
+                    e.outcome = "unavailable"
+                    e.reason = NOT_OFFERED_REASON
+                } else {
+                    e.attributes.push(("name", bounded(model_name(model_names, provider, id))))
+                    e.attributes.push(("providerName", bounded(provider)))
+                }
+            }
+        } else if kind == THINKING_MENTION {
+            e.attributes.push(("level", pi.text(s, "level")))
         } else if kind == FILE_MENTION {
             let machine = pi.text(s, "machine")
             let path = pi.text(s, "path")
