@@ -1,0 +1,190 @@
+// Only the active view that claimed a frame receives its pending requests. This process never evaluates widget code.
+namespace pi.worker
+
+priv struct Frame {
+    object: u64,
+    identity: str,
+    widget: str,
+    row: std.json.Value,
+    value: std.json.Value = .Null,
+}
+
+priv struct Ask {
+    id: str,
+    frame: str,
+    owner: u64,
+    until: u64,
+    code: str,
+    invocation: u64,
+    sender: pi.host.Context,
+    session: str = "",
+    result: std.json.Value = .Null,
+}
+
+priv struct Frames {
+    open: Map<str, Frame> = Map.new<str, Frame>(),
+    pending: Map<str, Ask> = Map.new<str, Ask>(),
+}
+
+priv fn refused(detail: str) -> std.json.Value {
+    pi.obj([("ok", .Bool(false)), ("error", .Str("html-widgets: $detail"))])
+}
+
+priv fn response(args: std.json.Value) -> std.json.Value {
+    if !pi.flag(args, "ok") { return pi.obj([("ok", .Bool(false)), ("error", pi.field(args, "error"))]) }
+    let .Ok(value) = try std.json.Value.parse(pi.text(args, "json", "null")) else { return refused("the frame answered no JSON") }
+    pi.obj([("ok", .Bool(true)), ("value", value)])
+}
+
+priv fn frames(hub: Frames, widget: str, values: bool) -> std.json.Value {
+    let rows = Vec.new<std.json.Value>()
+    for id in hub.open.keys() {
+        let .Some(f) = hub.open.get_view(id) else { continue }
+        if f.widget != widget { continue }
+        if !values { rows.push(f.row.clone()); continue }
+        if !f.value.is_null() {
+            let row = pi.without(f.row, ["width", "height"])
+            rows.push(pi.extend(move row, [("value", f.value.clone())]))
+        }
+    }
+    rows.sort_by { a, b => pi.count(a, "since").cmp(pi.count(b, "since")) }
+    pi.array(move rows)
+}
+
+pub fn Pool.widget_view(pool: Pool, w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context)
+    -> std.json.Value fails { pi.core.Error }
+{
+    let state = w.view_of(db, ctx)?
+    if ctx.name == pi.things.WIDGET {
+        let id = pi.text(ctx.params, "thing")
+        return pi.extend(move state, [("frames", frames(pool.frames, id, false)), ("present", frames(pool.frames, id, true))])
+    }
+    let frame = pi.text(ctx.params, "frame")
+    let .Some(viewer) = pool.frames.open.get_view(frame) else { return state }
+    if viewer.identity != ctx.identity || viewer.widget != pi.text(ctx.params, "widget") || pi.count(viewer.row, "version") != pi.count(ctx.params, "version") ||
+        pi.text(pi.field(viewer.row, "by"), "person") != pi.text(ctx.principal, "person") { return state }
+    let rows = Vec.new<std.json.Value>()
+    for key in pool.frames.pending.keys() {
+        let .Some(a) = pool.frames.pending.get_view(key) else { continue }
+        if a.frame == frame && a.owner == viewer.object && a.result.is_null() {
+            rows.push(pi.obj([("id", .Str(a.id.clone())), ("code", .Str(a.code.clone()))]))
+        }
+    }
+    pi.obj([("asks", pi.array(move rows))])
+}
+
+pub fn Pool.close_frame(mut pool: Pool, object: u64, frame: str) {
+    if pool.frames.open.get_view(frame) is .Some(f) && f.object == object {
+        let _ = pool.frames.open.remove(frame)
+        pool.changed = true
+    }
+}
+
+priv fn see(mut pool: Pool, w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context, request: pi.host.Invocation)
+    fails { pi.core.Error }
+{
+    let args = request.args.json
+    let id = pi.text(ctx.params, "frame")
+    let object = request.object
+    let widget = pi.text(ctx.params, "widget")
+    if request.name == "seen" {
+        let who = pi.text(ctx.principal, "person")
+        let name = pi.text(w.person(db, who)?, "name")
+        let old = pool.frames.open.get_view(id)
+        if old is .Some(v) && v.object != object { fail denied() }
+        let since = if old is .Some(v) { pi.count(v.row, "since") } else { w.now }
+        let value: std.json.Value = if old is .Some(v) { v.value.clone() } else { .Null }
+        let row = pi.extend(args.clone(), [
+            ("frame", .Str(id.clone())), ("version", pi.field(ctx.params, "version")),
+            ("by", pi.things.person(who)), ("name", .Str(name)), ("since", pi.number(since)),
+        ])
+        pool.frames.open.insert(id, Frame { widget, object, identity: ctx.identity.clone(), row, value })
+        pool.changed = true
+        return
+    }
+    let .Some(viewer) = pool.frames.open.get_view(id) else { return }
+    if viewer.object != object || viewer.widget != widget { fail denied() }
+    match request.name {
+        "closed" => pool.close_frame(object, id)
+        "present" => {
+            let .Ok(value) = try std.json.Value.parse(pi.text(args, "json")) else { fail invalid("A frame value must be JSON") }
+            let .Some(row) = pool.frames.open.remove(id) else { return }
+            row.value = move value
+            pool.frames.open.insert(id, row)
+            pool.changed = true
+        }
+        "answer" => {
+            for key in pool.frames.pending.keys() {
+                let .Some(task) = pool.frames.pending.get_view(key) else { continue }
+                if task.owner != object || task.id != pi.text(args, "id") || !task.result.is_null() { continue }
+                let .Some(a) = pool.frames.pending.remove(key) else { continue }
+                a.result = response(args)
+                pool.frames.pending.insert(key.clone(), a)
+                pool.changed = true
+                break
+            }
+        }
+        _ => fail invalid("Unexpected frame operation")
+    }
+}
+
+priv fn ask(mut pool: Pool, now: u64, ctx: pi.host.Context, args: std.json.Value, session: str, invocation: u64)
+    -> std.json.Value needs { std.sys.Random } fails { pi.core.Error }
+{
+    let key = pi.contract.join([session.clone(), "$invocation"])
+    if pool.frames.pending.contains(key) { return .Null }
+    let id = pi.text(args, "frame")
+    let .Some(frame) = pool.frames.open.get_view(id) else { return refused("no open frame $id of this widget") }
+    if frame.widget != pi.text(ctx.params, "thing") { return refused("no open frame $id of this widget") }
+    let task = Ask {
+        id: pi.uuid()?, frame: id.clone(), owner: frame.object, sender: ctx.clone(), code: pi.text(args, "code"),
+        until: now + pi.count(args, "waitMs", 10000), invocation, session: session.clone(),
+    }
+    pool.frames.pending.insert(key, task)
+    pool.changed = true
+    .Null
+}
+
+/// The host still owns cancellation and liveness of a long-running frame call.
+pub fn Pool.frame_call(mut pool: Pool, w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context, request: pi.host.Invocation)
+    -> Option<pi.host.Value> needs { std.sys.Random } fails { pi.core.Error }
+{
+    w.authorize(db, ctx, request.name, request.args.json)?
+    if ctx.name == pi.things.FRAME {
+        see(mut pool, w, db, ctx, request)?
+        return .Some(pi.host.Value {})
+    }
+    if ctx.name != pi.things.WIDGET || request.name != "run" { fail denied() }
+    let json = ask(mut pool, w.now, ctx, request.args.json, "", request.id)?
+    if json.is_null() { .None } else { .Some(pi.host.Value { json }) }
+}
+
+// Recheck both ends while a request is in flight. Drop cancelled work before sending another view update.
+priv fn complete_frames(mut pool: Pool, w: pi.things.World, db: pi.store.Store, mut host: pi.host.Host)
+    needs { std.sys.Fs, std.sys.Clock } fails { pi.core.Error }
+{
+    for key in pool.frames.pending.keys() {
+        let .Some(task) = pool.frames.pending.remove(key) else { continue }
+        let direct = task.session.is_empty()
+        let index = find(pool, task.session) ?? pool.workers.len_linear()
+        let allowed = if direct { host.running(task.invocation) } else {
+            index < pool.workers.len_linear() && pool.workers[index].h.permits(task.invocation)?
+        }
+        if !allowed { pool.changed = true; continue }
+        let frame = pool.frames.open.get_view(task.frame)
+        if !(w.decide(db, task.sender)? is .Allow { ticks, .. } && ticks.contains("write")) {
+            task.result = refused("widget access changed")
+        } else if !(frame is .Some(v) && v.object == task.owner && host.active(task.owner)) {
+            task.result = refused("the frame closed")
+        } else if task.result.is_null() && task.until <= w.now {
+            task.result = refused("the frame did not answer in time")
+        }
+        if task.result.is_null() { pool.frames.pending.insert(key.clone(), task); continue }
+        if direct {
+            let _ = host.complete(task.invocation, .Ok(pi.host.Value { json: task.result.clone() }))
+        } else {
+            let _ = pool.workers[index].h.complete(task.invocation, output(task.result.encode(), task.result))?
+        }
+        pool.changed = true
+    }
+}

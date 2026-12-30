@@ -3,6 +3,7 @@ Package {
     deps: [
         Dep { name: "pi.core" }
         Dep { name: "pi.canvas" }
+        Dep { name: "pi.delta" }
         Dep { name: "pi.contract" }
         Dep { name: "pi.schema" }
         Dep { name: "pi.host" }

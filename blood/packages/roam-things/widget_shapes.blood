@@ -1,0 +1,24 @@
+// Wire shapes from Pi Roam’s v1 declarations. The Blood contract reader validates and fingerprints each shape.
+namespace pi.things
+
+pub fn widget_contract(name: str) -> pi.contract.Contract fails { pi.core.Error } {
+    let text = match name {
+        "pi.html-widgets.frame" => r#"{
+            "version":1,
+            "params":{"workspace":{"type":"string"},"widget":{"type":"string"},"version":{"minimum":1,"type":"integer"},"frame":{"maxLength":64,"minLength":1,"pattern":"^[A-Za-z0-9_-]+$","type":"string"}},
+            "admission":{"additionalProperties":false,"properties":{},"type":"object"},
+            "state":{
+                "asks":{"items":{"additionalProperties":false,"properties":{"code":{"maxLength":262144,"type":"string"},"id":{"maxLength":64,"minLength":1,"type":"string"}},"required":["code","id"],"type":"object"},"type":"array"}
+            },
+            "methods":{
+                "seen":{"args":{"additionalProperties":false,"properties":{"height":{"minimum":0,"type":"integer"},"visible":{"type":"boolean"},"width":{"minimum":0,"type":"integer"}},"required":["height","visible","width"],"type":"object"}},
+                "answer":{"args":{"anyOf":[{"additionalProperties":false,"properties":{"id":{"maxLength":64,"minLength":1,"type":"string"},"json":{"maxLength":1048576,"type":"string"},"ok":{"const":true,"type":"boolean"}},"required":["id","ok"],"type":"object"},{"additionalProperties":false,"properties":{"error":{"maxLength":2000,"type":"string"},"id":{"maxLength":64,"minLength":1,"type":"string"},"ok":{"const":false,"type":"boolean"}},"required":["error","id","ok"],"type":"object"}]}},
+                "closed":{},
+                "present":{"args":{"additionalProperties":false,"properties":{"json":{"maxLength":4096,"minLength":1,"type":"string"}},"required":["json"],"type":"object"}}
+            }
+        }"#
+        _ => fail pi.core.Error { code: "unavailable", message: "No contract for $name" }
+    }
+    let .Ok(shape) = try std.json.Value.parse(text) else { fail pi.core.Error { message: "Invalid contract $name" } }
+    pi.contract.declare(name, shape)?
+}

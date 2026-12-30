@@ -235,5 +235,10 @@ priv const KINDS: str = r#"{
         "make":{"atLeast":{"people":"editor","agents":"editor"},"for":"all"},
         "input":{"type":"object","properties":{},"additionalProperties":false},
         "permissions":{"read":{"for":"all","here":false,"people":"viewer","agents":"viewer"},"draw":{"for":"all","here":false,"people":"participant","agents":"participant"},"wipe":{"for":"people","here":false,"people":"admin","agents":"admin"}}
+    },
+    "pi.html-widgets.widget":{
+        "make":{"atLeast":{"people":"editor","agents":"editor"},"for":"all"},
+        "input":{"type":"object","properties":{"html":{"type":"string","minLength":1,"maxLength":2097152}},"required":["html"],"additionalProperties":false},
+        "permissions":{"read":{"for":"all","here":false,"people":"viewer","agents":"viewer"},"source":{"for":"agents","here":false,"people":"viewer","agents":"viewer"},"write":{"for":"all","here":false,"people":"participant","agents":"participant"}}
     }
 }"#

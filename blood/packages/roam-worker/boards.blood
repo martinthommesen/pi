@@ -54,7 +54,7 @@ priv fn board_message(board: str, name: str, args: std.json.Value) -> (str, std.
 pub fn Pool.forward_selection(mut pool: Pool, w: pi.things.World, mut db: pi.store.Store, ctx: pi.host.Context, args: std.json.Value)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
 {
-    if ctx.name != pi.things.BOARD || pi.text(ctx.principal, "kind") != "person" { fail denied() }
+    if (ctx.name != pi.things.BOARD && ctx.name != pi.things.WIDGET) || pi.text(ctx.principal, "kind") != "person" { fail denied() }
     w.authorize(db, ctx, "send", args)?
     let id = pi.text(ctx.params, "thing")
     let session = w.home(db, id)?
@@ -64,7 +64,7 @@ pub fn Pool.forward_selection(mut pool: Pool, w: pi.things.World, mut db: pi.sto
     let who = pi.text(ctx.principal, "person")
     let author = pi.extend(pi.things.person(who), [("name", pi.field(w.person(db, who)?, "name"))])
     let name = pi.text(w.thing(db, id)?, "name")
-    let (text, entry) = board_message(id, name, args)
+    let (text, entry) = if ctx.name == pi.things.WIDGET { widget_message(id, name, args)? } else { board_message(id, name, args) }
     let input = pi.obj([
         ("text", .Str(text)), ("entry", entry), ("author", author),
         ("requestId", .Str("$id:${pi.text(args, "requestId")}")), ("whenBusy", .Str("followUp")),

@@ -9,6 +9,8 @@ pub fn World.view_of(w: World, db: pi.store.Store, ctx: pi.host.Context, query: 
     let id = if named.is_empty() { w.root.clone() } else { named.clone() }
     let target = pi.text(args, "thing")
     match ctx.name {
+        name if name == FRAME => pi.obj([("asks", pi.array([]))])
+        name if name == WIDGET => widget_view(w, db, target)?
         name if name == BOARD_VIEWER => pi.obj([])
         name if name == BOARD_TEXT => pi.obj([("text", pi.texts.log(label_data(w, db, args)?))])
         name if name == BOARD => pi.obj([

@@ -17,6 +17,7 @@ priv fn prune(mut writes: Vec<std.json.Value>, id: str) {
 }
 
 priv fn cut_thing(mut writes: Vec<std.json.Value>, id: str, kind: str) {
+    if kind == WIDGET { remove_widget(mut writes, id) }
     if kind == BOARD { remove_board(mut writes, id, true) }
     prune(mut writes, id)
     writes.push(drop("things", one("thing", id)))

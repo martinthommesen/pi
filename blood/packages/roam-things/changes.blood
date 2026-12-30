@@ -103,6 +103,7 @@ pub fn World.authorize(w: World, db: pi.store.Store, ctx: pi.host.Context, metho
 {
     let .Allow { ticks, .. } = w.decide(db, ctx)? else { fail denied() }
     let c = if w.knows(ctx.name) { thing_contract(ctx.name)? }
+        else if ctx.name == FRAME { widget_contract(ctx.name)? }
         else if ctx.name == BOARD_TEXT || ctx.name == BOARD_VIEWER { board_contract(ctx.name)? }
         else if ctx.name == MESSAGE_INBOX || ctx.name == NETWORK_STATE { network_contract(ctx.name)? }
         else { contract(ctx.name)? }
@@ -138,6 +139,7 @@ pub fn World.invoke(w: World, mut db: pi.store.Store, ctx: pi.host.Context, meth
                 }
             }
         }
+        name if name == WIDGET => result = widget_operation(w, db, ctx, method, args, mut writes)?
         name if name == BOARD => result = board_operation(w, db, p, pi.text(params, "thing"), method, args, mut writes)?
         name if name == MESSAGE_INBOX => result = edit_mailbox(w, db, pi.text(params, "session"), pi.text(args, "inbox"), mut writes)?
         "pi.things.person" => writes.push(patch("persons", params.clone(), one("name", check_name(args)?)))

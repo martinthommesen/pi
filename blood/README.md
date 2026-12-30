@@ -64,6 +64,10 @@ A [link](packages/roam-things/invites.blood) grants access to a workspace or one
 
 The [document store](packages/roam-texts) merges edits by character ID. It saves the text, edit history, and per-author receipts together. The live cursor stream is ephemeral. The [client test](test/roam.test.ts) also drives two of Pi's original text clients through concurrent edits, retries and a server restart.
 
+[Boards](packages/roam-things/board.blood) keep stacking order, authorship, up to 1,000 erased items and a shared text log per label. Use the six `pi__canvas__board__*` tools in PsychoScript to make, view, read, draw, change and erase. [Rendering](packages/roam-canvas) uses Pi’s stroke font and Anomaly’s Blood SVG and PNG libraries. A view can return both an image and a page of item descriptions. A live cursor or sketch is visible only at the workspace it came from.
+
+[HTML widgets](packages/roam-things/widgets.blood) keep immutable source versions and a shared JSON state across versions. The `pi__html_widgets__widget__*` tools can edit source, inspect errors, apply Chord state changes, list live frames and ask a frame to run code. [Frame requests](packages/roam-worker/frames.blood) go to an active client that has reported the frame. The server never evaluates the HTML or frame scripts. The trusted stdio connection has no browser sign-in and cannot issue a frame URL. The client test supplies a frame responder and covers replies, expiry, closing and reopening. Only a person with Send can forward a widget choice or a board region to the session where the item lives.
+
 The [wire declarations](packages/roam-things/shapes.blood), [plugin declarations](packages/roam-things/kind_shapes.blood), and [table schemas](packages/roam-things/tables.blood) capture data from Pi’s v1 contracts. Blood checks their fingerprints at test time. A matching fingerprint checks the shape of a contract. The [client test](test/roam.test.ts) separately checks the order of subscriptions and replies for workspace and session creation, rename, archive, and restore.
 
 ## Durable sessions

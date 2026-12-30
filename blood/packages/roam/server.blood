@@ -107,6 +107,7 @@ pub fn Server.accept(s: Server, move principal: std.json.Value, now: u64) -> pi.
 
 priv fn initial(mut s: Server, ctx: pi.host.Context) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error } {
     match ctx.name {
+        name if name == pi.things.FRAME || name == pi.things.WIDGET => s.pool.widget_view(s.world, s.db, ctx)?
         name if name == pi.things.BOARD => board_view(s, ctx)?
         name if name == pi.preferences.NAME => {
             let current = s.preferences.read(mut s.db, pi.text(ctx.admitted, "person"), pi.text(ctx.params, "key"))?
@@ -188,7 +189,10 @@ priv fn respond(mut s: Server, request: pi.host.Invocation) -> Option<pi.host.Va
 {
     let .Some(ctx) = s.objects.get_view(request.object) else { fail pi.host.error("released", "Object ended") }
     if identity(ctx.principal) != identity(request.principal) { fail pi.host.error("forbidden", "denied") }
-    if ctx.name == pi.things.BOARD && request.name == "send" {
+    if ctx.name == pi.things.FRAME || (ctx.name == pi.things.WIDGET && request.name == "run") {
+        return s.pool.frame_call(s.world, s.db, ctx, request)?
+    }
+    if (ctx.name == pi.things.BOARD || ctx.name == pi.things.WIDGET) && request.name == "send" {
         s.pool.forward_selection(s.world, mut s.db, ctx, request.args.json)?
         return .Some(pi.host.Value {})
     }
@@ -249,6 +253,7 @@ pub fn Server.drive(mut s: Server, now: u64)
                 .Close { object, .. } => {
                     if s.objects.remove(object) is .Some(ctx) {
                         if ctx.name == pi.sessions.PRESENCE { s.membership_changed = true }
+                        if ctx.name == pi.things.FRAME { s.pool.close_frame(object, pi.text(ctx.params, "frame")) }
                         if ctx.name == pi.things.BOARD_VIEWER {
                             let _ = s.boards.looks.remove(object)
                             s.membership_changed = true

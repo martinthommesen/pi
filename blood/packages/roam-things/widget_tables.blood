@@ -1,0 +1,45 @@
+// Pi Roam's durable table declarations. Columns with the same JSON shape share a schema index.
+namespace pi.things
+
+priv const WIDGET_SCHEMAS: str = r#"[
+    {"type":"array","items":{"type":"object","properties":{"kind":{"anyOf":[{"type":"string","const":"console"},{"type":"string","const":"uncaught"},{"type":"string","const":"blocked"}]},"text":{"type":"string","maxLength":2000},"at":{"type":"integer"},"by":{"anyOf":[{"type":"object","properties":{"kind":{"type":"string","const":"person"},"person":{"type":"string"}},"required":["kind","person"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"agent"},"session":{"type":"string"}},"required":["kind","session"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"server"}},"required":["kind"],"additionalProperties":false}]},"name":{"type":"string"},"writes":{"type":"boolean"}},"required":["kind","text","at","by","name","writes"],"additionalProperties":false}}
+]"#
+
+priv const WIDGET_TABLES: str = r#"{
+    "pi.html-widgets.versions":{"version":1,"key":["widget","version"],
+        "columns":{
+            "widget":{"type":"str"},
+            "version":{"type":"int"},
+            "html":{"type":"str"},
+            "writtenAt":{"type":"int"}
+        },"indexes":{}},
+    "pi.html-widgets.errors":{"version":1,"key":["widget"],
+        "columns":{
+            "widget":{"type":"str"},
+            "version":{"type":"int"},
+            "errors":{"type":"json","version":1,"schema":0}
+        },"indexes":{}}
+}"#
+
+priv fn widget_tables() -> Vec<pi.store.Table> fails { pi.core.Error } {
+    let .Ok(shapes) = try std.json.Value.parse(WIDGET_SCHEMAS) else { fail invalid("Invalid JSON shapes") }
+    let .Ok(tables) = try std.json.Value.parse(WIDGET_TABLES) else { fail invalid("Invalid tables") }
+    let result = Vec.new<pi.store.Table>()
+    for name in pi.keys(tables) {
+        let def = pi.field(tables, name)
+        let columns = pi.field(def, "columns")
+        let entries = Vec.new<(str, std.json.Value)>()
+        for field in pi.keys(columns) {
+            let c = pi.field(columns, field)
+            if pi.text(c, "type") == "json" {
+                let index = pi.count(c, "schema", std.u64.MAX)
+                if index >= pi.items(shapes).len { fail invalid("Missing schema for $name.$field") }
+                c = pi.extend(move c, [("schema", pi.items(shapes)[index].clone())])
+            }
+            entries.push((field.clone(), c))
+        }
+        let full = pi.extend(move def, [("columns", pi.obj(move entries))])
+        result.push(pi.store.define("pi.html-widgets.store", name, full)?)
+    }
+    result
+}

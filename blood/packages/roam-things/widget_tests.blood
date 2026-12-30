@@ -1,0 +1,61 @@
+namespace pi.things
+
+priv fn widget_at(w: World, mut db: pi.store.Store, workspace: str)
+    -> pi.host.Context needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let args = pi.obj([("name", .Str("Picker")), ("kind", .Str(WIDGET)), ("input", one("html", "<p>ABABA</p>"))])
+    let made = w.make(mut db, person(w.owner), workspace, args, false)?
+    let params = pi.extend(made, [("workspace", .Str(workspace.clone()))])
+    pi.host.Context { name: WIDGET, params, principal: person(w.owner), identity: "" }
+}
+
+test "widget source is immutable, unique edits are sequential and a new version forgets old errors" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = open(mut db, 123)?
+        let home = project(w, mut db)?
+        let room = session(w, mut db, home)?
+        let c = widget_at(w, mut db, room)?
+        let read = c.clone()
+        read.principal = agent(room)
+        assert (try w.invoke(mut db, c, "frame", pi.obj([]))).is_err()
+        let report = std.json.Value.parse(r#"{"version":1,"errors":[{"kind":"console","text":"broken"},{"kind":"uncaught","text":"broken"}]}"#)?
+        let _ = w.invoke(mut db, c, "report", report)?
+        let seq = db.meta.seq
+        let _ = w.invoke(mut db, c, "report", report)?
+        let ambiguous = std.json.Value.parse(r#"{"edits":[{"old":"ABA","new":"X"}]}"#)?
+        assert (try w.invoke(mut db, c, "edit", ambiguous)).is_err()
+        assert seq == db.meta.seq
+        let errors = pi.field(w.view_of(db, c)?, "errors")
+        assert pi.items(pi.field(errors, "errors")).len == 1
+        let edit = std.json.Value.parse(r#"{"edits":[{"old":"ABABA","new":"X"},{"old":"X","new":"Y"}]}"#)?
+        assert w.invoke(mut db, c, "edit", edit)?.as_u64() == .Some(2)
+        let _ = w.invoke(mut db, c, "report", report)?
+        assert pi.items(pi.field(pi.field(w.view_of(db, c)?, "errors"), "errors")).len == 0
+        assert pi.text(w.invoke(mut db, read, "readVersion", pi.obj([]))?, "html") == "<p>Y</p>"
+        assert pi.text(w.invoke(mut db, read, "readVersion", pi.obj([("version", pi.number(1))]))?, "html") == "<p>ABABA</p>"
+        let _ = w.invoke(mut db, ctx(w.owner, room), "removeThing", one("thing", pi.text(c.params, "thing")))?
+        assert by(w, db, VERSIONS)?.is_empty() && by(w, db, WIDGET_ERRORS)?.is_empty()
+    }
+}
+
+test "widget state applies Chord edits once per revision and rejects unsafe paths and replacements atomically" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = open(mut db, 123)?
+        let c = widget_at(w, mut db, w.root)?
+        let ops = std.json.Value.parse(r#"{"ops":[["s",["rows"],[1,3]],["p",["rows"],1,0,[2]]]}"#)?
+        assert pi.count(w.invoke(mut db, c, "changeState", ops)?, "revision") == 1
+        let seq = db.meta.seq
+        for bad in [
+            r#"{"ops":[["r",{}]]}"#, r#"{"ops":[["s",["constructor"],1]]}"#,
+            r#"{"ops":[["d",["rows"]],["s",["missing","key"],0]]}"#,
+        ] { assert (try w.invoke(mut db, c, "changeState", std.json.Value.parse(bad)?)).is_err() }
+        assert db.meta.seq == seq
+        let _ = w.invoke(mut db, c, "writeVersion", one("html", "<input>"))?
+        let state = pi.field(w.view_of(db, c)?, "widgetState")
+        assert pi.schema.equal(state, std.json.Value.parse(r#"{"revision":1,"value":{"rows":[1,2,3]}}"#)?)
+    }
+}

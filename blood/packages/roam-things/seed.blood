@@ -73,7 +73,9 @@ priv fn make_thing(mut writes: Vec<std.json.Value>, place: str, kind: str, name:
     let id = pi.uuid()?
     writes.push(put("things", pi.extend(metadata(kind, name, by, now), [("thing", .Str(id.clone())), ("fixed", .Bool(fixed))])))
     writes.push(put("places", pi.obj([("thing", .Str(id.clone())), ("workspace", .Str(place.clone())), ("kind", .Str(kind.clone()))])))
-    let value = if kind == MARKDOWN { pi.texts.start(pi.text(input, "markdown"))? } else { input.clone() }
+    let value = if kind == MARKDOWN { pi.texts.start(pi.text(input, "markdown"))? }
+        else if kind == WIDGET { widget_input(mut writes, id, input, now)? }
+        else { input.clone() }
     writes.push(input_row(id, value))
     if pi.text(by, "kind") == "person" { writes.push(grant(id, by, "admin", system("maker"))) }
     id

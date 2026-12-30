@@ -1,0 +1,5 @@
+namespace pi.things
+
+test "widget contract versions match Roam v1" {
+    assert widget_contract("pi.html-widgets.frame")?.fingerprint == "93842daabc6a367f"
+}

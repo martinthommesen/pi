@@ -21,6 +21,7 @@ import {
 import { Project } from "../../apps/roam/plugins/coding/contract.ts";
 import { CodemodeKind } from "../../apps/roam/plugins/harness/codemode-kind.ts";
 import { ShownThings } from "../../apps/roam/plugins/harness/contract.ts";
+import { type FrameId, WidgetFrame, type WidgetId, WidgetKind } from "../../apps/roam/plugins/html-widgets/contract.ts";
 import { DocumentKind } from "../../apps/roam/plugins/markdown-documents/contract.ts";
 import {
 	Mentions,
@@ -1754,3 +1755,123 @@ await tools.pi__canvas__board__erase({board,items:[items[2]]})
 		);
 	},
 );
+
+it("keeps a widget version history and relays frame requests only to the open view", { timeout: 60000 }, async () => {
+	const make = `
+ const {widget}=await tools.pi__html_widgets__widget__make({name:"Choose",html:"<b>Tea</b>"})
+ const {version}=await tools.pi__html_widgets__widget__edit({widget,edits:[{old:"Tea",new:"Juice"}]})
+ const first=await tools.pi__html_widgets__widget__read({widget,version:1})
+ const state=await tools.pi__html_widgets__widget__change_state({widget,ops:[["s",["menu"],["Tea","Juice"]]]})
+ text([version,first.html,state.revision])
+ `;
+	let widget: WidgetId;
+	await scriptedSession(
+		(_request, i) => {
+			if (i === 0) return { tool: "codemode", args: { code: make } };
+			if (i === 2)
+				return {
+					tool: "codemode",
+					args: {
+						code: `
+   const widget=${JSON.stringify(widget)}
+   const {frames}=await tools.pi__html_widgets__widget__frames({widget})
+   const state=await tools.pi__html_widgets__widget__state({widget})
+   const answer=await tools.pi__html_widgets__widget__run({widget,frame:frames[0].frame,code:"selected()"})
+   text([frames[0].width,state.revision,answer.ok,answer.value])
+   `,
+					},
+				};
+			return i === 1 ? "widget ready" : i === 3 ? "selection checked" : "choice received";
+		},
+		async (client, workspace, turns) => {
+			const chat = await mainChat(client, workspace);
+			await chat.submit({ requestId: "widget", parts: ["make"], whenBusy: "followUp" }, context);
+			await eventually(
+				() => JSON.stringify(chat.view.value).includes("widget ready"),
+				() => chat.view.value,
+			);
+			assert.match(JSON.stringify(turns[1]!.messages.at(-1)), /2,.*Tea.*1/);
+			const widgets = await client.get(ThingsList, { workspace, from: "here", kind: WidgetKind.name }, context, {
+				follow: "all",
+			});
+			widget = widgets.list.value.rows[0]!.thing as WidgetId;
+			const view = withTicks(
+				await client.get(WidgetKind.contract, { workspace, thing: widget }, context, { follow: "all" }),
+				"write",
+			);
+			assert.ok(view);
+			assert.equal(view.newest.value.version, 2);
+			await assert.rejects(view.frame({}, context), { code: "forbidden" });
+			const state = await view.changeState({ ops: [["s", ["selected"], "Tea"]] }, context);
+			assert.equal(state.revision, 2);
+			await assert.rejects(view.changeState({ ops: [["r", {}]] }, context));
+			assert.deepEqual(view.widgetState.value.value.menu, ["Tea", "Juice"]);
+			const frame = "view-1" as FrameId;
+			const hold = await client.get(WidgetFrame, { workspace, widget, version: 2, frame }, context, {
+				follow: "all",
+			});
+			const absent = await view.run({ frame, code: "selected()" }, context);
+			assert.equal(absent.ok, false);
+			await hold.seen({ visible: true, width: 320, height: 100 }, context);
+			await hold.present({ json: '{"hover":1}' }, context);
+			await eventually(
+				() => view.present.value.length === 1,
+				() => view.present.value,
+			);
+			assert.deepEqual(view.present.value[0]?.value, { hover: 1 });
+			const wait = view.run({ frame, code: "sum()" }, context);
+			await eventually(
+				() => hold.asks.value.length === 1,
+				() => hold.asks.value,
+			);
+			const first = hold.asks.value[0]!;
+			assert.equal(first.code, "sum()");
+			await hold.answer({ id: first.id, ok: true, json: "42" }, context);
+			assert.deepEqual(await wait, { ok: true, value: 42 });
+			const timeout = await view.run({ frame, code: "nop()", waitMs: 100 }, context);
+			assert.ok(!timeout.ok);
+			assert.match(timeout.error, /time/);
+			await chat.submit({ requestId: "widget-read", parts: ["check"], whenBusy: "followUp" }, context);
+			await eventually(
+				() => hold.asks.value.some((row) => row.code === "selected()"),
+				() => [hold.asks.value, turns.at(-1)?.messages.at(-1)],
+			);
+			const wanted = hold.asks.value.find((row) => row.code === "selected()")!;
+			await hold.answer({ id: wanted.id, ok: true, json: '"Tea"' }, context);
+			await eventually(
+				() => JSON.stringify(chat.view.value).includes("selection checked"),
+				() => chat.view.value,
+			);
+			assert.match(JSON.stringify(turns[3]!.messages.at(-1)), /320,2,true,.*Tea/);
+			await view.send({ version: 2, json: '{"choice":"Tea"}', requestId: "one" }, context);
+			await eventually(
+				() => JSON.stringify(chat.view.value).includes("choice received"),
+				() => chat.view.value,
+			);
+			assert.match(JSON.stringify(turns[4]!.messages), /widget-send.*choice.*Tea/);
+			const closed = view.run({ frame, code: "probe()" }, context);
+			await eventually(
+				() => hold.asks.value.length === 1,
+				() => hold.asks.value,
+			);
+			await hold.closed(context);
+			assert.equal((await closed).ok, false);
+			await eventually(
+				() => view.frames.value.length === 0 && view.present.value.length === 0,
+				() => view.frames.value,
+			);
+			hold.release();
+			view.release();
+			widgets.release();
+			chat.release();
+		},
+		async (client, workspace) => {
+			const view = withTicks(await client.get(WidgetKind.contract, { workspace, thing: widget }, context), "write");
+			assert.ok(view);
+			assert.equal(view.newest.value.version, 2);
+			assert.equal(view.widgetState.value.revision, 2);
+			assert.equal(view.frames.value.length, 0);
+			view.release();
+		},
+	);
+});

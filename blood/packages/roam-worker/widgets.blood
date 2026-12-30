@@ -1,0 +1,82 @@
+namespace pi.worker
+
+priv const WIDGET_PREFIX: str = "pi__html_widgets__widget__"
+
+priv fn widget_tool(mut pool: Pool, w: pi.things.World, mut db: pi.store.Store, session: str, call: pi.harness.Call)
+    -> std.json.Value needs { std.sys.Clock, std.sys.Random, std.sys.Fs } fails { pi.core.Error }
+{
+    let verb = call.name[WIDGET_PREFIX.len..call.name.len]
+    let args = call.args
+    let p = pi.things.agent(session)
+    if verb == "make" {
+        let request = pi.obj([("kind", .Str(pi.things.WIDGET)), ("name", pi.field(args, "name")), ("input", select(args, ["html"]))])
+        let made = w.make(mut db, p, pi.text(args, "workspace", session), request, false)?
+        return pi.obj([("widget", pi.field(made, "thing")), ("version", pi.number(1))])
+    }
+    let id = pi.text(args, "widget")
+    let a = w.open_at(db, p, id)?
+    if a.kind != pi.things.WIDGET || !a.ticks.contains("read") { fail denied() }
+    let params = pi.obj([("thing", .Str(id.clone())), ("workspace", .Str(a.place.clone()))])
+    let ctx = tool_context(pi.things.WIDGET, p, params)
+    if verb == "state" || verb == "errors" {
+        let key = if verb == "state" { "widgetState" } else { "errors" }
+        return pi.field(w.view_of(db, ctx)?, key)
+    }
+    if verb == "frames" {
+        if !a.ticks.contains("write") { fail denied() }
+        return pi.obj([("frames", frames(pool.frames, id, false))])
+    }
+    let rest = pi.without(args, ["widget"])
+    if verb == "run" {
+        w.authorize(db, ctx, "run", rest)?
+        return ask(mut pool, w.now, ctx, rest, session, call.id)?
+    }
+    let method = match verb {
+        "write" => "writeVersion"
+        "edit" => "edit"
+        "read" => "readVersion"
+        "change_state" => "changeState"
+        _ => fail invalid("Unknown widget tool")
+    }
+    let reply = w.invoke(mut db, ctx, method, rest)?
+    if verb == "write" || verb == "edit" { pi.obj([("version", reply)]) } else { reply }
+}
+
+priv fn widget_calls(mut pool: Pool, w: pi.things.World, mut db: pi.store.Store, i: u64)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    let calls = pool.workers[i].h.calls()
+    for call in calls {
+        if !call.name.starts_with(WIDGET_PREFIX) || !pool.workers[i].h.permits(call.id)? { continue }
+        let session = pool.workers[i].session.clone()
+        let result = match try widget_tool(mut pool, w, mut db, session, call) {
+            .Ok(value) => {
+                if value.is_null() { continue }
+                output(value.encode(), value)
+            }
+            .Err(why) => output(why.message)
+        }
+        let _ = pool.workers[i].h.complete(call.id, result)?
+    }
+}
+
+priv fn check_depth(value: std.json.Value, level: u64 = 0) fails { pi.core.Error } {
+    if level > 32 { fail invalid("A widget send nests at most 32 deep") }
+    for item in pi.items(value) { check_depth(item, level + 1)? }
+    for key in pi.keys(value) {
+        if value.get_view(key) is .Some(item) { check_depth(item, level + 1)? }
+    }
+}
+
+priv fn widget_message(id: str, name: str, args: std.json.Value) -> (str, std.json.Value) fails { pi.core.Error } {
+    let .Ok(value) = try std.json.Value.parse(pi.text(args, "json")) else { fail invalid("Widget send requires JSON") }
+    check_depth(value)?
+    let json = value.encode()
+    let version = pi.count(args, "version")
+    let escaped = json.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    let text = "<widget-send widget=\"${html.escape_attr(id)}\" name=\"${html.escape_attr(name)}\" version=\"$version\">\n$escaped\n</widget-send>"
+    let data = pi.obj([
+        ("widget", .Str(id.clone())), ("name", .Str(name.clone())), ("version", pi.number(version)), ("json", .Str(json)),
+    ])
+    (text, pi.obj([("kind", .Str("pi.html-widgets.send")), ("data", data)]))
+}

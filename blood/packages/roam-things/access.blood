@@ -146,6 +146,14 @@ pub fn World.decide(w: World, db: pi.store.Store, ctx: pi.host.Context) -> pi.ho
     let role = w.role(db, p, id)?
     let target = pi.text(args, "thing")
     match ctx.name {
+        name if name == FRAME && human => {
+            let widget = pi.text(args, "widget")
+            let a = w.answer(db, p, id, widget)?
+            let version = pi.count(args, "version")
+            if a.kind == WIDGET && a.ticks.contains("read") && version > 0 && version <= pi.count(pi.field(w.input(db, widget)?, "newest"), "version") {
+                return allowed([], pi.obj([]))
+            }
+        }
         name if name == BOARD_VIEWER || name == BOARD_TEXT => {
             let a = w.answer(db, p, id, pi.text(args, "board"))?
             if a.kind == BOARD && a.ticks.contains("read") && (name == BOARD_VIEWER || !label_data(w, db, args)?.is_null()) {

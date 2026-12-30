@@ -1,0 +1,12 @@
+namespace pi.things
+
+test "widget storage versions match Roam v1" {
+    for table in widget_tables()? {
+        let expected = match table.name {
+            "pi.html-widgets.store:pi.html-widgets.versions" => "ceae20356b3ed8c0"
+            "pi.html-widgets.store:pi.html-widgets.errors" => "38cf0ec4d90741b7"
+            _ => ""
+        }
+        assert table.fingerprint == expected
+    }
+}

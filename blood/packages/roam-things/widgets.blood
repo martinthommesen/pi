@@ -1,0 +1,142 @@
+// Each widget keeps one small head and one shared state. Immutable HTML revisions live in the plugin's version table.
+namespace pi.things
+
+pub const WIDGET: str = "pi.html-widgets.widget"
+pub const FRAME: str = "pi.html-widgets.frame"
+priv const VERSIONS: str = "pi.html-widgets.store:pi.html-widgets.versions"
+priv const WIDGET_ERRORS: str = "pi.html-widgets.store:pi.html-widgets.errors"
+
+priv fn prepare_widgets(mut w: World, mut db: pi.store.Store) needs { std.sys.Fs } fails { pi.core.Error } {
+    let tables = widget_tables()?
+    for t in move tables {
+        let name = t.name.clone()
+        let _ = db.prepare(move t)?
+        w.caches.insert(name.clone(), db.cache(name, [])?)
+    }
+}
+
+priv fn remove_widget(mut writes: Vec<std.json.Value>, id: str) {
+    writes.push(pi.store.delete_where(VERSIONS, test_eq("widget", id)))
+    writes.push(pi.store.remove(WIDGET_ERRORS, one("widget", id)))
+}
+
+priv fn version_key(id: str, version: u64) -> std.json.Value {
+    pi.extend(one("widget", id), [("version", pi.number(version))])
+}
+
+priv fn next_version(mut writes: Vec<std.json.Value>, id: str, html: str, version: u64, now: u64)
+    -> std.json.Value fails { pi.core.Error }
+{
+    if html.is_empty() || html.len > 2097152 { fail invalid("Widget source must be between one byte and 2 MiB") }
+    let head = pi.obj([("version", pi.number(version)), ("writtenAt", pi.number(now))])
+    let row = pi.extend(head.clone(), [("widget", .Str(id.clone())), ("html", .Str(html.clone()))])
+    writes.push(pi.store.put(VERSIONS, row))
+    writes.push(pi.store.remove(WIDGET_ERRORS, one("widget", id)))
+    head
+}
+
+priv fn widget_input(mut writes: Vec<std.json.Value>, id: str, input: std.json.Value, now: u64)
+    -> std.json.Value fails { pi.core.Error }
+{
+    let head = next_version(mut writes, id, pi.text(input, "html"), 1, now)?
+    let state = pi.obj([("value", pi.obj([])), ("revision", pi.number(0))])
+    pi.obj([("newest", head), ("widgetState", state)])
+}
+
+priv fn read_version(w: World, db: pi.store.Store, id: str, version: u64) -> std.json.Value fails { pi.core.Error } {
+    let row = at(w, db, VERSIONS, version_key(id, version))?
+    if row.is_null() { fail invalid("No version $version of widget $id") }
+    pi.without(row, ["widget"])
+}
+
+priv fn widget_errors(w: World, db: pi.store.Store, id: str, version: u64) -> std.json.Value fails { pi.core.Error } {
+    let row = at(w, db, WIDGET_ERRORS, one("widget", id))?
+    if pi.count(row, "version") == version { return pi.without(row, ["widget"]) }
+    pi.obj([("version", pi.number(version)), ("errors", pi.array([]))])
+}
+
+priv fn widget_view(w: World, db: pi.store.Store, id: str) -> std.json.Value fails { pi.core.Error } {
+    let head = w.input(db, id)?
+    let version = pi.count(pi.field(head, "newest"), "version")
+    pi.extend(move head, [
+        ("name", pi.field(w.thing(db, id)?, "name")), ("errors", widget_errors(w, db, id, version)?),
+        ("frames", pi.array([])), ("present", pi.array([])),
+    ])
+}
+
+priv fn edit_version(before: str, edits: std.json.Value) -> str fails { pi.core.Error } {
+    let result = before.clone()
+    for edit in pi.items(edits) {
+        let old = pi.text(edit, "old")
+        if old.is_empty() { fail invalid("Expected text to replace") }
+        let .Ok(index) = try std.text.find(result, old) else { fail invalid("Text not found in widget") }
+        let start = index + std.text.scalar_len(old.byte(0))
+        if result[start..result.len].contains(old) { fail invalid("Widget edit must match exactly once") }
+        let next = pi.text(edit, "new")
+        if result.len - old.len + next.len > 4194304 { fail invalid("Widget edit exceeds the source limit") }
+        result = "${result[0..index]}$next${result[index + old.len..result.len]}"
+    }
+    result
+}
+
+priv fn report_widget(w: World, db: pi.store.Store, ctx: pi.host.Context, id: str, version: u64,
+    reports: std.json.Value, mut writes: Vec<std.json.Value>) fails { pi.core.Error }
+{
+    let p = ctx.principal
+    let name = pi.text(w.person(db, pi.text(p, "person"))?, "name")
+    let allowed = w.answer(db, p, pi.text(ctx.params, "workspace"), id)?.ticks.contains("write")
+    let known = widget_errors(w, db, id, version)?
+    let rows = pi.items(pi.field(known, "errors")).to_vec()
+    let n = rows.len()
+    let seen = Set.new<str>()
+    for row in rows { seen.insert(pi.text(row, "text")) }
+    for report in pi.items(reports) {
+        if rows.len() >= 20 { break }
+        let text = pi.text(report, "text")
+        if seen.contains(text) { continue }
+        seen.insert(text)
+        rows.push(pi.extend(report.clone(), [
+            ("at", pi.number(w.now)), ("by", party(p)), ("name", .Str(name.clone())), ("writes", .Bool(allowed)),
+        ]))
+    }
+    if rows.len() == n { return }
+    let row = pi.extend(version_key(id, version), [("errors", pi.array(move rows))])
+    writes.push(pi.store.put(WIDGET_ERRORS, row))
+}
+
+priv fn widget_operation(w: World, db: pi.store.Store, ctx: pi.host.Context, method: str, args: std.json.Value,
+    mut writes: Vec<std.json.Value>) -> std.json.Value fails { pi.core.Error }
+{
+    let id = pi.text(ctx.params, "thing")
+    let data = w.input(db, id)?
+    let latest = pi.count(pi.field(data, "newest"), "version")
+    match method {
+        "readVersion" => read_version(w, db, id, pi.count(args, "version", latest))?
+        "writeVersion" | "edit" => {
+            let html = if method == "edit" {
+                let original = read_version(w, db, id, latest)?
+                edit_version(pi.text(original, "html"), pi.field(args, "edits"))?
+            } else { pi.text(args, "html") }
+            let newest = next_version(mut writes, id, html, latest + 1, w.now)?
+            writes.push(input_row(id, pi.extend(move data, [("newest", newest)])))
+            pi.number(latest + 1)
+        }
+        "report" => {
+            if pi.count(args, "version") == latest { report_widget(w, db, ctx, id, latest, pi.field(args, "errors"), mut writes)? }
+            .Null
+        }
+        "changeState" => {
+            let ops = pi.delta.parse(pi.field(args, "ops"))?
+            for op in ops { if op.edit is .Replace(_) { fail invalid("A change cannot replace the whole widget state") } }
+            let old = pi.field(data, "widgetState")
+            let value = pi.delta.apply_owned(pi.field(old, "value"), ops)?
+            if value.encode().len > 1048576 { fail invalid("Widget state exceeds 1 MiB") }
+            let answer = pi.obj([("revision", pi.number(pi.count(old, "revision") + 1))])
+            let state = pi.extend(answer.clone(), [("value", value)])
+            writes.push(input_row(id, pi.extend(move data, [("widgetState", state)])))
+            answer
+        }
+        "frame" => fail pi.host.error("forbidden", "Framing a widget needs a person's sign-in")
+        _ => fail invalid("Unknown widget operation $method")
+    }
+}
