@@ -1,0 +1,15 @@
+namespace pi.schema
+
+test "bounded lookahead works in both scalar and property name patterns" {
+    let pattern = r"^(?=.{1,6}$)[a-z][a-z0-9]*$"
+    let scalar = compile(pi.extend(string(), [("pattern", .Str(pattern.clone()))]))?
+    assert scalar.check(.Str("a1")) && scalar.check(.Str("abc123"))
+    assert !scalar.check(.Str("abc1234")) && !scalar.check(.Str("2a"))
+    let fields = compile(pi.obj([
+        ("type", .Str("object")), ("patternProperties", pi.obj([(pattern.clone(), integer())])),
+        ("additionalProperties", .Bool(false)),
+    ]))?
+    assert fields.check(pi.obj([("a", pi.number(1))]))
+    assert !fields.check(pi.obj([("aaa1234", pi.number(2))]))
+    assert !fields.check(pi.obj([("a", .Str("wrong"))]))
+}

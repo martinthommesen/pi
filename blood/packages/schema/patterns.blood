@@ -1,6 +1,16 @@
 // JSON Schema uses ECMAScript character classes. Blood's default shorthands are Unicode-aware.
 namespace pi.schema
 
+// Keep ordinary schemas on the linear matcher. The bounded PCRE engine handles lookarounds.
+priv enum Pattern { Linear { re: regex.Matcher }, Lookaround { re: regex.PcreMatcher } }
+
+priv fn test_pattern(pattern: Pattern, text: str) -> Option<bool> {
+    match pattern {
+        .Linear(re) => .Some(regex.is_match(re, text))
+        .Lookaround(re) => try re.try_is_match(text)
+    }
+}
+
 priv fn ecma_pattern(source: str) -> str {
     let output = ""
     let at: u64 = 0

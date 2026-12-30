@@ -81,7 +81,7 @@ priv fn scalar(v: Validator, draft: Draft, rules: std.json.Value, x: std.json.Va
     if x.as_str_view() is .Some(s) {
         bounds(rules, path, std.text.char_count(s), "minLength", "maxLength", mut state)
         if rules.get_view("pattern") is .Some(pattern) && pattern.as_str_view() is .Some(pat) &&
-            v.patterns.get_view(pat) is .Some(re) && !regex.is_match(re, s) {
+            v.patterns.get_view(pat) is .Some(re) && test_pattern(re, s) != .Some(true) {
             issue(mut state, path, "pattern", "does not match pattern")
         }
         if draft == .Draft7 {

@@ -15,7 +15,7 @@ pub struct Validator {
     priv nodes: Vec<Node> = [],
     priv locations: Map<str, u64> = Map.new(),
     priv dynamic: Map<str, u64> = Map.new(),
-    priv patterns: Map<str, regex.Matcher> = Map.new(),
+    priv patterns: Map<str, Pattern> = Map.new(),
     priv formats: bool = false,
     priv validation: bool = true,
 }
@@ -170,8 +170,16 @@ priv fn register(
 
 priv fn pattern(mut v: Validator, pat: str) fails { pi.core.Error } {
     if v.patterns.contains(pat) { return }
-    let re = regex.Matcher.compile(ecma_pattern(pat), budget: .Runtime) catch {
-        _ => { fail pi.core.Error { message: "Invalid schema pattern $pat" } }
+    let source = ecma_pattern(pat)
+    let re: Pattern = match try regex.Matcher.compile(source, budget: .Runtime) {
+        .Ok(linear_re) => .Linear(linear_re)
+        .Err(_) => {
+            if !source.contains("(?=") && !source.contains("(?!") && !source.contains("(?<=") && !source.contains("(?<!") {
+                fail pi.core.Error { message: "Invalid schema pattern $pat" }
+            }
+            let .Ok(pcre) = try regex.compile_pcre(source) else { fail pi.core.Error { message: "Invalid schema pattern $pat" } }
+            .Lookaround(pcre)
+        }
     }
     v.patterns.insert(pat.clone(), move re)
 }

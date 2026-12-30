@@ -185,7 +185,12 @@ priv fn check_object(
         }
         if node.named.get_view("patternProperties") is .Some(table) {
             for pat in table.keys_view() {
-                if v.patterns.get_view(pat) is .Some(re) && regex.is_match(re, key) && table.lookup(pat) is .Some(child) {
+                let .Some(re) = v.patterns.get_view(pat) else { continue }
+                let .Some(applies) = test_pattern(re, key) else {
+                    issue(mut state, child_path, "patternProperties", "pattern match budget exceeded")
+                    continue
+                }
+                if applies && table.lookup(pat) is .Some(child) {
                     let _ = evaluate(v, child, values.get(i), child_path, mut state)
                     matched = true
                 }

@@ -117,7 +117,7 @@ priv fn convert_fields(
         }
         if node.named.get_view("patternProperties") is .Some(table) {
             for pat in table.keys_view() {
-                if v.patterns.get_view(pat) is .Some(re) && regex.is_match(re, key) && table.lookup(pat) is .Some(child) {
+                if v.patterns.get_view(pat) is .Some(re) && test_pattern(re, key) == .Some(true) && table.lookup(pat) is .Some(child) {
                     next = convert(v, child, next, depth + 1, mut state)
                     matched = true
                 }
