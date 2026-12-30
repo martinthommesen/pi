@@ -105,6 +105,8 @@ jobs:
       - run: blood --frozen test --all-reaching --timeout 120
       - name: Build native executables and exercise them
         run: python3 scripts/check.py
+      - name: Exercise a standalone Blood installation without Node or OpenCode
+        run: python3 scripts/standalone.py
 
       - name: Test paired documentation runs inside Linux containers
         if: runner.os == 'Linux'

@@ -18,6 +18,8 @@ python3 scripts/check.py
 
 The last step builds release executables in `bin/` and runs offline conversations against a loopback HTTP server. Downloads during the build are pinned by digest. Keep `pi`, `pi-models.json`, `pi-fetch`, `pi-psychoscript`, `bgrep`, and `bfd` together. The environment daemon is `pi-env` and also uses its sibling `pi-fetch`. The GitHub workflow also installs the existing monorepo's locked Node dependencies and runs `python3 scripts/compat.py` to check the native binaries against the reference client's expectations.
 
+[The standalone check](scripts/standalone.py) copies the Blood binaries and data into a temporary directory. It runs the CLI against an offline provider, exercises PsychoScript with bfd and bgrep, and starts the Roam server with only staged programs on PATH. It also verifies the upstream package origins in both Blood lockfiles. Run it after the build with `python3 scripts/standalone.py`.
+
 ## Use
 
 `bin/pi` opens the interactive agent when input and output are terminals. Use `--tui-mode regular` to keep the UI in the current terminal buffer. The default is fullscreen. Type `/` for commands, `@` to complete file names, or `/hotkeys` for your bindings. Run a shell command with `!`. A command starting with `!!` still produces a session record, but Pi omits it from model requests.
@@ -49,6 +51,8 @@ A [link](packages/roam-things/invites.blood) grants access to a workspace or one
 [Session settings](packages/roam-agents) track model and folder choices, subagent registration and recent folders. The store keeps a worker's reported progress separate from these choices. A replacement worker must send a complete report. A session's presence count follows the people holding it and drops a person when their last tab closes or access ends. The [session tests](packages/roam/session_tests.blood) check these holds and the boundary between server and worker addresses.
 
 [Session workers](packages/roam-worker) run Pi's Blood harness. They keep separate SQLite databases under `PATH/blood/sessions` and use `PATH/blood/scratch` for scratch folders. The server reads `settings.json`, `models.json` and `auth.json` from `PATH/agent` when started with `--dir PATH`. Use `--agent-dir DIR` to select a different trusted configuration. Sending a message can contact the configured provider and run tools in the session's folder. The [end-to-end test](test/roam.test.ts) uses a loopback provider to check a PsychoScript file read, cancellation, model discovery, naming and queued message recovery.
+
+[Prompt files](packages/roam-worker/prompt.blood) use the same [Markdown parser](packages/resources) as the CLI. Roam reads instructions from the workspace hierarchy and enabled AGENTS files. Put project templates in `.pi/prompts` and skills in `.pi/skills` or `.agents/skills`. A project skill takes precedence over the same name in `~/.config/pi/skills`. A skill with `disable-model-invocation: true` is available by mention. Templates keep typed mentions when they move arguments and place unused arguments at the end.
 
 The [document store](packages/roam-texts) merges edits by character ID. It saves the text, edit history, and per-author receipts together. The live cursor stream is ephemeral. The [client test](test/roam.test.ts) also drives two of Pi's original text clients through concurrent edits, retries and a server restart.
 
