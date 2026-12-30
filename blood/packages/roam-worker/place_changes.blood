@@ -1,0 +1,81 @@
+namespace pi.worker
+
+priv fn done(key: str) -> std.json.Value { pi.obj([(key.clone(), .Bool(true))]) }
+
+priv fn at_place(p: std.json.Value, id: str) -> pi.host.Context {
+    tool_context(pi.things.WORKSPACE, p, one("workspace", id))
+}
+
+priv fn parent(w: pi.things.World, db: pi.store.Store, p: std.json.Value, id: str, protect: bool)
+    -> str fails { pi.core.Error }
+{
+    if id.is_empty() || id == w.root || w.role(db, p, id)? == 0 { fail denied() }
+    let place = w.place(db, id)?
+    let session = w.place(db, pi.text(p, "session"))?
+    if protect && pi.text(session, "pathText").starts_with(pi.text(place, "pathText")) {
+        fail invalid("Cannot remove or archive this session or one of its ancestors.")
+    }
+    let above = pi.text(place, "parent")
+    if above.is_empty() || w.role(db, p, above)? < pi.things.EDITOR { fail denied() }
+    above
+}
+
+priv fn living(w: pi.things.World, db: pi.store.Store, p: std.json.Value, id: str, thing: str) fails { pi.core.Error } {
+    let a = w.answer(db, p, id, thing)?
+    if a.ticks.is_empty() || a.depth != 0 || w.role(db, p, id)? == 0 { fail denied() }
+}
+
+priv fn place_tool(w: pi.things.World, mut db: pi.store.Store, session: str, verb: str, args: std.json.Value)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    let p = pi.things.agent(session)
+    let id = pi.text(args, "workspace", session)
+    let thing = pi.text(args, "thing")
+    let here = at_place(p, id)
+    match verb {
+        "workspaces" => places(w, db, p, args)?
+        "things" => available_things(w, db, p, id, args)?
+        "rename" => {
+            let method = if pi.has(args, "thing") { living(w, db, p, id, thing)?; "renameThing" } else { "setName" }
+            let _ = w.invoke(mut db, here, method, select(args, ["thing", "name"]))?
+            one("name", pi.text(args, "name").trim())
+        }
+        "hide" | "show_things" => {
+            let method = if verb == "hide" { "hideThing" } else { "setShowsThings" }
+            let _ = w.invoke(mut db, here, method, select(args, ["thing", "shown"]))?
+            pi.obj([])
+        }
+        "remove" if pi.has(args, "thing") => {
+            living(w, db, p, id, thing)?
+            let _ = w.invoke(mut db, here, "removeThing", one("thing", thing))?
+            done("removed")
+        }
+        "remove" | "archive" => {
+            if !pi.has(args, "workspace") { fail invalid("Specify the workspace or thing to remove") }
+            let home = at_place(p, parent(w, db, p, id, true)?)
+            let target = one("workspace", id)
+            if verb == "archive" {
+                let _ = w.invoke(mut db, home, "archiveWorkspace", pi.extend(target, [("archived", .Bool(true))]))?
+                done("archived")
+            } else {
+                let _ = w.invoke(mut db, home, "removeWorkspace", target)?
+                done("removed")
+            }
+        }
+        "restore" => {
+            let row = read_view(w, db, p, "archived-place", args)?
+            let home = at_place(p, pi.text(row, "parent"))
+            let _ = w.invoke(mut db, home, "archiveWorkspace", pi.extend(args.clone(), [("archived", .Bool(false))]))?
+            done("restored")
+        }
+        "archived" => {
+            let listing = read_view(w, db, p, "archived-list", one("workspace", id))?
+            let items = Vec.new<std.json.Value>()
+            for row in rows(listing) {
+                items.push(pi.extend(row.clone(), [("kind", .Str(pi.transcript.agent_name(pi.text(row, "kind"))))]))
+            }
+            page(items, pi.count(args, "after"))
+        }
+        _ => fail invalid("No such workspace tool")
+    }
+}

@@ -14,8 +14,8 @@ priv struct Group {
 priv fn groups() -> Vec<Group> {
     [
         Group {
-            kind: "pi.harness.places", name: "pi__things__workspace", source: REQUEST_TOOLS,
-            description: "Ask people questions, request access or items and check earlier requests. An answer arrives as a message.",
+            kind: "pi.harness.places", name: "pi__things__workspace", source: PLACE_TOOLS,
+            description: "List workspaces and things you can reach. Your role there determines what you may change. Ask people questions or request access and items. An answer arrives as a message.",
         },
         Group {
             kind: "pi.markdown-documents.tools", name: "pi__markdown_documents__document", source: DOCUMENT_TOOLS,
@@ -147,7 +147,14 @@ priv fn execute(w: pi.things.World, mut db: pi.store.Store, session: str, call: 
     -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
 {
     if call.name.starts_with(DOCUMENT_PREFIX) { return document_tool(w, mut db, session, call)? }
-    if call.name.starts_with(WORKSPACE_TOOLS) { return request_tool(w, mut db, session, call)? }
+    if call.name.starts_with(WORKSPACE_TOOLS) {
+        let verb = call.name[WORKSPACE_TOOLS.len..call.name.len]
+        match verb {
+            "ask" | "ask_elevation" | "drop_elevation" | "request" | "requests" | "request_schema" | "withdraw" =>
+                return request_tool(w, mut db, session, call)?
+            _ => return place_tool(w, mut db, session, verb, call.args)?
+        }
+    }
     fail invalid("Unknown session tool")
 }
 

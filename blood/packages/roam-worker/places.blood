@@ -1,0 +1,108 @@
+// Project the same per-caller rows used by Roam's workspace, list and navigation contracts into the agent API.
+namespace pi.worker
+
+priv fn select(value: std.json.Value, names: Vec<str>) -> std.json.Value {
+    let pairs = Vec.new<(str, std.json.Value)>()
+    for k in names { if pi.has(value, k) { pairs.push((k.clone(), pi.field(value, k))) } }
+    pi.obj(move pairs)
+}
+
+priv fn rows(value: std.json.Value, field: str = "list") -> Vec<std.json.Value> {
+    pi.items(pi.field(pi.field(value, field), "rows")).to_vec()
+}
+
+priv fn read_view(w: pi.things.World, db: pi.store.Store, p: std.json.Value, name: str, params: std.json.Value)
+    -> std.json.Value fails { pi.core.Error }
+{
+    w.view_of(db, tool_context("pi.things.$name", p, params))?
+}
+
+priv fn page(rows: Vec<std.json.Value>, after: u64, limit: u64 = 50) -> std.json.Value {
+    let at = pi.min(rows.len(), after)
+    let stop = pi.min(rows.len(), at + limit)
+    let portion = Vec.new<std.json.Value>()
+    for i in at..stop { portion.push(rows[i].clone()) }
+    let result = pi.obj([("rows", pi.array(move portion))])
+    if stop < rows.len() { result = pi.extend(move result, [("next", pi.number(stop))]) }
+    result
+}
+
+priv fn path_key(row: std.json.Value) -> str {
+    let names = Vec.new<str>()
+    for v in pi.items(pi.field(row, "path")) { names.push(pi.text(v, "workspace")) }
+    std.text.join(names, "/")
+}
+
+priv fn places(w: pi.things.World, db: pi.store.Store, p: std.json.Value, args: std.json.Value)
+    -> std.json.Value fails { pi.core.Error }
+{
+    let kind = declared(pi.text(args, "kind"))
+    if !kind.is_empty() && kind != pi.things.PI_KIND && !pi.flag(w.kind_info(kind), "workspace") { fail invalid("Unknown workspace kind") }
+    let under = pi.text(args, "under")
+    let params = pi.obj([("kind", .Str(kind.clone())), ("under", .Str(under.clone())), ("activity", .Bool(true))])
+    let list = rows(read_view(w, db, p, "role-places", params)?)
+    let result = Vec.new<std.json.Value>()
+    let seen = Set.new<str>()
+    for row in list {
+        seen.insert(pi.text(row, "workspace"))
+        let projected = pi.merge(select(row, ["name", "workspace", "path", "role"]), pi.field(row, "activity"))
+        result.push(pi.extend(move projected, [("kind", .Str(pi.transcript.agent_name(pi.text(row, "kind"))))]))
+    }
+    if kind.is_empty() {
+        for row in list {
+            let path = Vec.new<std.json.Value>()
+            let include = under.is_empty()
+            for step in pi.items(pi.field(row, "path")) {
+                path.push(step.clone())
+                let id = pi.text(step, "workspace")
+                if id == under { include = true }
+                if !include || seen.contains(id) { continue }
+                seen.insert(id)
+                result.push(pi.extend(step.clone(), [("path", pi.array(path.clone())), ("inert", .Bool(true))]))
+            }
+        }
+    }
+    result.sort_by { a, b => path_key(a).cmp(path_key(b)) }
+    pi.array(move result)
+}
+
+priv fn available_things(w: pi.things.World, db: pi.store.Store, p: std.json.Value, id: str, args: std.json.Value)
+    -> std.json.Value fails { pi.core.Error }
+{
+    let kind = declared(pi.text(args, "kind"))
+    if !kind.is_empty() && !w.knows(kind) { fail invalid("Unknown thing kind") }
+    let params = pi.obj([("kind", .Str(kind)), ("workspace", .Str(id.clone())), ("from", .Str(""))])
+    let list = rows(read_view(w, db, p, "things-list", params)?)
+    let here = pi.text(w.place(db, id)?, "workspace")
+    let winners = Map.new<str, str>()
+    let previous = Map.new<str, str>()
+    for row in list {
+        let name = pi.text(row, "kind")
+        if !pi.flag(w.kind_info(name), "override") || pi.flag(row, "hidden") { continue }
+        let id = pi.text(row, "thing")
+        if winners.lookup(name) is .Some(before) { previous.insert(id.clone(), before) }
+        winners.insert(name, id)
+    }
+    let result = Vec.new<std.json.Value>()
+    for row in list {
+        let name = pi.text(row, "kind")
+        let id = pi.text(row, "thing")
+        let kind = pi.transcript.agent_name(name)
+        let ancestor = pi.text(row, "from")
+        let from = if ancestor.is_empty() { "here" } else { "above" }
+        let home = w.place(db, if ancestor.is_empty() { here.clone() } else { ancestor.clone() })?
+        let line = pi.extend(select(row, ["thing", "name"]), [
+            ("kind", .Str(kind.clone())), ("from", .Str(from)), ("home", select(home, ["workspace", "name"])),
+            ("may", pi.field(row, "ticks")),
+        ])
+        if name == pi.things.MARKDOWN { line = pi.extend(move line, [("toolsIn", .Str(kind.clone()))]) }
+        if pi.flag(row, "hidden") { line = pi.extend(move line, [("hidden", .Bool(true))]) }
+        if pi.flag(w.kind_info(name), "override") {
+            let active = winners.lookup(name) == .Some(id.clone())
+            line = pi.extend(move line, [("inEffect", .Bool(active))])
+            if active && previous.lookup(id) is .Some(before) { line = pi.extend(move line, [("overrides", .Str(before))]) }
+        }
+        result.push(line)
+    }
+    pi.array(move result)
+}

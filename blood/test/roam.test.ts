@@ -479,6 +479,9 @@ text(await api("pi__markdown_documents__document"));
 const {document}=await tools.pi__markdown_documents__document__make({name:"Review",markdown:"First"});
 await tools.pi__markdown_documents__document__edit({document,edits:[{old:"First",new:"Edited by agent"}]});
 text(await tools.pi__markdown_documents__document__read({document}));
+text(await tools.pi__things__workspace__rename({thing:document,name:"Draft note"}));
+text(await tools.pi__things__workspace__things({kind:"pi__markdown_documents__document"}));
+text(await tools.pi__things__workspace__workspaces({}));
 text(await tools.pi__things__workspace__ask({question:"Which branch?",choices:["alpha","beta"]}));return load("answer")`;
 				res.write(
 					event({
@@ -581,10 +584,14 @@ text(await tools.pi__things__workspace__ask({question:"Which branch?",choices:["
 				assert.match(JSON.stringify(result), /42/);
 				assert.match(JSON.stringify(result), /pi__markdown_documents__document__read/);
 				assert.match(JSON.stringify(result), /Edited by agent/);
+				assert.match(JSON.stringify(result), /Draft note/);
+				assert.match(JSON.stringify(result), /toolsIn/);
+				assert.match(JSON.stringify(result), /inert/);
 				const docs = await client.get(ThingsList, { workspace, from: "here", kind: DocumentKind.name }, context, {
 					follow: "all",
 				});
 				note = docs.list.value.rows[0]!.thing;
+				assert.equal(docs.list.value.rows[0]!.name, "Draft note");
 				const doc = withTicks(await client.get(DocumentKind.contract, { workspace, thing: note }, context), "read");
 				assert.ok(doc);
 				assert.deepEqual(await doc.readText({}, context), { markdown: "Edited by agent" });
@@ -637,7 +644,17 @@ text(await tools.pi__things__workspace__ask({question:"Which branch?",choices:["
 				assert.equal(await chat.take({ item }, context), false);
 				await chat.submit({ ...input, parts: [...input.parts] }, context);
 				const page = await chat.entries({ limit: 100 }, context);
-				assert.equal(page.items.filter((e) => JSON.stringify(e).includes("read sample")).length, 1);
+				assert.equal(
+					page.items.filter(
+						(e) =>
+							typeof e === "object" &&
+							e !== null &&
+							"kind" in e &&
+							e.kind === "pi.harness.input" &&
+							JSON.stringify(e).includes("read sample"),
+					).length,
+					1,
+				);
 				assert.equal(requests.length, 3);
 				const inbox = await client.get(RequestInbox, {}, context, { follow: "all" });
 				const question = (await inbox.actionablePage({ limit: 2 }, context)).rows[0]!;

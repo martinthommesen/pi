@@ -128,6 +128,7 @@ pub fn World.fixed(w: World, db: pi.store.Store, workspace: str, kind: str) -> s
 
 priv fn live(row: std.json.Value) -> bool { !row.is_null() && pi.count(row, "archivedAt") == 0 }
 
+pub fn World.kind_info(w: World, name: str) -> std.json.Value { pi.field(w.kinds, name) }
 pub fn World.knows(w: World, name: str) -> bool { pi.has(w.kinds, name) }
 
 priv fn waiting(ctx: pi.host.Context) -> pi.host.Decision {

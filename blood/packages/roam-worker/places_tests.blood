@@ -1,0 +1,64 @@
+namespace pi.worker
+
+priv fn assert_output(verb: str, value: std.json.Value) fails { pi.core.Error } {
+    for spec in catalog(PLACE_TOOLS)? {
+        if pi.text(spec, "name") != "$WORKSPACE_TOOLS$verb" { continue }
+        assert pi.schema.compile(pi.field(spec, "structuredOutputSchema"))?.check(value)
+        return
+    }
+    fail invalid("Missing workspace tool $verb")
+}
+
+priv fn make_project(w: pi.things.World, mut db: pi.store.Store, name: str) -> str
+    needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let args = pi.obj([("kind", .Str(pi.things.PROJECT.clone())), ("name", .Str(name.clone())), ("input", one("folder", "/project"))])
+    pi.text(w.make(mut db, pi.things.person(w.owner), w.root, args, true)?, "workspace")
+}
+
+priv fn make_session(w: pi.things.World, mut db: pi.store.Store, project: str) -> str
+    needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let args = pi.obj([("kind", .Str(pi.things.SESSION.clone())), ("name", .Str("Job")), ("input", pi.obj([]))])
+    pi.text(w.make(mut db, pi.things.person(w.owner), project, args, true)?, "workspace")
+}
+
+priv fn give(w: pi.things.World, mut db: pi.store.Store, id: str, party: std.json.Value, role: str)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    let data = pi.obj([("party", party.clone()), ("role", .Str(role.clone()))])
+    let _ = w.invoke(mut db, at_place(pi.things.person(w.owner), id), "setRole", data)?
+}
+
+test "workspace tools are scoped to the agent, preserve inert paths and prohibit cutting the running session" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = pi.things.open(mut db, 50)?
+        let project = make_project(w, mut db, "Work")?
+        let session = make_session(w, mut db, project)?
+        let sibling = make_session(w, mut db, project)?
+        let own = one("workspace", session)
+        let other = one("workspace", sibling)
+        let list = place_tool(w, mut db, session, "workspaces", pi.obj([]))?
+        assert_output("workspaces", list)?
+        assert pi.items(list).len == 3 && pi.flag(pi.items(list)[0], "inert") && pi.text(pi.items(list)[2], "workspace") == session
+        assert (try place_tool(w, mut db, session, "things", other)).is_err()
+        let things = place_tool(w, mut db, session, "things", pi.obj([]))?
+        assert_output("things", things)?
+        assert pi.items(things).len > 1
+        let name = place_tool(w, mut db, session, "rename", one("name", "  Search "))?
+        assert pi.text(name, "name") == "Search" && pi.text(w.place(db, session)?, "name") == "Search"
+        assert (try place_tool(w, mut db, session, "archive", other)).is_err()
+        give(w, mut db, w.root, pi.things.agent(session), "admin")?
+        assert (try place_tool(w, mut db, session, "archive", own)).is_err()
+        assert (try place_tool(w, mut db, session, "remove", one("workspace", project))).is_err()
+        assert_output("archive", place_tool(w, mut db, session, "archive", other)?)?
+        let past = place_tool(w, mut db, session, "archived", one("workspace", project))?
+        assert_output("archived", past)?
+        assert pi.text(pi.items(pi.field(past, "rows"))[0], "workspace") == sibling
+        assert_output("restore", place_tool(w, mut db, session, "restore", other)?)?
+        assert_output("remove", place_tool(w, mut db, session, "remove", other)?)?
+        assert w.place(db, sibling)?.is_null() && !w.place(db, session)?.is_null()
+    }
+}
