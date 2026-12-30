@@ -43,7 +43,7 @@ Legend: `[x]` implemented and tested, `[~]` partial, `[ ]` not yet implemented.
 | `agent-to-agent`, `providers`, `model-tools`, `docs` | [~] | Networks, messages, reply grants, model catalog/tools, documentation shelf. Remaining: provider sign-in/OAuth and UI. |
 | `auth`, `sign-in`, `secrets`, `radius`, `public-address`, `ssh` | [~] | `pi.signin` ports sign-in rows with hashed `<id>.<secret>` tokens, idle expiry, touch throttling, revoke/named queries and path-bound URL tokens; local sign-in and loopback HTTP auth for file routes. `pi.secrets` core has authenticated AES-256-GCM values/sealed values, recovery keys and the file vault P4SK key custodian. Remaining: owner/device link providers and pages, sign-in contract objects, relayed identities, Secrets object/migration, Radius and SSH. |
 | `backup`, `ports`, `shell-env`, `environments` | [~] | Local machine catalog and Work/Use rules; backup, ports, login shell env and remote machine connections remain. |
-| `chrome`, `coding`, `home`, `layout`, `onboarding`, `runner`, `control`, `debug`, `host-bridge` | [~] | Server-side coding/session/control pieces exist; full page UI, app frame, plugin management and onboarding remain. |
+| `chrome`, `coding`, `home`, `layout`, `onboarding`, `runner`, `control`, `debug`, `host-bridge` | [~] | Server-side coding/session/control pieces and the owner-only `Onboarding` remote object with persisted track progress and live session reuse exist; full page UI, app frame, plugin management and desktop host bridge remain. |
 
 ## Cross-cutting requirements
 

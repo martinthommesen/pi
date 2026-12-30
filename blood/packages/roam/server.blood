@@ -83,6 +83,7 @@ priv fn load(mut host: pi.host.Host, mut db: pi.store.Store) -> pi.things.World
     pi.terminals.prepare(mut db)?
     pi.vcs.prepare(mut db)?
     pi.signin.prepare(mut db)?
+    pi.onboarding.prepare(mut db)?
     let world = pi.things.open(mut db, pi.now())?
     let providers = world.providers()?
     pi.sessions.register(mut providers)?
@@ -94,6 +95,7 @@ priv fn load(mut host: pi.host.Host, mut db: pi.store.Store) -> pi.things.World
     providers.push(pi.preferences.provider()?)
     providers.append_cloned(pi.terminals.providers()?)
     providers.append_cloned(pi.vcs.providers()?)
+    providers.append_cloned(pi.onboarding.providers()?)
     host.load(providers)?
     world
 }
@@ -151,6 +153,7 @@ priv fn initial(mut s: Server, ctx: pi.host.Context) -> std.json.Value needs { s
         name if paged(name) => listing(s, ctx, s.pages.lookup(ctx.identity) ?? Page {})?
         name if name == pi.terminals.NAME || name == pi.terminals.TOOLS => pi.terminals.initial(s.terminals, mut s.db, ctx)?
         name if name == pi.vcs.NAME => pi.vcs.initial(mut s.db, ctx)?
+        name if name == pi.onboarding.NAME => pi.onboarding.initial(mut s.db, ctx)?
         _ => s.world.view_of(s.db, ctx)?
     }
 }
@@ -218,6 +221,10 @@ priv fn respond(mut s: Server, request: pi.host.Invocation) -> Option<pi.host.Va
             return .Some(pi.host.Value { json: send_review(mut s, ctx, request.args.json)? })
         }
         let json = pi.vcs.invoke(s.world, mut s.db, ctx, request.name, request.args.json)?
+        return .Some(pi.host.Value { json })
+    }
+    if ctx.name == pi.onboarding.NAME {
+        let json = pi.onboarding.invoke(s.world, mut s.db, ctx, request.name, request.args.json)?
         return .Some(pi.host.Value { json })
     }
     if pi.files.serves(ctx.name) {

@@ -20,6 +20,7 @@ priv fn refresh(mut s: Server) needs { std.sys.Fs } fails { pi.core.Error } {
             else if pi.sessions.serves(ctx.name) { pi.sessions.decide(s.world, s.db, ctx)? }
             else if ctx.name == pi.terminals.NAME || ctx.name == pi.terminals.TOOLS { pi.terminals.decide(s.world, s.db, ctx)? }
             else if ctx.name == pi.vcs.NAME { pi.vcs.decide(s.world, s.db, ctx)? }
+            else if ctx.name == pi.onboarding.NAME { pi.onboarding.decide(s.world, s.db, ctx)? }
             else { s.world.decide(s.db, ctx)? }
         s.host.decide(pending.reference, move decision)?
     }

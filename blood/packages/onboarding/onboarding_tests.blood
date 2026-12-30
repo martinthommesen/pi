@@ -1,0 +1,50 @@
+namespace pi.onboarding
+
+test "contract declaration matches the Roam v1 fingerprint" {
+    assert contract()?.fingerprint == "3c2447f3b97f2a80"
+}
+
+test "owners keep onboarding progress, non-owners are refused, and open reuses a live session" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        prepare(mut db)?
+        let w = pi.things.open(mut db, 100)?
+        let owner = pi.things.person(w.owner)
+        let owner2 = pi.things.person("owner2")
+        w.enroll(mut db, "owner2", "Owner Two", true)?
+        w.enroll(mut db, "guest", "Guest", false)?
+        let guest = pi.things.person("guest")
+        let ctx = pi.host.Context { name: NAME.clone(), identity: "", params: pi.obj([]), principal: owner.clone() }
+        let ctx2 = pi.host.Context { name: NAME.clone(), identity: "", params: pi.obj([]), principal: owner2.clone() }
+        let gctx = pi.host.Context { name: NAME.clone(), identity: "", params: pi.obj([]), principal: guest }
+        assert decide(w, db, ctx)? is .Allow { .. }
+        assert decide(w, db, ctx2)? is .Allow { .. }
+        assert decide(w, db, gctx)? is .Deny(_)
+        assert (try invoke(w, mut db, gctx, "open", pi.obj([("track", .Str("coding"))]))).is_err()
+        let _ = invoke(w, mut db, ctx, "reach", pi.obj([("track", .Str("coding")), ("step", .Str("tools"))]))?
+        let mine = rows(mut db, "local")?
+        assert mine.len() == 1 && pi.text(mine[0], "step") == "tools" && !pi.flag(mine[0], "finished")
+        assert pi.items(pi.field(initial(mut db, ctx)?, "tracks")).len() == 1
+        assert pi.items(pi.field(initial(mut db, ctx2)?, "tracks")).is_empty()
+        let _ = invoke(w, mut db, ctx, "finish", pi.obj([("track", .Str("coding"))]))?
+        assert pi.flag(rows(mut db, "local")?[0], "finished")
+        let first = invoke(w, mut db, ctx, "open", pi.obj([("track", .Str("coding"))]))?.as_str() ?? ""
+        assert !first.is_empty()
+        let again = invoke(w, mut db, ctx, "open", pi.obj([("track", .Str("coding"))]))?.as_str() ?? ""
+        assert again == first
+        let session = w.place(db, first)?
+        assert pi.text(session, "parent") == w.root && pi.text(session, "name") == SESSION_NAME
+        let mine = rows(mut db, "local")?
+        assert pi.text(mine[0], "workspace") == first && pi.text(mine[0], "step") == "tools"
+        // Archive it: open makes a new session while keeping the step reached.
+        let home = pi.host.Context {
+            name: pi.things.WORKSPACE.clone(), identity: "", params: pi.obj([("workspace", .Str(w.root.clone()))]),
+            principal: owner,
+        }
+        let _ = w.invoke(mut db, home, "archiveWorkspace", pi.obj([("workspace", .Str(first.clone())), ("archived", .Bool(true))]))?
+        let next = invoke(w, mut db, ctx, "open", pi.obj([("track", .Str("coding"))]))?.as_str() ?? ""
+        assert !next.is_empty() && next != first
+        assert pi.text(rows(mut db, "local")?[0], "step") == "tools"
+    }
+}

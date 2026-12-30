@@ -1,0 +1,75 @@
+// `Onboarding {}`: the calling owner's tour progress, owner-only, and the track's session in Global.
+namespace pi.onboarding
+
+pub const NAME: str = "pi.onboarding.tracks"
+pub const SESSION_NAME: str = "My first session"
+
+priv fn invalid(message: str) -> pi.core.Error { pi.host.error("invalid/args", "onboarding: $message") }
+priv fn denied() -> pi.core.Error { pi.host.error("forbidden", "onboarding: owner only") }
+priv fn waiting(_ctx: pi.host.Context) -> pi.host.Decision {
+    .Wait(pi.host.error("unavailable", "Waiting for onboarding access"))
+}
+
+pub fn providers() -> Vec<pi.host.Provider> fails { pi.core.Error } {
+    [pi.host.Provider {
+        plugin: "pi.onboarding", revision: "1", history: pi.contract.history(contract()?), admit: .Some(waiting),
+    }]
+}
+
+pub fn decide(w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context) -> pi.host.Decision fails { pi.core.Error } {
+    if ctx.name != NAME { return .Deny("denied") }
+    let p = ctx.principal
+    if pi.text(p, "kind") != "person" { return .Deny("denied") }
+    let row = w.person(db, pi.text(p, "person"))?
+    if row.is_null() || pi.count(row, "owner") != 1 { return .Deny("denied") }
+    .Allow { ticks: [], data: pi.obj([]) }
+}
+
+pub fn initial(mut db: pi.store.Store, ctx: pi.host.Context) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error } {
+    let person = pi.text(ctx.principal, "person")
+    pi.obj([("tracks", pi.array(rows(mut db, person)?))])
+}
+
+priv fn live(w: pi.things.World, db: pi.store.Store, workspace: str) -> bool fails { pi.core.Error } {
+    if workspace.is_empty() { return false }
+    let row = w.place(db, workspace)?
+    if row.is_null() || pi.text(row, "kind") != pi.things.SESSION { return false }
+    pi.count(row, "archivedAt") == 0
+}
+
+pub fn invoke(w: pi.things.World, mut db: pi.store.Store, ctx: pi.host.Context, method: str, args: std.json.Value)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let c = contract()?
+    let .Some(i) = c.find(method) else { fail invalid("unknown method") }
+    if !c.members[i].accepts(args) { fail invalid("invalid $method arguments") }
+    let p = ctx.principal
+    if pi.text(p, "kind") != "person" { fail denied() }
+    let person = pi.text(p, "person")
+    let row = w.person(db, person)?
+    if row.is_null() || pi.count(row, "owner") != 1 { fail denied() }
+    let track = pi.text(args, "track", TRACK)
+    match method {
+        "open" => {
+            let current = workspace_of(mut db, person, track)?
+            if live(w, db, current)? { return .Str(current) }
+            let session = pi.obj([
+                ("kind", .Str(pi.things.SESSION.clone())), ("name", .Str(SESSION_NAME.clone())),
+                ("input", pi.obj([("nameFromFirstMessage", .Bool(true))])),
+            ])
+            let made = w.make(mut db, p, w.root, session, true)?
+            let id = pi.text(made, "workspace")
+            opened(mut db, person, track, id)?
+            .Str(id)
+        }
+        "reach" => {
+            reach(mut db, person, track, pi.text(args, "step"))?
+            .Null
+        }
+        "finish" => {
+            finish(mut db, person, track)?
+            .Null
+        }
+        _ => fail invalid("unknown method")
+    }
+}

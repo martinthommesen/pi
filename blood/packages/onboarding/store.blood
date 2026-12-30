@@ -1,0 +1,88 @@
+// Owners' onboarding progress: one row per person and track.
+namespace pi.onboarding
+
+pub const PROGRESS: str = "pi.onboarding.store:pi.onboarding.progress"
+pub const FIRST_STEP: str = "things"
+pub const TRACK: str = "coding"
+
+priv fn store_invalid(message: str) -> pi.core.Error { pi.host.error("invalid/args", "onboarding: $message") }
+priv fn key(person: str, track: str) -> std.json.Value {
+    pi.obj([("person", .Str(person.clone())), ("track", .Str(track.clone()))])
+}
+
+pub fn prepare(mut db: pi.store.Store) needs { std.sys.Fs } fails { pi.core.Error } {
+    let .Ok(shape) = try std.json.Value.parse(r#"{
+        "version":1,"key":["person","track"],
+        "columns":{
+            "person":{"type":"str"},"track":{"type":"str"},"workspace":{"type":"str","default":""},
+            "step":{"type":"str"},"finished":{"type":"bool"}
+        }
+    }"#) else { fail store_invalid("Invalid progress table") }
+    let _ = db.prepare(pi.store.define("pi.onboarding.store", "pi.onboarding.progress", shape)?)?
+}
+
+pub fn rows(mut db: pi.store.Store, person: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { pi.core.Error } {
+    let q = pi.store.Query {
+        table: PROGRESS.clone(), filter: pi.obj([("eq", pi.strings(["person", person.clone()]))]),
+        order: ["person", "track"], desc: false,
+    }
+    let result = Vec.new<std.json.Value>()
+    for row in pi.items(pi.field(db.page(q, 1000)?, "items")) {
+        let workspace: std.json.Value = if pi.text(row, "workspace").is_empty() { .Null } else { pi.field(row, "workspace") }
+        result.push(pi.obj([
+            ("track", pi.field(row, "track")), ("workspace", workspace), ("step", pi.field(row, "step")),
+            ("finished", pi.field(row, "finished")),
+        ]))
+    }
+    result
+}
+
+pub fn workspace_of(mut db: pi.store.Store, person: str, track: str) -> str
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let .Some(row) = db.get(PROGRESS, key(person, track))? else { return "" }
+    pi.text(row, "workspace")
+}
+
+pub fn opened(mut db: pi.store.Store, person: str, track: str, workspace: str)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let .Some(row) = db.get(PROGRESS, key(person, track))? else {
+        let made = pi.obj([
+            ("person", .Str(person.clone())), ("track", .Str(track.clone())), ("workspace", .Str(workspace.clone())),
+            ("step", .Str(FIRST_STEP.clone())), ("finished", .Bool(false)),
+        ])
+        let _ = db.commit([pi.store.put(PROGRESS, made)])?
+        return
+    }
+    let _ = row
+    let _ = db.commit([pi.store.update(PROGRESS, key(person, track), pi.obj([("workspace", .Str(workspace.clone()))]))])?
+}
+
+pub fn reach(mut db: pi.store.Store, person: str, track: str, step: str)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let .Some(row) = db.get(PROGRESS, key(person, track))? else {
+        let made = pi.obj([
+            ("person", .Str(person.clone())), ("track", .Str(track.clone())), ("workspace", .Str("")),
+            ("step", .Str(step.clone())), ("finished", .Bool(false)),
+        ])
+        let _ = db.commit([pi.store.put(PROGRESS, made)])?
+        return
+    }
+    let _ = row
+    let _ = db.commit([pi.store.update(PROGRESS, key(person, track), pi.obj([("step", .Str(step.clone()))]))])?
+}
+
+pub fn finish(mut db: pi.store.Store, person: str, track: str) needs { std.sys.Fs } fails { pi.core.Error } {
+    let .Some(row) = db.get(PROGRESS, key(person, track))? else {
+        let made = pi.obj([
+            ("person", .Str(person.clone())), ("track", .Str(track.clone())), ("workspace", .Str("")),
+            ("step", .Str(FIRST_STEP.clone())), ("finished", .Bool(true)),
+        ])
+        let _ = db.commit([pi.store.put(PROGRESS, made)])?
+        return
+    }
+    let _ = row
+    let _ = db.commit([pi.store.update(PROGRESS, key(person, track), pi.obj([("finished", .Bool(true))]))])?
+}

@@ -25,6 +25,7 @@ import { FileShown, Files, FolderListing } from "../../apps/roam/plugins/files/c
 import { FileMention } from "../../apps/roam/plugins/files/file-mention.ts";
 import { Terminals } from "../../apps/roam/plugins/terminals/own.ts";
 import { Vcs } from "../../apps/roam/plugins/vcs/contract.ts";
+import { Onboarding } from "../../apps/roam/plugins/onboarding/contract.ts";
 import { CodemodeKind } from "../../apps/roam/plugins/harness/codemode-kind.ts";
 import { ShownThings } from "../../apps/roam/plugins/harness/contract.ts";
 import { type FrameId, WidgetFrame, type WidgetId, WidgetKind } from "../../apps/roam/plugins/html-widgets/contract.ts";
@@ -2315,6 +2316,38 @@ it("serves signed file downloads, ranges and sandboxed pages over the HTTP host"
 			files.release();
 			devices.release();
 			root.release();
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+
+it("records the owner's onboarding progress and reuses the track's live session across restarts", { timeout: 35000 }, async () => {
+	const dir = mkdtempSync(join(tmpdir(), "roam-onboarding-"));
+	try {
+		let session = "";
+		await run(dir, async (client) => {
+			const onboarding = await client.get(Onboarding, {}, context, { follow: "all" });
+			assert.deepEqual(onboarding.tracks.value, []);
+			await onboarding.reach({ track: "coding", step: "tools" }, context);
+			await onboarding.finish({ track: "coding" }, context);
+			const first = await onboarding.open({ track: "coding" }, context);
+			const again = await onboarding.open({ track: "coding" }, context);
+			assert.equal(again, first);
+			session = first;
+			assert.deepEqual(onboarding.tracks.value, [
+				{ track: "coding", workspace: first, step: "tools", finished: true },
+			]);
+			onboarding.release();
+		});
+		await run(dir, async (client) => {
+			const onboarding = await client.get(Onboarding, {}, context, { follow: "all" });
+			assert.deepEqual(onboarding.tracks.value, [
+				{ track: "coding", workspace: session, step: "tools", finished: true },
+			]);
+			assert.equal(await onboarding.open({ track: "coding" }, context), session);
+			onboarding.release();
 		});
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
