@@ -1,0 +1,492 @@
+// Kept terminal IPC: Unix sockets and Windows named pipes behind one non-blocking connection.
+namespace pi.env
+
+@derive(Copy)
+@repr(transparent)
+priv struct KeptWinPtr { priv addr: u64 }
+
+@derive(Copy)
+@repr(C)
+priv struct KeptWinU32Out { value: u32 }
+
+@derive(Copy)
+@repr(C)
+priv struct KeptWinProcessInfo { h_process: u64, h_thread: u64, process_id: u32, thread_id: u32 }
+
+pub fn kept_win_opt_ptr(addr: u64) -> Option<KeptWinPtr> {
+    if addr == 0u64 { .None } else { .Some(KeptWinPtr { addr }) }
+}
+
+pub fn kept_win_ptr_raw(opt: Option<KeptWinPtr>) -> u64 {
+    match opt {
+        .Some(p) => p.addr,
+        .None => 0u64,
+    }
+}
+
+pub fn kept_win_u32_value(opt: Option<KeptWinU32Out>) -> u32 {
+    match opt {
+        .Some(v) => v.value,
+        .None => 0u32,
+    }
+}
+
+pub shareable extern service KeptSys {
+    @target(os: "linux", os: "macos") fn signal(sig: i32, handler: u64) -> u64 = "signal";
+    @target(os: "linux", os: "macos") fn dup2(old: i32, new: i32) -> i32 = "dup2";
+    @target(os: "macos") fn confstr(name: i32, @ptr mut buf: [u8], len: u64) -> u64 = "confstr";
+    @target(os: "linux", os: "macos") fn getsid(pid: i32) -> i32 = "getsid";
+    @target(os: "linux", os: "macos") fn kill(pid: i32, sig: i32) -> i32 = "kill";
+    @target(os: "linux", os: "macos") fn waitid(idtype: i32, id: u32, mut info: std.sys.WaitSigInfo, options: i32) -> i32 fails { std.os.Errno } = "waitid";
+    @target(os: "macos") fn proc_listallpids(@ptr buf: Option<[u8]>, size: i32) -> i32 = "proc_listallpids";
+    @target(os: "linux") fn pidfd_open(pid: i32, flags: u32) -> i32 fails { std.os.Errno } = "pidfd_open";
+    @target(os: "linux") fn pidfd_send_signal(fd: i32, sig: i32, @ptr info: Option<[u8]>, flags: u32) -> i32 fails { std.os.Errno } = "pidfd_send_signal";
+
+    @target(os: "windows") fn create_named_pipe(@ptr name: [u16], open_mode: u32, pipe_mode: u32, max_instances: u32, out_buf: u32, in_buf: u32, timeout: u32, @ptr attrs: [u8]) -> u64 = "CreateNamedPipeW";
+    @target(os: "windows") fn connect_named_pipe(handle: u64, @ptr mut ov: [u8]) -> i32 = "ConnectNamedPipe";
+    @target(os: "windows") fn disconnect_named_pipe(handle: u64) -> i32 = "DisconnectNamedPipe";
+    @target(os: "windows") fn flush_file_buffers(handle: u64) -> i32 = "FlushFileBuffers";
+    @target(os: "windows") fn create_file(@ptr name: [u16], access: u32, share: u32, sec: Option<KeptWinPtr>, disposition: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    @target(os: "windows") fn read_file(handle: Option<KeptWinPtr>, @ptr mut buf: Option<[u8]>, len: u32, mut read: Option<KeptWinU32Out>, @ptr ov: Option<[u8]>) -> i32 = "ReadFile";
+    @target(os: "windows") fn write_file(handle: Option<KeptWinPtr>, @ptr buf: Option<[u8]>, len: u32, mut written: Option<KeptWinU32Out>, @ptr ov: Option<[u8]>) -> i32 = "WriteFile";
+    @target(os: "windows") fn overlapped_result(handle: u64, @ptr mut ov: [u8], mut transferred: u32, wait: i32) -> i32 = "GetOverlappedResult";
+    @target(os: "windows") fn cancel_io(handle: u64, @ptr mut ov: [u8]) -> i32 = "CancelIoEx";
+    @target(os: "windows") fn create_event(sec: Option<KeptWinPtr>, manual: i32, initial: i32, name: Option<KeptWinPtr>) -> u64 = "CreateEventW";
+    @target(os: "windows") fn reset_event(handle: u64) -> i32 = "ResetEvent";
+    @target(os: "windows") fn set_event(handle: u64) -> i32 = "SetEvent";
+    @target(os: "windows") fn wait_object(handle: u64, ms: u32) -> u32 = "WaitForSingleObject";
+    @target(os: "windows") fn close_handle(handle: u64) -> i32 = "CloseHandle";
+    @target(os: "windows") fn wait_named_pipe(@ptr name: [u16], ms: u32) -> i32 = "WaitNamedPipeW";
+    @target(os: "windows") fn client_process_id(handle: u64, mut pid: u32) -> i32 = "GetNamedPipeClientProcessId";
+    @target(os: "windows") fn server_process_id(handle: u64, mut pid: u32) -> i32 = "GetNamedPipeServerProcessId";
+    @target(os: "windows") fn peek(handle: Option<KeptWinPtr>, buf: Option<KeptWinPtr>, size: u32, read: Option<KeptWinPtr>, mut available: Option<KeptWinU32Out>, left: Option<KeptWinPtr>) -> i32 = "PeekNamedPipe";
+    @target(os: "windows") fn last_error() -> u32 = "GetLastError";
+    @target(os: "windows") fn get_std_handle(which: i32) -> Option<KeptWinPtr> = "GetStdHandle";
+    @target(os: "windows") fn set_std_handle(which: i32, handle: Option<KeptWinPtr>) -> i32 = "SetStdHandle";
+    @target(os: "windows") fn set_handle_information(handle: u64, mask: u32, flags: u32) -> i32 = "SetHandleInformation";
+    @target(os: "windows") fn create_pipe(mut read: u64, mut write: u64, attrs: Option<KeptWinPtr>, size: u32) -> i32 = "CreatePipe";
+    @target(os: "windows") fn init_attr_list(list_ptr: Option<KeptWinPtr>, count: u32, flags: u32, mut size: u64) -> i32 = "InitializeProcThreadAttributeList";
+    @target(os: "windows") fn update_attr(list_ptr: Option<KeptWinPtr>, flags: u32, attr: u64, @ptr val: Option<[u64]>, cb_size: u64, prev: Option<KeptWinPtr>, ret_size: Option<KeptWinPtr>) -> i32 = "UpdateProcThreadAttribute";
+    @target(os: "windows") fn delete_attr_list(list_ptr: Option<KeptWinPtr>) = "DeleteProcThreadAttributeList";
+    @target(os: "windows") fn get_process_heap() -> u64 = "GetProcessHeap";
+    @target(os: "windows") fn heap_alloc(heap: u64, flags: u32, bytes: u64) -> Option<KeptWinPtr> = "HeapAlloc";
+    @target(os: "windows") fn heap_free(heap: u64, flags: u32, mem: Option<KeptWinPtr>) -> i32 = "HeapFree";
+    @target(os: "windows") fn create_process_w(@ptr app_name: Option<[u16]>, @ptr mut cmd_line: [u16], proc_attrs: Option<KeptWinPtr>, thread_attrs: Option<KeptWinPtr>, inherit_handles: i32, creation_flags: u32, @ptr env_block: Option<[u16]>, @ptr cur_dir: Option<[u16]>, @ptr startup_info: [u64], mut proc_info: KeptWinProcessInfo) -> i32 = "CreateProcessW";
+    @target(os: "windows") fn terminate_process(process: Option<KeptWinPtr>, code: u32) -> i32 = "TerminateProcess";
+    @target(os: "windows") fn get_current_process() -> Option<KeptWinPtr> = "GetCurrentProcess";
+    @target(os: "windows") fn open_process_token(process: Option<KeptWinPtr>, access: u32, mut token: u64) -> i32 = "OpenProcessToken";
+    @target(os: "windows") fn get_token_information(token: u64, class: u32, @ptr mut info: Option<[u8]>, len: u32, mut ret_len: u32) -> i32 = "GetTokenInformation";
+    @target(os: "windows") fn convert_sid_to_string(sid: Option<KeptWinPtr>, mut text: u64) -> i32 = "ConvertSidToStringSidW";
+    @target(os: "windows") fn equal_sid(a: Option<KeptWinPtr>, b: Option<KeptWinPtr>) -> i32 = "EqualSid";
+    @target(os: "windows") fn open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    @target(os: "windows") fn lstrlen_w(s: Option<KeptWinPtr>) -> i32 = "lstrlenW";
+    @target(os: "windows") fn wide_to_utf8(code_page: u32, flags: u32, wide_str: Option<KeptWinPtr>, cch_wide: i32, @ptr mut mb_str: Option<[u8]>, cb_mb: i32, default_char: Option<KeptWinPtr>, used_default: Option<KeptWinPtr>) -> i32 = "WideCharToMultiByte";
+    @target(os: "windows") fn convert_security_descriptor(@ptr sddl: [u16], rev: u32, mut descriptor: u64, mut size: u32) -> i32 = "ConvertStringSecurityDescriptorToSecurityDescriptorW";
+    @target(os: "windows") fn local_free(ptr: u64) -> u64 = "LocalFree";
+}
+
+pub fn kept_user_temp() -> Option<str> needs { std.os.Libc, KeptSys } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let buf: [u8; 1024] = [0u8; 1024]
+    let n = KeptSys.confstr(65537, mut buf, 1024)
+    if n == 0 || n > 1024 { return .None }
+    let len = if buf[n - 1] == 0 { n - 1 } else { n }
+    let path = std.text.from_utf8_lossy(buf[0..len]).trim().clone()
+    if path.is_empty() { .None } else { .Some(path) }
+}
+
+/// A non-blocking connection to a holder (or, in a holder, to a daemon attachment).
+pub struct Conn {
+    priv raw: i32 = -1,
+    priv handle: u64 = 0,
+    priv event: u64 = 0,
+    priv dec: Decoder = Decoder {},
+    priv out: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv out_at: u64 = 0,
+    closed: bool = false,
+    eof: bool = false,
+    bad: bool = false,
+}
+
+pub fn Conn.from_raw(raw: i32) -> Conn { Conn { raw } }
+
+pub fn Conn.from_handle(handle: u64, event: u64) -> Conn { Conn { handle, event } }
+
+pub fn Conn.connect(path: str) -> Result<Conn, pi.core.Error> needs { std.sys.Unix, std.os.Libc, std.sys.Env, KeptSys } {
+    if std.os.target() is .Windows {
+        return kept_win_connect(path)
+    }
+    let fd = match try std.sys.Unix.connect(path) {
+        .Ok(fd) => fd
+        .Err(e) => {
+            let code = match e.kind {
+                .NotFound => "ENOENT",
+                .Other { code } => if code == std.os.ECONNREFUSED { "ENOENT" } else { io_code(e.kind) },
+                _ => io_code(e.kind),
+            }
+            return .Err(pi.core.Error { code, message: e.kind.message() })
+        }
+    }
+    let raw = std.os.into_raw(move fd)
+    match try std.os.fcntl_nonblocking(raw, true) {
+        .Ok(_) => ()
+        .Err(_) => {
+            std.os.close_quiet(std.os.from_raw(raw))
+            return .Err(pi.core.Error { code: "EIO", message: "terminal connection mode" })
+        }
+    }
+    .Ok(Conn.from_raw(raw))
+}
+
+pub fn Conn.close(mut c: Conn) needs { std.os.Libc, KeptSys } {
+    if c.closed { return }
+    c.closed = true
+    if std.os.target() is .Windows {
+        kept_win_close(c.handle)
+        if c.event != 0 { let _ = KeptSys.close_handle(c.event) }
+        c.handle = 0
+        c.event = 0
+    } else if c.raw >= 0 {
+        std.os.close_quiet(std.os.from_raw(c.raw))
+        c.raw = -1
+    }
+}
+
+pub fn Conn.finish_writing(c: Conn) needs { std.os.Libc, KeptSys } {
+    if c.closed { return }
+    if std.os.target() is .Windows {
+        kept_win_finish_writing(c.handle)
+    } else if c.raw >= 0 {
+        let _ = std.os.Libc.shutdown(c.raw, std.os.SHUT_WR) catch { std.os.Errno { .. } => -1i32 }
+    }
+}
+
+pub fn Conn.pending(c: Conn) -> bool { c.out_at < c.out.len() }
+
+/// Queue one frame; false when it cannot be encoded.
+pub fn Conn.queue(mut c: Conn, f: Frame) -> bool {
+    let bytes = match try f.encode() {
+        .Ok(b) => b
+        .Err(_) => return false,
+    }
+    c.out.push_bytes(bytes.view_of())
+    true
+}
+
+/// Write queued bytes: 0 when all were sent, 1 when the socket is full, -1 on a broken connection.
+pub fn Conn.flush(mut c: Conn) -> i32 needs { std.os.Libc, KeptSys } {
+    if c.closed { return -1 }
+    if std.os.target() is .Windows { return kept_win_flush(mut c) }
+    while c.out_at < c.out.len() {
+        let chunk = c.out.view_range(c.out_at, c.out.len())
+        let n: i64 = std.os.Libc.write(c.raw, chunk) catch { std.os.Errno { code } => if code == std.os.EAGAIN { -3i64 } else if code == std.os.EINTR { -4i64 } else { -1i64 } }
+        if n == -3 || n == -4 { return 1 }
+        if n < 0 { return -1 }
+        if n == 0 { return 1 }
+        c.out_at += n.to_u64()
+    }
+    c.out.clear()
+    c.out_at = 0
+    0
+}
+
+/// Read available bytes into the decoder: >=0 bytes read (0 is EOF), -1 would block, -2 failed.
+pub fn Conn.read_some(mut c: Conn) -> i32 needs { std.os.Libc, KeptSys } {
+    if c.closed || c.eof || c.bad { return if c.eof || c.bad { 0 } else { -2 } }
+    if std.os.target() is .Windows { return kept_win_read(mut c) }
+    let buf: [u8; 65536] = [0u8; 65536]
+    let n: i64 = std.os.Libc.read(c.raw, mut buf) catch { std.os.Errno { code } => if code == std.os.EAGAIN { -3i64 } else if code == std.os.EINTR { -4i64 } else { -1i64 } }
+    if n == -3 || n == -4 { return -1 }
+    if n < 0 { return -2 }
+    if n == 0 {
+        c.eof = true
+        return 0
+    }
+    c.dec.feed(buf[0..n.to_u64()])
+    n.to_i32()
+}
+
+pub fn Conn.next(mut c: Conn) -> Option<Frame> {
+    if c.bad { return .None }
+    match try c.dec.next() {
+        .Ok(f) => f
+        .Err(_) => {
+            c.bad = true
+            .None
+        }
+    }
+}
+
+pub fn Conn.raw_fd(c: Conn) -> i32 { c.raw }
+
+pub fn wait_fd(raw: i32, events: i16, timeout_ms: i32) -> bool needs { std.os.Libc } {
+    if std.os.target() is .Windows { return false }
+    let p = std.os.poll_batch(raw, events)
+    let rc = std.os.Libc.poll(mut p, std.ffi.CNfds.from_u64(1), timeout_ms) ?? 0
+    rc > 0 && (p.items[0].revents & events) != 0
+}
+
+/// Wait until the connection can be read, or the timeout passes.
+pub fn Conn.wait_readable(c: Conn, timeout_ms: i32) -> bool needs { std.os.Libc, KeptSys, std.sys.Clock } {
+    if std.os.target() is .Windows {
+        if c.handle == 0 || c.handle == WIN_INVALID_HANDLE { return true }
+        let deadline = std.sys.Clock.now() + timeout_ms.to_u64() * 1000000
+        loop {
+            let (peeked, available) = win_peek_available(c.handle)
+            if peeked == 0 || available > 0 { return true }
+            if std.sys.Clock.now() >= deadline { return false }
+            std.sys.Clock.sleep(std.time.Duration { ns: 1000000 })
+        }
+    }
+    wait_fd(c.raw, std.os.POLLIN, timeout_ms)
+}
+
+/// Wait until the connection can take more bytes, or the timeout passes.
+pub fn Conn.wait_writable(c: Conn, timeout_ms: i32) -> bool needs { std.os.Libc, std.sys.Clock } {
+    if std.os.target() is .Windows {
+        std.sys.Clock.sleep(std.time.Duration { ns: (pi.min(timeout_ms.to_u64(), 5u64) * 1000000).to_i64() })
+        return true
+    }
+    wait_fd(c.raw, std.os.POLLOUT, timeout_ms)
+}
+
+/// Ignore SIGHUP in a holder so a stray hangup does not end every kept program.
+pub fn prepare_holder() needs { std.os.Libc, KeptSys, std.sys.Process } {
+    std.sys.Process.ignore_sigpipe()
+    if !(std.os.target() is .Windows) {
+        let _ = KeptSys.signal(std.os.SIGHUP, 1)
+    }
+}
+
+/// Point the holder's standard descriptors away from the daemon's pipes.
+pub fn detach_stdio() needs { std.sys.Fs, std.os.Libc, KeptSys } {
+    if std.os.target() is .Windows {
+        kept_win_detach_stdio()
+        return
+    }
+    if (try std.sys.Fs.open("/dev/null", .ReadWrite)) is .Ok(fd) {
+        let raw = std.os.into_raw(move fd)
+        let _ = KeptSys.dup2(raw, 0)
+        let _ = KeptSys.dup2(raw, 1)
+        let _ = KeptSys.dup2(raw, 2)
+        if raw > 2 { std.os.close_quiet(std.os.from_raw(raw)) }
+    }
+}
+
+// Windows named pipes: overlapped byte pipes, local clients only.
+priv const WIN_INVALID_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+priv fn win_overlapped(event: u64) -> std.bytes.Bytes {
+    let ov = std.bytes.Bytes.zeroed(32)
+    ov.put_u64_le(24, event)
+    ov
+}
+
+priv fn win_security_attrs() -> (std.bytes.Bytes, u64) needs { KeptSys } {
+    let descriptor = 0u64
+    let rule = if std.os.target() is .Windows {
+        match user_sid_text() {
+            .Some(sid) => if sid.is_empty() { "D:P(A;;GA;;;OW)" } else { "D:P(A;;GA;;;$sid)" },
+            .None => "D:P(A;;GA;;;OW)",
+        }
+    } else { "D:P(A;;GA;;;OW)" }
+    let sddl = std.sys.utf8_to_utf16_nul(rule)
+    let size: u32 = 0
+    let made = KeptSys.convert_security_descriptor(sddl.view_of(), 1, mut descriptor, mut size)
+    let owner = if made != 0 { descriptor } else { 0u64 }
+    let attrs = std.bytes.Bytes.with_capacity(24)
+    attrs.push_u32_le(24)
+    attrs.push_u32_le(0)
+    attrs.push_u64_le(owner)
+    attrs.push_u32_le(0)
+    attrs.push_u32_le(0)
+    (attrs, owner)
+}
+
+pub fn kept_win_pipe_name(folder: str, id: str) -> str needs { std.sys.Env, std.os.Libc, KeptSys } {
+    let scope_folder = name(folder)
+    "\\\\.\\pipe\\pi-env-${user_tag()}-${scope_folder}-$id"
+}
+
+pub fn kept_win_new_instance(folder: str, id: str, first: bool) -> u64 needs { std.sys.Env, std.os.Libc, KeptSys } {
+    let wide = std.sys.utf8_to_utf16_nul(kept_win_pipe_name(folder, id))
+    let (attrs, descriptor) = win_security_attrs()
+    let flags = if first { 0x4008_0003u32 } else { 0x4000_0003u32 }
+    let handle = KeptSys.create_named_pipe(wide.view_of(), flags, 8u32, 255u32, 65536u32, 65536u32, 0u32, attrs.view_of())
+    if descriptor != 0 { let _ = KeptSys.local_free(descriptor) }
+    handle
+}
+
+pub fn kept_win_bind_pipe(folder: str, id: str, scope: str) -> Result<u64, pi.core.Error> needs { std.sys.Env, std.sys.Fs, std.os.Libc, KeptSys } {
+    match claim_folder(folder, scope) {
+        .Ok(_) => ()
+        .Err(e) => return .Err(e),
+    }
+    let handle = kept_win_new_instance(folder, id, true)
+    if handle == WIN_INVALID_HANDLE {
+        let error = KeptSys.last_error()
+        let code = if error == 5 { "EADDRINUSE" } else { "EIO" }
+        return .Err(pi.core.Error { code, message: "Cannot listen on the kept terminal's pipe (Windows error $error)" })
+    }
+    .Ok(handle)
+}
+
+priv fn win_peek_available(handle: u64) -> (i32, u32) needs { KeptSys } {
+    let available: Option<KeptWinU32Out> = .Some(KeptWinU32Out { value: 0u32 })
+    let ok = KeptSys.peek(kept_win_opt_ptr(handle), .None, 0u32, .None, mut available, .None)
+    (ok, kept_win_u32_value(available))
+}
+
+priv fn kept_win_connect(path: str) -> Result<Conn, pi.core.Error> needs { std.sys.Env, std.os.Libc, KeptSys } {
+    let folder = parent(path)
+    let leaf = name(path)
+    let id = if leaf.ends_with(".sock") { leaf[0..leaf.len() - 5].clone() } else { leaf.clone() }
+    let wide = std.sys.utf8_to_utf16_nul(kept_win_pipe_name(folder, id))
+    let handle = loop {
+        // FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION
+        let h = KeptSys.create_file(wide.view_of(), 0xC000_0000u32, 0u32, .None, 3u32, 0x4011_0000u32, 0u64)
+        if h != WIN_INVALID_HANDLE { break h }
+        let error = KeptSys.last_error()
+        if error == 231 {
+            if KeptSys.wait_named_pipe(wide.view_of(), 5000u32) == 0 {
+                let wait_error = KeptSys.last_error()
+                let code = if wait_error == 2 || wait_error == 3 { "ENOENT" } else if wait_error == 5 { "EACCES" } else { "EIO" }
+                return .Err(pi.core.Error { code, message: "Cannot wait for the kept terminal's pipe (Windows error $wait_error)" })
+            }
+            continue
+        }
+        let code = if error == 2 || error == 3 { "ENOENT" } else if error == 5 { "EACCES" } else { "EIO" }
+        return .Err(pi.core.Error { code, message: "Cannot open the kept terminal's pipe (Windows error $error)" })
+    }
+    let event = KeptSys.create_event(.None, 1i32, 0i32, .None)
+    if event == 0 {
+        let _ = KeptSys.close_handle(handle)
+        return .Err(pi.core.Error { code: "EIO", message: "Cannot create the terminal connection event" })
+    }
+    let pid: u32 = 0
+    if KeptSys.server_process_id(handle, mut pid) == 0 {
+        let _ = KeptSys.close_handle(handle)
+        let _ = KeptSys.close_handle(event)
+        return .Err(pi.core.Error { code: "ENOENT", message: "no kept terminal with this id" })
+    }
+    if !same_user(pid) {
+        let _ = KeptSys.close_handle(handle)
+        let _ = KeptSys.close_handle(event)
+        return .Err(pi.core.Error { code: "EACCES", message: "the kept terminal's pipe belongs to another user" })
+    }
+    .Ok(Conn { handle, event })
+}
+
+pub fn kept_win_close(handle: u64) needs { KeptSys } {
+    if handle != 0 && handle != WIN_INVALID_HANDLE { let _ = KeptSys.close_handle(handle) }
+}
+
+pub fn kept_win_finish_writing(handle: u64) needs { KeptSys } {
+    if handle == 0 || handle == WIN_INVALID_HANDLE { return }
+    let _ = KeptSys.flush_file_buffers(handle)
+    let _ = KeptSys.disconnect_named_pipe(handle)
+}
+
+pub fn kept_win_flush(mut c: Conn) -> i32 needs { KeptSys } {
+    if c.handle == 0 || c.handle == WIN_INVALID_HANDLE { return -1 }
+    while c.out_at < c.out.len() {
+        let chunk = c.out.view_range(c.out_at, c.out.len())
+        let len = pi.min(chunk.len(), 65536)
+        let part = chunk[0..len]
+        let ov = win_overlapped(c.event)
+        let _ = KeptSys.reset_event(c.event)
+        let written_opt: Option<KeptWinU32Out> = .Some(KeptWinU32Out { value: 0u32 })
+        let ov_buf = ov.slice_mut(0, 32)
+        let ov_opt: Option<[u8]> = .Some(ov_buf)
+        let ok = KeptSys.write_file(kept_win_opt_ptr(c.handle), .Some(part), len.to_u32(), mut written_opt, ov_opt)
+        let written: u32 = kept_win_u32_value(written_opt)
+        let sent: u32 = if ok != 0 {
+            let transferred: u32 = 0
+            if KeptSys.overlapped_result(c.handle, mut ov_buf, mut transferred, 0) != 0 { transferred } else { written }
+        } else {
+            let error = KeptSys.last_error()
+            if error != 997 { return -1 }
+            if KeptSys.wait_object(c.event, 0) == 0 {
+                let transferred: u32 = 0
+                if KeptSys.overlapped_result(c.handle, mut ov_buf, mut transferred, 0) != 0 {
+                    transferred
+                } else {
+                    let _ = KeptSys.cancel_io(c.handle, mut ov_buf)
+                    let again: u32 = 0
+                    if KeptSys.overlapped_result(c.handle, mut ov_buf, mut again, 1) != 0 { again } else { 0 }
+                }
+            } else {
+                let _ = KeptSys.cancel_io(c.handle, mut ov_buf)
+                let transferred: u32 = 0
+                if KeptSys.overlapped_result(c.handle, mut ov_buf, mut transferred, 1) != 0 { transferred } else { 0 }
+            }
+        }
+        if sent == 0 {
+            let error = KeptSys.last_error()
+            if error == 109 || error == 232 || error == 233 { return -1 }
+            return 1
+        }
+        c.out_at += sent.to_u64()
+    }
+    c.out.clear()
+    c.out_at = 0
+    0
+}
+
+pub fn kept_win_read(mut c: Conn) -> i32 needs { KeptSys } {
+    if c.handle == 0 || c.handle == WIN_INVALID_HANDLE { return -2 }
+    let (peeked, available) = win_peek_available(c.handle)
+    if peeked == 0 {
+        let error = KeptSys.last_error()
+        if error == 109 || error == 232 || error == 233 {
+            c.eof = true
+            return 0
+        }
+        return -2
+    }
+    if available == 0 { return -1 }
+    let want = pi.min(available.to_u64(), 65536).to_u32()
+    let buf = std.bytes.Bytes.zeroed(want.to_u64())
+    let ov = win_overlapped(c.event)
+    let _ = KeptSys.reset_event(c.event)
+    let got_opt: Option<KeptWinU32Out> = .Some(KeptWinU32Out { value: 0u32 })
+    let ov_buf = ov.slice_mut(0, 32)
+    let buf_slice: [u8] = buf.slice_mut(0u64, want.to_u64())
+    let buf_opt: Option<[u8]> = .Some(buf_slice)
+    let ov_opt: Option<[u8]> = .Some(ov_buf)
+    let ok = KeptSys.read_file(kept_win_opt_ptr(c.handle), mut buf_opt, want, mut got_opt, ov_opt)
+    let got: u32 = kept_win_u32_value(got_opt)
+    if ok != 0 {
+        let transferred: u32 = 0
+        if KeptSys.overlapped_result(c.handle, mut ov_buf, mut transferred, 0) != 0 { got = transferred }
+    } else {
+        let error = KeptSys.last_error()
+        if error == 997 {
+            if KeptSys.wait_object(c.event, 100) == 0 {
+                let transferred: u32 = 0
+                if KeptSys.overlapped_result(c.handle, mut ov_buf, mut transferred, 0) != 0 { got = transferred }
+            }
+            if got == 0 {
+                let _ = KeptSys.cancel_io(c.handle, mut ov_buf)
+                let transferred: u32 = 0
+                if KeptSys.overlapped_result(c.handle, mut ov_buf, mut transferred, 1) != 0 { got = transferred }
+            }
+        } else if error == 109 || error == 232 || error == 233 {
+            c.eof = true
+            return 0
+        } else {
+            return -2
+        }
+    }
+    if got == 0 { return -1 }
+    c.dec.feed(buf.view_range(0u64, got.to_u64()))
+    got.to_i32()
+}
+
+pub fn kept_win_detach_stdio() needs { KeptSys } {
+    for which in [-10i32, -11i32, -12i32] {
+        let handle = kept_win_ptr_raw(KeptSys.get_std_handle(which))
+        let _ = KeptSys.set_std_handle(which, .None)
+        if handle != 0 && handle != WIN_INVALID_HANDLE { let _ = KeptSys.close_handle(handle) }
+    }
+}

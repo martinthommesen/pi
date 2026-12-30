@@ -1,0 +1,112 @@
+// POSIX process-session cleanup for a kept terminal's holder.
+// The leader's pid is the PTY session id; keep it unreaped until the session is ended so the id names no other session.
+namespace pi.env
+
+priv fn sort_pids(mut v: Vec<i32>) {
+    let i = 1u64
+    while i < v.len() {
+        let item = v[i]
+        let j = i
+        while j > 0 && v[j - 1] > item {
+            v[j] = v[j - 1]
+            j -= 1
+        }
+        v[j] = item
+        i += 1
+    }
+}
+
+priv fn same_pids(a: Vec<i32>, b: Vec<i32>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn session_members(sid: i32) -> Vec<i32> needs { std.sys.Fs, KeptSys } {
+    let out = Vec.new<i32>()
+    if std.os.target() is .Linux {
+        let entries = std.sys.Fs.list("/proc") ?? Vec.new<std.sys.DirEntry>()
+        for entry in entries {
+            let pid = std.num.parse_u64(entry.name) ?? 0u64
+            if pid > 1u64 && pid <= 2147483647u64 {
+                let p = pid.to_i32()
+                if KeptSys.getsid(p) == sid { out.push(p) }
+            }
+        }
+    } else if std.os.target() is .MacOs {
+        let count = KeptSys.proc_listallpids(.None, 0i32)
+        if count > 0i32 {
+            let cap = (count.to_u64() + 64u64) * 4u64
+            let buf = std.bytes.Bytes.zeroed(cap)
+            let filled = KeptSys.proc_listallpids(.Some(buf.slice_mut(0u64, cap)), cap.to_i32())
+            if filled > 0i32 {
+                let n = filled.to_u64()
+                for i in 0..n {
+                    let p = std.bytes.load_i32_le(buf.view_of(), i * 4u64)
+                    if p > 1 && KeptSys.getsid(p) == sid { out.push(p) }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn signal_member(member: i32, sid: i32) needs { std.os.Libc, KeptSys } {
+    if member <= 1 { return }
+    if std.os.target() is .Linux {
+        // Pin the process with a pidfd, then verify the pinned pid still names the holder's session before signaling.
+        match try KeptSys.pidfd_open(member, 0u32) {
+            .Ok(fd) => {
+                if fd >= 0 {
+                    if KeptSys.getsid(member) == sid {
+                        let _ = try KeptSys.pidfd_send_signal(fd, 9, .None, 0u32)
+                    }
+                    std.os.close_quiet(std.os.from_raw(fd))
+                    return
+                }
+            }
+            .Err(_) => ()
+        }
+    }
+    if KeptSys.getsid(member) == sid {
+        let _ = KeptSys.kill(member, 9)
+    }
+}
+
+/// Kill every process still in the PTY session `sid`, without touching other sessions.
+/// Call while the session leader (`sid`) is unreaped: its pid cannot be reused until then.
+pub fn kill_session(sid: u32) needs { std.sys.Fs, std.os.Libc, KeptSys } {
+    if std.os.target() is .Windows { return }
+    if sid <= 1u32 { return }
+    let s = sid.to_i32()
+    let _ = KeptSys.kill(-s, 9)
+    let _ = KeptSys.kill(s, 9)
+    let last = Vec.new<i32>()
+    let round = 0u64
+    while round < 8u64 {
+        round += 1
+        let members = session_members(s)
+        sort_pids(mut members)
+        if members.is_empty() { return }
+        if same_pids(members, last) { return }
+        let holder = std.os.current_pid().to_i32()
+        for i in 0..members.len() {
+            let p = members[i]
+            if p != holder { signal_member(p, s) }
+        }
+        last.clear()
+        for p in members { last.push(p) }
+    }
+}
+
+/// Whether child `pid` has exited without reaping it, so its pid and session id stay pinned.
+pub fn child_exited_now(pid: u32) -> bool needs { KeptSys } {
+    if std.os.target() is .Windows { return false }
+    let info = std.sys.WaitSigInfo.zero()
+    match try KeptSys.waitid(std.sys.P_PID, pid, mut info, std.sys.WEXITED | std.sys.WNOHANG | std.sys.WNOWAIT) {
+        .Ok(_) => info.signo != 0,
+        .Err(_) => false,
+    }
+}

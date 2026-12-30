@@ -1,0 +1,307 @@
+// Native Windows helpers for kept terminals: SID identity, same-user checks and a detached holder launch.
+namespace pi.env
+
+priv struct KeptSidBuf {
+    data: std.bytes.Bytes,
+    sid: u64,
+}
+
+priv fn token_user_sid(token: u64) -> Option<KeptSidBuf> needs { KeptSys } {
+    let data = std.bytes.Bytes.zeroed(128u64)
+    let needed: u32 = 0u32
+    let info_opt: Option<[u8]> = .Some(data.slice_mut(0u64, 128u64))
+    let ok = KeptSys.get_token_information(token, 1u32, mut info_opt, 128u32, mut needed)
+    if ok == 0 { return .None }
+    let sid = std.bytes.load_u64_le(data.view_of(), 0u64)
+    if sid == 0u64 { return .None }
+    .Some(KeptSidBuf { data, sid })
+}
+
+priv fn process_sid(process: Option<KeptWinPtr>) -> Option<KeptSidBuf> needs { KeptSys } {
+    let token: u64 = 0u64
+    if KeptSys.open_process_token(process, 8u32, mut token) == 0 || token == 0u64 { return .None }
+    let out = token_user_sid(token)
+    let _ = KeptSys.close_handle(token)
+    out
+}
+
+priv fn pid_sid(pid: u32) -> Option<KeptSidBuf> needs { KeptSys } {
+    let process = KeptSys.open_process(0x1000u32, 0i32, pid)
+    if process == 0u64 { return .None }
+    let out = process_sid(kept_win_opt_ptr(process))
+    let _ = KeptSys.close_handle(process)
+    out
+}
+
+/// Whether process `pid` runs as this process's user (same token user SID).
+pub fn same_user(pid: u32) -> bool needs { KeptSys } {
+    if !(std.os.target() is .Windows) { return true }
+    let mine = process_sid(KeptSys.get_current_process())
+    let theirs = pid_sid(pid)
+    match (mine, theirs) {
+        (.Some(a), .Some(b)) => {
+            let same = KeptSys.equal_sid(kept_win_opt_ptr(a.sid), kept_win_opt_ptr(b.sid)) != 0
+            let _keep = a.data.len() + b.data.len()
+            same
+        }
+        _ => false,
+    }
+}
+
+/// This process's user SID in string form (`S-1-5-21-...`), or `None` when Windows cannot answer.
+pub fn user_sid_text() -> Option<str> needs { KeptSys } {
+    if !(std.os.target() is .Windows) { return .None }
+    let holder = match process_sid(KeptSys.get_current_process()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let text_ptr: u64 = 0u64
+    if KeptSys.convert_sid_to_string(kept_win_opt_ptr(holder.sid), mut text_ptr) == 0 || text_ptr == 0u64 {
+        let _keep = holder.data.len()
+        return .None
+    }
+    defer { let _ = KeptSys.local_free(text_ptr) }
+    let len = KeptSys.lstrlen_w(kept_win_opt_ptr(text_ptr))
+    if len <= 0i32 {
+        let _keep = holder.data.len()
+        return .None
+    }
+    let cap = len.to_u64() * 4u64 + 4u64
+    let out = std.bytes.Bytes.zeroed(cap)
+    let out_opt: Option<[u8]> = .Some(out.slice_mut(0u64, cap))
+    let wrote = KeptSys.wide_to_utf8(65001u32, 0u32, kept_win_opt_ptr(text_ptr), len, mut out_opt, cap.to_i32(), .None, .None)
+    let _keep = holder.data.len()
+    if wrote <= 0i32 { return .None }
+    .Some(std.text.from_utf8_lossy(out.view_range(0u64, wrote.to_u64())).clone())
+}
+
+/// A holder process started outside the daemon's groups on Windows.
+pub struct KeptWinHolder { process: u64 }
+
+pub fn win_holder_done(h: KeptWinHolder) -> bool needs { KeptSys } {
+    if !(std.os.target() is .Windows) { return true }
+    KeptSys.wait_object(h.process, 0u32) == 0u32
+}
+
+pub fn win_holder_close(h: KeptWinHolder) needs { KeptSys } {
+    if !(std.os.target() is .Windows) { return }
+    kept_win_close(h.process)
+}
+
+priv fn win_write_all(handle: u64, bytes: [u8]) -> bool needs { KeptSys } {
+    let at = 0u64
+    while at < bytes.len() {
+        let end = pi.min(at + 65536u64, bytes.len())
+        let part = bytes[at..end]
+        let written_opt: Option<KeptWinU32Out> = .Some(KeptWinU32Out { value: 0u32 })
+        let ok = KeptSys.write_file(kept_win_opt_ptr(handle), .Some(part), part.len().to_u32(), mut written_opt, .None)
+        let n = kept_win_u32_value(written_opt)
+        if ok == 0 || n == 0u32 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+/// Start `pi-env hold` in its own session, breaking away from an enclosing job where allowed,
+/// with only the three stdio handles inherited. The holder runs in the system folder.
+pub fn spawn_holder_windows(folder: str, id: str, request: std.json.Value) -> Result<KeptWinHolder, pi.core.Error>
+    needs { KeptSys, std.sys.Process, std.sys.Clock, std.sys.Env }
+{
+    let path = match try std.sys.Process.self_path() {
+        .Ok(p) => p,
+        .Err(e) => return .Err(pi.core.Error { code: "spawn_error", message: "Cannot locate pi-env: ${e.kind.message()}" }),
+    }
+    let line = std.sys.win_build_command_line(path, ["hold", folder.clone(), id.clone()])
+    let system = variable("SystemRoot", "C:\\Windows")
+    let system_u16 = std.sys.utf8_to_utf16_nul(system)
+
+    let child_in_read: u64 = 0u64
+    let parent_in_write: u64 = 0u64
+    let parent_out_read: u64 = 0u64
+    let child_out_write: u64 = 0u64
+    let err_handle: u64 = 0u64
+    let heap: u64 = 0u64
+    let attr_opt: Option<KeptWinPtr> = .None
+    let attr_live = false
+    let proc_handle: u64 = 0u64
+    let thread_handle: u64 = 0u64
+
+    defer {
+        kept_win_close(thread_handle)
+        if proc_handle != 0u64 {
+            let _ = KeptSys.terminate_process(kept_win_opt_ptr(proc_handle), 1u32)
+            let _ = KeptSys.wait_object(proc_handle, 1000u32)
+            kept_win_close(proc_handle)
+        }
+        kept_win_close(child_in_read)
+        kept_win_close(child_out_write)
+        kept_win_close(err_handle)
+        kept_win_close(parent_in_write)
+        kept_win_close(parent_out_read)
+        if attr_live { KeptSys.delete_attr_list(attr_opt) }
+        if heap != 0u64 { let _ = KeptSys.heap_free(heap, 0u32, attr_opt) }
+    }
+
+    let pipe_in_r: u64 = 0u64
+    let pipe_in_w: u64 = 0u64
+    if KeptSys.create_pipe(mut pipe_in_r, mut pipe_in_w, .None, 65536u32) == 0 {
+        let err = KeptSys.last_error()
+        return .Err(pi.core.Error { code: "spawn_error", message: "Cannot create the holder's input pipe (Windows error $err)" })
+    }
+    child_in_read = pipe_in_r
+    parent_in_write = pipe_in_w
+    let pipe_out_r: u64 = 0u64
+    let pipe_out_w: u64 = 0u64
+    if KeptSys.create_pipe(mut pipe_out_r, mut pipe_out_w, .None, 65536u32) == 0 {
+        let err = KeptSys.last_error()
+        return .Err(pi.core.Error { code: "spawn_error", message: "Cannot create the holder's output pipe (Windows error $err)" })
+    }
+    parent_out_read = pipe_out_r
+    child_out_write = pipe_out_w
+    let nul_wide = std.sys.utf8_to_utf16_nul("NUL")
+    err_handle = KeptSys.create_file(nul_wide.view_of(), 0x4000_0000u32, 3u32, .None, 3u32, 0u32, 0u64)
+    if err_handle == 0u64 || err_handle == 0xFFFF_FFFF_FFFF_FFFFu64 {
+        let err = KeptSys.last_error()
+        return .Err(pi.core.Error { code: "spawn_error", message: "Cannot open the holder's null stderr (Windows error $err)" })
+    }
+    if KeptSys.set_handle_information(child_in_read, 1u32, 1u32) == 0
+        || KeptSys.set_handle_information(child_out_write, 1u32, 1u32) == 0
+        || KeptSys.set_handle_information(err_handle, 1u32, 1u32) == 0
+    {
+        let err = KeptSys.last_error()
+        return .Err(pi.core.Error { code: "spawn_error", message: "Cannot make the holder's stdio inheritable (Windows error $err)" })
+    }
+
+    let attr_size: u64 = 0u64
+    let _ = KeptSys.init_attr_list(.None, 1u32, 0u32, mut attr_size)
+    if attr_size == 0u64 {
+        let err = KeptSys.last_error()
+        return .Err(pi.core.Error { code: "spawn_error", message: "Cannot size the holder's handle list (Windows error $err)" })
+    }
+    heap = KeptSys.get_process_heap()
+    if heap == 0u64 {
+        let err = KeptSys.last_error()
+        return .Err(pi.core.Error { code: "spawn_error", message: "Cannot get the process heap (Windows error $err)" })
+    }
+    attr_opt = KeptSys.heap_alloc(heap, 8u32, attr_size)
+    if kept_win_ptr_raw(attr_opt) == 0u64 {
+        let err = KeptSys.last_error()
+        return .Err(pi.core.Error { code: "spawn_error", message: "Cannot allocate the holder's handle list (Windows error $err)" })
+    }
+    if KeptSys.init_attr_list(attr_opt, 1u32, 0u32, mut attr_size) == 0 {
+        let err = KeptSys.last_error()
+        return .Err(pi.core.Error { code: "spawn_error", message: "Cannot initialize the holder's handle list (Windows error $err)" })
+    }
+    attr_live = true
+    let handles: [u64; 3] = [child_in_read, child_out_write, err_handle]
+    let handle_slice: Option<[u64]> = .Some(handles[0u64..3u64])
+    if KeptSys.update_attr(attr_opt, 0u32, 0x0002_0002u64, handle_slice, 24u64, .None, .None) == 0 {
+        let err = KeptSys.last_error()
+        return .Err(pi.core.Error { code: "spawn_error", message: "Cannot set the holder's handle list (Windows error $err)" })
+    }
+
+    let attr_raw = kept_win_ptr_raw(attr_opt)
+    let base_flags: u32 = 0x0008_0000u32 | 0x0000_0008u32 | 0x0000_0200u32
+    let flags: [u32; 2] = [base_flags | 0x0100_0000u32, base_flags]
+    let created = false
+    let last_error = 0u32
+    let proc = KeptWinProcessInfo { h_process: 0u64, h_thread: 0u64, process_id: 0u32, thread_id: 0u32 }
+    for attempt in 0..2u64 {
+        let cmd_u16 = std.sys.utf8_to_utf16_nul(line)
+        let cmd_mut: [u16] = cmd_u16.slice_mut(0u64, cmd_u16.len())
+        let si: [u64; 14] = [0u64; 14]
+        si[0] = 112u64
+        si[7] = 0x0000_0100u64 << 32u64
+        si[10] = child_in_read
+        si[11] = child_out_write
+        si[12] = err_handle
+        si[13] = attr_raw
+        let next = KeptWinProcessInfo { h_process: 0u64, h_thread: 0u64, process_id: 0u32, thread_id: 0u32 }
+        let ok = KeptSys.create_process_w(
+            .None, mut cmd_mut, .None, .None, 1i32, flags[attempt], .None,
+            .Some(system_u16.view_of()), si[0u64..14u64], mut next,
+        )
+        let _keep = cmd_u16.len() + system_u16.len() + handles[0] + handles[1] + handles[2]
+        if ok != 0 {
+            created = true
+            proc = next
+            break
+        }
+        last_error = KeptSys.last_error()
+        if attempt == 0u64 && last_error == 5u32 { continue }
+        break
+    }
+    if !created {
+        return .Err(pi.core.Error { code: "spawn_error", message: "Cannot start pi-env hold (Windows error $last_error)" })
+    }
+    proc_handle = proc.h_process
+    thread_handle = proc.h_thread
+    kept_win_close(thread_handle)
+    thread_handle = 0u64
+    // The child owns its stdio ends now; the parent keeps only the two pipe ends it uses.
+    kept_win_close(child_in_read)
+    child_in_read = 0u64
+    kept_win_close(child_out_write)
+    child_out_write = 0u64
+    kept_win_close(err_handle)
+    err_handle = 0u64
+
+    let wire = request.encode()
+    let wire_bytes = std.bytes.of_str(wire)
+    if !win_write_all(parent_in_write, wire_bytes.view_of()) {
+        return .Err(pi.core.Error { code: "spawn_error", message: "the kept terminal's holder took no request" })
+    }
+    kept_win_close(parent_in_write)
+    parent_in_write = 0u64
+
+    let report_line = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 10 * 1000000000u64
+    let newline = false
+    while !newline {
+        if std.sys.Clock.now() >= deadline { break }
+        let (peeked, available) = win_peek_available(parent_out_read)
+        if peeked == 0 { break }
+        if available == 0u32 {
+            std.sys.Clock.sleep(std.time.Duration { ns: 1000000i64 })
+            continue
+        }
+        let want = pi.min(available.to_u64(), 65536u64)
+        let start = report_line.len()
+        report_line.resize(start + want, 0u8)
+        let chunk_opt: Option<[u8]> = .Some(report_line.slice_mut(start, start + want))
+        let got_opt: Option<KeptWinU32Out> = .Some(KeptWinU32Out { value: 0u32 })
+        let ok = KeptSys.read_file(kept_win_opt_ptr(parent_out_read), mut chunk_opt, want.to_u32(), mut got_opt, .None)
+        let got = kept_win_u32_value(got_opt)
+        if ok == 0 || got == 0u32 {
+            report_line.truncate(start)
+            break
+        }
+        report_line.truncate(start + got.to_u64())
+        for b in report_line.view_of() { if b == 10u8 { newline = true; break } }
+    }
+    kept_win_close(parent_out_read)
+    parent_out_read = 0u64
+
+    let end = report_line.len()
+    for i in 0..report_line.len() {
+        if report_line.byte(i) == 10u8 { end = i; break }
+    }
+    let report = std.json.Value.parse_bytes(report_line.view_range(0u64, end)) ?? .Null
+    let pid_value = pi.field(report, "pid")
+    if pid_value.as_u64() is .None {
+        let error = pi.field(report, "error")
+        if error.is_object() {
+            let code = pi.text(error, "code", "spawn_error")
+            let message = pi.text(error, "message", "")
+            return .Err(pi.core.Error { code, message })
+        }
+        return .Err(pi.core.Error { code: "spawn_error", message: "the kept terminal's holder did not start" })
+    }
+    if attr_live { KeptSys.delete_attr_list(attr_opt) }
+    attr_live = false
+    if heap != 0u64 { let _ = KeptSys.heap_free(heap, 0u32, attr_opt) }
+    heap = 0u64
+    let process = proc_handle
+    proc_handle = 0u64
+    .Ok(KeptWinHolder { process })
+}

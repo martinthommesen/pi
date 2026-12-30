@@ -1,0 +1,615 @@
+// Daemon side of kept terminals: start, attach, list, close and relay attachments.
+namespace pi.env
+
+pub struct KeptAttachment {
+    pub id: u32,
+    pub kept: str,
+    priv conn: Conn,
+    priv exit: Option<u64> = .None,
+    pub ended: bool = false,
+    priv asking: Vec<u32> = Vec.new<u32>(),
+}
+
+pub struct KeptClose {
+    pub id: u32,
+    priv conn: Conn,
+    priv deadline_ns: u64,
+}
+
+priv fn kept_error(code: str, message: str) -> pi.core.Error {
+    pi.core.Error { code: code.clone(), message: message.clone() }
+}
+
+/// Wait for the next frame on a non-blocking connection, flushing queued bytes and respecting `timeout_ms`.
+pub fn next_frame_wait(mut c: Conn, timeout_ms: i32) -> Result<Frame, pi.core.Error>
+    needs { std.os.Libc, std.sys.Clock, KeptSys }
+{
+    let deadline = std.sys.Clock.now() + timeout_ms.to_u64() * 1000000
+    loop {
+        if c.next() is .Some(f) { return .Ok(f) }
+        let flushed = c.flush()
+        if flushed < 0 { return .Err(kept_error("ECONNRESET", "the kept terminal's holder ended")) }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return .Err(kept_error("ETIMEDOUT", "the kept terminal's holder did not answer")) }
+        let rem = ((deadline - now) / 1000000).to_i32()
+        let rem_ms = if rem < 1 { 1i32 } else if rem > 1000 { 1000i32 } else { rem }
+        if flushed > 0 {
+            if !c.wait_writable(rem_ms) { continue }
+        } else {
+            if !c.wait_readable(rem_ms) { continue }
+            let n = c.read_some()
+            if n == -2 { return .Err(kept_error("ECONNRESET", "the kept terminal's holder ended")) }
+            if n == 0 { return .Err(kept_error("ECONNRESET", "the kept terminal's holder ended")) }
+        }
+    }
+}
+
+priv fn ask(mut c: Conn, f: Frame, timeout_ms: i32) -> Result<Frame, pi.core.Error>
+    needs { std.os.Libc, std.sys.Clock, KeptSys }
+{
+    if !c.queue(f) { return .Err(kept_error("EINVAL", "Cannot encode terminal request")) }
+    let reply_frame = match next_frame_wait(mut c, timeout_ms) { .Ok(frame) => frame, .Err(e) => return .Err(e) }
+    if reply_frame.kind == ERROR {
+        let code = pi.text(reply_frame.json, "code", "unknown")
+        let message = pi.text(reply_frame.json, "message", "")
+        return .Err(kept_error(code, message))
+    }
+    .Ok(reply_frame)
+}
+
+/// Connect to a kept terminal's holder; a missing or refusing holder is `ENOENT` and its files are removed.
+pub fn open_holder(scope: str, id: str) -> Result<(str, Conn), pi.core.Error>
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, KeptSys, std.sys.Unix }
+{
+    if !valid_id(id) { return .Err(kept_error("ENOENT", "no kept terminal with this id")) }
+    let folder = match try scope_folder(scope, false) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e),
+    }
+    let folder = match folder {
+        .Some(f) => f
+        .None => return .Err(kept_error("ENOENT", "no kept terminal with this id")),
+    }
+    let conn = match Conn.connect(socket_path(folder, id)) {
+        .Ok(c) => c
+        .Err(e) => {
+            if e.code == "ENOENT" {
+                remove_files(folder, id)
+                return .Err(kept_error("ENOENT", "no kept terminal with this id"))
+            }
+            return .Err(e)
+        }
+    }
+    .Ok((folder, conn))
+}
+
+priv fn spawn_holder(folder: str, id: str, request: std.json.Value) -> Result<std.sys.IoChild, pi.core.Error>
+    needs { std.sys.Process, std.sys.Clock }
+{
+    let path = match try std.sys.Process.self_path() {
+        .Ok(p) => p
+        .Err(e) => return .Err(kept_error("spawn_error", "Cannot locate pi-env: ${e.kind.message()}")),
+    }
+    let command = std.sys.argv_command([path, "hold", folder.clone(), id.clone()])
+    command.cwd = "/"
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true,
+    }
+    let child = match try std.sys.spawn_io(command, options) {
+        .Ok(c) => c
+        .Err(e) => return .Err(kept_error("spawn_error", e.kind.message())),
+    }
+    let wire = request.encode()
+    if (try child.write_all(std.bytes.of_str(wire).view_of())) is .Err(e) {
+        child.abort()
+        return .Err(kept_error("spawn_error", e.kind.message()))
+    }
+    child.close_stdin()
+    let line = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 10 * 1000000000
+    let newline = false
+    while !newline {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            child.abort()
+            return .Err(kept_error("spawn_error", "the kept terminal's holder did not start"))
+        }
+        let wait = pi.min(deadline - now, 500 * 1000000)
+        match try child.read_stdout_within(mut line, wait) {
+            .Ok(n) => {
+                if n == 0 { break }
+                for b in line.view_of() { if b == 10 { newline = true; break } }
+            }
+            .Err(e) => {
+                if e.kind == .TimedOut { continue }
+                child.abort()
+                return .Err(kept_error("spawn_error", e.kind.message()))
+            }
+        }
+    }
+    let end = line.len()
+    for i in 0..line.len() {
+        if line.byte(i) == 10 { end = i; break }
+    }
+    let report = std.json.Value.parse_bytes(line.view_range(0, end)) ?? .Null
+    let pid_value = pi.field(report, "pid")
+    if pid_value.as_u64() is .Some(_) { return .Ok(child) }
+    let error = pi.field(report, "error")
+    if error.is_object() {
+        let code = pi.text(error, "code", "spawn_error")
+        let message = pi.text(error, "message", "")
+        child.abort()
+        return .Err(kept_error(code, message))
+    }
+    child.abort()
+    .Err(kept_error("spawn_error", "the kept terminal's holder did not start"))
+}
+
+/// Start a holder for `pty` with `keep`, then attach to it from offset 0.
+pub fn kept_start(id: u32, json: std.json.Value, mut spawns: Vec<std.sys.IoChild>, mut win_spawns: Vec<KeptWinHolder>) -> Result<(Frame, KeptAttachment), pi.core.Error>
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, KeptSys, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Process }
+{
+    let scope = match pi.field(pi.field(json, "keep"), "scope").as_str() {
+        .Some(s) => s.clone()
+        .None => return .Err(kept_error("EINVAL", "missing field scope")),
+    }
+    match validate_tty_request(json) {
+        .Ok(_) => ()
+        .Err(e) => return .Err(e),
+    }
+    let folder = scope_path(scope)
+    let kept_id = match try new_id() {
+        .Ok(v) => v
+        .Err(e) => return .Err(e),
+    }
+    match try check_address(folder, kept_id) {
+        .Ok(_) => ()
+        .Err(e) => return .Err(e),
+    }
+    if std.os.target() is .Windows {
+        match spawn_holder_windows(folder, kept_id, json) {
+            .Ok(c) => win_spawns.push(c)
+            .Err(e) => return .Err(e),
+        }
+    } else {
+        let child = match spawn_holder(folder, kept_id, json) {
+            .Ok(c) => c
+            .Err(e) => return .Err(e),
+        }
+        spawns.push_linear(move child)
+    }
+    let conn = match Conn.connect(socket_path(folder, kept_id)) {
+        .Ok(c) => c
+        .Err(e) => return .Err(kept_error("spawn_error", "the kept terminal's holder does not answer: ${e.message}")),
+    }
+    let attach = Frame {
+        kind: REQUEST, id: 0,
+        json: pi.obj([
+            ("protocol", pi.number(KEPT_PROTOCOL)), ("scope", .Str(scope.clone())),
+            ("op", .Str("attach")), ("from", pi.number(0)),
+        ]),
+    }
+    if !conn.queue(attach) {
+        conn.close()
+        return .Err(kept_error("spawn_error", "the kept terminal's holder does not answer"))
+    }
+    let first = match next_frame_wait(mut conn, 10000) {
+        .Ok(f) => f
+        .Err(e) => {
+            conn.close()
+            return .Err(kept_error("spawn_error", e.message))
+        },
+    }
+    if first.kind == ERROR {
+        let code = pi.text(first.json, "code", "spawn_error")
+        let message = pi.text(first.json, "message", "")
+        conn.close()
+        return .Err(kept_error(code, message))
+    }
+    let pid = pi.count(first.json, "pid")
+    let started = Frame {
+        kind: EVENT, id,
+        json: pi.obj([("kind", .Str("started")), ("pid", pi.number(pid)), ("kept", .Str(kept_id.clone()))]),
+    }
+    .Ok((started, KeptAttachment { id, kept: kept_id, conn }))
+}
+
+/// `ptyAttach`: connect to a kept terminal from `from` and relay its `attached` event.
+pub fn kept_attach(id: u32, json: std.json.Value) -> Result<(Frame, KeptAttachment), pi.core.Error>
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, KeptSys, std.sys.Unix, std.sys.Clock }
+{
+    let scope = match pi.field(json, "scope").as_str() {
+        .Some(s) => s.clone()
+        .None => return .Err(kept_error("EINVAL", "missing field scope")),
+    }
+    let kept_id = match pi.field(json, "id").as_str() {
+        .Some(s) => s.clone()
+        .None => return .Err(kept_error("EINVAL", "missing field id")),
+    }
+    let from = pi.count(json, "from")
+    let (_, conn) = match open_holder(scope, kept_id) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e),
+    }
+    let attach = Frame {
+        kind: REQUEST, id: 0,
+        json: pi.obj([
+            ("protocol", pi.number(KEPT_PROTOCOL)), ("scope", .Str(scope.clone())),
+            ("op", .Str("attach")), ("from", pi.number(from)),
+        ]),
+    }
+    if !conn.queue(attach) {
+        conn.close()
+        return .Err(kept_error("ECONNRESET", "Cannot encode terminal request"))
+    }
+    let first = match next_frame_wait(mut conn, 10000) {
+        .Ok(f) => f
+        .Err(e) => {
+            conn.close()
+            return .Err(e)
+        },
+    }
+    if first.kind == ERROR {
+        let code = pi.text(first.json, "code", "unknown")
+        let message = pi.text(first.json, "message", "")
+        conn.close()
+        return .Err(kept_error(code, message))
+    }
+    let event = Frame { kind: EVENT, id, json: first.json }
+    .Ok((event, KeptAttachment { id, kept: kept_id, conn }))
+}
+
+/// `ptyList`: the scope's kept terminals, oldest first.
+pub fn kept_list(json: std.json.Value) -> Result<std.json.Value, pi.core.Error>
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, KeptSys, std.sys.Unix, std.sys.Clock }
+{
+    let scope = match pi.field(json, "scope").as_str() {
+        .Some(s) => s.clone()
+        .None => return .Err(kept_error("EINVAL", "missing field scope")),
+    }
+    let terminals = Vec.new<std.json.Value>()
+    let folder = match try scope_folder(scope, false) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e),
+    }
+    if folder is .Some(dir) {
+        for terminal_id in folder_ids(dir) {
+            let conn = match Conn.connect(socket_path(dir, terminal_id)) {
+                .Ok(c) => c
+                .Err(e) => {
+                    if e.code == "ENOENT" { remove_files(dir, terminal_id) }
+                    continue
+                }
+            }
+            let info_request = Frame {
+                kind: REQUEST, id: 1,
+                json: pi.obj([
+                    ("protocol", pi.number(KEPT_PROTOCOL)), ("scope", .Str(scope.clone())), ("op", .Str("info")),
+                ]),
+            }
+            let result = ask(mut conn, info_request, KEPT_INFO_LIMIT_MS)
+            conn.close()
+            match result {
+                .Ok(f) => {
+                    if f.json.is_object() { terminals.push(f.json) }
+                }
+                .Err(_) => ()
+            }
+        }
+    }
+    // Stable insertion sort by startedAt (oldest first).
+    let i: u64 = 1
+    while i < terminals.len() {
+        let item = terminals[i].clone()
+        let key = pi.count(item, "startedAt")
+        let j = i
+        while j > 0 && pi.count(terminals[j - 1], "startedAt") > key {
+            terminals[j] = terminals[j - 1].clone()
+            j -= 1
+        }
+        terminals[j] = item
+        i += 1
+    }
+    .Ok(pi.obj([("terminals", pi.array(move terminals))]))
+}
+
+/// `ptyClose`: queue the close request; the daemon pumps the answer without blocking other terminals.
+pub fn kept_close_start(id: u32, json: std.json.Value) -> Result<KeptClose, pi.core.Error>
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, KeptSys, std.sys.Unix, std.sys.Clock }
+{
+    let scope = match pi.field(json, "scope").as_str() {
+        .Some(s) => s.clone()
+        .None => return .Err(kept_error("EINVAL", "missing field scope")),
+    }
+    let kept_id = match pi.field(json, "id").as_str() {
+        .Some(s) => s.clone()
+        .None => return .Err(kept_error("EINVAL", "missing field id")),
+    }
+    let (_, conn) = match open_holder(scope, kept_id) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e),
+    }
+    let request = Frame {
+        kind: REQUEST, id: 1,
+        json: pi.obj([
+            ("protocol", pi.number(KEPT_PROTOCOL)), ("scope", .Str(scope.clone())), ("op", .Str("close")),
+        ]),
+    }
+    if !conn.queue(request) {
+        conn.close()
+        return .Err(kept_error("ECONNRESET", "Cannot encode terminal request"))
+    }
+    let deadline_ns = std.sys.Clock.now() + KEPT_CLOSE_LIMIT_MS.to_u64() * 1000000
+    .Ok(KeptClose { id, conn, deadline_ns })
+}
+
+/// Relay pending close answers from holders; a close waits while the daemon keeps draining attachments.
+pub fn kept_close_poll(mut closes: Vec<KeptClose>, now: u64) -> Vec<Frame> needs { std.os.Libc, KeptSys } {
+    let out = Vec.new<Frame>()
+    let i = closes.len()
+    while i > 0 {
+        i -= 1
+        if i >= closes.len() { continue }
+        let finish = false
+        let frame: Option<Frame> = .None
+        let flushed = closes[i].conn.flush()
+        if flushed < 0 {
+            frame = .Some(problem(closes[i].id, "ECONNRESET", "the kept terminal's holder ended"))
+            finish = true
+        } else {
+            let reads: u64 = 0
+            while reads < 8 {
+                let n = closes[i].conn.read_some()
+                if n <= 0 { break }
+                reads += 1
+            }
+            loop {
+                let next = closes[i].conn.next()
+                if next is .None { break }
+                if next is .Some(f) {
+                    if f.kind == ERROR {
+                        let code = pi.text(f.json, "code", "unknown")
+                        let message = pi.text(f.json, "message", "")
+                        frame = .Some(problem(closes[i].id, code, message))
+                        finish = true
+                        break
+                    }
+                    if f.kind == RESULT {
+                        frame = .Some(reply(closes[i].id, f.json))
+                        finish = true
+                        break
+                    }
+                }
+            }
+            if !finish && (closes[i].conn.eof || closes[i].conn.bad) {
+                frame = .Some(problem(closes[i].id, "ECONNRESET", "the kept terminal's holder ended"))
+                finish = true
+            }
+            if !finish && now >= closes[i].deadline_ns {
+                frame = .Some(problem(closes[i].id, "ETIMEDOUT", "the kept terminal's holder did not answer"))
+                finish = true
+            }
+        }
+        if frame is .Some(f) { out.push(f) }
+        if finish {
+            closes[i].conn.close()
+            let _ = closes.try_remove(i)
+        }
+    }
+    out
+}
+
+pub fn kept_close_all_pending(mut closes: Vec<KeptClose>) needs { std.os.Libc, KeptSys } {
+    for i in 0..closes.len() {
+        closes[i].conn.close()
+    }
+    closes.clear()
+}
+
+/// Queue terminal input for an attachment.
+pub fn kept_write(mut a: KeptAttachment, payload: [u8]) -> Result<(), pi.core.Error> {
+    if a.ended { return .Err(kept_error("EBADF", "the terminal has ended")) }
+    let f = Frame { kind: REQUEST, id: 0, json: pi.obj([("op", .Str("write"))]), payload: payload.to_vec() }
+    if !a.conn.queue(f) { return .Err(kept_error("EBADF", "the terminal has ended")) }
+    .Ok(())
+}
+
+pub fn kept_resize(mut a: KeptAttachment, cols: u64, rows: u64) -> Result<(), pi.core.Error> {
+    if a.ended { return .Err(kept_error("EBADF", "the terminal has ended")) }
+    let f = Frame {
+        kind: REQUEST, id: 0,
+        json: pi.obj([("op", .Str("resize")), ("cols", pi.number(cols)), ("rows", pi.number(rows))]),
+    }
+    if !a.conn.queue(f) { return .Err(kept_error("EBADF", "the terminal has ended")) }
+    .Ok(())
+}
+
+pub fn kept_foreground(mut a: KeptAttachment, request_id: u32) -> Result<(), pi.core.Error> {
+    if a.ended { return .Err(kept_error("EBADF", "the terminal has ended")) }
+    let f = Frame { kind: REQUEST, id: request_id, json: pi.obj([("op", .Str("foreground"))]) }
+    if !a.conn.queue(f) { return .Err(kept_error("EBADF", "the terminal has ended")) }
+    a.asking.push(request_id)
+    .Ok(())
+}
+
+pub fn kept_index(kepts: Vec<KeptAttachment>, id: u32) -> Option<u64> {
+    for i in 0..kepts.len() {
+        if kepts[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn kept_is_ended(kepts: Vec<KeptAttachment>, index: u64) -> bool {
+    if index >= kepts.len() { return true }
+    kepts[index].ended
+}
+
+/// Write queued requests and relay holder frames; finished attachments leave result/error frames.
+pub fn kept_pump(mut kepts: Vec<KeptAttachment>) -> Vec<Frame> needs { std.os.Libc, KeptSys } {
+    let out = Vec.new<Frame>()
+    let i = kepts.len()
+    while i > 0 {
+        i -= 1
+        if i >= kepts.len() { continue }
+        let flushed = kepts[i].conn.flush()
+        if flushed < 0 {
+            finish_kept(mut kepts, i, mut out)
+            continue
+        }
+        let reads: u64 = 0
+        while reads < 8 {
+            let n = kepts[i].conn.read_some()
+            if n <= 0 { break }
+            reads += 1
+        }
+        let closed = kepts[i].conn.eof || kepts[i].conn.bad
+        loop {
+            let frame = kepts[i].conn.next()
+            if frame is .None { break }
+            if frame is .Some(f) {
+                if f.kind == EVENT && pi.text(f.json, "kind") == "output" {
+                    out.push(Frame { kind: EVENT, id: kepts[i].id, json: f.json, payload: f.payload })
+                } else if f.kind == EVENT && pi.text(f.json, "kind") == "ended" {
+                    kepts[i].ended = true
+                    kepts[i].exit = .Some(pi.count(f.json, "exitCode"))
+                } else if f.kind == RESULT || f.kind == ERROR {
+                    let asked = false
+                    for k in 0..kepts[i].asking.len() {
+                        if kepts[i].asking[k] == f.id { asked = true }
+                    }
+                    if asked {
+                        let keep = Vec.new<u32>()
+                        for k in 0..kepts[i].asking.len() {
+                            if kepts[i].asking[k] != f.id { keep.push(kepts[i].asking[k]) }
+                        }
+                        kepts[i].asking = keep
+                        out.push(f)
+                    }
+                }
+            }
+        }
+        if closed { finish_kept(mut kepts, i, mut out) }
+    }
+    out
+}
+
+priv fn finish_kept(mut kepts: Vec<KeptAttachment>, index: u64, mut out: Vec<Frame>) needs { std.os.Libc, KeptSys } {
+    if index >= kepts.len() { return }
+    let exit = kepts[index].exit
+    let id = kepts[index].id
+    let asking = std.mem.replace<Vec<u32>>(mut kepts[index].asking, Vec.new<u32>())
+    kepts[index].conn.close()
+    let _ = kepts.try_remove(index)
+    for asked in asking {
+        out.push(problem(asked, "EBADF", "the terminal has ended"))
+    }
+    if exit is .Some(code) {
+        out.push(reply(id, pi.obj([("exitCode", pi.number(code))])))
+    } else {
+        out.push(problem(id, "ECONNRESET", "the kept terminal's holder ended before its program"))
+    }
+}
+
+/// Detach one attachment (cancellation); the program keeps running.
+pub fn kept_cancel(mut kepts: Vec<KeptAttachment>, id: u32) -> (bool, Vec<Frame>) needs { std.os.Libc, KeptSys } {
+    let out = Vec.new<Frame>()
+    let index = kept_index(kepts, id)
+    if index is .Some(i) {
+        let asking = std.mem.replace<Vec<u32>>(mut kepts[i].asking, Vec.new<u32>())
+        kepts[i].conn.close()
+        let _ = kepts.try_remove(i)
+        for asked in asking {
+            out.push(problem(asked, "EBADF", "the terminal has ended"))
+        }
+        return (true, out)
+    }
+    (false, out)
+}
+
+pub fn kept_close_all(mut kepts: Vec<KeptAttachment>) needs { std.os.Libc, KeptSys } {
+    for i in 0..kepts.len() {
+        kepts[i].conn.close()
+    }
+    kepts.clear()
+}
+
+priv fn disown(move child: std.sys.IoChild) needs { std.sys.Process } {
+    match child.detach() {
+        .Ok(_) => ()
+        .Err(e) => {
+            let std.sys.IoDetachError { child: held, .. } = move e
+            held.abort()
+        }
+    }
+}
+
+/// Reap holder processes that exited; live holders stay owned by the daemon.
+pub fn kept_reap(mut spawns: Vec<std.sys.IoChild>, mut win_spawns: Vec<KeptWinHolder>) needs { std.sys.Process, KeptSys } {
+    let i = spawns.len_linear()
+    while i > 0 {
+        i -= 1
+        if i >= spawns.len_linear() { continue }
+        let done = match try spawns[i].try_wait() {
+            .Ok(v) => v.is_some()
+            .Err(_) => true,
+        }
+        if done {
+            if move spawns.try_remove(i) is .Some(child) {
+                disown(move child)
+            }
+        }
+    }
+    let wi = win_spawns.len()
+    while wi > 0 {
+        wi -= 1
+        if wi >= win_spawns.len() { continue }
+        if win_holder_done(win_spawns[wi]) {
+            if win_spawns.try_remove(wi) is .Some(h) {
+                win_holder_close(h)
+            }
+        }
+    }
+}
+
+/// Let every holder outlive the daemon connection that started it.
+pub fn kept_release(move spawns: Vec<std.sys.IoChild>, move win_spawns: Vec<KeptWinHolder>) needs { std.sys.Process, KeptSys } {
+    Vec.drain_with<std.sys.IoChild>(move spawns) { move child => disown(move child) }
+    for i in 0..win_spawns.len() {
+        win_holder_close(win_spawns[i])
+    }
+}
+
+/// `pty` with keep, `ptyAttach` and `ptyList` answered for one daemon request.
+pub fn kept_message(mut kepts: Vec<KeptAttachment>, mut spawns: Vec<std.sys.IoChild>, mut win_spawns: Vec<KeptWinHolder>, f: Frame, op: str) -> Option<Vec<Frame>>
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, KeptSys, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Process }
+{
+    let out = Vec.new<Frame>()
+    if op == "pty" && pi.has(f.json, "keep") {
+        match kept_start(f.id, f.json, mut spawns, mut win_spawns) {
+            .Ok((started, attachment)) => {
+                kepts.push(attachment)
+                out.push(started)
+            }
+            .Err(e) => out.push(problem(f.id, if e.code.is_empty() { "unknown" } else { e.code.clone() }, e.message)),
+        }
+        return .Some(out)
+    }
+    if op == "ptyAttach" {
+        match kept_attach(f.id, f.json) {
+            .Ok((event, attachment)) => {
+                kepts.push(attachment)
+                out.push(event)
+            }
+            .Err(e) => out.push(problem(f.id, if e.code.is_empty() { "unknown" } else { e.code.clone() }, e.message)),
+        }
+        return .Some(out)
+    }
+    if op == "ptyList" {
+        match kept_list(f.json) {
+            .Ok(value) => out.push(reply(f.id, value))
+            .Err(e) => out.push(problem(f.id, if e.code.is_empty() { "unknown" } else { e.code.clone() }, e.message)),
+        }
+        return .Some(out)
+    }
+    .None
+}

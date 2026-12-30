@@ -1,0 +1,276 @@
+// Kept terminals: shared placement, bounded replay ring and request checks.
+// A holder process owns the program and its output; daemons connect to it per attachment.
+namespace pi.env
+
+pub const KEPT_PROTOCOL: u64 = 1
+pub const KEPT_RING_BYTES: u64 = 4 * 1024 * 1024
+pub const KEPT_CHUNK: u64 = 256 * 1024
+pub const KEPT_ENDED_LIFETIME_NS: u64 = 24 * 60 * 60 * 1000000000
+pub const KEPT_CHECK_INTERVAL_NS: u64 = 5 * 1000000000
+pub const KEPT_EXIT_GRACE_NS: u64 = 100 * 1000000
+pub const KEPT_KILL_LIMIT_NS: u64 = 10 * 1000000000
+pub const KEPT_DRAIN_LIMIT_NS: u64 = 5 * 1000000000
+pub const KEPT_INFO_LIMIT_MS: i32 = 5000
+pub const KEPT_CLOSE_LIMIT_MS: i32 = 30000
+
+priv const ID_ALPHABET: str = "abcdefghijklmnopqrstuvwxyz234567"
+priv const ID_LENGTH: u64 = 12
+priv const HASH_LENGTH: u64 = 12
+priv const LONGEST_BELOW: u64 = 1 + HASH_LENGTH + 1 + ID_LENGTH + 5
+
+/// The last `KEPT_RING_BYTES` of output and the absolute offset of its first byte.
+pub struct Ring {
+    priv data: std.bytes.Bytes = std.bytes.Bytes.new(),
+    start: u64 = 0,
+}
+
+pub fn Ring.new() -> Ring { Ring {} }
+
+pub fn Ring.end(r: Ring) -> u64 { r.start + r.data.len() }
+
+pub fn Ring.push(mut r: Ring, bytes: [u8]) {
+    if bytes.is_empty() { return }
+    r.data.push_bytes(bytes)
+    let len = r.data.len()
+    if len > KEPT_RING_BYTES {
+        let drop = len - KEPT_RING_BYTES
+        r.data.consume(drop)
+        r.start += drop
+    }
+}
+
+/// Up to `KEPT_CHUNK` bytes from `offset`, which must be within the ring.
+pub fn Ring.read(r: Ring, offset: u64) -> Vec<u8> {
+    let from = offset - r.start
+    let to = pi.min(from + KEPT_CHUNK, r.data.len())
+    if from >= to { return Vec.new<u8>() }
+    r.data.view_range(from, to).to_vec()
+}
+
+/// The scope's private runtime folder and a holder's files in it.
+pub fn scope_path(scope: str) -> str needs { std.sys.Env, std.os.Libc, KeptSys } {
+    let name = "pi-env-${user_tag()}"
+    join(join(kept_temp_folder(1 + name.len() + LONGEST_BELOW), name), scope_hash(scope))
+}
+
+priv fn kept_temp_folder(longest: u64) -> str needs { std.sys.Env, std.os.Libc, KeptSys } {
+    let usual = std.sys.temp_dir()
+    if std.os.target() is .MacOs {
+        let limit: u64 = 104
+        if usual.len() + longest < limit { return usual }
+        if kept_user_temp() is .Some(short) { return short }
+    }
+    usual
+}
+
+priv fn scope_hash(scope: str) -> str {
+    let digest = std.enc.hex_str(std.crypto.sha256(scope))
+    digest[0..12].clone()
+}
+
+pub fn user_tag() -> str needs { std.os.Libc, KeptSys } {
+    if std.os.target() is .Windows {
+        let sid = user_sid_text() ?? ""
+        let digest = std.enc.hex_str(std.crypto.sha256(sid))
+        return digest[0..12].clone()
+    }
+    "${std.os.current_euid() ?? 0}"
+}
+
+pub fn new_id() -> str needs { std.sys.Random } fails { pi.core.Error } {
+    let bytes = std.sys.Random.bytes(ID_LENGTH) catch { std.os.Errno { .. } => fail pi.core.Error { code: "EIO", message: "No random source" } }
+    let out = std.bytes.Bytes.with_capacity(ID_LENGTH)
+    for b in bytes { out.push_byte(ID_ALPHABET.byte(b.to_u64() % 32)) }
+    out.to_str() ?? ""
+}
+
+pub fn valid_id(id: str) -> bool {
+    if id.len() != ID_LENGTH { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if b < 97 || b > 122 {
+            if b < 50 || b > 55 { return false }
+        }
+    }
+    true
+}
+
+/// Whether a folder is a private directory of this user.
+pub fn is_private(path: str) -> bool needs { std.os.Libc, std.sys.Fs } {
+    if std.os.target() is .Windows {
+        let stat = match try std.sys.Fs.lstat(path) {
+            .Err(_) => return false
+            .Ok(s) => s,
+        }
+        return stat.kind == .Dir
+    }
+    let stat = match try std.os.lstat(path) {
+        .Err(_) => return false
+        .Ok(s) => s,
+    }
+    if std.sys.stat_mode(stat) & 0o170000 != 0o040000 { return false }
+    let uid = std.sys.stat_uid(stat)
+    let mine = std.os.current_euid() ?? 0
+    uid == mine && (std.sys.stat_mode(stat) & 0o077) == 0
+}
+
+/// The private folder of `scope`'s kept terminals, creating it when asked.
+pub fn scope_folder(scope: str, create: bool) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, KeptSys } fails { pi.core.Error } {
+    let root = kept_runtime_folder()
+    if !private_folder(root, create)? { return .None }
+    let folder = join(root, scope_hash(scope))
+    if !private_folder(folder, create)? { return .None }
+    .Some(folder)
+}
+
+priv fn kept_runtime_folder() -> str needs { std.sys.Env, std.os.Libc, KeptSys } {
+    let name = "pi-env-${user_tag()}"
+    join(kept_temp_folder(1 + name.len() + LONGEST_BELOW), name)
+}
+
+priv fn private_folder(path: str, create: bool) -> bool needs { std.sys.Fs, std.os.Libc } fails { pi.core.Error } {
+    if create {
+        match try std.sys.Fs.create_dir_mode(path, 0o700) {
+            .Ok(_) => ()
+            .Err(e) => {
+                if e.kind != .Exists { fail pi.core.Error { code: io_code(e.kind), message: "${e.kind.message()}: $path" } }
+            }
+        }
+    }
+    if std.os.target() is .Windows {
+        let stat = match try std.sys.Fs.lstat(path) {
+            .Ok(s) => s,
+            .Err(e) => {
+                if e.kind == .NotFound { return false }
+                fail pi.core.Error { code: io_code(e.kind), message: "${e.kind.message()}: $path" }
+            }
+        }
+        if stat.kind != .Dir {
+            fail pi.core.Error { code: "EACCES", message: "Refusing the kept terminals' folder $path: it must be a directory owned by this user with mode 0700" }
+        }
+        return true
+    }
+    let stat = match try std.os.lstat(path) {
+        .Ok(s) => s,
+        .Err(e) => {
+            if e.code == std.os.ENOENT { return false }
+            let io = std.sys.io_of(e.code, path)
+            fail pi.core.Error { code: io_code(io.kind), message: "${io.kind.message()}: $path" }
+        }
+    }
+    if std.sys.stat_mode(stat) & 0o170000 != 0o040000 {
+        fail pi.core.Error { code: "EACCES", message: "Refusing the kept terminals' folder $path: it must be a directory owned by this user with mode 0700" }
+    }
+    let uid = std.sys.stat_uid(stat)
+    let mine = std.os.current_euid() ?? 0
+    if uid != mine || (std.sys.stat_mode(stat) & 0o077) != 0 {
+        fail pi.core.Error { code: "EACCES", message: "Refusing the kept terminals' folder $path: it must be a directory owned by this user with mode 0700" }
+    }
+    true
+}
+
+pub fn claim_folder(folder: str, scope: str) -> Result<(), pi.core.Error> needs { std.sys.Env, std.sys.Fs, std.os.Libc, KeptSys } {
+    let i: u64 = 0
+    while i < 16 {
+        i += 1
+        let checked = match try scope_folder(scope, true) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e),
+        }
+        if checked is .Some(path) {
+            if path == folder { return .Ok(()) }
+            return .Err(pi.core.Error { code: "EINVAL", message: "wrong folder for the terminal's scope" })
+        }
+    }
+    .Err(pi.core.Error { code: "EIO", message: "Cannot create the kept terminals' folder" })
+}
+
+pub fn metadata_path(folder: str, id: str) -> str { join(folder, "$id.json") }
+pub fn metadata_draft(folder: str, id: str) -> str { join(folder, "$id.temp") }
+pub fn socket_path(folder: str, id: str) -> str { join(folder, "$id.sock") }
+pub fn socket_draft(folder: str, id: str) -> str { join(folder, "$id.bind") }
+
+/// Remove a holder's socket and metadata, then its scope folder when empty.
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    match try std.sys.Fs.remove(path) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+}
+
+pub fn remove_files(folder: str, id: str) needs { std.sys.Fs, std.os.Libc } {
+    if !(std.os.target() is .Windows) {
+        remove_quiet(socket_path(folder, id))
+        remove_quiet(socket_draft(folder, id))
+    }
+    remove_quiet(metadata_path(folder, id))
+    remove_quiet(metadata_draft(folder, id))
+    remove_quiet(folder)
+}
+
+/// The ids with files in a scope folder, sorted.
+pub fn folder_ids(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let ids = Vec.new<str>()
+    let entries = std.sys.Fs.list(folder) ?? Vec.new<std.sys.DirEntry>()
+    for entry in entries {
+        let name = entry.name
+        let dot = match try name.find(".") { .Ok(i) => i, .Err(_) => continue }
+        let id = name[0..dot]
+        let ext = name[dot + 1..name.len()]
+        if (ext == "sock" || ext == "json") && valid_id(id) && !ids.contains(id) {
+            ids.push(id.clone())
+        }
+    }
+    ids.sort()
+    ids
+}
+
+pub fn check_address(folder: str, id: str) needs { std.os.Libc, KeptSys } fails { pi.core.Error } {
+    if std.os.target() is .Windows { return }
+    let path = socket_path(folder, id)
+    let limit: u64 = if std.os.target() is .MacOs { 104 } else { 108 }
+    if path.len() >= limit {
+        fail pi.core.Error { code: "ENAMETOOLONG", message: "The socket path $path is longer than this system allows (${limit - 1} bytes); set a shorter TMPDIR" }
+    }
+}
+
+/// Check the `pty` fields a holder starts with before binding or spawning anything.
+pub fn validate_tty_request(json: std.json.Value) -> Result<(), pi.core.Error> needs { std.sys.Fs, std.sys.Env } {
+    let cwd = pi.text(json, "cwd")
+    if cwd.is_empty() { return .Err(pi.core.Error { code: "EINVAL", message: "terminal command or directory" }) }
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cwd)) {
+        .Err(e) => return .Err(pi.core.Error { code: "spawn_error", message: "Working directory does not exist: $cwd" }),
+        .Ok(st) => if st.kind != .Dir { return .Err(pi.core.Error { code: "spawn_error", message: "Working directory does not exist: $cwd" }) },
+    }
+    let argv = if pi.has(json, "argv") { pi.string_list(pi.field(json, "argv")) } else { tty_shell(pi.field(json, "env")) }
+    if argv.is_empty() { return .Err(pi.core.Error { code: "EINVAL", message: "terminal command or directory" }) }
+    let env = pi.field(json, "env")
+    for key in pi.keys(env) {
+        if pi.field(env, key).as_str() is .None {
+            return .Err(pi.core.Error { code: "EINVAL", message: "terminal environment" })
+        }
+    }
+    let rows = pi.count(json, "rows")
+    let cols = pi.count(json, "cols")
+    if rows < 1 || cols < 1 || rows > 32767 || cols > 32767 {
+        return .Err(pi.core.Error { code: "EINVAL", message: "terminal dimensions" })
+    }
+    .Ok(())
+}
+
+pub fn info_json(id: str, pid: u32, tag: std.json.Value, cols: u64, rows: u64, started_at: u64, end: u64, exit: Option<u64>) -> std.json.Value {
+    pi.obj([
+        ("id", .Str(id.clone())), ("pid", pi.number(pid.to_u64())), ("tag", tag.clone()),
+        ("cols", pi.number(cols)), ("rows", pi.number(rows)), ("startedAt", pi.number(started_at)),
+        ("end", pi.number(end)), ("exitCode", if exit is .Some(code) { pi.number(code) } else { .Null }),
+    ])
+}
+
+pub fn metadata_json(holder_pid: u32, pid: u32, scope: str, tag: std.json.Value, cols: u64, rows: u64, started_at: u64, end: Option<u64>, exit: Option<u64>) -> std.json.Value {
+    pi.obj([
+        ("holder", pi.number(holder_pid.to_u64())), ("pid", pi.number(pid.to_u64())), ("scope", .Str(scope.clone())),
+        ("tag", tag.clone()), ("cols", pi.number(cols)), ("rows", pi.number(rows)), ("startedAt", pi.number(started_at)),
+        ("exitCode", if exit is .Some(code) { pi.number(code) } else { .Null }),
+        ("end", if end is .Some(at) { pi.number(at) } else { .Null }),
+    ])
+}
