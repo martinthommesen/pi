@@ -1,0 +1,7 @@
+Package {
+    name: "pi.search"
+    deps: [
+        Dep { name: "pi.core" }
+        Dep { name: "pi.sqlite", caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

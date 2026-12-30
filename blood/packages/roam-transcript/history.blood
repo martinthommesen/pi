@@ -1,0 +1,103 @@
+namespace pi.transcript
+
+priv fn span(s: pi.durable.Session, c: u64, low: u64, high: u64, limit: u64, backwards: bool = false)
+    -> Vec<std.json.Value> fails { pi.core.Error }
+{
+    if low > high || limit == 0 { return [] }
+    let range = pi.obj([
+        ("conversationId", pi.number(c)), ("minEntryId", pi.number(low)), ("maxEntryId", pi.number(high)),
+        ("order", .Str(if backwards { "descending" } else { "ascending" })),
+    ])
+    let items = pi.items(pi.field(s.db.store.scan("entry", range, limit)?, "items")).to_vec()
+    if backwards { items.reverse() }
+    items
+}
+
+priv fn exact(s: pi.durable.Session, c: u64, args: std.json.Value, mut notes: Vec<str>)
+    -> Vec<std.json.Value> fails { pi.core.Error }
+{
+    let ids = pi.items(pi.field(args, "entries"))
+    if ids.is_empty() || ids.len > 20 { fail invalid("items needs 1 to 20 entries") }
+    let around = pi.min(5, pi.count(args, "around"))
+    let found = Map.new<u64, std.json.Value>()
+    let missing = Vec.new<str>()
+    for key in ids {
+        let id = key.as_u64() ?? 0
+        if id == 0 || id > pi.storage.MAX_ID { fail invalid("Invalid entry id") }
+        if found.contains(id) { continue }
+        let item = pi.field(s.db.store.entry(id, c)?, "entry")
+        if item.is_null() {
+            if !missing.contains("#$id") { missing.push("#$id") }
+            continue
+        }
+        found.insert(id, item)
+        let neighbors = span(s, c, 1, id - 1, around, true)?
+        neighbors.append_cloned(span(s, c, id + 1, pi.storage.MAX_ID, around)?)
+        for neighbor in neighbors { found.insert(pi.count(neighbor, "id"), neighbor.clone()) }
+    }
+    if !missing.is_empty() { notes.push("Not in this conversation: ${std.text.join(missing, ", ")}.") }
+    let sorted = found.keys()
+    sorted.sort()
+    let records = Vec.new<std.json.Value>()
+    for id in sorted { if found.remove(id) is .Some(row) { records.push(row) } }
+    records
+}
+
+priv fn decode_cursor(text: str) -> std.json.Value fails { pi.core.Error } {
+    let why = invalid("Invalid range cursor. Pass the next value from pi__context__tools__read.")
+    let .Ok(bytes) = try std.enc.base64_decode_vec(text, .UrlNoPad) else { fail why }
+    let raw = std.text.from_utf8_slice(bytes.view_of()) ?? ""
+    let .Ok(args) = try std.json.Value.parse(raw) else { fail why }
+    for k in pi.keys(args) {
+        if k != "from" && k != "to" { fail why }
+        if pi.count(args, k) == 0 || pi.count(args, k) > pi.storage.MAX_ID { fail why }
+    }
+    if !pi.has(args, "from") { fail why }
+    args
+}
+
+pub fn history_read(s: pi.durable.Session, c: u64, args: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    let mode = pi.text(args, "mode")
+    let notes = Vec.new<str>()
+    let value = one("mode", mode)
+    let upper = pi.count(args, "to", pi.storage.MAX_ID)
+    let next = 0u64
+    let rows: Vec<std.json.Value> = match mode {
+        "items" => exact(s, c, args, mut notes)?
+        "tail" => {
+            let boundary = pi.count(s.db.store.head(c)?, "head")
+            if boundary == 0 {
+                notes.push("No compaction or handoff yet: the whole conversation is in your context.")
+                []
+            } else {
+                value = pi.extend(move value, [("boundary", pi.number(boundary))])
+                span(s, c, 1, boundary - 1, pi.min(pi.count(args, "count", 10), 20), true)?
+            }
+        }
+        "range" => {
+            let low = pi.count(args, "from")
+            if pi.has(args, "cursor") {
+                let bounds = decode_cursor(pi.text(args, "cursor"))?
+                low = pi.count(bounds, "from")
+                if !pi.has(args, "to") { upper = pi.count(bounds, "to", pi.storage.MAX_ID) }
+            }
+            if low == 0 { fail invalid("range needs from or a cursor") }
+            let limit = pi.min(50, pi.max(1, pi.count(args, "limit", 20)))
+            let page = span(s, c, low, upper, limit + 1)?
+            if page.try_remove(limit) is .Some(row) { next = pi.count(row, "id") }
+            page
+        }
+        _ => fail invalid("Unknown history read mode")
+    }
+    let (entries, truncated, omitted) = excerpts(rows)
+    if truncated { notes.push("Output budget reached: later text was cut. Use range to read other entries.") }
+    if omitted > 0 && mode == "range" { next = omitted }
+    if next > 0 {
+        let data = pi.obj([("from", pi.number(next))])
+        if upper < pi.storage.MAX_ID { data = pi.extend(move data, [("to", pi.number(upper))]) }
+        let cursor = std.enc.base64_str(data.encode(), .UrlNoPad)
+        notes.push("More: pi__context__tools__read mode range with cursor \"$cursor\".")
+        value = pi.extend(move value, [("next", .Str(cursor))])
+    }
+    pi.extend(move value, [("entries", pi.array(move entries)), ("truncated", .Bool(truncated)), ("notes", pi.strings(notes))])
+}

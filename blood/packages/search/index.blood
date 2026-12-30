@@ -1,0 +1,132 @@
+// The actor that commits the transcript feeds this derived index. A cursor and
+// its last messages commit together, so reopening after an interrupted feed is idempotent.
+namespace pi.search
+
+pub linear struct Index { priv db: pi.sqlite.Connection }
+
+pub struct Message {
+    entry: u64,
+    role: str,
+    at: u64,
+    text: str,
+}
+
+priv const INIT: str = "
+    CREATE TABLE IF NOT EXISTS messages (
+        id INTEGER PRIMARY KEY, session TEXT NOT NULL, conversation TEXT NOT NULL,
+        entry INTEGER NOT NULL, role TEXT NOT NULL, sent INTEGER NOT NULL, original TEXT NOT NULL,
+        UNIQUE(session, entry)
+    );
+    CREATE VIRTUAL TABLE IF NOT EXISTS words USING fts5(body);
+    CREATE TABLE IF NOT EXISTS cursors (session TEXT, conversation TEXT, through INTEGER, PRIMARY KEY(session, conversation));
+"
+
+pub fn open(path: str = ":memory:") -> Index needs { std.sys.Random, std.sys.Fs } fails { pi.core.Error } {
+    let db = pi.sqlite.open(path)?
+    if (try db.script(INIT)) is .Err(why) { db.close(); fail why }
+    Index { db: move db }
+}
+
+pub fn Index.close(move idx: Index) needs { std.sys.Fs } {
+    let Index { db } = move idx
+    db.close()
+}
+
+pub fn Index.through(mut idx: Index, session: str, c: str) -> u64 needs { std.sys.Fs } fails { pi.core.Error } {
+    let rows = idx.db.rows("SELECT through FROM cursors WHERE session=? AND conversation=?", [.Str(session.clone()), .Str(c.clone())])?
+    if rows.is_empty() { return 0 }
+    pi.count(rows[0], "through")
+}
+
+priv fn save(mut db: pi.sqlite.Connection, session: str, c: str, items: Vec<Message>, previous: u64, last: u64)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let ids = db.rows("SELECT coalesce(max(id),0) AS last FROM messages")?
+    let id = pi.count(ids[0], "last")
+    for item in items {
+        if item.entry <= previous || item.entry > last { continue }
+        let body = tokens(item.text)
+        if body.is_empty() { continue }
+        id += 1
+        let _ = db.run("INSERT INTO messages VALUES(?, ?, ?, ?, ?, ?, ?)", [
+            pi.number(id), .Str(session.clone()), .Str(c.clone()), pi.number(item.entry),
+            .Str(item.role.clone()), pi.number(item.at), .Str(item.text.clone()),
+        ])?
+        let _ = db.run("INSERT INTO words(rowid,body) VALUES(?, ?)", [pi.number(id), .Str(body)])?
+    }
+    let _ = db.run("INSERT OR REPLACE INTO cursors(session,conversation,through) VALUES (?,?,?)",
+        [.Str(session.clone()), .Str(c.clone()), pi.number(last)])?
+    db.script("COMMIT")?
+}
+
+pub fn Index.feed(mut idx: Index, session: str, c: str, items: Vec<Message>, last: u64)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let previous = idx.through(session, c)?
+    if previous >= last { return }
+    idx.db.script("BEGIN")?
+    if (try save(mut idx.db, session, c, items, previous, last)) is .Err(why) {
+        if (try idx.db.script("ROLLBACK")) is .Err(rollback) {
+            fail pi.core.Error { code: "SQLite", message: "${why.message}. Rollback failed: ${rollback.message}" }
+        }
+        fail why
+    }
+}
+
+priv fn purge(mut db: pi.sqlite.Connection, session: str) needs { std.sys.Fs } fails { pi.core.Error } {
+    let _ = db.run("DELETE FROM words WHERE rowid IN (SELECT id FROM messages WHERE session=?)", [.Str(session.clone())])?
+    let _ = db.run("DELETE FROM messages WHERE session=?", [.Str(session.clone())])?
+    let _ = db.run("DELETE FROM cursors WHERE session=?", [.Str(session.clone())])?
+    db.script("COMMIT")?
+}
+
+pub fn Index.remove(mut idx: Index, session: str) needs { std.sys.Fs } fails { pi.core.Error } {
+    idx.db.script("BEGIN")?
+    if (try purge(mut idx.db, session)) is .Err(why) {
+        if (try idx.db.script("ROLLBACK")) is .Err(rollback) {
+            fail pi.core.Error { code: "SQLite", message: "${why.message}. Rollback failed: ${rollback.message}" }
+        }
+        fail why
+    }
+}
+
+pub fn Index.sessions(mut idx: Index) -> Vec<str> needs { std.sys.Fs } fails { pi.core.Error } {
+    let result = Vec.new<str>()
+    for row in idx.db.rows("SELECT DISTINCT session FROM cursors")? { result.push(pi.text(row, "session")) }
+    result
+}
+
+priv const MATCH_ROWS: str = "
+    SELECT m.session AS session, m.conversation AS conversation, m.entry AS entry,
+        m.role AS role, m.sent AS messageAt, m.original AS original, bm25(words) AS score
+    FROM words JOIN messages m ON m.id=words.rowid WHERE words MATCH ?"
+priv const ORDER_ROWS: str = " ORDER BY score, m.sent DESC, m.session, m.entry DESC LIMIT ? OFFSET ?"
+
+/// The server pages candidates before applying live read permissions. The worker
+/// supplies both identity bounds to restrict a query to the calling conversation.
+pub fn Index.find(mut idx: Index, query: str, limit: u64, offset: u64 = 0, session: str = "", c: str = "", before: u64 = 0)
+    -> Vec<std.json.Value> needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let history = !session.is_empty()
+    let (terms, first) = expression(query, history)
+    if terms.is_empty() || limit == 0 { return [] }
+    let sql = MATCH_ROWS.clone()
+    let params: Vec<std.json.Value> = [.Str(terms)]
+    if history {
+        sql.push(" AND m.session=? AND m.conversation=?")
+        params.push(.Str(session.clone()))
+        params.push(.Str(c.clone()))
+        if before != 0 { sql.push(" AND m.entry<?"); params.push(pi.number(before)) }
+    }
+    sql.push(ORDER_ROWS)
+    params.push(pi.number(limit))
+    params.push(pi.number(offset))
+    let result = Vec.new<std.json.Value>()
+    for row in idx.db.rows(sql, params)? {
+        let shown = snippet(pi.text(row, "original"), first)
+        let hit = pi.without(row, ["original", "score"])
+        if history { hit = pi.without(hit, ["session", "conversation", "messageAt"]) }
+        result.push(pi.extend(move hit, [("snippet", .Str(shown))]))
+    }
+    result
+}

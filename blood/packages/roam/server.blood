@@ -5,6 +5,7 @@ pub linear struct Server {
     host: pi.host.Host,
     world: pi.things.World,
     priv pool: pi.worker.Pool,
+    priv messages: pi.search.Index,
     priv published: u64 = 0,
     priv expires: u64 = 0,
     priv rescan: u64 = 0,
@@ -51,7 +52,16 @@ pub fn open(path: str = ":memory:", scratch: str = "") -> Server needs { std.sys
     }
     world.scratch = scratch.clone()
     let published = db.meta.seq
-    Server { host, db, world, pool: pi.worker.empty(), preferences, address: addr, incarnation, published }
+    let name = std.path.file_name_in(std.path.host_flavor(), path) ?? ""
+    let file = if path == ":memory:" { ":memory:" } else if name == "store.sqlite" {
+        std.path.join_in(std.path.host_flavor(), std.path.parent_in(std.path.host_flavor(), path) ?? ".", "search.sqlite")
+    } else { "$path.search.sqlite" }
+    let opened = try pi.search.open(file)
+    let messages = match move opened {
+        .Ok(index) => index
+        .Err(why) => { db.close(); fail why }
+    }
+    Server { host, db, world, messages, pool: pi.worker.empty(), preferences, address: addr, incarnation, published }
 }
 
 pub fn Server.start(mut s: Server, root: str, agent_dir: str)
@@ -70,6 +80,7 @@ priv fn load(mut host: pi.host.Host, mut db: pi.store.Store) -> pi.things.World
     let providers = world.providers()?
     pi.sessions.register(mut providers)?
     pi.worker.register_prompts(mut providers)?
+    pi.worker.register_search(mut providers)?
     providers.push(pi.worker.provider()?)
     providers.push(pi.preferences.provider()?)
     host.load(providers)?
@@ -77,7 +88,8 @@ priv fn load(mut host: pi.host.Host, mut db: pi.store.Store) -> pi.things.World
 }
 
 pub fn Server.close(move s: Server) needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
-    let Server { host, db, pool, .. } = move s
+    let Server { host, db, pool, messages, .. } = move s
+    messages.close()
     host.close()
     pool.close()
     db.close()
@@ -97,6 +109,7 @@ priv fn initial(mut s: Server, ctx: pi.host.Context) -> std.json.Value needs { s
             let current = s.preferences.read(mut s.db, pi.text(ctx.admitted, "person"), pi.text(ctx.params, "key"))?
             pi.obj([("current", current)])
         }
+        name if pi.worker.search_object(name) => pi.obj([])
         name if pi.worker.prompt_object(name) => pi.worker.prompt_list(s.world, s.db, ctx)?
         name if name == pi.worker.MODELS => pi.worker.model_view(s.world)
         name if pi.sessions.worker(name) => s.pool.view_of(s.world, s.db, ctx)?
@@ -166,6 +179,10 @@ priv fn respond(mut s: Server, request: pi.host.Invocation) -> Option<pi.host.Va
 {
     let .Some(ctx) = s.objects.get_view(request.object) else { fail pi.host.error("released", "Object ended") }
     if identity(ctx.principal) != identity(request.principal) { fail pi.host.error("forbidden", "denied") }
+    if pi.worker.search_object(ctx.name) {
+        let results = pi.worker.search(mut s.messages, s.world, s.db, ctx, request.args.json)?
+        return .Some(pi.host.Value { json: results })
+    }
     if ctx.name == pi.worker.MODELS {
         let models = s.pool.models(s.world, s.db, ctx, request.name, request.args.json)?
         return .Some(pi.host.Value { json: models })
@@ -225,7 +242,7 @@ pub fn Server.drive(mut s: Server, now: u64)
         let .Some(ctx) = s.objects.get_view(id) else { continue }
         if pi.sessions.worker(ctx.name) { held.insert(pi.text(ctx.params, "session")) }
     }
-    s.pool.poll(s.world, mut s.db, mut s.host, held)?
+    s.pool.poll(s.world, mut s.db, mut s.host, held, mut s.messages)?
     if s.db.meta.seq != s.published || s.pool.changed() { refresh(mut s)? }
     for (session, thing) in s.pool.presentations() {
         for target in s.objects.keys() {

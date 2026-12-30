@@ -1,0 +1,37 @@
+namespace pi.transcript
+
+test "history returns only the sender's words, labels tools and pages by entry id across handoff" {
+    provide { std.sys.Host } {
+        let s = pi.durable.open("memory")?
+        defer pi.durable.Session.close(move s)
+        s.ensure_root(pi.obj([]))?
+        let tx = s.begin()?
+        let line = std.json.Value.parse(r#"{"kind":"pi.harness.input","data":{"author":{"kind":"person","name":"Ada"},"mentions":[{"blocks":1}]},"model":[{"role":"user","content":[{"type":"text","text":"sender"},{"type":"text","text":"the report"},{"type":"text","text":"reference only"}]}]}"#)?
+        let first = tx.append(mut s, 1, line)?
+        let call = std.json.Value.parse(r#"{"kind":"pi.assistant","model":[{"role":"assistant","content":[{"type":"thinking","thinking":"hidden"},{"type":"toolCall","name":"read","id":"a","arguments":{"file":"private"}},{"type":"text","text":"will read"}]}]}"#)?
+        let second = tx.append(mut s, 1, call)?
+        let tool = std.json.Value.parse(r#"{"kind":"pi.tool","model":[{"role":"toolResult","toolCallId":"a","isError":true,"content":[{"text":"tool body"}]}]}"#)?
+        let _ = tx.append(mut s, 1, tool)?
+        let handoff = std.json.Value.parse(r#"{"kind":"pi.reset","head":"self","model":[{"role":"user","content":"summary"}]}"#)?
+        let head = tx.append(mut s, 1, handoff)?
+        let _ = s.commit(move tx)?
+        let .Some(a) = searchable(first) else { fail invalid("missing message") }
+        let .Some(b) = searchable(second) else { fail invalid("missing text") }
+        assert a.text == "the report" && b.text == "will read" && searchable(head).is_none()
+        let tail = history_read(s, 1, one("mode", "tail"))?
+        assert pi.count(tail, "boundary") == pi.count(head, "id")
+        let display = pi.items(pi.field(tail, "entries"))
+        assert display.len == 2 && pi.text(display[0], "author") == "Ada"
+        assert pi.text(display[1], "text") == "[thinking]\n[tool: read, failed]\nwill read"
+        let part = history_read(s, 1, pi.obj([("mode", .Str("range")), ("from", pi.number(1)), ("limit", pi.number(1))]))?
+        assert pi.has(part, "next")
+        let rest = history_read(s, 1, pi.obj([("mode", .Str("range")), ("cursor", pi.field(part, "next"))]))?
+        let shown = pi.items(pi.field(rest, "entries"))
+        assert shown.len == 2 && pi.text(shown[1], "role") == "marker"
+        let around = history_read(s, 1, pi.obj([
+            ("mode", .Str("items")), ("entries", pi.array([pi.field(second, "id"), pi.number(999)])), ("around", pi.number(1)),
+        ]))?
+        assert pi.items(pi.field(around, "entries")).len == 2 && pi.field(around, "notes").encode().contains("#999")
+        assert (try history_read(s, 1, pi.obj([("mode", .Str("range")), ("cursor", .Str("bad"))]))).is_err()
+    }
+}

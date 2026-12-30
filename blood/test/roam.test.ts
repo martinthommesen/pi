@@ -28,6 +28,7 @@ import { SkillMention } from "../../apps/roam/plugins/prompt/skill-mention.ts";
 import { SkillsList } from "../../apps/roam/plugins/prompt/skills-list.ts";
 import { TemplatesList } from "../../apps/roam/plugins/prompt/templates-list.ts";
 import { SessionModels } from "../../apps/roam/plugins/providers/contract.ts";
+import { SessionSearch } from "../../apps/roam/plugins/search/contract.ts";
 import {
 	AgentConversation,
 	AgentKind,
@@ -1361,6 +1362,66 @@ it(
 				assert.doesNotMatch(second, /private skill text/);
 				for (const ref of [preview, chat, files, found, templates, place, holder]) ref.release();
 			},
+		);
+	},
+);
+
+it(
+	"searches its own messages in PsychoScript after a direct handoff and searches the index after restart",
+	{ timeout: 30000 },
+	async () => {
+		const lookup = async (client: Host, workspace: WorkspaceId) => {
+			const search = await client.get(SessionSearch, {}, context);
+			const results = await search.search({ query: "bramble nebula", limit: 5 }, context);
+			assert.equal(results.length, 1);
+			const hit = results[0]!;
+			assert.equal(hit.session, workspace);
+			assert.equal(hit.conversation, ROOT_MAIN);
+			assert.equal(hit.role, "user");
+			assert.equal(hit.place.title, "Review");
+			assert.ok(hit.place.path.some((p) => p.name === "Fixture"));
+			assert.match(hit.snippet, /bramble nebula/);
+			assert.deepEqual(await search.search({ query: "handoffonly", limit: 5 }, context), []);
+			search.release();
+		};
+		await scriptedSession(
+			(_request, i) => {
+				if (i === 0) return { tool: "handoff", args: { text: "handoffonly. Find the earlier nebula request." } };
+				if (i === 1)
+					return {
+						tool: "codemode",
+						args: {
+							code: `const r=await tools.pi__context__tools__search({query:"nebu*"});
+text(r);
+text(await tools.pi__context__tools__read({mode:"items",entries:r.hits.map(h=>h.entry)}));
+text(await tools.pi__context__tools__read({mode:"tail"}));
+text(typeof tools.handoff);`,
+						},
+					};
+				return "history checked";
+			},
+			async (client, workspace, turns) => {
+				const chat = await mainChat(client, workspace);
+				await chat.submit(
+					{ requestId: "history", parts: ["Remember bramble nebula. Please hand off."], whenBusy: "followUp" },
+					context,
+				);
+				await eventually(
+					() => JSON.stringify(chat.view.value).includes("history checked"),
+					() => chat.view.value,
+				);
+				assert.equal(turns.length, 3);
+				assert.ok(turns[0]!.tools?.some((t) => t.function.name === "handoff"));
+				assert.doesNotMatch(JSON.stringify(turns[1]!.messages), /bramble/);
+				assert.match(JSON.stringify(turns[1]!.messages), /handoffonly/);
+				const result = JSON.stringify(turns[2]!.messages.at(-1));
+				assert.match(result, /bramble nebula/);
+				assert.match(result, /boundary/);
+				assert.match(result, /undefined/);
+				await lookup(client, workspace);
+				chat.release();
+			},
+			lookup,
 		);
 	},
 );

@@ -1,0 +1,84 @@
+// Session search is addressed to the person holding the object. A worker's
+// history search has a separate contract and is confined to its own session.
+namespace pi.worker
+
+pub const SESSION_SEARCH: str = "pi.search.sessions"
+pub const HISTORY_SEARCH: str = "pi.search.history"
+
+pub fn search_object(name: str) -> bool { name == SESSION_SEARCH || name == HISTORY_SEARCH }
+
+pub fn register_search(mut providers: Vec<pi.host.Provider>) fails { pi.core.Error } {
+    for name in [SESSION_SEARCH, HISTORY_SEARCH] {
+        providers.push(pi.host.Provider {
+            plugin: "pi.search", revision: "1", history: pi.contract.history(search_contract(name)?), admit: .Some(wait_models),
+        })
+    }
+}
+
+pub fn admit_search(w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context) -> pi.host.Decision fails { pi.core.Error } {
+    let who = ctx.principal
+    let person = pi.text(who, "person")
+    if ctx.name == SESSION_SEARCH && pi.text(who, "kind") == "person" && !w.person(db, person)?.is_null() {
+        return .Allow { ticks: [], data: one("person", person) }
+    }
+    let session = pi.text(who, "session")
+    if ctx.name == HISTORY_SEARCH && pi.text(who, "kind") == "worker" && live(w, db, session)? {
+        return .Allow { ticks: [], data: one("session", session) }
+    }
+    .Deny("denied")
+}
+
+priv fn located_session(w: pi.things.World, db: pi.store.Store, p: std.json.Value, session: str)
+    -> std.json.Value fails { pi.core.Error }
+{
+    if !pi.sessions.access(w, db, session, p)?.ticks.contains("read") { return .Null }
+    let ctx = tool_context("pi.things.locate", p, one("workspace", session))
+    let location = pi.field(w.view_of(db, ctx)?, "located")
+    let path = Vec.new<std.json.Value>()
+    let title = ""
+    for place in pi.items(pi.field(location, "path")) {
+        if pi.text(place, "workspace") == session { title = pi.text(place, "name"); break }
+        path.push(select(place, ["workspace", "kind", "name"]))
+    }
+    if title.is_empty() { return .Null }
+    pi.obj([("placement", one("kind", "live")), ("title", .Str(title)), ("path", pi.array(move path))])
+}
+
+pub fn search(mut index: pi.search.Index, w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context, args: std.json.Value)
+    -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let .Allow { data, .. } = admit_search(w, db, ctx)? else { fail denied() }
+    if ctx.name == HISTORY_SEARCH {
+        return hits(mut index, pi.text(data, "session"), pi.text(args, "conversation"), args)?
+    }
+    // Access and names are resolved from this turn's single writer snapshot.
+    let visible = Map.new<str, std.json.Value>()
+    let results = Vec.new<std.json.Value>()
+    let limit = pi.count(args, "limit", 20)
+    let offset = 0u64
+    while results.len() < limit {
+        let page = index.find(pi.text(args, "query"), 100, offset)?
+        for row in page {
+            let session = pi.text(row, "session")
+            if !visible.contains(session) { visible.insert(session.clone(), located_session(w, db, ctx.principal, session)?) }
+            let place = visible.lookup(session) ?? .Null
+            if place.is_null() { continue }
+            results.push(pi.extend(row.clone(), [("place", place)]))
+            if results.len() == limit { break }
+        }
+        if page.len() < 100 { break }
+        offset += page.len()
+    }
+    pi.array(move results)
+}
+
+priv fn hits(mut index: pi.search.Index, session: str, c: str, args: std.json.Value)
+    -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let limit = pi.min(20, pi.max(1, pi.count(args, "limit", 10)))
+    let rows = index.find(pi.text(args, "query"), limit + 1, 0, session, c, pi.count(args, "before"))?
+    let more = rows.try_remove(limit).is_some()
+    pi.obj([
+        ("hits", pi.array(move rows)), ("indexedThrough", pi.number(index.through(session, c)?)), ("more", .Bool(more)),
+    ])
+}

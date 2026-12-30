@@ -1,0 +1,6 @@
+namespace pi.worker
+
+test "search contract versions match Roam v1" {
+    assert search_contract("pi.search.history")?.fingerprint == "61a264b0dbcb0c89"
+    assert search_contract("pi.search.sessions")?.fingerprint == "7346de29adf9ec20"
+}

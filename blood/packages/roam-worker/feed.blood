@@ -1,0 +1,72 @@
+namespace pi.worker
+
+// A fork can read its inherited prefix, but only the originating conversation
+// indexes each message. Each batch advances even past entries with no search text.
+priv fn index_messages(mut index: pi.search.Index, mut worker: Worker, w: pi.things.World, db: pi.store.Store)
+    -> bool needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let s = worker.h.session
+    if worker.indexed == s.db.store.seq && worker.indexed_settings == db.meta.seq { return false }
+    let main = pi.text(w.agents.row(db, worker.agent)?, "main")
+    let more = false
+    for row in conversations(s)? {
+        let c = pi.count(row, "id")
+        let key = "$c"
+        if key != main && pi.text(w.agents.settings(db, worker.agent, key)?, "name").is_empty() &&
+            pi.count(w.agents.conversation(db, worker.agent, key)?, "archived") == 0 { continue }
+        let last = index.through(worker.session, key)?
+        let low = pi.max(last, pi.count(pi.field(row, "parent"), "at")) + 1
+        let bounds = pi.obj([("conversationId", pi.number(c)), ("minEntryId", pi.number(low)), ("order", .Str("ascending"))])
+        let page = s.db.store.scan("entry", bounds, 128)?
+        let messages = Vec.new<pi.search.Message>()
+        let through = last
+        for entry in pi.items(pi.field(page, "items")) {
+            if pi.count(entry, "conversationId") != c { continue }
+            through = pi.max(through, pi.count(entry, "id"))
+            if pi.transcript.searchable(entry) is .Some(item) { messages.push(item) }
+        }
+        if through != last { index.feed(worker.session, key, messages, through)? }
+        if pi.has(page, "next") { more = true }
+    }
+    if !more {
+        worker.indexed = s.db.store.seq
+        worker.indexed_settings = db.meta.seq
+    }
+    more
+}
+
+priv fn history_search(mut index: pi.search.Index, worker: Worker, w: pi.things.World, db: pi.store.Store, call: pi.harness.Call)
+    -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let s = worker.h.session
+    let c = call.conversation
+    let bound = pi.count(call.args, "before", pi.count(s.db.store.head(c)?, "head"))
+    let config = enabled(w, db, worker.session, "pi.context.tools")?
+    if config.is_null() { fail denied() }
+    let limit = pi.count(call.args, "limit", pi.count(config, "searchLimit", 10))
+    let args = pi.extend(call.args.clone(), [("limit", pi.number(limit)), ("before", pi.number(bound))])
+    let response = hits(mut index, worker.session, "$c", args)?
+    let result = Vec.new<std.json.Value>()
+    for item in pi.items(pi.field(response, "hits")) {
+        let row = pi.field(s.db.store.entry(pi.count(item, "entry"), c)?, "entry")
+        if pi.count(row, "conversationId") != c { continue }
+        let name = pi.transcript.sender_name(row)
+        let hit = if name.is_empty() { item.clone() } else { pi.extend(item.clone(), [("author", .Str(name))]) }
+        result.push(hit)
+    }
+    let low = pi.count(pi.field(s.db.store.lookup("conversation", c)?, "parent"), "at") + 1
+    let upper = if bound == 0 { pi.storage.MAX_ID } else { bound - 1 }
+    let range = pi.obj([("conversationId", pi.number(c)), ("minEntryId", pi.number(low)), ("maxEntryId", pi.number(upper))])
+    let newest = pi.items(pi.field(s.db.store.scan("entry", range, 1)?, "items"))
+    let incomplete = !newest.is_empty() && pi.count(response, "indexedThrough") < pi.count(newest[0], "id")
+    let notes = Vec.new<str>()
+    if pi.flag(response, "more") { notes.push("More matches: narrow the query, or search below the oldest hit with before.") }
+    if incomplete { notes.push("Indexing is incomplete. Read by entry id or read the tail for recent messages.") }
+    if bound == 0 { notes.push("No compaction or handoff yet: searched the whole conversation's own messages.") }
+    let value = pi.obj([
+        ("query", pi.field(args, "query")), ("hits", pi.array(move result)), ("more", pi.field(response, "more")),
+        ("incomplete", .Bool(incomplete)), ("notes", pi.strings(notes)),
+    ])
+    if bound > 0 { value = pi.extend(move value, [("before", pi.number(bound))]) }
+    value
+}

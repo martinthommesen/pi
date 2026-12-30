@@ -22,6 +22,8 @@ priv linear struct Worker {
     seen: u64 = pi.storage.CURRENT,
     configured: u64 = pi.storage.CURRENT,
     prompt_read: u64 = 0,
+    indexed: u64 = pi.storage.CURRENT,
+    indexed_settings: u64 = pi.storage.CURRENT,
     last: std.json.Value = .Null,
     spend: std.json.Value = .Null,
     activity: Map<u64, Activity> = Map.new<u64, Activity>(),

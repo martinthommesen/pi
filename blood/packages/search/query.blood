@@ -1,0 +1,106 @@
+// Translate the two Pi query grammars to FTS5. Words are always quoted data.
+// The history tool also recognizes quoted phrases and trailing prefix stars.
+namespace pi.search
+
+priv const GAP: str = "\u{e000}gap\u{e000}"
+
+priv fn cjk(c: u32) -> bool {
+    (c >= 0x3041 && c <= 0x30ff) || (c >= 0x3400 && c <= 0x4dbf) ||
+    (c >= 0x4e00 && c <= 0x9fff) || (c >= 0xac00 && c <= 0xd7af) ||
+    (c >= 0x1100 && c <= 0x11ff) || (c >= 0x3130 && c <= 0x318f) ||
+    (c >= 0xf900 && c <= 0xfaff) || (c >= 0xff66 && c <= 0xff9d) ||
+    (c >= 0x20000 && c <= 0x323af)
+}
+
+priv fn word(c: u32) -> bool {
+    if c < 128 { return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 }
+    std.text.is_alphanumeric(std.text.Char(c)) || (c >= 0x0300 && c <= 0x036f) ||
+        (c >= 0xe000 && c <= 0xf8ff) || cjk(c)
+}
+
+priv fn tokens(text: str) -> str {
+    let result = ""
+    let start = 0u64
+    let i = 0u64
+    let east = false
+    let gap = false
+    while i < text.len {
+        let c = std.text.scalar_at(text, i)
+        let next = i + std.text.scalar_len(text.byte(i))
+        if word(c) {
+            let single = cjk(c)
+            if single && start < i { result.push(text[start..i]) }
+            if single && east && gap { result.push(" $GAP") }
+            if (gap || single || east) && !result.is_empty() { result.push(" ") }
+            if single {
+                result.push(text[i..next])
+                start = next
+            }
+            east = single
+            gap = false
+        } else {
+            if start < i { result.push(text[start..i]) }
+            start = next
+            gap = true
+        }
+        i = next
+    }
+    if start < text.len { result.push(text[start..text.len]) }
+    result
+}
+
+priv fn whitespace(text: str, i: u64) -> bool {
+    let c = std.text.scalar_at(text, i)
+    c == 0 || c == 65279 || std.text.is_whitespace(std.text.Char(c))
+}
+
+priv fn expression(query: str, history: bool) -> (str, str) {
+    let terms = Vec.new<str>()
+    let first = ""
+    let at = 0u64
+    while at < query.len {
+        if whitespace(query, at) { at += std.text.scalar_len(query.byte(at)); continue }
+        let close = if history && query.byte(at) == 34 { std.bytes.find_byte(query, at + 1, query.len, 34) } else { query.len }
+        let quoted = close < query.len
+        if quoted { at += 1 }
+        let start = at
+        if quoted { at = close } else {
+            while at < query.len && !whitespace(query, at) { at += std.text.scalar_len(query.byte(at)) }
+        }
+        let term = query[start..at]
+        let prefix = !quoted && history && term.ends_with("*")
+        if quoted { at += 1 }
+        let words = tokens(term)
+        if words.is_empty() { continue }
+        if first.is_empty() { first = words.split(" ")[0].clone() }
+        let piece = "\"$words\""
+        if prefix { piece.push("*") }
+        terms.push(piece)
+    }
+    (std.text.join(terms, " AND "), first)
+}
+
+// Blood SQLite provides the rank. Take at most 300 Unicode scalars from the
+// original text so token boundaries introduced for matching are never displayed.
+priv fn snippet(text: str, first: str) -> str {
+    let hit = std.text.find_fold_from(text, first, 0) ?? 0
+    let start = hit
+    let i = 0u64
+    while start > 0 && i < 48 {
+        start -= 1
+        while start > 0 && !std.text.is_char_boundary(text, start) { start -= 1 }
+        i += 1
+    }
+    if text.len <= 300 { return text.clone() }
+    let count = 0u64
+    let at = 0u64
+    while count < 300 && at < text.len { at += std.text.scalar_len(text.byte(at)); count += 1 }
+    if at == text.len { return text.clone() }
+    if start == 0 { return text[0..at].clone() }
+    at = start
+    for _ in 0..299 {
+        if at == text.len { break }
+        at += std.text.scalar_len(text.byte(at))
+    }
+    "…${text[start..at]}"
+}

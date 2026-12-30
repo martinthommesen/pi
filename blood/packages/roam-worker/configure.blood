@@ -22,6 +22,9 @@ priv fn toolbox(w: pi.things.World, db: pi.store.Store, session: str, requested:
             tools.push(name)
         }
     }
+    let history = enabled(w, db, session, "pi.context.tools")?
+    if !history.is_null() && !pi.string_list(pi.field(history, "disabled")).contains("handoff") &&
+        (!requested.is_array() || allow.contains("handoff")) { tools.push("handoff") }
     let mode = enabled(w, db, session, "pi.harness.codemode")?
     if !mode.is_null() && pi.flag(mode, "enabled") {
         let before = tools.len()

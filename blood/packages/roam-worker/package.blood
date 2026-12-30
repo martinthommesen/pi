@@ -2,6 +2,7 @@ Package {
     name: "pi.worker"
     deps: [
         Dep { name: "pi.core" }
+        Dep { name: "pi.search", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "pi.resources", allow_ffi: true, caps: [.Env, .Fs] }
         Dep { name: "html", source: .Blood }
         Dep { name: "pi.schema" }
