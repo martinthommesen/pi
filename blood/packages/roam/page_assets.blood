@@ -1,0 +1,102 @@
+// Stable Pi page assets: Elanor's Niphra fonts and licenses, and the pi design tokens.
+namespace pi.roam
+
+priv const INVITE: str = "/_pi-roam/invite/"
+priv const OLD_INVITE: str = "/_p4/invite/"
+priv const CACHE_CONTROL: str = "public, max-age=86400"
+priv const MAX_ASSET_BYTES: u64 = 4194304
+
+priv fn lookup_direct(path: str) -> Option<(str, str)> {
+    match path {
+        "/fonts/elanor/niphra-sans.css" => .Some(("fonts/elanor/niphra-sans.css", "text/css; charset=utf-8")),
+        "/fonts/elanor/niphra-serif.css" => .Some(("fonts/elanor/niphra-serif.css", "text/css; charset=utf-8")),
+        "/fonts/elanor/niphra-mono.css" => .Some(("fonts/elanor/niphra-mono.css", "text/css; charset=utf-8")),
+        "/fonts/elanor/files/NiphraMono-Italic-greek.woff2" => .Some(("fonts/elanor/files/NiphraMono-Italic-greek.woff2", "font/woff2")),
+        "/fonts/elanor/files/NiphraMono-Italic-latin-ext.woff2" => .Some(("fonts/elanor/files/NiphraMono-Italic-latin-ext.woff2", "font/woff2")),
+        "/fonts/elanor/files/NiphraMono-Italic-latin.woff2" => .Some(("fonts/elanor/files/NiphraMono-Italic-latin.woff2", "font/woff2")),
+        "/fonts/elanor/files/NiphraMono-greek.woff2" => .Some(("fonts/elanor/files/NiphraMono-greek.woff2", "font/woff2")),
+        "/fonts/elanor/files/NiphraMono-latin-ext.woff2" => .Some(("fonts/elanor/files/NiphraMono-latin-ext.woff2", "font/woff2")),
+        "/fonts/elanor/files/NiphraMono-latin.woff2" => .Some(("fonts/elanor/files/NiphraMono-latin.woff2", "font/woff2")),
+        "/fonts/elanor/files/NiphraSans-Italic-latin-ext.woff2" => .Some(("fonts/elanor/files/NiphraSans-Italic-latin-ext.woff2", "font/woff2")),
+        "/fonts/elanor/files/NiphraSans-Italic-latin.woff2" => .Some(("fonts/elanor/files/NiphraSans-Italic-latin.woff2", "font/woff2")),
+        "/fonts/elanor/files/NiphraSans-latin-ext.woff2" => .Some(("fonts/elanor/files/NiphraSans-latin-ext.woff2", "font/woff2")),
+        "/fonts/elanor/files/NiphraSans-latin.woff2" => .Some(("fonts/elanor/files/NiphraSans-latin.woff2", "font/woff2")),
+        "/fonts/elanor/files/NiphraSansArabic.woff2" => .Some(("fonts/elanor/files/NiphraSansArabic.woff2", "font/woff2")),
+        "/fonts/elanor/files/NiphraSerif-Italic.woff2" => .Some(("fonts/elanor/files/NiphraSerif-Italic.woff2", "font/woff2")),
+        "/fonts/elanor/files/NiphraSerif.woff2" => .Some(("fonts/elanor/files/NiphraSerif.woff2", "font/woff2")),
+        "/fonts/elanor/files/NiphraSerifArabic.woff2" => .Some(("fonts/elanor/files/NiphraSerifArabic.woff2", "font/woff2")),
+        "/fonts/elanor/files/NiphraSerifExtended-Italic-cyrillic.woff2" => .Some(("fonts/elanor/files/NiphraSerifExtended-Italic-cyrillic.woff2", "font/woff2")),
+        "/fonts/elanor/files/NiphraSerifExtended-Italic-greek.woff2" => .Some(("fonts/elanor/files/NiphraSerifExtended-Italic-greek.woff2", "font/woff2")),
+        "/fonts/elanor/files/NiphraSerifExtended-Italic-latin-ext.woff2" => .Some(("fonts/elanor/files/NiphraSerifExtended-Italic-latin-ext.woff2", "font/woff2")),
+        "/fonts/elanor/files/NiphraSerifExtended-Italic-latin.woff2" => .Some(("fonts/elanor/files/NiphraSerifExtended-Italic-latin.woff2", "font/woff2")),
+        "/fonts/elanor/files/NiphraSerifExtended-Italic-vietnamese.woff2" => .Some(("fonts/elanor/files/NiphraSerifExtended-Italic-vietnamese.woff2", "font/woff2")),
+        "/fonts/elanor/files/NiphraSerifExtended-cyrillic.woff2" => .Some(("fonts/elanor/files/NiphraSerifExtended-cyrillic.woff2", "font/woff2")),
+        "/fonts/elanor/files/NiphraSerifExtended-greek.woff2" => .Some(("fonts/elanor/files/NiphraSerifExtended-greek.woff2", "font/woff2")),
+        "/fonts/elanor/files/NiphraSerifExtended-latin-ext.woff2" => .Some(("fonts/elanor/files/NiphraSerifExtended-latin-ext.woff2", "font/woff2")),
+        "/fonts/elanor/files/NiphraSerifExtended-latin.woff2" => .Some(("fonts/elanor/files/NiphraSerifExtended-latin.woff2", "font/woff2")),
+        "/fonts/elanor/files/NiphraSerifExtended-vietnamese.woff2" => .Some(("fonts/elanor/files/NiphraSerifExtended-vietnamese.woff2", "font/woff2")),
+        "/fonts/elanor/licenses/niphra-arabic.txt" => .Some(("fonts/elanor/licenses/niphra-arabic.txt", "text/plain; charset=utf-8")),
+        "/fonts/elanor/licenses/niphra-mono.txt" => .Some(("fonts/elanor/licenses/niphra-mono.txt", "text/plain; charset=utf-8")),
+        "/fonts/elanor/licenses/niphra-sans.txt" => .Some(("fonts/elanor/licenses/niphra-sans.txt", "text/plain; charset=utf-8")),
+        "/fonts/elanor/licenses/niphra-serif-extended.txt" => .Some(("fonts/elanor/licenses/niphra-serif-extended.txt", "text/plain; charset=utf-8")),
+        "/fonts/elanor/licenses/niphra-serif.txt" => .Some(("fonts/elanor/licenses/niphra-serif.txt", "text/plain; charset=utf-8")),
+        "/tokens.css" => .Some(("tokens.css", "text/css; charset=utf-8")),
+        _ => Option.None,
+    }
+}
+
+priv fn lookup(path: str) -> Option<(str, str)> {
+    if path.starts_with(INVITE) { return lookup_direct("/${path[INVITE.len..path.len]}") }
+    if path.starts_with(OLD_INVITE) { return lookup_direct("/${path[OLD_INVITE.len..path.len]}") }
+    lookup_direct(path)
+}
+
+priv fn find_root() -> Option<str> needs { std.sys.Fs } {
+    let candidates = Vec.new<str>()
+    if (try std.sys.Fs.read_link("/proc/self/exe")) is .Ok(exe) {
+        candidates.push(pi.env.join(pi.env.parent(exe), "pi-web"))
+    }
+    if (try std.sys.Fs.resolve(".")) is .Ok(cwd) {
+        candidates.push(pi.env.join(cwd, "pi-web"))
+        candidates.push(pi.env.join(cwd, "bin/pi-web"))
+        let parent = cwd.clone()
+        for _ in 0..3 {
+            let next = pi.env.parent(parent)
+            if next == parent { break }
+            parent = next
+            candidates.push(pi.env.join(parent, "pi-web"))
+            candidates.push(pi.env.join(parent, "bin/pi-web"))
+        }
+    }
+    for candidate in candidates {
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(candidate))) is .Ok(st) && st.kind == .Dir {
+            return Option.Some(candidate.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn page_asset_in(root: str, method: str, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if method != "GET" && method != "HEAD" { return Option.None }
+    let .Some((file, mime)) = lookup(path) else { return Option.None }
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(pi.env.join(root, file), MAX_ASSET_BYTES) else {
+        return Option.None
+    }
+    let length = bytes.len()
+    let headers: Vec<(str, str)> = [
+        ("Content-Type", mime),
+        ("Cache-Control", CACHE_CONTROL),
+        ("X-Content-Type-Options", "nosniff"),
+    ]
+    if method == "HEAD" {
+        return Option.Some(std.bytes.of_str(response_head(200, "OK", headers, length)))
+    }
+    Option.Some(http_respond(200, "OK", headers, bytes.into_vec()))
+}
+
+pub fn page_asset(method: str, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if method != "GET" && method != "HEAD" { return Option.None }
+    if lookup(path).is_none() { return Option.None }
+    let .Some(root) = find_root() else { return Option.None }
+    page_asset_in(root, method, path)
+}
