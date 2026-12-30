@@ -171,6 +171,8 @@ pub fn World.providers(w: World) -> Vec<pi.host.Provider> fails { pi.core.Error 
         "pi.things.party-inherited",
         "pi.things.private-preview",
         "pi.things.invite-agents",
+        "pi.things.move-preview",
+        "pi.things.agents-picker",
     ] { result.push(provider(contract(name)?)) }
     for key in pi.keys(w.kinds) {
         if !pi.flag(pi.field(w.kinds, key), "workspace") { result.push(provider(thing_contract(key)?)) }

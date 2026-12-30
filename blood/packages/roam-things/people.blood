@@ -52,7 +52,10 @@ priv fn change_group(w: World, db: pi.store.Store, p: std.json.Value, group_id: 
     let id = pi.text(args, "person")
     if w.person(db, id)?.is_null() { fail denied() }
     match method {
-        "addMember" => writes.push(membership(group_id, id, one("kind", "manual"), party(p)))
+        "addMember" => {
+            if !offered(w, db, p, "", person(id))? { fail denied() }
+            writes.push(membership(group_id, id, one("kind", "manual"), party(p)))
+        }
         "removeMember" => {
             for item in by(w, db, "group-members", "group", group_id)? {
                 if pi.text(item, "person") != id { continue }
@@ -139,6 +142,7 @@ priv fn share(w: World, db: pi.store.Store, p: std.json.Value, id: str, method: 
     if method == "takeBack" { writes.push(drop("elevations", assignment(id, pk))); return .Null }
     if at_id == w.root && owner(w, db, who)? { fail denied() }
     let prev = at(w, db, "roles", assignment(at_id, pk))?
+    if prev.is_null() && method == "setRole" && !offered(w, db, p, id, who)? { fail denied() }
     match method {
         "unsetRole" => writes.push(drop("roles", assignment(at_id, pk)))
         "setRole" => {

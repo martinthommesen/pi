@@ -1,0 +1,69 @@
+namespace pi.worker
+
+priv fn losses(report: std.json.Value) -> std.json.Value {
+    let things = Vec.new<std.json.Value>()
+    for row in pi.items(pi.field(report, "things")) {
+        things.push(pi.extend(row.clone(), [("kind", .Str(pi.transcript.agent_name(pi.text(row, "kind"))))]))
+    }
+    let parties = Vec.new<std.json.Value>()
+    for row in pi.items(pi.field(report, "parties")) { parties.push(select(row, ["party", "name", "role"])) }
+    let choices = Vec.new<std.json.Value>()
+    for row in pi.items(pi.field(report, "choices")) {
+        let msg = pi.field(row, "what")
+        let key = "${pi.text(msg, "namespace")}:${pi.text(msg, "key")}"
+        choices.push(pi.extend(row.clone(), [("what", .Str(key))]))
+    }
+    pi.extend(report.clone(), [("things", pi.array(move things)), ("parties", pi.array(move parties)), ("choices", pi.array(move choices))])
+}
+
+priv fn move_tool(w: pi.things.World, mut db: pi.store.Store, p: std.json.Value, verb: str, args: std.json.Value)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    let id = pi.text(args, "workspace")
+    let to = pi.text(args, "to")
+    if pi.has(args, "thing") && verb == "move" {
+        let thing = pi.text(args, "thing")
+        let from = w.home(db, thing)?
+        if from.is_empty() || (pi.has(args, "workspace") && from != id) { fail denied() }
+        living(w, db, p, from, thing)?
+        let change = pi.obj([("thing", .Str(thing)), ("from", .Str(from))])
+        let _ = w.invoke(mut db, at_place(p, to), "moveThing", change)?
+        return done("moved")
+    }
+    if id.is_empty() { fail invalid("Specify a workspace or a thing to move") }
+    let above = parent(w, db, p, id, false)?
+    let params = pi.extend(args.clone(), [("parent", .Str(above.clone()))])
+    let report = losses(pi.field(read_view(w, db, p, "move-preview", params)?, "report"))
+    if verb == "preview_move" { return report }
+    let uses = w.invoke(mut db, at_place(p, above), "moveWorkspace", args)?
+    pi.obj([("moved", .Bool(true)), ("report", pi.extend(move report, [("groupUses", uses)]))])
+}
+
+priv fn matches_words(name: str, query: str) -> bool {
+    let folded = std.text.ascii_lower_str(name)
+    for word in std.text.ascii_lower_str(query).split(" ") {
+        if !word.is_empty() && !folded.contains(word) { return false }
+    }
+    true
+}
+
+priv fn candidates(w: pi.things.World, db: pi.store.Store, p: std.json.Value, id: str, args: std.json.Value)
+    -> std.json.Value fails { pi.core.Error }
+{
+    let query = pi.text(args, "query")
+    let people = Vec.new<std.json.Value>()
+    if !pi.has(args, "after") {
+        let params = pi.obj([("workspace", .Str(id.clone())), ("purpose", .Str("people"))])
+        for row in rows(read_view(w, db, p, "picker-list", params)?) {
+            if matches_words(pi.text(row, "name"), query) { people.push(select(row, ["party", "name", "members"])) }
+        }
+    }
+    let ctx = tool_context(pi.things.AGENTS_PICKER, p, one("workspace", id))
+    let agents = page(rows(w.view_of(db, ctx, query)?), pi.count(args, "after"))
+    for item in pi.items(pi.field(agents, "rows")) {
+        let row = select(item, ["party", "name"])
+        if pi.has(item, "place") { row = pi.extend(move row, [("place", pi.field(pi.field(item, "place"), "name"))]) }
+        people.push(row)
+    }
+    pi.extend(select(agents, ["next"]), [("rows", pi.array(move people))])
+}

@@ -12,14 +12,19 @@ priv fn as_party(id: str) -> std.json.Value {
     }
 }
 
-priv fn shared_at(w: World, db: pi.store.Store, party: std.json.Value, place: str, thing: str, without: str = "", private_at: str = "")
+priv struct Preview {
+    without: str = "",
+    private_at: str = "",
+}
+
+priv fn shared_at(w: World, db: pi.store.Store, party: std.json.Value, place: str, thing: str, change: Preview = Preview {})
     -> Standing fails { pi.core.Error }
 {
-    let through = trace(w, db, party, w.place(db, place)?, "", false, without, private_at)?
+    let through = trace(w, db, party, w.place(db, place)?, "", false, change.without, change.private_at)?
     if thing.is_empty() { return through }
     let home = w.home(db, thing)?
     if home.is_empty() { return Standing {} }
-    let direct = trace(w, db, party, w.place(db, home)?, thing, false, without, private_at)?
+    let direct = trace(w, db, party, w.place(db, home)?, thing, false, change.without, change.private_at)?
     if home == place || direct.excluded { return direct }
     if through.rank == 0 { return Standing {} }
     let limited = pi.min(through.rank, PARTICIPANT)
@@ -37,7 +42,7 @@ priv fn inherited(w: World, db: pi.store.Store, p: std.json.Value, place: str, t
         if a.hidden || a.rank == 0 { return .Null }
     }
     let target = if thing.is_empty() { place.clone() } else { thing.clone() }
-    let value = shared_at(w, db, party, place, thing, target)?
+    let value = shared_at(w, db, party, place, thing, Preview { without: target.clone() })?
     if value.rank == 0 || value.source.is_empty() { return .Null }
     let source: std.json.Value = if value.source == thing { .Null } else { .Str(value.source.clone()) }
     pi.obj([("role", .Str(rung(value.rank))), ("from", source)])
@@ -53,7 +58,7 @@ priv fn leaving(w: World, db: pi.store.Store, p: std.json.Value, id: str) -> std
             seen.insert(k.clone())
             let who = pi.field(entry, "party")
             let before = shared_at(w, db, who, id, "")?
-            if before.rank == 0 || shared_at(w, db, who, id, "", "", id)?.rank != 0 { continue }
+            if before.rank == 0 || shared_at(w, db, who, id, "", Preview { private_at: id.clone() })?.rank != 0 { continue }
             let label = party_name(w, db, p, who)?
             rows.push(pi.obj([
                 ("partyKey", .Str(k)), ("party", who), ("role", .Str(rung(before.rank))),

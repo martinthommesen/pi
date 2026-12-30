@@ -1,0 +1,131 @@
+// Preview by reading live rows and planning a reparent into a private batch. The write path validates again.
+namespace pi.things
+
+priv fn can_move(w: World, db: pi.store.Store, p: std.json.Value, args: std.json.Value) -> bool fails { pi.core.Error } {
+    let parent = w.place(db, pi.text(args, "parent"))?
+    let line = w.place(db, pi.text(args, "workspace"))?
+    let target = w.place(db, pi.text(args, "to"))?
+    if !live(parent) || !live(line) || !live(target) { return false }
+    if pi.text(line, "parent") != pi.text(parent, "workspace") || pi.text(line, "workspace") == w.root { return false }
+    if pi.text(target, "pathText").starts_with(pi.text(line, "pathText")) { return false }
+    let kind = pi.text(target, "kind")
+    if !w.knows(pi.text(line, "kind")) || (!w.knows(kind) && kind != PI_KIND) || pi.flag(w.kind_info(kind), "leaf") { return false }
+    w.role(db, p, pi.text(line, "workspace"))? == ADMIN && w.role(db, p, pi.text(parent, "workspace"))? >= EDITOR &&
+        w.role(db, p, pi.text(target, "workspace"))? >= EDITOR
+}
+
+priv fn incoming(w: World, db: pi.store.Store, line: std.json.Value) -> Vec<std.json.Value> fails { pi.core.Error } {
+    let out = Vec.new<std.json.Value>()
+    let path = path_ids(line)
+    for i in 0..path.len() {
+        for placed in by(w, db, "places", "workspace", path[i])? {
+            if !live(placed) { continue }
+            let id = pi.text(placed, "thing")
+            let kind = pi.text(placed, "kind")
+            let def = w.kind_info(kind)
+            if hidden(w, db, path, i + 1, id, kind, pi.flag(def, "override"))? { continue }
+            out.push(placed.clone())
+        }
+    }
+    out
+}
+
+priv fn count_choice(mut totals: Map<str, u64>, lost: Set<str>, id: str, what: str) {
+    if id.is_empty() || !lost.contains(id) { return }
+    let k = "$what/$id"
+    let n = totals.lookup(k) ?? 0
+    totals.insert(k, n + 1)
+}
+
+priv fn choices(w: World, db: pi.store.Store, root: std.json.Value, lost: Set<str>) -> std.json.Value fails { pi.core.Error } {
+    let archived = false
+    let totals = Map.new<str, u64>()
+    for row in by(w, db, "workspaces", "under", pi.text(root, "pathText"))? {
+        if !live(row) { archived = true; continue }
+        let id = pi.text(row, "workspace")
+        for part in by(w, db, "places", "workspace", id)? {
+            if !live(part) { continue }
+            let thing = pi.text(part, "thing")
+            if pi.text(part, "kind") == DEFAULTS {
+                let data = pi.field(w.input(db, thing)?, "defaults")
+                let at = pi.field(data, "location")
+                count_choice(mut totals, lost, pi.text(pi.field(at, "location"), "machine", pi.text(at, "machine")), "choiceDefaults")
+                count_choice(mut totals, lost, pi.text(pi.field(data, "model"), "provider"), "choiceDefaults")
+            } else if pi.text(part, "kind") == AGENT {
+                for option in w.agents.references(db, thing)? {
+                    count_choice(mut totals, lost, pi.text(option, "machine"), "choiceLocation")
+                    count_choice(mut totals, lost, pi.text(option, "provider"), "choiceModel")
+                }
+            }
+        }
+    }
+    let counts = Vec.new<std.json.Value>()
+    for k in totals.keys() {
+        let parts = k.split("/")
+        let message = pi.obj([("namespace", .Str("pi.sessions")), ("key", .Str(parts[0].clone())), ("params", pi.array([]))])
+        counts.push(pi.obj([("what", message), ("thing", .Str(parts[1].clone())), ("count", pi.number(totals.lookup(k) ?? 0))]))
+    }
+    pi.obj([("choices", pi.array(move counts)), ("archivedLeftOut", .Bool(archived))])
+}
+
+priv fn move_report(w: World, db: pi.store.Store, p: std.json.Value, args: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    if !can_move(w, db, p, args)? { fail denied() }
+    let parent = pi.text(w.place(db, pi.text(args, "parent"))?, "workspace")
+    let line = w.place(db, pi.text(args, "workspace"))?
+    let target = w.place(db, pi.text(args, "to"))?
+    let to = pi.text(target, "workspace")
+    let id = pi.text(line, "workspace")
+    if to == parent {
+        let counts = pi.obj([("roles", pi.number(0)), ("invites", pi.number(0))])
+        return pi.obj([
+            ("things", pi.array([])), ("unseenThings", pi.number(0)), ("parties", pi.array([])), ("unseenParties", pi.number(0)),
+            ("choices", pi.array([])), ("archivedLeftOut", .Bool(false)), ("groupUses", counts),
+        ])
+    }
+    let batch = Vec.new<std.json.Value>()
+    let uses = reparent(w, db, p, line, to, mut batch)?
+    let replaced = Set.new<str>()
+    let offered = Set.new<str>()
+    for row in incoming(w, db, target)? {
+        offered.insert(pi.text(row, "thing"))
+        let kind = pi.text(row, "kind")
+        if pi.flag(w.kind_info(kind), "override") { replaced.insert(kind) }
+    }
+    let lost = Set.new<str>()
+    let named = Vec.new<std.json.Value>()
+    for row in incoming(w, db, line)? {
+        let thing = pi.text(row, "thing")
+        let kind = pi.text(row, "kind")
+        if pi.text(row, "workspace") == id || replaced.contains(kind) || offered.contains(thing) { continue }
+        if permitted(w.kind_info(kind), agent(id), PARTICIPANT, EDITOR).is_empty() { continue }
+        lost.insert(thing.clone())
+        if !w.answer(db, p, parent, thing)?.ticks.is_empty() {
+            named.push(pick(w.thing(db, thing)?, ["thing", "kind", "name"]))
+        }
+    }
+    let moved = pi.extend(line.clone(), [
+        ("pathText", .Str("${pi.text(target, "pathText")}$id/")), ("parent", .Str(to.clone())),
+    ])
+    let parties = Set.new<str>()
+    for here in path_ids(line) {
+        if here == id { continue }
+        for table in ["roles", "elevations"] {
+            for grant in by(w, db, table, "at", here)? {
+                let k = pi.text(grant, "partyKey")
+                if parties.contains(k) { continue }
+                let party = as_party(k)
+                if trace(w, db, party, line)?.rank > 0 && trace(w, db, party, moved)?.rank == 0 { parties.insert(k) }
+            }
+        }
+    }
+    let shown = Vec.new<std.json.Value>()
+    for row in pi.items(pi.field(pi.field(sharing(w, db, p, parent, "")?, "list"), "rows")) {
+        if parties.contains(pi.text(row, "partyKey")) { shown.push(pi.without(row, ["owner", "extrasHere", "elevation"])) }
+    }
+    let unseen_things = lost.len() - named.len()
+    let unseen_parties = parties.len() - shown.len()
+    pi.extend(choices(w, db, line, lost)?, [
+        ("things", pi.array(move named)), ("unseenThings", pi.number(unseen_things)), ("parties", pi.array(move shown)),
+        ("unseenParties", pi.number(unseen_parties)), ("groupUses", uses),
+    ])
+}

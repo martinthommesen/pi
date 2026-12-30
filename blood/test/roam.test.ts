@@ -35,11 +35,15 @@ import {
 } from "../../apps/roam/plugins/sessions/contract.ts";
 import { RecentFolders } from "../../apps/roam/plugins/sessions/own.ts";
 import {
+	AgentsPicker,
+	ArchivedList,
 	InviteLink,
 	InviteLinks,
 	Locate,
 	Me,
+	MovePreview,
 	NO_KIND,
+	NO_WORKSPACE,
 	NOT_ASKED,
 	PI_WORKSPACE,
 	RequestInbox,
@@ -858,3 +862,64 @@ it("settles a Pi question across a restart and returns a receipt on retry", { ti
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+it(
+	"filters the agent picker by screen and previews moves and nested archives using Pi's v1 lists",
+	{ timeout: 30000 },
+	async () => {
+		const dir = mkdtempSync(join(tmpdir(), "roam-lists-"));
+		try {
+			await run(dir, async (client) => {
+				const root = withTicks(
+					await client.get(Workspace, { workspace: PI_WORKSPACE }, context),
+					"make",
+					"present",
+				);
+				assert.ok(root);
+				const a = await root.makeWorkspace({ kind: Project.name, name: "Alpha", input: { folder: dir } }, context);
+				const b = await root.makeWorkspace({ kind: Project.name, name: "Other", input: { folder: dir } }, context);
+				const parent = withTicks(await client.get(Workspace, a, context), "make", "move");
+				assert.ok(parent);
+				const bot = await parent.makeWorkspace({ kind: SessionWorkspace.name, name: "Work", input: {} }, context);
+				const note = await parent.makeThing(
+					{ kind: DocumentKind.name, name: "Policy", input: { markdown: "Notes" } },
+					context,
+				);
+				const key = { workspace: a.workspace, screen: "one", parent: NO_WORKSPACE };
+				const agents = await client.get(AgentsPicker, key, context, { follow: "all" });
+				const other = await client.get(AgentsPicker, { ...key, screen: "two" }, context, { follow: "all" });
+				assert.equal(agents.list.value.rows[0]!.name, "Work");
+				await agents.search({ query: "nobody" }, context);
+				assert.equal(agents.list.value.rows.length, 0);
+				assert.equal(other.list.value.rows.length, 1);
+				await agents.search({ query: "alp" }, context);
+				assert.equal(agents.list.value.rows[0]!.name, "Work");
+				const preview = await client.get(MovePreview, { parent: a.workspace, ...bot, to: b.workspace }, context);
+				assert.deepEqual(
+					preview.report.value.things.map((t) => t.thing),
+					[note.thing],
+				);
+				preview.release();
+				const history = await client.get(ArchivedList, { workspace: PI_WORKSPACE, screen: "trash" }, context, {
+					follow: "all",
+				});
+				await parent.archiveWorkspace({ ...bot, archived: true }, context);
+				assert.equal(history.list.value.rows[0]!.workspace, bot.workspace);
+				assert.equal(other.list.value.rows.length, 0);
+				await parent.archiveWorkspace({ ...bot, archived: false }, context);
+				assert.equal(history.list.value.rows.length, 0);
+				const moved = await parent.moveWorkspace({ ...bot, to: b.workspace }, context);
+				assert.deepEqual(moved, { roles: 0, invites: 0 });
+				assert.equal(agents.list.value.rows.length, 0);
+				assert.equal(other.list.value.rows[0]!.place?.name, "Other");
+				history.release();
+				agents.release();
+				other.release();
+				parent.release();
+				root.release();
+			});
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	},
+);

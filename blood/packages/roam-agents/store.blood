@@ -65,6 +65,13 @@ pub fn Registry.all(r: Registry, db: pi.store.Store, pending: bool = false) -> V
     db.cached(r.agents)?.select()?
 }
 
+/// Stored references used by move previews. An inherited choice belongs to the row that defines it.
+pub fn Registry.references(r: Registry, db: pi.store.Store, id: str) -> Vec<std.json.Value> fails { pi.core.Error } {
+    let result = db.cached(r.settings)?.select("of", [.Str(id.clone())])?
+    result.push(r.row(db, id)?)
+    result
+}
+
 pub fn Registry.conversation(r: Registry, db: pi.store.Store, id: str, c: str) -> std.json.Value fails { pi.core.Error } {
     db.cached(r.conversations)?.get(key(id, c)) ?? .Null
 }

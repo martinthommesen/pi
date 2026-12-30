@@ -76,23 +76,34 @@ priv fn party_name(w: World, db: pi.store.Store, viewer: std.json.Value, who: st
     }
 }
 
-priv fn picker(w: World, db: pi.store.Store, id: str, groups_only: bool) -> std.json.Value fails { pi.core.Error } {
+priv fn picker(w: World, db: pi.store.Store, viewer: std.json.Value, id: str, groups_only: bool) -> std.json.Value fails { pi.core.Error } {
     let rows = Vec.new<std.json.Value>()
     let path = pi.text(w.place(db, id)?, "pathText")
+    let places = places_of(w, db, viewer)?
+    let all = owner(w, db, viewer)?
     if !groups_only {
         for row in by(w, db, "persons")? {
             let p = person(pi.text(row, "person"))
+            if !all && !meets(w, db, viewer, places, p)? { continue }
             rows.push(pi.obj([("name", pi.field(row, "name")), ("partyKey", .Str(key(p))), ("party", p), ("unnamed", .Bool(false))]))
         }
     }
     for row in by(w, db, "groups")? {
         let gid = pi.text(row, "group")
         if !group_on_path(w, db, gid, path)? { continue }
-        if groups_only && pi.text(pi.field(row, "managedBy"), "kind") == "plugin" { continue }
-        rows.push(pi.obj([
-            ("name", pi.field(row, "name")), ("partyKey", .Str("group/$gid")), ("party", group(gid)),
-            ("unnamed", .Bool(false)), ("members", pi.number(group_members(w, db, gid)?.len())),
-        ]))
+        let manager = group_admin(w, db, viewer, row)?
+        if groups_only && !manager { continue }
+        let who = group(gid)
+        let own = pi.text(pi.field(row, "managedBy"), "workspace") == id
+        if !groups_only && !all && !own && !meets(w, db, viewer, places, who)? { continue }
+        let data = pi.obj([
+            ("name", pi.field(row, "name")), ("partyKey", .Str("group/$gid")), ("party", who),
+            ("unnamed", .Bool(false)),
+        ])
+        if !groups_only && (manager || pi.text(viewer, "kind") == "person") {
+            data = pi.extend(move data, [("members", pi.number(group_members(w, db, gid)?.len()))])
+        }
+        rows.push(data)
     }
     name_order(mut rows)
     listing(move rows)

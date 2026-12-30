@@ -1,0 +1,35 @@
+// A page belongs to one Chord identity, including the viewer and screen. No query survives its last release.
+namespace pi.roam
+
+priv const PAGE: u64 = 50
+priv struct Page {
+    limit: u64 = PAGE,
+    query: str = "",
+}
+
+priv fn paged(name: str) -> bool { name == pi.things.AGENTS_PICKER || name == pi.things.ARCHIVED_LIST }
+
+priv fn listing(s: Server, ctx: pi.host.Context, page: Page) -> std.json.Value fails { pi.core.Error } {
+    let data = s.world.view_of(s.db, ctx, page.query)?
+    let rows = pi.items(pi.field(pi.field(data, "list"), "rows"))
+    if rows.len <= page.limit { return data }
+    let kept = Vec.new<std.json.Value>()
+    for i in 0..page.limit { kept.push(rows[i].clone()) }
+    pi.obj([("list", pi.obj([("rows", pi.array(move kept)), ("moreAfter", .Bool(true))]))])
+}
+
+priv fn change_page(mut s: Server, ctx: pi.host.Context, request: pi.host.Invocation) -> pi.host.Value fails { pi.core.Error } {
+    let args = request.args.json
+    s.world.authorize(s.db, ctx, request.name, args)?
+    let page = s.pages.lookup(ctx.identity) ?? Page {}
+    match request.name {
+        "more" => page.limit += PAGE
+        "search" => { page.query = pi.text(args, "query"); page.limit = PAGE }
+        _ => fail pi.host.error("invalid/args", "Unknown list action")
+    }
+    let state = listing(s, ctx, page)?
+    s.pages.insert(ctx.identity.clone(), page)
+    s.host.publish(request.object, state)?
+    s.views.insert(request.object, state.clone())
+    pi.host.Value {}
+}

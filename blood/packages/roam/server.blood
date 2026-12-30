@@ -8,6 +8,7 @@ pub linear struct Server {
     priv published: u64 = 0,
     priv expires: u64 = 0,
     priv membership_changed: bool = false,
+    priv pages: Map<str, Page> = Map.new<str, Page>(),
     priv views: Map<u64, std.json.Value> = Map.new<u64, std.json.Value>(),
     db: pi.store.Store,
     preferences: pi.preferences.Settings,
@@ -109,6 +110,7 @@ priv fn initial(mut s: Server, ctx: pi.host.Context) -> std.json.Value needs { s
             }
             pi.sessions.view_of(s.world, s.db, ctx, holders)?
         }
+        name if paged(name) => listing(s, ctx, s.pages.lookup(ctx.identity) ?? Page {})?
         _ => s.world.view_of(s.db, ctx)?
     }
 }
@@ -123,6 +125,10 @@ priv fn invoke(mut s: Server, request: pi.host.Invocation) -> pi.host.Value need
             }
             s.preferences.set(mut s.db, who, pi.text(ctx.params, "key"), request.args.json)?
             pi.host.Value {}
+        }
+        name if paged(name) => {
+            let held = ctx.to_owned()
+            change_page(mut s, held, request)?
         }
         _ => {
             if identity(ctx.principal) != identity(request.principal) { fail pi.host.error("forbidden", "denied") }
@@ -200,7 +206,10 @@ pub fn Server.drive(mut s: Server, now: u64)
                     if s.db.meta.seq != s.published || s.pool.changed() { refresh(mut s)? }
                 }
                 .Close { object, .. } => {
-                    if s.objects.remove(object) is .Some(ctx) && ctx.name == pi.sessions.PRESENCE { s.membership_changed = true }
+                    if s.objects.remove(object) is .Some(ctx) {
+                        if ctx.name == pi.sessions.PRESENCE { s.membership_changed = true }
+                        if paged(ctx.name) { let _ = s.pages.remove(ctx.identity) }
+                    }
                     let _ = s.views.remove(object)
                 }
                 .Live(_) | .Interest { .. } | .Cancel(_) => ()

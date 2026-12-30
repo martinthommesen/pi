@@ -1,0 +1,35 @@
+namespace pi.worker
+
+test "preview names lost grants and visible things and matches the move without changing state" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = pi.things.open(mut db, 1025)?
+        let before = make_project(w, mut db, "From")?
+        let after = make_project(w, mut db, "To")?
+        let runner = make_session(w, mut db, before)?
+        let target = make_session(w, mut db, before)?
+        let move_args = pi.obj([("workspace", .Str(target.clone())), ("to", .Str(after.clone()))])
+        assert (try place_tool(w, mut db, runner, "preview_move", move_args)).is_err()
+        let agent = pi.things.agent(runner)
+        give(w, mut db, w.root, agent, "admin")?
+        w.enroll(mut db, "visitor", "Guest")?
+        give(w, mut db, before, pi.things.person("visitor"), "viewer")?
+        let doc = std.json.Value.parse(r#"{"kind":"pi.markdown-documents.document","name":"Design","input":{}}"#)?
+        let item = w.make(mut db, agent, before, doc, false)?
+        let thing = pi.text(item, "thing")
+        let seq = db.meta.seq
+        let preview = place_tool(w, mut db, runner, "preview_move", move_args)?
+        assert_output("preview_move", preview)?
+        assert preview.encode().contains("Guest") && preview.encode().contains(thing)
+        assert db.meta.seq == seq
+        let moved = place_tool(w, mut db, runner, "move", move_args)?
+        assert_output("move", moved)?
+        assert pi.field(moved, "report") == preview
+        assert pi.text(w.place(db, target)?, "parent") == after
+        assert w.role(db, pi.things.person("visitor"), target)? == 0
+        let item_args = pi.obj([("thing", .Str(thing.clone())), ("to", .Str(after.clone()))])
+        assert_output("move", place_tool(w, mut db, runner, "move", item_args)?)?
+        assert w.home(db, thing)? == after
+    }
+}

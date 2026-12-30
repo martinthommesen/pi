@@ -76,26 +76,27 @@ priv struct Walk {
     best_at: str = "",
     admin_at: str = "",
     without: str = "",
+    restoring: str = "",
 }
 
-priv fn level(w: World, db: pi.store.Store, id: str, k: str, ordinary: bool = false, omit: bool = false) -> Option<u64> fails { pi.core.Error } {
+priv fn level(w: World, db: pi.store.Store, id: str, k: str, ordinary: bool = false, omit: bool = false, restore: bool = false) -> Option<u64> fails { pi.core.Error } {
     let key = assignment(id, k)
     let e = at(w, db, "elevations", key)?
-    if live(e) && (pi.count(e, "until") == 0 || pi.count(e, "until") > w.now) { return .Some(ADMIN) }
+    if (live(e) || (restore && !e.is_null())) && (pi.count(e, "until") == 0 || pi.count(e, "until") > w.now) { return .Some(ADMIN) }
     if omit { return .None }
     let row = at(w, db, "roles", key)?
     if ordinary && pi.text(row, "sourceKey") == "system/owner" { return .None }
-    if live(row) { .Some(rank(pi.text(row, "role"))) } else { .None }
+    if live(row) || (restore && !row.is_null()) { .Some(rank(pi.text(row, "role"))) } else { .None }
 }
 
 priv fn step(w: World, db: pi.store.Store, mut path: Walk, id: str, thing: bool) fails { pi.core.Error } {
-    let own = level(w, db, id, path.who, path.ordinary, path.without == id)?
+    let own = level(w, db, id, path.who, path.ordinary, path.without == id, path.restoring == id)?
     if own == .Some(ADMIN) { path.admin = true; path.admin_at = id.clone(); return }
     if !path.blocked && path.own.is_none() && own.is_some() { path.own = own; path.own_at = id.clone() }
     let highest = 0u64
     let none = false
     for k in path.groups {
-        let .Some(r) = level(w, db, id, k, path.ordinary)? else { continue }
+        let .Some(r) = level(w, db, id, k, path.ordinary, false, path.restoring == id)? else { continue }
         if r == ADMIN { path.admin = true; path.admin_at = id.clone(); return }
         if path.ended.contains(k) { continue }
         if r == 0 { path.ended.insert(k.clone()); none = true }
@@ -122,20 +123,21 @@ priv struct Standing {
 
 // Previews apply a hypothetical change to this walk. They never edit persisted grants or session state.
 priv fn trace(w: World, db: pi.store.Store, p: std.json.Value, line: std.json.Value, thing: str = "",
-    ordinary: bool = false, without: str = "", private_at: str = "") -> Standing fails { pi.core.Error }
+    ordinary: bool = false, without: str = "", private_at: str = "", restore: bool = false) -> Standing fails { pi.core.Error }
 {
-    if !live(line) { return Standing { excluded: true } }
+    if !live(line) && !restore { return Standing { excluded: true } }
     if pi.text(p, "kind") == "group" {
         if at(w, db, "groups", one("group", pi.text(p, "group")))?.is_null() { return Standing { excluded: true } }
     } else if !known(w, db, p)? { return Standing { excluded: true } }
-    let path = Walk { who: key(p), ordinary, groups: memberships(w, db, p)?, without: without.clone() }
+    let restoring = if restore { pi.text(line, "workspace") } else { "" }
+    let path = Walk { who: key(p), ordinary, groups: memberships(w, db, p)?, without: without.clone(), restoring }
     if !thing.is_empty() { step(w, db, mut path, thing, true)? }
     let ids = path_ids(line)
     let i = ids.len()
     while i > 0 && !path.admin {
         i -= 1
         let row = w.place(db, ids[i])?
-        if !live(row) { return Standing { excluded: true } }
+        if !live(row) && ids[i] != path.restoring { return Standing { excluded: true } }
         step(w, db, mut path, ids[i], false)?
         if pi.flag(row, "private") || ids[i] == private_at { path.blocked = true }
     }

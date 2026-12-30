@@ -18,6 +18,15 @@ test "sharing tools use the current agent's grants for groups, roles, invitation
         assert_output("make_group", group)?
         assert_output("groups", place_tool(w, mut db, session, "groups", pi.obj([]))?)?
         let member = pi.extend(group.clone(), [("person", .Str("guest"))])
+        assert (try place_tool(w, mut db, session, "add_member", member)).is_err()
+        let meeting = make_project(w, mut db, "Team")?
+        give(w, mut db, meeting, user, "viewer")?
+        give(w, mut db, meeting, p, "viewer")?
+        let picks = place_tool(w, mut db, session, "candidates", pi.obj([]))?
+        assert_output("candidates", picks)?
+        assert picks.encode().contains("Rin")
+        let names = place_tool(w, mut db, session, "candidates", one("query", "UX"))?
+        assert !names.encode().contains("Rin")
         let _ = place_tool(w, mut db, session, "add_member", member)?
         let _ = place_tool(w, mut db, session, "rename_group", pi.extend(group.clone(), [("name", .Str("UX"))]))?
         let detail = place_tool(w, mut db, session, "group", group)?

@@ -147,6 +147,8 @@ pub fn World.decide(w: World, db: pi.store.Store, ctx: pi.host.Context) -> pi.ho
     let target = pi.text(args, "thing")
     match ctx.name {
         "pi.things.me" => return allowed()
+        "pi.things.move-preview" => { if can_move(w, db, p, args)? { return allowed() } }
+        "pi.things.agents-picker" => { if role == ADMIN { return allowed() } }
         "pi.things.locate" => {
             if !located(w, db, p, args)?.is_null() { return allowed() }
         }
@@ -178,12 +180,13 @@ pub fn World.decide(w: World, db: pi.store.Store, ctx: pi.host.Context) -> pi.ho
             let id = pi.text(args, "group")
             let g = at(w, db, "groups", one("group", id))?
             if group_admin(w, db, p, g)? { return allowed(["change"]) }
-            if group_visible(w, db, p, g)? { return allowed() }
+            if group_visible(w, db, p, g)? ||
+                (human && !g.is_null() && meets(w, db, p, places_of(w, db, p)?, group(id))?) { return allowed() }
         }
         "pi.things.archived-place" => {
-            if !line.is_null() && !live(line) && w.role(db, p, pi.text(line, "parent"))? >= EDITOR { return allowed() }
+            if restorable(w, db, p, line)? { return allowed() }
         }
-        "pi.things.archived-list" => { if role >= EDITOR { return allowed() } }
+        "pi.things.archived-list" => { if role > 0 || reachable(w, db, p, line)? { return allowed() } }
         "pi.things.thing-place" => {
             let home = w.home(db, target)?
             if !home.is_empty() && !w.answer(db, p, home, target)?.ticks.is_empty() { return allowed() }

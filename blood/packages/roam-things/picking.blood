@@ -1,0 +1,108 @@
+namespace pi.things
+
+pub const AGENTS_PICKER: str = "pi.things.agents-picker"
+pub const ARCHIVED_LIST: str = "pi.things.archived-list"
+
+// Two parties meet at a workspace only if both roles survive the walk there. Candidate lines come from
+// the grant indexes, so access to a single thing does not expose its workspace's directory.
+priv fn places_of(w: World, db: pi.store.Store, p: std.json.Value) -> Vec<str> fails { pi.core.Error } {
+    let keys = memberships(w, db, p)?
+    keys.push(key(p))
+    let seen = Set.new<str>()
+    let result = Vec.new<str>()
+    for k in keys {
+        for table in ["roles", "elevations"] {
+            for grant in by(w, db, table, "partyKey", k)? {
+                let id = pi.text(grant, "at")
+                if !live(grant) || seen.contains(id) || id.is_empty() { continue }
+                seen.insert(id.clone())
+                let line = w.place(db, id)?
+                if live(line) && trace(w, db, p, line)?.rank > 0 { result.push(id) }
+            }
+        }
+    }
+    result
+}
+
+priv fn meets(w: World, db: pi.store.Store, p: std.json.Value, places: Vec<str>, other: std.json.Value)
+    -> bool fails { pi.core.Error }
+{
+    for id in places {
+        if trace(w, db, other, w.place(db, id)?)?.rank > 0 { return true }
+    }
+    for id in places_of(w, db, other)? {
+        if w.role(db, p, id)? > 0 { return true }
+    }
+    false
+}
+
+priv fn offered(w: World, db: pi.store.Store, p: std.json.Value, id: str, other: std.json.Value) -> bool fails { pi.core.Error } {
+    let k = pi.text(other, "kind")
+    if k != "agent" && owner(w, db, p)? { return true }
+    if !id.is_empty() && k == "group" {
+        let g = at(w, db, "groups", one("group", pi.text(other, "group")))?
+        if pi.text(pi.field(g, "managedBy"), "workspace") == id { return true }
+    }
+    meets(w, db, p, places_of(w, db, p)?, other)?
+}
+
+priv fn candidates(w: World, db: pi.store.Store, p: std.json.Value, parent: str, query: str)
+    -> Vec<std.json.Value> fails { pi.core.Error }
+{
+    let names = Set.new<str>()
+    let lines = Set.new<str>()
+    for path in roots(w, db, p, w.place(db, w.root)?)? {
+        for step in path.split("/") { if !step.is_empty() { lines.insert(step.clone()) } }
+        for line in by(w, db, "workspaces", "under", path)? {
+            if live(line) { lines.insert(pi.text(line, "workspace")) }
+        }
+    }
+    for id in lines.items_view() {
+        for table in ["roles", "elevations"] {
+            for row in by(w, db, table, "at", id)? {
+                let who = pi.text(row, "partyKey")
+                if who.starts_with("agent/") { names.insert(who) }
+            }
+        }
+    }
+    let result = Vec.new<std.json.Value>()
+    let places = places_of(w, db, p)?
+    let prefix = std.text.ascii_lower_str(query.trim())
+    for k in names.items_view() {
+        let party = as_party(k)
+        let id = pi.text(party, "session")
+        let line = w.place(db, id)?
+        if !live(line) || pi.text(line, "kind") != SESSION { continue }
+        let hidden = w.role(db, p, id)? == 0
+        if hidden && (!prefix.is_empty() || !parent.is_empty()) { continue }
+        let home = pi.text(line, "parent")
+        if !parent.is_empty() && parent != home { continue }
+        let above = w.place(db, home)?
+        if !prefix.is_empty() && !pi.text(line, "sort").starts_with(prefix) &&
+            (!parent.is_empty() || home == w.root || !pi.text(above, "sort").starts_with(prefix)) { continue }
+        if !meets(w, db, p, places, party)? { continue }
+        let label = if hidden { "" } else { pi.text(line, "name") }
+        let sort = if prefix.is_empty() { "" } else { pi.text(line, "sort") }
+        let time = if prefix.is_empty() && !hidden { pi.count(line, "touchedAt") } else { 0u64 }
+        let row = pi.obj([
+            ("party", party), ("partyKey", .Str(k.clone())), ("name", .Str(label)), ("unnamed", .Bool(hidden)),
+            ("rank", std.json.Value.from_i64(-time.to_i64())), ("sort", .Str(sort)),
+        ])
+        if !hidden {
+            let name = if home == w.root { "" } else { pi.text(above, "name") }
+            let place = pi.obj([("workspace", .Str(home.clone())), ("name", .Str(name))])
+            row = pi.extend(move row, [("madeAt", pi.field(line, "madeAt")), ("place", place)])
+        }
+        result.push(row)
+    }
+    result.sort_by { a, b =>
+        let first = pi.field(a, "rank").as_i64() ?? 0
+        let second = pi.field(b, "rank").as_i64() ?? 0
+        let left = pi.text(a, "sort")
+        let right = pi.text(b, "sort")
+        if first != second { first.cmp(second) }
+        else if left != right { left.cmp(right) }
+        else { pi.text(a, "partyKey").cmp(pi.text(b, "partyKey")) }
+    }
+    result
+}

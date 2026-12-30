@@ -28,6 +28,8 @@ test "contract and storage versions match Roam v1" {
     assert contract("pi.things.party-inherited")?.fingerprint == "9ba6671d5a5271e8"
     assert contract("pi.things.private-preview")?.fingerprint == "cfee747c77b51d19"
     assert contract("pi.things.invite-agents")?.fingerprint == "cb5a05ce1edfe231"
+    assert contract("pi.things.move-preview")?.fingerprint == "cdb6bf6fad2868e8"
+    assert contract("pi.things.agents-picker")?.fingerprint == "74e22928398e7f57"
     for table in declarations()? {
         let expected = match table.name {
             "pi.things.store:pi.things.workspaces" => "202989c28acce0e9"

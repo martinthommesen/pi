@@ -1,7 +1,7 @@
 namespace pi.things
 
 /// Materialize a current holder's view. Re-evaluate access before serving cached or fresh data.
-pub fn World.view_of(w: World, db: pi.store.Store, ctx: pi.host.Context) -> std.json.Value fails { pi.core.Error } {
+pub fn World.view_of(w: World, db: pi.store.Store, ctx: pi.host.Context, query: str = "") -> std.json.Value fails { pi.core.Error } {
     if !(w.decide(db, ctx)? is .Allow { .. }) { fail denied() }
     let p = ctx.principal
     let args = ctx.params
@@ -17,6 +17,7 @@ pub fn World.view_of(w: World, db: pi.store.Store, ctx: pi.host.Context) -> std.
         name if name == REQUEST || name == SESSION_REQUESTS || name == SESSION_WRITES => pi.obj([])
         name if name == INBOX => one("revision", "${db.meta.seq}")
         name if name == ELEVATIONS => elevations(w, db, p, id)?
+        "pi.things.move-preview" => pi.obj([("report", move_report(w, db, p, args)?)])
         "pi.things.role-places" => listing(role_places(w, db, p, args)?)
         "pi.things.locate" => pi.obj([("located", located(w, db, p, args)?)])
         "pi.things.target-names" => targets(w, db, p, args)?
@@ -32,7 +33,8 @@ pub fn World.view_of(w: World, db: pi.store.Store, ctx: pi.host.Context) -> std.
             let missing: std.json.Value = if min > w.role(db, p, id)? { .Str(rung(min)) } else { .Null }
             pi.obj([("needs", missing)])
         }
-        "pi.things.archived-list" => archived(w, db, id)?
+        name if name == AGENTS_PICKER => listing(candidates(w, db, p, pi.text(args, "parent"), query)?)
+        name if name == ARCHIVED_LIST => archived(w, db, p, id)?
         "pi.things.archived-place" => pick(w.place(db, id)?, ["parent", "name"])
         "pi.things.my-marks" => pi.obj([])
         "pi.things.person" => {
@@ -45,7 +47,7 @@ pub fn World.view_of(w: World, db: pi.store.Store, ctx: pi.host.Context) -> std.
             let row = at(w, db, "groups", one("group", gid))?
             pi.obj([("info", pick(row, ["group", "managedBy", "name"])), ("members", list(group_members(w, db, gid)?))])
         }
-        "pi.things.picker-list" => picker(w, db, id, pi.text(args, "purpose") == "inviteGroup")?
+        "pi.things.picker-list" => picker(w, db, p, id, pi.text(args, "purpose") == "inviteGroup")?
         "pi.things.invite-link" => invite_people(w, db, p, id, pi.text(args, "invite"))?
         "pi.things.invite-links" => invite_list(w, db, p, id)?
         "pi.things.invite-agents" => works_on(w, db, p, id, pi.text(args, "agentsOn"))?

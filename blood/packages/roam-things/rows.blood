@@ -122,11 +122,23 @@ pub fn World.items(w: World, db: pi.store.Store, p: std.json.Value, id: str, kin
     rows
 }
 
-priv fn archived(w: World, db: pi.store.Store, id: str) -> std.json.Value fails { pi.core.Error } {
+priv fn restorable(w: World, db: pi.store.Store, p: std.json.Value, row: std.json.Value) -> bool fails { pi.core.Error } {
+    if !pi.flag(row, "archived") { return false }
+    let parent = w.place(db, pi.text(row, "parent"))?
+    if !live(parent) || !reachable(w, db, p, parent)? { return false }
+    trace(w, db, p, row, "", false, "", "", true)?.rank > 0
+}
+
+priv fn archived(w: World, db: pi.store.Store, p: std.json.Value, id: str) -> std.json.Value fails { pi.core.Error } {
     let result = Vec.new<std.json.Value>()
-    for row in by(w, db, "workspaces", "parent", id)? {
-        if pi.flag(row, "archived") { result.push(pick(row, ["archivedAt", "workspace", "name", "kind", "parent"])) }
+    let prefix = pi.text(w.place(db, id)?, "pathText")
+    for row in by(w, db, "workspaces", "under", prefix)? {
+        if restorable(w, db, p, row)? { result.push(pick(row, ["archivedAt", "workspace", "name", "kind", "parent"])) }
     }
-    result.sort_by { a, b => pi.count(b, "archivedAt").cmp(pi.count(a, "archivedAt")) }
+    result.sort_by { a, b =>
+        let left = pi.count(a, "archivedAt")
+        let right = pi.count(b, "archivedAt")
+        if left != right { right.cmp(left) } else { pi.text(b, "workspace").cmp(pi.text(a, "workspace")) }
+    }
     listing(move result)
 }
