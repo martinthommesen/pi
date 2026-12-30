@@ -15,7 +15,24 @@ priv fn remove_group(mut writes: Vec<std.json.Value>, id: str) {
     writes.push(clear("invites", "group", id))
 }
 
-priv fn remove_person(mut writes: Vec<std.json.Value>, id: str) {
+/// Let the identity service update its rows in the same commit as a rename or removal.
+@derive(Copy)
+pub struct PersonEdits {
+    cache: u64,
+    apply: fn(pi.store.Cache, str, Option<str>, mut Vec<std.json.Value>) -> Result<(), pi.core.Error>,
+}
+
+priv fn change_person(w: World, db: pi.store.Store, mut writes: Vec<std.json.Value>, id: str, name: Option<str>)
+    fails { pi.core.Error }
+{
+    if w.person_edits is .Some(edits) {
+        let apply = edits.apply
+        if apply(db.cached(edits.cache)?, id, name, mut writes) is .Err(e) { fail e.clone() }
+    }
+    if name is .Some(label) {
+        writes.push(patch("persons", one("person", id), one("name", label)))
+        return
+    }
     writes.push(drop("persons", one("person", id)))
     writes.push(clear("group-members", "person", id))
     writes.push(clear("marks", "person", id))
@@ -81,7 +98,7 @@ priv fn manage_person(w: World, db: pi.store.Store, p: std.json.Value, method: s
         "setOwner" => set_owner(w, db, p, id, pi.flag(args, "owner"), mut writes)?
         "removePerson" => {
             if id == w.owner || pi.count(row, "owner") == 1 { fail denied() }
-            remove_person(mut writes, id)
+            change_person(w, db, mut writes, id, .None)?
         }
         "revokeDirectAccess" => {
             let who = "person/$id"

@@ -59,6 +59,11 @@ pub fn viewer(h: Host, path: str, principal: std.json.Value, now: u64) -> Viewer
     view
 }
 
+/// Change the display name without replacing the viewer or its drive and acknowledgement state.
+pub fn Viewer.rename(mut v: Viewer, name: str) {
+    v.principal = pi.extend(v.principal.clone(), [("name", .Str(name.clone()))])
+}
+
 /// Recheck the machine before accepting any bytes after a grant change.
 pub fn Viewer.admit(mut v: Viewer, mut h: Host, w: pi.things.World, db: pi.store.Store) -> Option<Message> {
     let .Some(i) = index(h, v.terminal) else { return .Some(.Close(4404, "gone")) }

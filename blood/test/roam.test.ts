@@ -59,6 +59,7 @@ import {
 	SessionWorkspace,
 } from "../../apps/roam/plugins/sessions/contract.ts";
 import { RecentFolders } from "../../apps/roam/plugins/sessions/own.ts";
+import { MySignIns, PeopleSignIns, signInOf } from "../../apps/roam/plugins/sign-in/contract.ts";
 import { CodingToolsKind } from "../../apps/roam/plugins/tools/contract.ts";
 import {
 	AgentsPicker,
@@ -2325,6 +2326,99 @@ text(left.comments.length);`;
 	);
 });
 
+
+it("redeems device links over HTTP, publishes counts and ends only the chosen browser's connections", { timeout: 35000 }, async () => {
+	const dir = mkdtempSync(join(tmpdir(), "roam-signins-"));
+	try {
+		await runHttp(dir, async (client, port) => {
+			const origin = `http://127.0.0.1:${port}`;
+			const path = `${origin}/_pi-roam/sign-in/link/`;
+			const page = await fetch(path);
+			assert.equal(page.status, 200);
+			const html = await page.text();
+			const nonce = /nonce="([^"]+)"/.exec(html)?.[1];
+			assert.ok(nonce && page.headers.get("content-security-policy")?.includes(`'nonce-${nonce}'`));
+			assert.match(html, /history\.replaceState/);
+			assert.equal((await fetch(`${origin}/_p4/sign-in/owner/link.css`)).status, 200);
+			const mine = await client.get(MySignIns, {}, context, { follow: "all" });
+			const people = await client.get(PeopleSignIns, {}, context, { follow: "all" });
+			assert.deepEqual(mine.list.value.rows.map(({ provider, label, kind }) => ({ provider, label, kind })),
+				[{ provider: "owner", label: "Local", kind: "device" }]);
+			await assert.rejects(people.endSignIns({ person: people.people.value.rows[0]!.person }, context), { code: "invalid" });
+			const first = await mine.linkDevice({ origin }, context);
+			const second = await mine.linkDevice({ origin }, context);
+			assert.ok(second.url.startsWith(`${path}#`) && second.expiresAt > Date.now());
+			await assert.rejects(mine.linkDevice({ origin: "https://relay.example.net" }, context), { code: "invalid" });
+			const post = (url: string, headers: Record<string, string> = {}) => fetch(path, {
+				method: "POST", headers: { "content-type": "application/json", "user-agent": "Chrome/124 (Android)", ...headers },
+				body: JSON.stringify({ token: new URL(url).hash.slice(1) }),
+			});
+			assert.equal((await post(first.url)).status, 403);
+			assert.equal((await post(second.url, { origin: "https://other.example" })).status, 403);
+			assert.equal((await fetch(path, { method: "POST", body: "{" })).status, 400);
+			assert.equal((await fetch(path, { method: "POST", body: " ".repeat(1024 * 1024 + 1) })).status, 413);
+			const signed = await post(second.url);
+			assert.equal(signed.status, 200);
+			assert.equal(signed.headers.get("set-cookie"), null);
+			const answer = await signed.json() as { token: string; open: string };
+			assert.equal(answer.open, "/");
+			const id = signInOf(answer.token);
+			assert.ok(id);
+			const headers = { authorization: `Bearer ${answer.token}` };
+			const probe = `${origin}/_pi-roam/signed-in`;
+			assert.equal((await fetch(probe)).status, 401);
+			const current = await fetch(probe, { headers });
+			assert.equal(current.status, 200);
+			assert.equal(await current.json(), null);
+			const reused = await post(second.url, headers);
+			assert.equal(reused.status, 403);
+			assert.deepEqual(await reused.json(), { signedIn: "Owner" });
+			await eventually(() => people.people.value.rows[0]?.count === 2, () => people.people.value);
+			const linked = mine.list.value.rows.find((row) => row.signIn === id);
+			assert.ok(linked);
+			assert.equal(linked.label, "Chrome · Android");
+			assert.equal(linked.kind, "browser");
+			assert.deepEqual(linked.via, { namespace: "pi.sign-in", key: "link", params: [] });
+			assert.deepEqual(Object.keys(linked).sort(), ["createdAt", "kind", "label", "lastUsedAt", "provider", "signIn", "via"]);
+			const socket = new WebSocket(`ws://127.0.0.1:${port}/chord`, ["pi-roam", `pi.token.${answer.token}`]);
+			const closed = new Promise<void>((resolve) => socket.addEventListener("close", () => resolve(), { once: true }));
+			await new Promise<void>((resolve, reject) => {
+				socket.addEventListener("open", () => resolve(), { once: true });
+				socket.addEventListener("error", () => reject(new Error("Failed to open signed Chord socket")), { once: true });
+			});
+			assert.equal(socket.protocol, "pi-roam");
+			assert.equal(await mine.revoke({ signIn: id }, context), true);
+			await closed;
+			assert.equal((await fetch(probe, { headers })).status, 401);
+			assert.equal(await mine.revoke({ signIn: id }, context), false);
+			const signOut = `${origin}/_pi-roam/sign-out`;
+			assert.equal((await fetch(signOut, { method: "POST", headers })).status, 401);
+			const next = await mine.linkDevice({ origin }, context);
+			const raw = JSON.stringify({ padding: "x".repeat(70000), token: new URL(next.url).hash.slice(1) });
+			const body = await new Promise<string>((resolve, reject) => {
+				const req = request(path, { method: "POST", headers: { "transfer-encoding": "chunked", expect: "100-continue" } }, (res) => {
+					let text = "";
+					res.setEncoding("utf8").on("data", (chunk) => { text += chunk; });
+					res.on("end", () => res.statusCode === 200 ? resolve(text) : reject(new Error(`HTTP ${res.statusCode}`)));
+				});
+				req.on("error", reject);
+				req.on("continue", () => {
+					req.write(raw.slice(0, 35000));
+					req.end(raw.slice(35000));
+				});
+				req.flushHeaders();
+			});
+			const fresh = { authorization: `Bearer ${JSON.parse(body).token}` };
+			assert.equal((await fetch(signOut, { method: "POST", headers: fresh })).status, 204);
+			assert.equal((await fetch(signOut, { method: "POST", headers: fresh })).status, 401);
+			await eventually(() => people.people.value.rows[0]?.count === 1 && mine.list.value.rows.length === 1, () => people.people.value);
+			mine.release();
+			people.release();
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
 
 it("updates the public address, HTTP admission and invite origin together and keeps only saved hosts", { timeout: 35000 }, async () => {
 	const dir = mkdtempSync(join(tmpdir(), "roam-address-"));

@@ -47,23 +47,23 @@ test "HTTP and WebSocket admission follows the listening port, forwarding header
         s.world.allow_host("https://App.Example:08443/home")?
         for host in ["localhost:8080", "[::1]:8080", "127.0.0.1:8080"] {
             let req = parse_request("GET /chord HTTP/1.1\r\nHost: $host\r\nOrigin: http://$host\r\n\r\n") ?? fail pi.host.error("invalid", host)
-            assert admission(s, req, 8080, true) is .Ok("")
-            assert admission(s, req, 8081, true) is .Err(403)
+            assert admission(s, req, 8080) is .Ok(source) && source.allowed.is_empty() && !source.foreign
+            assert admission(s, req, 8081) is .Err(403)
         }
         let remote = parse_request("GET /chord HTTP/1.1\r\nHost: APP.example:8443\r\nX-Forwarded-Proto: https\r\nOrigin: https://app.example:8443\r\n\r\n") ?? fail pi.host.error("invalid", "remote")
-        assert admission(s, remote, 8080, true) is .Ok("app.example:8443")
+        assert admission(s, remote, 8080) is .Ok(source) && source.allowed == "app.example:8443" && !source.foreign
         for extra in ["Forwarded: ", "X-Forwarded-For: 127.0.0.1", "Host: localhost:8080", "Origin: null", "Origin: http://other.test", "Origin: http://localhost:8080\r\nOrigin: http://localhost:8080"] {
             let req = parse_request("GET /chord HTTP/1.1\r\nHost: localhost:8080\r\n$extra\r\n\r\n") ?? fail pi.host.error("invalid", "headers")
-            assert admission(s, req, 8080, true) is .Err(403)
-            assert admission(s, req, 8080, false) is .Err(403)
+            assert admission(s, req, 8080) is .Err(403)
         }
         for extra in ["Sec-Fetch-Site: same-site", "Sec-Fetch-Site: cross-site", "Sec-Fetch-Dest: iframe"] {
             let req = parse_request("GET /chord HTTP/1.1\r\nHost: localhost:8080\r\n$extra\r\n\r\n") ?? fail pi.host.error("invalid", "fetch")
-            assert admission(s, req, 8080, true) is .Err(403)
-            assert admission(s, req, 8080, false) is .Err(401)
+            assert upgrade(mut s, req, 8080, 0, 0) is .Err(403)
+            assert call(mut s, "/x/pi.files/download/example", "$extra\r\n", 0).0 == 401
+            assert call(mut s, pi.signin.LINK_PATH, "$extra\r\n", 0).0 == 200
         }
         let put = parse_request("PUT / HTTP/1.1\r\nHost: localhost:8080\r\nSec-Fetch-Site: same-origin\r\n\r\n") ?? fail pi.host.error("invalid", "put")
-        assert admission(s, put, 8080, false) is .Err(403)
+        assert admission(s, put, 8080) is .Err(403)
     }
 }
 

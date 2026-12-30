@@ -7,6 +7,7 @@ pub linear struct Server {
     world: pi.things.World,
     priv pool: pi.worker.Pool,
     priv terminals: pi.terminals.Host = pi.terminals.Host.new(),
+    priv signins: pi.signin.Host,
     priv tokens: pi.signin.Tokens = pi.signin.Tokens.new(),
     priv slots: pi.files.AttachSlots = pi.files.AttachSlots.new(),
     priv boards: Boards = Boards {},
@@ -74,6 +75,9 @@ priv fn open_store(path: str, scratch: str) -> Server needs { std.sys.Fs, std.sy
         .Ok(value) => value.clone()
     }
     world.scratch = scratch.clone()
+    let signins = pi.signin.start(mut world, mut db, pi.now()) catch {
+        why => { db.close(); fail why }
+    }
     let published = db.meta.seq
     let name = std.path.file_name_in(std.path.host_flavor(), path) ?? ""
     let file = if path == ":memory:" { ":memory:" } else if name == "store.sqlite" {
@@ -84,7 +88,7 @@ priv fn open_store(path: str, scratch: str) -> Server needs { std.sys.Fs, std.sy
         .Ok(index) => index
         .Err(why) => { db.close(); fail why }
     }
-    Server { host, db, world, messages, pool: pi.worker.empty(), terminals: pi.terminals.Host.new(), preferences, address: addr, incarnation, published }
+    Server { host, db, world, messages, signins, pool: pi.worker.empty(), terminals: pi.terminals.Host.new(), preferences, address: addr, incarnation, published }
 }
 
 pub fn Server.start(mut s: Server, root: str, agent_dir: str)
@@ -115,6 +119,7 @@ priv fn load(mut host: pi.host.Host, mut db: pi.store.Store) -> pi.things.World
     providers.append_cloned(pi.terminals.providers()?)
     providers.append_cloned(pi.vcs.providers()?)
     providers.append_cloned(pi.onboarding.providers()?)
+    providers.append_cloned(pi.signin.providers()?)
     host.load(providers)?
     world
 }
@@ -131,7 +136,13 @@ pub fn Server.close(move s: Server) needs { std.sys.Fs, std.sys.Net, std.sys.Pro
 
 /// Accept a local client. The transport and the client never supply the principal on the wire.
 pub fn Server.local_principal(mut s: Server, now: u64) -> std.json.Value needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error } {
-    pi.signin.local(mut s.db, "local", "Owner", now)?
+    let name = pi.text(s.world.person(s.db, s.world.owner)?, "name")
+    pi.signin.local(mut s.db, s.world.owner, name, now)?
+}
+
+/// Renew the owner link from a trusted local command, invalidating the previous link.
+pub fn Server.owner_link(mut s: Server, origin: str, now: u64) -> str needs { std.sys.Random } fails { pi.core.Error } {
+    pi.signin.owner_link(mut s.signins, origin, now)?
 }
 
 pub fn Server.accept(s: Server, move principal: std.json.Value, now: u64) -> pi.remote.Endpoint fails { pi.core.Error } {
@@ -174,6 +185,7 @@ priv fn initial(mut s: Server, ctx: pi.host.Context) -> std.json.Value needs { s
         name if name == pi.terminals.NAME || name == pi.terminals.TOOLS => pi.terminals.initial(s.terminals, mut s.db, ctx)?
         name if name == pi.vcs.NAME => pi.vcs.initial(mut s.db, ctx)?
         name if name == pi.onboarding.NAME => pi.onboarding.initial(mut s.db, ctx)?
+        name if name == pi.signin.MINE || name == pi.signin.PEOPLE => pi.signin.initial(mut s.signins, s.world, mut s.db, ctx)?
         _ => s.world.view_of(s.db, ctx)?
     }
 }
@@ -232,6 +244,7 @@ priv fn respond(mut s: Server, request: pi.host.Invocation) -> Option<pi.host.Va
 {
     let .Some(ctx) = s.objects.get_view(request.object) else { fail pi.host.error("released", "Object ended") }
     if identity(ctx.principal) != identity(request.principal) { fail pi.host.error("forbidden", "denied") }
+    if !s.signins.active(s.db, request.principal)? { fail pi.host.error("forbidden", "Sign-in ended") }
     if ctx.name == pi.terminals.NAME || ctx.name == pi.terminals.TOOLS {
         if ctx.name == pi.terminals.NAME && request.name == "attach" {
             let path = pi.terminals.attach_path(s.terminals, s.world, s.db, request.principal,
@@ -251,6 +264,15 @@ priv fn respond(mut s: Server, request: pi.host.Invocation) -> Option<pi.host.Va
     }
     if ctx.name == pi.onboarding.NAME {
         let json = pi.onboarding.invoke(s.world, mut s.db, ctx, request.name, request.args.json)?
+        return .Some(pi.host.Value { json })
+    }
+    if ctx.name == pi.signin.MINE || ctx.name == pi.signin.PEOPLE {
+        let json = pi.signin.invoke(mut s.signins, s.world, mut s.db, ctx, request.name, request.args.json)?
+        if request.name == "more" {
+            let state = pi.signin.initial(mut s.signins, s.world, mut s.db, ctx)?
+            s.host.publish(request.object, state)?
+            s.views.insert(request.object, move state)
+        }
         return .Some(pi.host.Value { json })
     }
     if pi.files.serves(ctx.name) {
@@ -367,6 +389,7 @@ pub fn Server.drive(mut s: Server, now: u64)
                             let _ = s.boards.looks.remove(object)
                             s.membership_changed = true
                         }
+                        if ctx.name == pi.signin.MINE { s.signins.release(ctx.identity) }
                         if paged(ctx.name) || pi.files.serves(ctx.name) { let _ = s.pages.remove(ctx.identity) }
                     }
                     let _ = s.views.remove(object)

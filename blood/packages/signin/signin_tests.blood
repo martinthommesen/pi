@@ -1,5 +1,20 @@
 namespace pi.signin
 
+priv fn sign_in_key(id: str) -> std.json.Value { pi.obj([("signIn", .Str(id.clone()))]) }
+
+priv fn stored_sign_in(id: str, person: str, name: str, provider: str, subject: str, kind: str, last_used_at: u64) -> std.json.Value {
+    let principal = pi.obj([
+        ("kind", .Str("person")), ("person", .Str(person.clone())), ("name", .Str(name.clone())),
+        ("signIn", .Str(id.clone())),
+    ])
+    pi.store.put(SIGN_INS, pi.obj([
+        ("signIn", .Str(id.clone())), ("hash", .Str(hash_token("secret:$id"))),
+        ("provider", .Str(provider.clone())), ("subject", .Str(subject.clone())), ("label", .Str("Test")),
+        ("kind", .Str(kind.clone())), ("principal", principal), ("person", .Str(person.clone())),
+        ("createdAt", pi.number(last_used_at)), ("lastUsedAt", pi.number(last_used_at)),
+    ]))
+}
+
 test "sign-in tokens verify by hash, touch once a minute, expire idle and revoke by person" {
     provide { std.sys.Host } {
         let db = pi.store.open()?
@@ -56,5 +71,272 @@ test "URL tokens bind to one path and last once, an hour or a day" {
         let day_token = pi.text(day, "url")["/x/a.txt?pi-roam-token=".len..].clone()
         assert take_url(mut tokens, "/x/a.txt", day_token, 3000 + DAY_MS - 1) == .Some("s3")
         assert take_url(mut tokens, "/x/a.txt", day_token, 3000 + DAY_MS).is_none()
+    }
+}
+
+test "device links are one per person, hashed, single-use and expire after ten minutes" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        prepare(mut db)?
+        let first = device_mint(mut db, "ada", 1000)?
+        let token = pi.text(first, "token")
+        assert token.starts_with("ada.") && pi.count(first, "expiresAt") == 1000 + DEVICE_LINK_MS
+        let dot = token.rfind(".") ?? token.len
+        let secret = token[dot + 1..token.len].clone()
+        assert secret.len() > 0 && hash_token(secret) != secret
+        let q = pi.store.Query { table: DEVICE_LINKS.clone(), filter: .Null, order: ["person"], desc: false }
+        let stored = pi.items(pi.field(db.page(q, 10)?, "items"))
+        assert stored.len() == 1 && pi.text(stored[0], "hash") == hash_token(secret)
+        assert device_redeem(mut db, "bo.$secret", 1000)?.is_none()
+        assert device_redeem(mut db, token, 1000)? == .Some("ada")
+        assert device_redeem(mut db, token, 1000)?.is_none()
+        let replaced = device_mint(mut db, "ada", 2000)?
+        let second = device_mint(mut db, "ada", 2000)?
+        assert device_redeem(mut db, pi.text(replaced, "token"), 2000)?.is_none()
+        let later = device_mint(mut db, "ada", 3000)?
+        assert device_redeem(mut db, pi.text(second, "token"), 3000)?.is_none()
+        assert device_redeem(mut db, pi.text(later, "token"), 3000 + DEVICE_LINK_MS)?.is_none()
+        let ada = device_mint(mut db, "ada", 4000)?
+        let bo = device_mint(mut db, "bo", 4000)?
+        device_forget(mut db, ["ada"])?
+        assert device_redeem(mut db, pi.text(ada, "token"), 4000)?.is_none()
+        assert device_redeem(mut db, pi.text(bo, "token"), 4000)? == .Some("bo")
+    }
+}
+
+test "owner link renews, replaces, uses once and expires after ten minutes" {
+    provide { std.sys.Host } {
+        let link = OwnerLink.new()
+        let first = link.renew("http://127.0.0.1:4242", 1000)?
+        assert first.starts_with("http://127.0.0.1:4242/_pi-roam/sign-in/owner/#")
+        let first_hash = first.rfind("#") ?? first.len
+        let first_token = first[first_hash + 1..first.len].clone()
+        assert !link.consume("wrong", 1000)
+        let second = link.renew("http://127.0.0.1:4242", 1000)?
+        let second_hash = second.rfind("#") ?? second.len
+        let second_token = second[second_hash + 1..second.len].clone()
+        assert !link.consume(first_token, 1000)
+        assert !link.consume("wrong", 1000)
+        assert second_token.len() == 43 && first_token.len() == 43
+        assert link.consume(second_token, 1000)
+        assert !link.consume(second_token, 1000)
+        let expired = link.renew("http://127.0.0.1:4242", 2000)?
+        let expired_hash = expired.rfind("#") ?? expired.len
+        let expired_token = expired[expired_hash + 1..expired.len].clone()
+        assert !link.consume(expired_token, 2000 + OWNER_LINK_MS)
+    }
+}
+
+priv fn device_link_origin(origin: str, hosts: Vec<str>, hosted: str) -> str fails { pi.core.Error } {
+    let page = page_origin(origin)?
+    page.choose(hosts.contains(page.host), hosted)?
+}
+
+test "browser labels and device-link origins match the reference rules" {
+    provide { std.sys.Host } {
+        assert browser_label("Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36") == "Chrome · Android"
+        assert browser_label("Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1") == "Safari · iPhone"
+        assert browser_label("Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0 Mobile/15E148 Safari/604.1") == "Chrome · iPhone"
+        assert browser_label("Mozilla/5.0 (Macintosh; Intel Mac OS X 14.6; rv:132.0) Gecko/20100101 Firefox/132.0") == "Firefox · Mac"
+        assert browser_label("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0") == "Edge · Windows"
+        assert browser_label("Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36") == "Chrome · ChromeOS"
+        assert browser_label("Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/26.0 Chrome/122.0.0.0 Mobile Safari/537.36") == "Samsung Internet · Android"
+        assert browser_label("Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0") == "Firefox · Linux"
+        assert browser_label("curl/8.5.0") == "" && browser_label("SomeBot (Windows)") == "Windows"
+        assert browser_label("OddClient [locale=fr]") == ""
+        assert browser_label("Edge/18.19041") == "Edge"
+        assert browser_label("NotChrome/1") == "" && browser_label("MySafari/1") == ""
+        assert browser_label("OperaGX") == "" && browser_label("XAndroid") == ""
+        assert device_link_origin("http://127.0.0.1:4242", [], "")? == "http://127.0.0.1:4242"
+        assert device_link_origin("http://127.0.0.2:4242", [], "")? == "http://127.0.0.2:4242"
+        assert device_link_origin("http://[::1]:4242", [], "")? == "http://[::1]:4242"
+        assert (try device_link_origin("http://127.256.1.1", [], "")).is_err()
+        assert device_link_origin("https://pi.example.com:443", ["pi.example.com"], "")? == "https://pi.example.com"
+        assert device_link_origin("http://127.0.0.1:80", [], "")? == "http://127.0.0.1"
+        assert device_link_origin("http://127.0.0.1:4242", ["pi.example.com"], "https://pi.example.com")? == "https://pi.example.com"
+        assert device_link_origin("https://other.example.com", ["pi.example.com", "other.example.com"], "https://pi.example.com")? == "https://other.example.com"
+        assert device_link_origin("https://relay.example.net", ["pi.example.com"], "https://pi.example.com")? == "https://pi.example.com"
+        assert (try device_link_origin("https://127.attacker.example", [], "")).is_err()
+        assert (try device_link_origin("https://127.0.0.1.evil.example", [], "")).is_err()
+        assert (try device_link_origin("https://relay.example.net", [], "")).is_err()
+        assert (try device_link_origin("javascript:alert(1)", [], "")).is_err()
+        let invalid_origin = match try device_link_origin("javascript:alert(1)", [], "") {
+            .Ok(_) => "", .Err(e) => e.message.clone()
+        }
+        assert invalid_origin == "sign-in: \"javascript:alert(1)\" is no page's origin"
+        let no_address = match try device_link_origin("https://relay.example.net", [], "") {
+            .Ok(_) => "", .Err(e) => e.message.clone()
+        }
+        assert no_address == "sign-in: this Pi has no address of its own for a device link (only a relay's)"
+        let page = link_page("/_pi-roam/sign-in/owner/", "abc")
+        assert page.contains("location.hash") && page.contains("fetch(\"/_pi-roam/sign-in/owner/\", { method: 'POST'")
+        assert page.contains("nonce=\"abc\"") && page.contains("pi.sign-in")
+        assert page.contains("history.replaceState") && page.contains("localStorage.setItem(\"pi.sign-in\", answer.token)")
+        assert page.contains("location.replace(answer.open)") && page.contains("textContent = answer.signedIn")
+        let css = link_stylesheet()
+        assert css.contains("form {") && css.contains("input, button, #open")
+        assert css.contains("button:disabled") && css.contains("cursor: pointer")
+        assert css.contains("button:hover:not(:disabled)")
+    }
+}
+
+test "idle retirement removes rows in one pass and identities revoke only their sign-ins" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        prepare(mut db)?
+        let a = issue(mut db, NewSignIn { person: "p1", name: "Ann", provider: "idp", subject: "a", label: "", kind: "browser" }, 0)?
+        let b = issue(mut db, NewSignIn { person: "p1", name: "Ann", provider: "idp", subject: "b", label: "", kind: "browser" }, 0)?
+        identify(mut db, "idp", "a", "p1")?
+        assert person_of(mut db, "idp", "a")? == .Some("p1")
+        assert person_of(mut db, "idp", "missing")?.is_none()
+        let gone = revoke_identity(mut db, "idp", "a")?
+        assert gone == [pi.text(a, "signIn")]
+        assert verify(mut db, pi.text(a, "token"), 1)?.is_none()
+        assert verify(mut db, pi.text(b, "token"), 1)?.is_some()
+        assert retire_idle(mut db, IDLE_MS)?.is_empty()
+        assert retire_idle(mut db, IDLE_MS + 1)?.len() == 1
+        assert verify(mut db, pi.text(b, "token"), IDLE_MS + 1)?.is_none()
+    }
+}
+
+test "revoke_of and named page through indexed rows, deduplicate and no-op efficiently" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        prepare(mut db)?
+        let writes = Vec.new<std.json.Value>()
+        let ids = Vec.new<str>()
+        for i in 0..130 {
+            let id = "p1-$i"
+            ids.push(id.clone())
+            writes.push(stored_sign_in(id, "p1", "Old", "idp", "sub-$i", "browser", 10))
+        }
+        writes.push(stored_sign_in("p2-keep", "p2", "Old", "idp", "keep", "browser", 10))
+        let _ = db.commit(writes)?
+        named(mut db, [("p1", "Mid"), ("p1", "New"), ("p1", "New")])?
+        for id in ids.clone() {
+            let row = db.get(SIGN_INS, sign_in_key(id))? ?? pi.obj([])
+            assert pi.text(pi.field(row, "principal"), "name") == "New"
+        }
+        let kept = db.get(SIGN_INS, sign_in_key("p2-keep"))? ?? pi.obj([])
+        assert pi.text(pi.field(kept, "principal"), "name") == "Old"
+        let named_seq = db.meta.seq
+        named(mut db, [("p1", "New")])?
+        assert db.meta.seq == named_seq
+        let gone = revoke_of(mut db, ["p1", "p1"])?
+        assert gone.len() == 130
+        ids.sort()
+        assert gone == ids
+        assert !gone.contains("p2-keep")
+        assert db.get(SIGN_INS, sign_in_key("p2-keep"))?.is_some()
+        let revoke_seq = db.meta.seq
+        assert revoke_of(mut db, ["p1", "p1"])?.is_empty()
+        assert db.meta.seq == revoke_seq
+    }
+}
+
+test "retire_idle and revoke_identity page through rows with a strict cutoff and stable order" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        prepare(mut db)?
+        let now = IDLE_MS * 2
+        let cutoff = now - IDLE_MS
+        let writes = Vec.new<std.json.Value>()
+        let due = Vec.new<str>()
+        for i in 0..130 {
+            let id = "idle-$i"
+            due.push(id.clone())
+            writes.push(stored_sign_in(id, "p$i", "Ann", "idp", "idle-$i", "browser", cutoff - 1))
+        }
+        writes.push(stored_sign_in("boundary", "boundary", "Ann", "idp", "boundary", "browser", cutoff))
+        let _ = db.commit(writes)?
+        let gone = retire_idle(mut db, now)?
+        assert gone.len() == 130
+        due.sort()
+        assert gone == due
+        assert !gone.contains("boundary")
+        assert db.get(SIGN_INS, sign_in_key("boundary"))?.is_some()
+        let idle_seq = db.meta.seq
+        assert retire_idle(mut db, now)?.is_empty()
+        assert db.meta.seq == idle_seq
+        let identity_writes = Vec.new<std.json.Value>()
+        let identity_ids = Vec.new<str>()
+        for i in 0..130 {
+            let id = "ident-$i"
+            identity_ids.push(id.clone())
+            identity_writes.push(stored_sign_in(id, "p$i", "Ann", "idp", "same", "browser", now))
+        }
+        identity_writes.push(stored_sign_in("other-subject", "p1", "Ann", "idp", "other", "browser", now))
+        identity_writes.push(stored_sign_in("other-provider", "p1", "Ann", "other", "same", "browser", now))
+        let _ = db.commit(identity_writes)?
+        let revoked = revoke_identity(mut db, "idp", "same")?
+        assert revoked.len() == 130
+        identity_ids.sort()
+        assert revoked == identity_ids
+        assert db.get(SIGN_INS, sign_in_key("other-subject"))?.is_some()
+        assert db.get(SIGN_INS, sign_in_key("other-provider"))?.is_some()
+        let identity_seq = db.meta.seq
+        assert revoke_identity(mut db, "idp", "same")?.is_empty()
+        assert db.meta.seq == identity_seq
+    }
+}
+
+test "local retires stale sign-ins across pages and reuses only live local rows" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        prepare(mut db)?
+        let now = IDLE_MS * 2
+        let cutoff = now - IDLE_MS
+        let writes = Vec.new<std.json.Value>()
+        let stale = Vec.new<str>()
+        for i in 0..130 {
+            let id = "local-$i"
+            stale.push(id.clone())
+            writes.push(stored_sign_in(id, "p1", "Ann", "owner", "p1", "device", cutoff - 1))
+        }
+        writes.push(stored_sign_in("browser", "p1", "Ann", "owner", "p1", "browser", now))
+        let _ = db.commit(writes)?
+        let made = local(mut db, "p1", "Ann", now)?
+        let made_id = pi.text(made, "signIn")
+        assert made_id != "browser" && !stale.contains(made_id.clone())
+        let made_row = db.get(SIGN_INS, sign_in_key(made_id))? ?? pi.obj([])
+        assert pi.count(made_row, "lastUsedAt") == now
+        for id in stale {
+            assert db.get(SIGN_INS, sign_in_key(id))?.is_none()
+        }
+        assert db.get(SIGN_INS, sign_in_key("browser"))?.is_some()
+        let live_seq = db.meta.seq
+        let again = local(mut db, "p1", "Ann", now)?
+        assert pi.text(again, "signIn") == made_id && db.meta.seq == live_seq
+        let boundary = local(mut db, "p1", "Ann", now + IDLE_MS)?
+        assert pi.text(boundary, "signIn") == made_id && db.meta.seq == live_seq
+        let fresh = local(mut db, "p1", "Ann", now + IDLE_MS + 1)?
+        let fresh_id = pi.text(fresh, "signIn")
+        assert fresh_id != made_id
+        assert db.get(SIGN_INS, sign_in_key(made_id))?.is_none()
+        let renamed = local(mut db, "p1", "Annie", now + IDLE_MS + 1)?
+        assert pi.text(renamed, "signIn") == fresh_id && pi.text(renamed, "name") == "Annie"
+        let renamed_row = db.get(SIGN_INS, sign_in_key(fresh_id))? ?? pi.obj([])
+        assert pi.text(pi.field(renamed_row, "principal"), "name") == "Annie"
+
+        let more = Vec.new<std.json.Value>()
+        let more_stale = Vec.new<str>()
+        for i in 0..130 {
+            let id = "a-stale-$i"
+            more_stale.push(id.clone())
+            more.push(stored_sign_in(id, "p2", "Bob", "owner", "p2", "device", cutoff - 1))
+        }
+        more.push(stored_sign_in("z-live", "p2", "Bob", "owner", "p2", "device", now))
+        let _ = db.commit(more)?
+        let reused = local(mut db, "p2", "Bob", now)?
+        assert pi.text(reused, "signIn") == "z-live"
+        for id in more_stale {
+            assert db.get(SIGN_INS, sign_in_key(id))?.is_none()
+        }
+        assert db.get(SIGN_INS, sign_in_key("z-live"))?.is_some()
     }
 }

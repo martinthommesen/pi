@@ -2,6 +2,7 @@
 namespace pi.roam
 
 priv fn refresh(mut s: Server) needs { std.sys.Fs } fails { pi.core.Error } {
+    let signins = s.signins.advance(mut s.db, s.world.now)?
     let changed = s.db.meta.seq != s.published || s.world.now >= s.expires
     if changed { s.world.expire(mut s.db)? }
     for pending in s.host.admissions(changed) {
@@ -21,6 +22,7 @@ priv fn refresh(mut s: Server) needs { std.sys.Fs } fails { pi.core.Error } {
             else if ctx.name == pi.terminals.NAME || ctx.name == pi.terminals.TOOLS { pi.terminals.decide(s.world, s.db, ctx)? }
             else if ctx.name == pi.vcs.NAME { pi.vcs.decide(s.world, s.db, ctx)? }
             else if ctx.name == pi.onboarding.NAME { pi.onboarding.decide(s.world, s.db, ctx)? }
+            else if ctx.name == pi.signin.MINE || ctx.name == pi.signin.PEOPLE { pi.signin.decide(s.world, s.db, ctx)? }
             else { s.world.decide(s.db, ctx)? }
         s.host.decide(pending.reference, move decision)?
     }
@@ -34,6 +36,7 @@ priv fn refresh(mut s: Server) needs { std.sys.Fs } fails { pi.core.Error } {
     for id in s.objects.keys() {
         if !s.host.active(id) { continue }
         let .Some(ctx) = s.objects.lookup(id) else { continue }
+        if !signins && (ctx.name == pi.signin.MINE || ctx.name == pi.signin.PEOPLE) { continue }
         if !changed && !(held && ctx.name == pi.things.BOARD) && ctx.name != pi.sessions.PRESENCE && ctx.name != pi.sessions.HERE &&
             !(progress && (pi.sessions.worker(ctx.name) || ctx.name == pi.things.WIDGET || ctx.name == pi.things.FRAME)) &&
             !(scan && (pi.worker.prompt_object(ctx.name) || ctx.name == pi.terminals.NAME)) { continue }

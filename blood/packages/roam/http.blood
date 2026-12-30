@@ -72,10 +72,10 @@ priv fn head_end(data: [u8], from: u64) -> Option<u64> {
 
 priv fn bearer_token(headers: Vec<(str, str)>) -> str {
     let value = find_header(headers, "authorization")
-    if value.is_empty() { return "" }
-    let lower_value = lower(value)
-    if !lower_value.starts_with("bearer ") { return "" }
-    value[7..value.len].trim().clone()
+    if value.len < 8 || (value.byte(6) != 32 && value.byte(6) != 9) || lower(value[0..6].clone()) != "bearer" { return "" }
+    let token = value[7..value.len].trim()
+    if token.contains(" ") || token.contains("\t") { return "" }
+    token.clone()
 }
 
 priv fn subprotocol_token(headers: Vec<(str, str)>) -> str {
@@ -102,22 +102,9 @@ priv fn authenticate(mut s: Server, req: HttpRequest, now: u64) -> Option<std.js
         }
     }
     let bearer = bearer_token(req.headers)
-    if !bearer.is_empty() {
-        let found: Option<std.json.Value> = match try pi.signin.verify(mut s.db, bearer, now) {
-            .Ok(value) => value,
-            .Err(_) => Option.None
-        }
-        if found is .Some(_) { return found }
-    }
-    let sub = subprotocol_token(req.headers)
-    if !sub.is_empty() {
-        let found: Option<std.json.Value> = match try pi.signin.verify(mut s.db, sub, now) {
-            .Ok(value) => value,
-            .Err(_) => Option.None
-        }
-        return found
-    }
-    Option.None
+    let token = if bearer.is_empty() { subprotocol_token(req.headers) } else { bearer }
+    if token.is_empty() { return .None }
+    pi.signin.verify(mut s.db, token, now) ?? .None
 }
 
 priv fn loopback_host(host: str, port: u16) -> bool {
@@ -128,8 +115,13 @@ priv fn loopback_host(host: str, port: u16) -> bool {
 }
 
 // Chord admission runs before authentication, so a refused request does not spend a one-use URL.
-// Return the public host to watch for removal, or "" for a direct loopback connection.
-priv fn admission(s: Server, req: HttpRequest, port: u16, websocket: bool) -> Result<str, u16> {
+// A foreign navigation can still load a public link page, without authenticating.
+priv struct Source {
+    allowed: str,
+    foreign: bool,
+}
+
+priv fn admission(s: Server, req: HttpRequest, port: u16) -> Result<Source, u16> {
     let host = ""
     let forwarded = false
     let sent: Option<str> = .None
@@ -164,25 +156,33 @@ priv fn admission(s: Server, req: HttpRequest, port: u16, websocket: bool) -> Re
     } else if site.is_some() && req.method != "GET" && req.method != "HEAD" && req.method != "OPTIONS" {
         return .Err(403)
     }
-    if site != .Some("same-origin") && (frame || (site.is_some() && site != .Some("none"))) {
-        if websocket { return .Err(403) }
-        return .Err(401)
-    }
-    if local { return .Ok("") }
-    .Ok(host)
+    let foreign = site != .Some("same-origin") && (frame || (site.is_some() && site != .Some("none")))
+    .Ok(Source { allowed: if local { "" } else { host }, foreign })
 }
 
 priv fn response_head(status: u16, reason: str, headers: Vec<(str, str)>, length: u64) -> str {
     let head = "HTTP/1.1 $status $reason\r\n"
-    for pair in headers { head = "${head}${pair.0}: ${pair.1}\r\n" }
+    let cache = false
+    let csp = false
+    let frame = false
+    for (key, value) in headers {
+        head.push("$key: $value\r\n")
+        if key == "Cache-Control" { cache = true }
+        if key == "Content-Security-Policy" { csp = true }
+        if key == "X-Frame-Options" { frame = true }
+    }
+    head.push("X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n")
+    if !cache { head.push("Cache-Control: no-store\r\n") }
+    if !frame { head.push("X-Frame-Options: DENY\r\n") }
+    if !csp { head.push("Content-Security-Policy: default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'\r\n") }
     "${head}Content-Length: $length\r\nConnection: close\r\n\r\n"
 }
 
-priv fn http_respond(status: u16, reason: str, headers: Vec<(str, str)>, body: Vec<u8>) -> Vec<u8> {
+pub fn http_respond(status: u16, reason: str, headers: Vec<(str, str)>, body: Vec<u8>) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     out.push_str(response_head(status, reason, headers, body.len()))
     out.push_bytes(body.view_of())
-    out.view_of().to_vec()
+    out.into_vec()
 }
 
 priv fn error_response(status: u16, reason: str) -> Vec<u8> {
@@ -271,17 +271,53 @@ pub fn handle_http(mut s: Server, raw: [u8], now: u64, port: u16 = 80) -> Vec<u8
 priv fn serve_http(mut s: Server, mut exchange: Exchange, req: HttpRequest, now: u64, port: u16) -> Vec<u8>
     needs { std.sys.Fs, std.sys.Random, std.sys.Stdio }
 {
-    let allowed = match admission(s, req, port, false) {
-        .Err(status) => return error_response(status, if status == 401 { "Unauthorized" } else { "Forbidden" })
-        .Ok(name) => name
+    let .Ok(source) = admission(s, req, port) else { return error_response(403, "Forbidden") }
+    let allowed = source.allowed.clone()
+    let signed: Option<std.json.Value> = if source.foreign { .None } else { authenticate(mut s, req, now) }
+    if req.path.starts_with(pi.signin.SIGN_IN_PREFIX) || req.path.starts_with("/_p4/sign-in/") {
+        let agent = find_header(req.headers, "user-agent")
+        if req.method == "POST" && pi.signin.link_path(req.path) {
+            match framing(req.headers, JSON_MAX) {
+                .Err(status) => return body_error(status)
+                .Ok(value) => exchange.body = value
+            }
+            exchange.post = .Some(LinkPost { path: req.path.clone(), agent, allowed, principal: signed })
+            return receive_link(mut exchange, mut s, req.body.view_of(), now)
+        }
+        let method = if req.method == "HEAD" { "GET" } else { req.method.clone() }
+        match try pi.signin.public_http(mut s.signins, mut s.db, s.world, method, req.path, [], agent, signed, now) {
+            .Ok(.Some(response)) => {
+                if req.method == "HEAD" && head_end(response.view_of(), 0) is .Some(end) {
+                    return response.view_of()[0..end].to_vec()
+                }
+                return response
+            }
+            .Ok(.None) => return error_response(404, "Not Found")
+            .Err(_) => return error_response(500, "Internal Server Error")
+        }
+    }
+    let sign_out = req.path == "/_pi-roam/sign-out" || req.path == "/_p4/sign-out"
+    if sign_out && req.method != "POST" { return error_response(404, "Not Found") }
+    let probe = req.path == "/_pi-roam/signed-in" || req.path == "/_p4/signed-in"
+    if probe && req.method != "GET" && req.method != "HEAD" { return error_response(404, "Not Found") }
+    let .Some(principal) = signed else { return error_response(401, "Unauthorized") }
+    if probe {
+        let headers: Vec<(str, str)> = [("Content-Type", "application/json; charset=utf-8"), ("Cache-Control", "no-store")]
+        if req.method == "HEAD" { return std.bytes.of_str(response_head(200, "OK", headers, 4)) }
+        return http_respond(200, "OK", headers, std.bytes.of_str("null"))
+    }
+    if sign_out {
+        let id = pi.text(principal, "signIn")
+        if pi.text(principal, "kind") != "person" || id.is_empty() { return error_response(403, "Forbidden") }
+        match try pi.signin.revoke(mut s.db, pi.text(principal, "person"), id) {
+            .Ok(true) => return http_respond(204, "No Content", [], [])
+            .Ok(false) => return error_response(403, "Forbidden")
+            .Err(_) => return error_response(500, "Internal Server Error")
+        }
     }
     let upload = req.path.starts_with("${pi.files.UPLOAD_ROUTE}/")
     let download = req.path.starts_with("${pi.files.DOWNLOAD_ROUTE}/")
     let page = req.path.starts_with("${pi.files.PAGE_ROUTE}/")
-    let principal = match authenticate(mut s, req, now) {
-        .Some(p) => p,
-        .None => return error_response(401, "Unauthorized")
-    }
     if !upload && !download && !page { return error_response(404, "Not Found") }
     if upload && req.method != "PUT" { return error_response(405, "Method Not Allowed") }
     if (download || page) && req.method != "GET" && req.method != "HEAD" { return error_response(405, "Method Not Allowed") }
@@ -337,7 +373,6 @@ priv fn serve_http(mut s: Server, mut exchange: Exchange, req: HttpRequest, now:
     headers.push(("Accept-Ranges", "bytes"))
     headers.push(("Content-Type", if page { "text/html" } else { pi.files.mime_of(name) }))
     headers.push(("Content-Disposition", disposition(if page { "inline" } else { "attachment" }, name)))
-    headers.push(("X-Content-Type-Options", "nosniff"))
     if page {
         headers.push(("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox"))
         headers.push(("X-Frame-Options", "SAMEORIGIN"))
@@ -448,6 +483,7 @@ priv struct WsSocket {
     binding: Binding,
     allowed: str,
     sign_in: str,
+    name: str = "",
     checked: u64,
     buffer: std.bytes.Bytes = std.bytes.Bytes.new(),
     output: std.bytes.Bytes = std.bytes.Bytes.new(),
@@ -524,15 +560,15 @@ priv fn upgrade(mut s: Server, req: HttpRequest, port: u16, tick: u64, now: u64)
 {
     let terminal = req.path.starts_with(pi.terminals.ATTACH_PATH)
     if req.path != "/chord" && !terminal { return .Err(404) }
-    let allowed = match admission(s, req, port, true) {
-        .Ok(host) => host,
-        .Err(status) => return .Err(status)
-    }
+    let .Ok(source) = admission(s, req, port) else { return .Err(403) }
+    if source.foreign { return .Err(403) }
+    let allowed = source.allowed.clone()
     let principal = match authenticate(mut s, req, now) {
         .Some(p) => p,
         .None => return .Err(401)
     }
     let sign_in = pi.text(principal, "signIn")
+    let name = pi.text(principal, "name")
     if pi.text(principal, "kind") != "person" || sign_in.is_empty() { return .Err(403) }
     if req.method != "GET" || !has_token(find_header(req.headers, "connection"), "upgrade") ||
         lower(find_header(req.headers, "upgrade")) != "websocket" {
@@ -549,7 +585,7 @@ priv fn upgrade(mut s: Server, req: HttpRequest, port: u16, tick: u64, now: u64)
         .Ok(value) => .Chord(move value),
         .Err(_) => return .Err(403)
     } }
-    let socket = WsSocket { raw: -1, binding, allowed, sign_in, checked: s.db.meta.seq, upgrading: true }
+    let socket = WsSocket { raw: -1, binding, allowed, sign_in, name, checked: s.db.meta.seq, upgrading: true }
     socket.buffer.push_bytes(req.body.view_of())
     .Ok((move socket, accept))
 }
@@ -645,12 +681,13 @@ priv fn parse_frames(mut socket: WsSocket) -> Vec<WsFrame> {
 priv fn service_socket(mut socket: WsSocket, mut s: Server, now: u64)
     needs { std.sys.Net, std.sys.Clock, std.sys.Fs, pty.PtySys, std.os.Libc }
 {
+    let renamed: Option<std.json.Value> = .None
     if socket.checked != s.db.meta.seq {
         let listed = socket.allowed.is_empty() || (try s.world.allows_host(s.db, socket.allowed)) is .Ok(true)
-        if !listed || !((try pi.signin.principal_of(mut s.db, socket.sign_in, pi.now())) is .Ok(.Some(_))) {
-            socket.closed = true
-        }
-        socket.checked = s.db.meta.seq
+        if listed && (try pi.signin.principal_of(mut s.db, socket.sign_in, pi.now())) is .Ok(.Some(p)) {
+            let name = pi.text(p, "name")
+            if name != socket.name { renamed = .Some(p.clone()) }
+        } else { socket.closed = true }
     }
     // A viewer may immediately close as gone. Finish the HTTP upgrade before replacing any queued output.
     if socket.upgrading && !socket.closed {
@@ -658,13 +695,17 @@ priv fn service_socket(mut socket: WsSocket, mut s: Server, now: u64)
         if !socket.closed && !socket.output.is_empty() { return }
         socket.upgrading = false
     }
+    socket.checked = s.db.meta.seq
+    if renamed is .Some(p) { socket.name = pi.text(p, "name") }
     let frames = if socket.closed || socket.binding is .Closing { [] } else { incoming(mut socket) }
     let binding = move socket.binding
     socket.binding = .Closing
     match move binding {
         .Chord(endpoint) => {
             let active = !socket.closed
+            if renamed is .Some(p) && (try endpoint.server.update(mut s.host, p)).is_err() { active = false }
             for frame in move frames {
+                if !active { break }
                 if frame.opcode == 8 { queue_frame(mut socket, 8, frame.payload.view_of()); active = false; break }
                 if (try endpoint.receive(mut s.host, move frame.payload, now)).is_err() { active = false; break }
             }
@@ -679,6 +720,7 @@ priv fn service_socket(mut socket: WsSocket, mut s: Server, now: u64)
         }
         .Terminal(viewer) => {
             let active = !socket.closed
+            if renamed is .Some(p) { viewer.rename(pi.text(p, "name")) }
             if active && viewer.admit(mut s.terminals, s.world, s.db) is .Some(close) {
                 socket.output.clear()
                 active = terminal_message(mut socket, close)

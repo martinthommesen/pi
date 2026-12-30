@@ -84,7 +84,7 @@ priv fn revoke(w: World, db: pi.store.Store, p: std.json.Value, place: str, args
     writes.push(clear("roles", "sourceKey", source))
     writes.push(clear("group-members", "sourceKey", source))
     for row in by(w, db, "persons", "madeByKey", source)? {
-        if goes(w, db, row, source)? { remove_person(mut writes, pi.text(row, "person")) }
+        if goes(w, db, row, source)? { change_person(w, db, mut writes, pi.text(row, "person"), .None)? }
     }
 }
 

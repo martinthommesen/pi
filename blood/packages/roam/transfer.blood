@@ -3,6 +3,7 @@ namespace pi.roam
 
 priv const UPLOAD_MAX: u64 = 2147483648
 priv const HTTP_CHUNK: u64 = 65536
+priv const JSON_MAX: u64 = 1048576
 
 priv struct TransferWatch {
     ctx: pi.host.Context,
@@ -12,9 +13,17 @@ priv struct TransferWatch {
 
 priv struct HttpBody {
     length: u64 = 0,
+    limit: u64 = UPLOAD_MAX,
     received: u64 = 0,
     chunked: bool = false,
     decoder: http.ChunkedDecoder = http.ChunkedDecoder.new(),
+}
+
+priv struct LinkPost {
+    path: str,
+    agent: str,
+    allowed: str,
+    principal: Option<std.json.Value>,
 }
 
 priv linear struct Exchange {
@@ -23,6 +32,8 @@ priv linear struct Exchange {
     offset: u64 = 0,
     remaining: u64 = 0,
     body: HttpBody = HttpBody {},
+    post: Option<LinkPost> = .None,
+    json: std.bytes.Bytes = std.bytes.Bytes.new(),
     watch: Option<TransferWatch> = .None,
     checked: u64 = 0,
 }
@@ -45,7 +56,7 @@ priv fn transfer_allowed(mut e: Exchange, mut s: Server) -> bool needs { std.sys
     true
 }
 
-priv fn framing(headers: Vec<(str, str)>) -> Result<HttpBody, u16> {
+priv fn framing(headers: Vec<(str, str)>, limit: u64 = UPLOAD_MAX) -> Result<HttpBody, u16> {
     let length: Option<u64> = .None
     let chunked = false
     for (key, value) in headers {
@@ -59,8 +70,8 @@ priv fn framing(headers: Vec<(str, str)>) -> Result<HttpBody, u16> {
         }
     }
     let count = length ?? 0
-    if count > UPLOAD_MAX { return .Err(413) }
-    .Ok(HttpBody { length: count, chunked })
+    if count > limit { return .Err(413) }
+    .Ok(HttpBody { length: count, chunked, limit })
 }
 
 priv fn body_error(status: u16) -> Vec<u8> {
@@ -75,13 +86,38 @@ priv fn consume_body(mut b: HttpBody, data: [u8], mut decoded: std.bytes.Bytes) 
         return .Ok(b.received == b.length)
     }
     try {
-        let _ = b.decoder.feed_bounded(data, mut decoded, UPLOAD_MAX - b.received)?
+        let _ = b.decoder.feed_bounded(data, mut decoded, b.limit - b.received)?
     } catch {
         http.BadReply { .. } => return .Err(400)
         http.BodyTooLarge { .. } => return .Err(413)
     }
     b.received += decoded.len()
     .Ok(b.decoder.is_done())
+}
+
+// Never hold the server loop while a browser sends the rest of its JSON. Recheck the
+// public host and any previous sign-in before accepting the completed request.
+priv fn receive_link(mut e: Exchange, mut s: Server, bytes: [u8], now: u64) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Random }
+{
+    let decoded = std.bytes.Bytes.new()
+    let done = match consume_body(mut e.body, bytes, mut decoded) {
+        .Ok(end) => end
+        .Err(status) => return body_error(status)
+    }
+    e.json.push_bytes(decoded.view_of())
+    if !done { return [] }
+    let .Some(post) = e.post else { return body_error(400) }
+    if !post.allowed.is_empty() && !((try s.world.allows_host(s.db, post.allowed)) is .Ok(true)) {
+        return error_response(403, "Forbidden")
+    }
+    let principal = post.principal.clone()
+    if principal is .Some(p) && !((try s.signins.active(s.db, p)) is .Ok(true)) { principal = .None }
+    match try pi.signin.public_http(mut s.signins, mut s.db, s.world, "POST", post.path, e.json.view_of(), post.agent, principal, now) {
+        .Ok(.Some(response)) => response
+        .Ok(.None) => error_response(404, "Not Found")
+        .Err(_) => error_response(500, "Internal Server Error")
+    }
 }
 
 priv fn receive_upload(mut e: Exchange, mut s: Server, bytes: [u8]) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } {
@@ -167,8 +203,9 @@ priv fn Pending.request(mut p: Pending, mut s: Server, port: u16, now: u64) -> H
         .Ok(_) => p.deadline = now + 30000
         .Err(e) => return if e.kind == .WouldBlock || e.kind == .TimedOut { .Wait } else { .Close }
     }
-    if p.exchange.uploads.len_linear() != 0 {
-        let response = receive_upload(mut p.exchange, mut s, p.input.view_of())
+    if p.exchange.uploads.len_linear() != 0 || p.exchange.post.is_some() {
+        let response = if p.exchange.post.is_some() { receive_link(mut p.exchange, mut s, p.input.view_of(), pi.now()) }
+            else { receive_upload(mut p.exchange, mut s, p.input.view_of()) }
         p.input.clear()
         p.answer(response)
         return .Progress

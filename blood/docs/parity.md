@@ -25,7 +25,7 @@ Legend: `[x]` implemented and tested, `[~]` partial, `[ ]` not yet implemented.
 
 | Original application | Blood equivalent | Status | Verified / remaining |
 | --- | --- | --- | --- |
-| `apps/roam` | `apps/roam`, `packages/roam*` | [~] | Chord stdio and loopback HTTP server, workspaces, roles, groups, invites, requests and plugin features below. Remaining: browser application, sign-in pages, remote machines, supervisor and background lifecycle, plugin management, apply, config, login/logout, restore and migrate commands. |
+| `apps/roam` | `apps/roam`, `packages/roam*` | [~] | Chord stdio and loopback HTTP server, workspaces, roles, groups, invites, requests and plugin features below. Remaining: browser application, remote machines, supervisor and background lifecycle, plugin management, apply, config, login/logout, restore and migrate commands. |
 | `apps/roam-mac` (native desktop) | `apps/roam-desktop` | [~] | Native Blood `ui` window with a local server, workspaces, session creation, transcript, composer, steering, queue, stop, draft restoration and retry. FakeShell interaction tests and a loopback model test. Remaining: multi-Pi navigation, remote connections, app and plugin views, settings, host integration, packaging and updates. |
 | `apps/roam-windows` (native desktop) | `apps/roam-desktop` | [~] | Shares the desktop app through Blood's Win32 host. Remaining: native window verification, platform integrations, installer and the shared desktop gaps above. |
 
@@ -44,7 +44,8 @@ Legend: `[x]` implemented and tested, `[~]` partial, `[ ]` not yet implemented.
 | `commands` | [ ] | Command palette, keybinding editor and `keybindings.json`. |
 | `mcp` | [~] | Server tools setting and management metadata only. Remaining: Roam server objects, `mcp.json`, OAuth and worker tools. |
 | `public-address` | [~] | Persistent Chord documents, process-only `--public-host`, `PublicBase`, invite origins, management tools, HTTP and WebSocket admission and revocation. Remaining: relay contributions and settings UI. |
-| `auth`, `sign-in`, `secrets`, `radius`, `ssh` | [~] | `pi.signin` ports sign-in rows with hashed `<id>.<secret>` tokens, idle expiry, touch throttling, revoke/named queries and path-bound URL tokens; local sign-in and loopback HTTP auth for file routes. `pi.secrets` core has authenticated AES-256-GCM values/sealed values, recovery keys and the file vault P4SK key custodian. Remaining: owner/device link providers and pages, sign-in contract objects, relayed identities, Secrets object/migration, Radius and SSH. |
+| `auth`, `sign-in` | [~] | Hashed tokens, idle expiry, touch throttling, path-bound URL tokens, `MySignIns`, `PeopleSignIns`, owner/device link pages, sign-in probe, sign-out, revocation and live person edits. Remaining: browser invite flow, CLI owner links, shared page assets, relayed identities, plugin provider registry and local object dispatch. |
+| `secrets`, `radius`, `ssh` | [~] | `pi.secrets` has authenticated AES-256-GCM values/sealed values, recovery keys and the file vault P4SK key custodian. Remaining: Secrets object/migration, Radius and SSH. |
 | `backup`, `ports`, `shell-env`, `environments` | [~] | Local machine catalog and Work/Use rules; backup, ports, login shell env and remote machine connections remain. |
 | `runner` | [~] | Session workers run inside the server process. Remaining: separate processes, crash recovery, idle stop and rollout. |
 | `chrome`, `coding`, `home`, `layout`, `onboarding`, `control`, `debug`, `host-bridge` | [~] | Server-side coding/session/control pieces and the owner-only `Onboarding` remote object with persisted track progress and live session reuse exist; full page UI, app frame, plugin management and desktop host bridge remain. |
@@ -54,6 +55,6 @@ Legend: `[x]` implemented and tested, `[~]` partial, `[ ]` not yet implemented.
 - [x] Standalone runtime isolation check (`blood/scripts/standalone.py`) keeps the native programs independent of Node and OpenCode.
 - [x] Offline provider fixtures; no paid API calls in tests.
 - [x] Native Blood tests (`blood --frozen test --all-reaching`), lint and check on Linux, macOS and Windows via `.github/workflows/blood.yml`.
-- [~] Authenticated transport, remote connectivity and file transfers: sign-in token authority, loopback HTTP host, signed file routes, `/chord` and terminal WebSockets. Remaining: owner/device link pages and remote machines.
+- [~] Authenticated transport, remote connectivity and file transfers: sign-in token authority, owner/device links, loopback HTTP host, signed file routes, `/chord` and terminal WebSockets. Remaining: relays and remote machines.
 - [~] Native Roam desktop: one cross-platform Blood app. CI builds the executable and exercises its model, window events and local server headlessly. Interactive verification on each OS remains.
 - [~] Complete installation and user documentation for every ported component.
