@@ -1,0 +1,75 @@
+namespace pi.preferences
+
+pub const TABLE: str = "pi.preferences.store:pi.preferences.values"
+
+priv struct Preference {
+    version: u64,
+    fallback: std.json.Value,
+    check: pi.schema.Validator,
+    migrate: Option<fn(std.json.Value, u64) -> std.json.Value>,
+}
+
+pub struct Settings {
+    priv declarations: Map<str, Preference> = Map.new<str, Preference>(),
+}
+
+priv fn invalid(message: str) -> pi.core.Error { pi.host.error("invalid/args", "preferences: $message") }
+
+/// Change the active declarations independently of stored values.
+pub fn Settings.install(mut s: Settings, key: str, version: u64, schema: std.json.Value, move fallback: std.json.Value,
+    migrate: Option<fn(std.json.Value, u64) -> std.json.Value> = .None) fails { pi.core.Error }
+{
+    if !mine()?.params.check(pi.obj([("key", .Str(key.clone()))])) { fail invalid("Invalid name $key") }
+    if s.declarations.contains(key) { fail invalid("Duplicate preference $key") }
+    if version == 0 || version > pi.store.MAX || (version > 1) != migrate.is_some() { fail invalid("Invalid version") }
+    let check = pi.schema.compile(schema)?
+    if !check.check(fallback) { fail invalid("Invalid default") }
+    s.declarations.insert(key.clone(), Preference { version, fallback, check, migrate })
+}
+
+pub fn Settings.withdraw(mut s: Settings, key: str) { let _ = s.declarations.remove(key) }
+
+pub fn prepare(mut db: pi.store.Store) needs { std.sys.Fs } fails { pi.core.Error } {
+    let .Ok(v) = try std.json.Value.parse(r#"{
+        "version":1, "key":["person","key"],
+        "columns":{"person":{"type":"str"},"key":{"type":"str"},"version":{"type":"int"},
+            "value":{"type":"json","version":1,"schema":{}}}
+    }"#) else { fail invalid("Invalid built-in declaration") }
+    let _ = db.prepare(pi.store.define("pi.preferences.store", "pi.preferences.values", v)?)?
+}
+
+priv fn address(person: str, key: str) -> std.json.Value {
+    pi.obj([("person", .Str(person.clone())), ("key", .Str(key.clone()))])
+}
+
+pub fn current(version: u64, move value: std.json.Value) -> std.json.Value {
+    pi.obj([("version", pi.number(version)), ("value", value)])
+}
+
+pub fn Settings.read(s: Settings, mut db: pi.store.Store, person: str, key: str) -> std.json.Value
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let .Some(p) = s.declarations.get_view(key) else { return current(0, .Null) }
+    if db.get(TABLE, address(person, key))? is .Some(row) {
+        let version = pi.count(row, "version")
+        let value = pi.field(row, "value")
+        if version < p.version && p.migrate is .Some(convert) { value = convert(value, version).clone() }
+        if version <= p.version && p.check.check(value) { return current(p.version, move value) }
+    }
+    current(p.version, p.fallback.clone())
+}
+
+/// Compare the stored row again in the write transaction. Neither a failed migration nor a downgrade loses data.
+pub fn Settings.set(s: Settings, mut db: pi.store.Store, person: str, key: str, next: std.json.Value)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let .Some(p) = s.declarations.get_view(key) else { fail invalid("Unregistered key") }
+    if person.is_empty() || pi.count(next, "version") != p.version || !pi.has(next, "value") || pi.keys(next).len != 2 {
+        fail invalid("Invalid preference version or value")
+    }
+    if !p.check.check(pi.field(next, "value")) { fail invalid("Value does not match its declaration") }
+    let at = address(person, key)
+    let old = db.get(TABLE, at)? ?? std.json.Value.Null
+    if pi.count(old, "version") > p.version { fail invalid("Stored value is from a newer version") }
+    let _ = db.commit([pi.store.expect(TABLE, at.clone(), old), pi.store.put(TABLE, pi.merge(move at, next))])?
+}

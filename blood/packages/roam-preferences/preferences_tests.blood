@@ -1,0 +1,53 @@
+namespace pi.preferences
+
+priv fn size(value: std.json.Value, from: u64) -> std.json.Value {
+    if from == 1 && value.as_str() == .Some("large") { pi.number(3) } else { pi.number(1) }
+}
+
+test "prefs are personal and schema checked, the four built-ins keep Pi's defaults" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        prepare(mut db)?
+        let prefs = builtins()?
+        let leo = "leo"
+        assert pi.schema.equal(prefs.read(mut db, leo, THEME)?, current(1, .Str("system")))
+        assert pi.schema.equal(prefs.read(mut db, leo, DETAIL)?, current(1, pi.number(2)))
+        assert pi.schema.equal(prefs.read(mut db, leo, LANGUAGE)?, current(1, .Null))
+        assert pi.schema.equal(prefs.read(mut db, leo, KEYS)?, current(1, pi.obj([])))
+        prefs.set(mut db, leo, THEME, current(1, .Str("dark")))?
+        prefs.set(mut db, leo, LANGUAGE, current(1, .Str("nb-NO")))?
+        assert (try prefs.set(mut db, leo, THEME, current(1, .Str("blue")))).is_err()
+        assert (try prefs.set(mut db, leo, LANGUAGE, current(1, .Str("nb_NO")))).is_err()
+        assert (try prefs.set(mut db, leo, DETAIL, current(1, pi.number(5)))).is_err()
+        assert (try prefs.set(mut db, leo, KEYS, current(1, pi.obj([("edit", pi.array([]))])))).is_err()
+        assert (try prefs.install("bad--name", 1, pi.schema.nul(), .Null)).is_err()
+        assert pi.schema.equal(prefs.read(mut db, "pat", THEME)?, current(1, .Str("system")))
+        assert pi.schema.equal(prefs.read(mut db, leo, THEME)?, current(1, .Str("dark")))
+    }
+}
+
+test "withdrawn declarations and downgrades never rewrite values, an upgrade migrates on read" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        prepare(mut db)?
+        let prefs = Settings {}
+        let key = "test.preferences.size"
+        prefs.install(key, 1, pi.schema.string(), .Str("small"))?
+        prefs.set(mut db, "pat", key, current(1, .Str("large")))?
+        let seq = db.meta.seq
+        prefs.withdraw(key)
+        assert pi.schema.equal(prefs.read(mut db, "pat", key)?, current(0, .Null))
+        assert (try prefs.set(mut db, "pat", key, current(1, .Str("medium")))).is_err()
+        prefs.install(key, 2, pi.schema.integer(), pi.number(1), .Some(size))?
+        assert pi.schema.equal(prefs.read(mut db, "pat", key)?, current(2, pi.number(3)))
+        assert db.meta.seq == seq
+        prefs.set(mut db, "pat", key, current(2, pi.number(2)))?
+        prefs.withdraw(key)
+        prefs.install(key, 1, pi.schema.string(), .Str("small"))?
+        assert pi.schema.equal(prefs.read(mut db, "pat", key)?, current(1, .Str("small")))
+        assert (try prefs.set(mut db, "pat", key, current(1, .Str("medium")))).is_err()
+        assert db.meta.seq == seq + 1
+    }
+}

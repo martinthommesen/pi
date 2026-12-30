@@ -1,0 +1,12 @@
+Package {
+    name: "pi.roam"
+    deps: [
+        Dep { name: "pi.core" }
+        Dep { name: "pi.store", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "pi.contract" }
+        Dep { name: "pi.host" }
+        Dep { name: "pi.link" }
+        Dep { name: "pi.remote" }
+        Dep { name: "pi.preferences", caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

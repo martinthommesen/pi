@@ -1,0 +1,10 @@
+Package {
+    name: "pi.preferences"
+    deps: [
+        Dep { name: "pi.core" }
+        Dep { name: "pi.schema" }
+        Dep { name: "pi.contract" }
+        Dep { name: "pi.store", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "pi.host" }
+    ]
+}

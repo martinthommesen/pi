@@ -1,0 +1,114 @@
+// Server facets share a single Chord writer. A peer receives a principal at the point the application accepts it.
+namespace pi.roam
+
+pub linear struct Server {
+    host: pi.host.Host,
+    db: pi.store.Store,
+    preferences: pi.preferences.Settings,
+    incarnation: str,
+    address: pi.contract.Address,
+    priv objects: Map<u64, pi.host.Context> = Map.new<u64, pi.host.Context>(),
+}
+
+pub fn person(id: str, name: str) -> std.json.Value {
+    pi.obj([("kind", .Str("person")), ("person", .Str(id.clone())), ("name", .Str(name.clone()))])
+}
+
+priv fn identity(p: std.json.Value) -> str {
+    if pi.text(p, "kind") == "person" { return pi.contract.join(["person", pi.text(p, "person")]) }
+    pi.host.canonical(p)
+}
+
+priv fn revocations(p: std.json.Value) -> Vec<std.json.Value> {
+    match pi.text(p, "kind") {
+        "person" => [pi.obj([("person", pi.field(p, "person"))])]
+        "worker" | "agent" => [pi.obj([("session", pi.field(p, "session"))])]
+        _ => []
+    }
+}
+
+pub fn open(path: str = ":memory:") -> Server needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error } {
+    let addr = pi.contract.host_kind("server")?.address(pi.obj([]))?
+    let incarnation = pi.uuid()?
+    let preferences = pi.preferences.builtins()?
+    let host = pi.host.create(pi.host.Options {
+        address: addr.key.clone(), incarnation: incarnation.clone(),
+        principal: pi.obj([("kind", .Str("server"))]), principal_key: identity, revoked_by: .Some(revocations),
+    })
+    host.load([pi.preferences.provider()?])?
+    let db = pi.store.open(path)?
+    if (try pi.preferences.prepare(mut db)) is .Err(why) { db.close(); fail why }
+    Server { host, db, preferences, address: addr, incarnation }
+}
+
+pub fn Server.close(move s: Server) needs { std.sys.Fs } {
+    let Server { host, db, .. } = move s
+    host.close()
+    db.close()
+}
+
+/// Accept a local client. The transport and the client never supply the principal on the wire.
+pub fn Server.accept(s: Server, move principal: std.json.Value, now: u64) -> pi.remote.Endpoint fails { pi.core.Error } {
+    if pi.text(principal, "kind") != "person" || pi.text(principal, "person").is_empty() {
+        fail pi.host.error("forbidden", "A personal connection needs a person")
+    }
+    pi.remote.attach(s.incarnation, now, s.address.clone(), pi.remote.Peer { role: .Child, principal, incarnation: "" })?
+}
+
+priv fn initial(mut s: Server, ctx: pi.host.Context) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error } {
+    match ctx.name {
+        name if name == pi.preferences.NAME => {
+            let current = s.preferences.read(mut s.db, pi.text(ctx.admitted, "person"), pi.text(ctx.params, "key"))?
+            pi.obj([("current", current)])
+        }
+        _ => fail pi.host.error("unavailable", "Unknown object ${ctx.name}")
+    }
+}
+
+priv fn invoke(mut s: Server, request: pi.host.Invocation) -> pi.host.Value needs { std.sys.Fs } fails { pi.core.Error } {
+    let .Some(ctx) = s.objects.get_view(request.object) else { fail pi.host.error("released", "Object ended") }
+    match ctx.name {
+        name if name == pi.preferences.NAME => {
+            let who = pi.text(ctx.admitted, "person")
+            if who != pi.text(request.principal, "person") || request.name != "set" {
+                fail pi.host.error("forbidden", "Invalid preference write")
+            }
+            s.preferences.set(mut s.db, who, pi.text(ctx.params, "key"), request.args.json)?
+            s.host.publish(request.object, pi.obj([("current", request.args.json.clone())]))?
+            pi.host.Value {}
+        }
+        _ => fail pi.host.error("invalid/member", request.name)
+    }
+}
+
+/// Process local activations and completed writes before flushing links. No user task runs inside a transaction.
+pub fn Server.drive(mut s: Server, now: u64) needs { std.sys.Fs } fails { pi.core.Error } {
+    s.host.tick(now)
+    loop {
+        let work = s.host.take()
+        if work.is_empty() { break }
+        for step in move work {
+            match step {
+                .Open(request) => {
+                    let object = request.id
+                    if !s.host.active(object) { continue }
+                    match try initial(mut s, request.context) {
+                        .Err(why) => s.host.fail_object(object, why, false)?
+                        .Ok(state) => {
+                            s.host.opened(object, state)?
+                            s.objects.insert(object, request.context.clone())
+                        }
+                    }
+                }
+                .Invoke(request) => {
+                    if !s.host.running(request.id) { continue }
+                    let outcome = try invoke(mut s, request)
+                    let _ = s.host.complete(request.id, move outcome)
+                }
+                .Close { object, .. } => { let _ = s.objects.remove(object) }
+                .Live(_) | .Interest { .. } | .Cancel(_) => ()
+            }
+        }
+    }
+    s.host.flush()?
+}

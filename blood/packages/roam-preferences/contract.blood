@@ -1,0 +1,60 @@
+// Roam's public contract is pi.preferences.mine. Its caller cannot supply a person in the params or in a write.
+namespace pi.preferences
+
+pub const NAME: str = "pi.preferences.mine"
+pub const THEME: str = "pi.chrome.theme"
+pub const LANGUAGE: str = "pi.chrome.language"
+pub const DETAIL: str = "pi.transcript.detail"
+pub const KEYS: str = "pi.commands.keys"
+pub const KEY_PATTERN: str = r"^(?=.{1,256}$)[a-z][a-z0-9]*(-[a-z0-9]+)*(\.[a-z][a-z0-9]*(-[a-z0-9]+)*)*$"
+
+pub fn mine() -> pi.contract.Contract fails { pi.core.Error } {
+    let key = pi.extend(pi.schema.string(), [("pattern", .Str(KEY_PATTERN))])
+    let value = pi.schema.obj([
+        pi.schema.field("version", pi.schema.integer()),
+        pi.schema.field("value", pi.obj([])),
+    ])
+    pi.contract.declare(NAME, pi.obj([
+        ("version", pi.number(1)),
+        ("params", pi.obj([("key", key)])),
+        ("admission", pi.schema.obj([pi.schema.field("person", pi.schema.string())])),
+        ("state", pi.obj([("current", value.clone())])),
+        ("methods", pi.obj([("set", pi.obj([("args", value)]))])),
+    ]))?
+}
+
+priv fn admit(ctx: pi.host.Context) -> pi.host.Decision {
+    let actor = ctx.principal
+    let person = pi.text(actor, "person")
+    if pi.text(actor, "kind") != "person" || person.is_empty() { return .Deny("preferences: only a person has preferences") }
+    .Allow { ticks: [], data: pi.obj([("person", .Str(person))]) }
+}
+
+pub fn provider() -> pi.host.Provider fails { pi.core.Error } {
+    pi.host.Provider { plugin: "pi.preferences", revision: "1", history: pi.contract.history(mine()?), admit: .Some(admit) }
+}
+
+priv fn bounded_key() -> std.json.Value {
+    pi.extend(pi.schema.string(), [("minLength", pi.number(1)), ("maxLength", pi.number(64))])
+}
+
+priv fn keys_schema() -> std.json.Value {
+    let stored = pi.schema.union([
+        bounded_key(),
+        pi.schema.obj([pi.schema.field("key", bounded_key()), pi.schema.opt("args", pi.obj([]))]),
+    ])
+    pi.schema.map(pi.schema.obj([
+        pi.schema.opt("add", pi.extend(pi.schema.arr(move stored), [("maxItems", pi.number(50))])),
+        pi.schema.opt("remove", pi.extend(pi.schema.arr(bounded_key()), [("maxItems", pi.number(50))])),
+    ]))
+}
+
+pub fn builtins() -> Settings fails { pi.core.Error } {
+    let lang = pi.extend(pi.schema.string(), [("maxLength", pi.number(35)), ("pattern", .Str(r"^[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*$"))])
+    let settings = Settings {}
+    settings.install(THEME, 1, pi.schema.one_of([.Str("system"), .Str("light"), .Str("dark")]), .Str("system"))?
+    settings.install(DETAIL, 1, pi.schema.one_of([pi.number(1), pi.number(2), pi.number(3), pi.number(4)]), pi.number(2))?
+    settings.install(LANGUAGE, 1, pi.schema.nullable(move lang), .Null)?
+    settings.install(KEYS, 1, keys_schema(), pi.obj([]))?
+    settings
+}

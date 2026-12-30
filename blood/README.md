@@ -34,6 +34,12 @@ bin/pi --mode rpc
 
 Use a configured provider or a local service described by `models.json`. The default agent directory is `~/.pi/agent`. Use `--agent-dir <directory>` for isolated configuration and session storage. Tool calls run with your user permissions. The default tools include shell execution and file changes. Use `--no-tools` or an explicit allowlist to limit them.
 
+## Roam
+
+`bin/pi-roam paths --pi default --json` shows the server directories. Pass `--dir PATH` for an isolated instance. The Blood server keeps its own Chord database in `blood/store.sqlite` under the data directory.
+
+Start `bin/pi-roam server --stdio --dir PATH` from a trusted local client. The client has the local owner's permissions. Each packet contains a four-byte big-endian length and a binary Chord frame. The [interoperability test](test/roam.test.ts) opens Roam's `MyPreferences` object, observes changes, and checks that they survive a restart. [Native preferences](packages/roam-preferences) are scoped to each person and validated against the registered schema and version.
+
 ## Durable sessions
 
 Use `bin/pi-durable` to drive a session from a trusted local client over JSON lines. It keeps the session in memory unless you pass `--sqlite FILE` or `--jsonl DIR`. Use `--read-only` for inspection. Opening a writable session resumes pending work, including tool calls. Only open trusted session files this way. Pass `--mcp` for user servers and add `--approve` for project servers.
@@ -61,6 +67,8 @@ Use `bin/pi-evals plan --cases evals/docs.json --provider fixture --model echo` 
 Workers use a fresh home, a writable temporary workspace and the read, write, edit, grep, find and ls tools. The host evaluates the results and saves the protocol, observations, reports and session files under `.eval/` or a new `--artifact-dir`. Treat the transcripts as private. The [offline Docker test](scripts/eval_docker_test.py) runs every [documentation case](evals/docs.json) with a local model fixture on an isolated network. Other platforms run the offline smoke, planning and reporting checks.
 
 ## Native components
+
+- `pi.remote` joins a host and a Chord client on one [connection](packages/chord-remote/endpoint.blood). The application authenticates a peer and assigns its role before attaching it. Only a parent can forward another caller. A client can [share subscriptions](packages/chord-remote/client_tests.blood), watch individual fields and keep its last values while reconnecting. Calls fail on disconnect and are never replayed. `Packets` adds a four-byte big-endian length for pipes. WebSockets carry the Chord frames directly.
 
 - `pi.host` runs Chord objects from [Blood providers](packages/chord-host/api.blood). Load a host, take references, and drain work in an event loop. Complete each activation with `opened` or `fail_object` and each call with `complete`. Check `active` and `running` before applying delayed effects. The driver owns native handles and must handle cancellation and close requests. Pass monotonic milliseconds to `tick` for retries, deadlines and lingering instances. The [host tests](packages/chord-host/host_tests.blood) show caller isolation, permissions and revocation. [Reload](packages/chord-host/reload.blood) uses explicit plugin revisions and dependencies. Calls that arrive during a drain receive an unavailable error.
 
