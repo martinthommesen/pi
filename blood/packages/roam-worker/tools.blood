@@ -61,6 +61,16 @@ priv fn groups() -> Vec<Group> {
                 {"name":"handoff","description":"Hand off to a fresh context in this conversation, only when the person asks for a handoff: never on your own (a long context is no reason; compaction handles that). After this tool round, the run continues with your text as its first message and none of the earlier messages in context. The transcript stays intact. Write a self-contained continuation: the goal, current state, decisions, open items and relevant files. Call this tool directly, not from a Code Mode script.","parameters":{"type":"object","properties":{"text":{"type":"string","minLength":1,"maxLength":100000,"pattern":"\\S"}},"required":["text"],"additionalProperties":false},"replay":"safe"}
             ]"#,
         },
+        Group {
+            kind: "pi.agent-to-agent.messages", name: "pi__agent_to_agent__messages",
+            description: "Message other sessions in this network. A main agent can read their answers or stop them. Messages sent to a private inbox need a reply grant unless you administer the session.",
+            source: r#"[
+                {"name":"pi__agent_to_agent__messages__send","description":"Sends `message` to another session's main agent (`session` from pi__agent_to_agent__messages__list): one way, answers at once, no report. The message waits for that agent's run to end, or steers the run under way with `steer: true`. Answers `{ as }`: `\"message\"` (it may send you one reply) or `\"reply\"` (a send back to a session that wrote to you).","parameters":{"type":"object","properties":{"session":{"type":"string"},"message":{"type":"string","minLength":1,"maxLength":1000000},"steer":{"type":"boolean","description":"true: into the run under way instead of after it."}},"required":["session","message"],"additionalProperties":false},"structuredOutputSchema":{"type":"object","properties":{"as":{"anyOf":[{"type":"string","const":"message"},{"type":"string","const":"reply"}]}},"required":["as"],"additionalProperties":false},"scope":"main"},
+                {"name":"pi__agent_to_agent__messages__answer","description":"Reads another session's main agent's newest final answers (`session` from pi__agent_to_agent__messages__list) among its newest `entries` entries (1 by default): `{ state, answers: [{ text, at, author }] }`, oldest first, each with who sent the input it answered.","parameters":{"type":"object","properties":{"session":{"type":"string"},"entries":{"type":"integer","minimum":1,"maximum":100,"description":"How many newest entries to look at."}},"required":["session"],"additionalProperties":false},"structuredOutputSchema":{"type":"object","properties":{"state":{"anyOf":[{"type":"string","const":"working"},{"type":"string","const":"idle"}]},"answers":{"type":"array","items":{"type":"object","properties":{"text":{"type":"string"},"at":{"type":"integer"},"author":{"anyOf":[{"anyOf":[{"type":"object","properties":{"kind":{"type":"string","const":"person"},"person":{"type":"string"},"name":{"type":"string"}},"required":["kind","person","name"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"agent"},"session":{"type":"string"},"name":{"type":"string"}},"required":["kind","session","name"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"subagent"},"conversation":{"type":"string","maxLength":20,"pattern":"^[1-9][0-9]*$"},"name":{"type":"string"},"outcome":{"anyOf":[{"type":"string","const":"answered"},{"type":"string","const":"failed"},{"type":"string","const":"stopped"}]}},"required":["kind","conversation","name","outcome"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"conversation"},"conversation":{"type":"string","maxLength":20,"pattern":"^[1-9][0-9]*$"},"name":{"type":"string"},"main":{"type":"boolean","const":true}},"required":["kind","conversation","name"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"plugin"},"plugin":{"type":"string"},"name":{"type":"string"}},"required":["kind","plugin","name"],"additionalProperties":false}]},{"type":"null"}]}},"required":["text","at","author"],"additionalProperties":false}}},"required":["state","answers"],"additionalProperties":false},"replay":"safe","scope":"main"},
+                {"name":"pi__agent_to_agent__messages__stop","description":"Stops another session's main agent's run (`session` from pi__agent_to_agent__messages__list): whatever runs when it lands. Answers `{ stopped }`: false when nothing ran.","parameters":{"type":"object","properties":{"session":{"type":"string"}},"required":["session"],"additionalProperties":false},"structuredOutputSchema":{"type":"object","properties":{"stopped":{"type":"boolean"}},"required":["stopped"],"additionalProperties":false},"scope":"main"},
+                {"name":"pi__agent_to_agent__messages__list","description":"Lists the sessions you may start with (`may: \"start\"`, `by` your network or your agents' Admin there) and those you may reply to (`may: \"reply\"`), a page at a time: pass `next` back as `cursor` while it comes. Answers `{ sessions: [{ may, session, name }], next? }`.","parameters":{"type":"object","properties":{"cursor":{"type":"string","minLength":1,"maxLength":400,"description":"A page's `next`, as it came."}},"additionalProperties":false},"structuredOutputSchema":{"type":"object","properties":{"sessions":{"type":"array","items":{"anyOf":[{"type":"object","properties":{"may":{"type":"string","const":"start"},"by":{"anyOf":[{"type":"string","const":"network"},{"type":"string","const":"admin"}]},"session":{"type":"string"},"name":{"type":"string"}},"required":["may","by","session","name"],"additionalProperties":false},{"type":"object","properties":{"may":{"type":"string","const":"reply"},"session":{"type":"string"},"name":{"type":"string"}},"required":["may","session","name"],"additionalProperties":false}]}},"next":{"type":"string"}},"required":["sessions"],"additionalProperties":false},"replay":"safe","scope":"main"}
+            ]"#,
+        },
     ]
     result.append_cloned(management())
     result
@@ -74,10 +84,11 @@ priv fn catalog(source: str) -> Vec<std.json.Value> fails { pi.core.Error } {
 priv fn add_tools(mut tools: Vec<str>, w: pi.things.World, db: pi.store.Store, session: str, requested: std.json.Value, group: Group, sub: bool)
     fails { pi.core.Error }
 {
+    if sub && group.kind == pi.things.MESSAGES { return }
     if group.management {
         let allow = pi.string_list(requested)
         if requested.is_array() && !allow.contains(label(group)) { return }
-        if sub && (group.name == SUBAGENTS || group.kind == "pi.agent-to-agent.messages") { return }
+        if sub && group.name == SUBAGENTS { return }
         if !may_manage(w, db, session, group.kind)? { return }
         for row in catalog(group.source)? { tools.push(pi.text(row, "name")) }
         return
@@ -265,7 +276,7 @@ priv fn dispatch(mut worker: Worker, w: pi.things.World, mut db: pi.store.Store,
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
 {
     for call in worker.h.calls() {
-        if !worker.h.permits(call.id)? { continue }
+        if broker_tool(call.name) || !worker.h.permits(call.id)? { continue }
         if call.name == "handoff" {
             let result = output("Handing off: a new context starts with your text.", pi.obj([]))
             result.control = one("handoff", pi.text(call.args, "text"))

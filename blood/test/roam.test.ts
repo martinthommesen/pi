@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { it } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { NetworkInEffect, SessionInbox } from "../../apps/roam/plugins/agent-to-agent/own.ts";
 import { Project } from "../../apps/roam/plugins/coding/contract.ts";
 import { CodemodeKind } from "../../apps/roam/plugins/harness/codemode-kind.ts";
 import { ShownThings } from "../../apps/roam/plugins/harness/contract.ts";
@@ -1425,3 +1426,89 @@ text(typeof tools.handoff);`,
 		);
 	},
 );
+
+it("delivers across Roam sessions and spends exactly one reply grant", { timeout: 45000 }, async () => {
+	let a: WorkspaceId, b: WorkspaceId;
+	await scriptedSession(
+		(request, i) => {
+			const last = request.messages.at(-1)!;
+			if (i === 0)
+				return {
+					tool: "codemode",
+					args: {
+						code: `text(await tools.pi__agent_to_agent__messages__send({session:${JSON.stringify(b)},message:"deliver-one"}));`,
+					},
+				};
+			if (last.role === "tool")
+				return JSON.stringify(last).includes("reply-list") ? "recipient done" : "sender done";
+			if (JSON.stringify(last).includes("deliver-one"))
+				return {
+					tool: "codemode",
+					args: {
+						code: `text("reply-list");
+text(await tools.pi__agent_to_agent__messages__list({}));
+text(await tools.pi__agent_to_agent__messages__send({session:${JSON.stringify(a)},message:"return-one"}));
+try {await tools.pi__agent_to_agent__messages__send({session:${JSON.stringify(a)},message:"second-attempt"})} catch (error){text("second rejected")}
+text(await tools.pi__agent_to_agent__messages__list({}));`,
+					},
+				};
+			if (JSON.stringify(last).includes("return-one")) return "reply observed";
+			return "unexpected input";
+		},
+		async (client, workspace, turns) => {
+			a = workspace;
+			const root = withTicks(await client.get(Workspace, { workspace: PI_WORKSPACE }, context), "make");
+			assert.ok(root);
+			b = (
+				await root.makeWorkspace(
+					{
+						kind: SessionWorkspace.name,
+						name: "Recipient",
+						input: { model: { provider: "fixture", model: "echo", thinking: "off" } },
+					},
+					context,
+				)
+			).workspace;
+			const main = await mainChat(client, a);
+			const inbox = withTicks(await client.get(SessionInbox, { session: sessionOf(a) }, context), "edit");
+			assert.ok(inbox);
+			assert.deepEqual(inbox.inbox.value, { inbox: "open", set: false, private: false });
+			assert.equal((await inbox.setInbox({ inbox: "replies" }, context)).set, true);
+			const network = await client.get(NetworkInEffect, { workspace: a }, context);
+			assert.equal(network.network.value.kind, "network");
+			const target = await mainChat(client, b);
+			await main.submit({ requestId: "a2a", parts: ["start exchange"], whenBusy: "followUp" }, context);
+			await eventually(
+				() =>
+					JSON.stringify(main.view.value).includes("reply observed") &&
+					JSON.stringify(target.view.value).includes("recipient done"),
+				() => ({
+					turns: turns.map((t) => JSON.stringify(t.messages.at(-1)).slice(-470)),
+					main: main.view.value,
+					target: target.view.value,
+				}),
+			);
+			assert.equal(turns.length, 5);
+			const results = turns
+				.filter((t) => t.messages.at(-1)?.role === "tool")
+				.map((t) => JSON.stringify(t.messages.at(-1)));
+			const returned = results.find((item) => item.includes("reply-list"));
+			assert.ok(returned);
+			assert.match(returned, /second rejected/);
+			assert.match(returned, /reply/);
+			assert.match(returned, /sessions.*\[\]/);
+			assert.doesNotMatch(JSON.stringify(main.view.value), /second-attempt/);
+			assert.match(JSON.stringify(target.view.value), /deliver-one/);
+			for (const ref of [main, target, root, inbox, network]) ref.release();
+		},
+		async (client, workspace) => {
+			const inbox = await client.get(SessionInbox, { session: sessionOf(workspace) }, context);
+			assert.equal(inbox.inbox.value.inbox, "replies");
+			const main = await mainChat(client, workspace);
+			assert.match(JSON.stringify(main.view.value), /return-one/);
+			assert.doesNotMatch(JSON.stringify(main.view.value), /second-attempt/);
+			main.release();
+			inbox.release();
+		},
+	);
+});

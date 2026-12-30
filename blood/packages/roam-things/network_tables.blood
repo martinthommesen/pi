@@ -1,0 +1,52 @@
+// Pi Roam's durable table declarations. Columns with the same JSON shape share a schema index.
+namespace pi.things
+
+priv const NETWORK_SCHEMAS: str = r#"[
+
+]"#
+
+priv const NETWORK_TABLES: str = r#"{
+    "pi.agent-to-agent.inboxes":{"version":1,"key":["session"],
+        "columns":{
+            "session":{"type":"str"},
+            "inbox":{"type":"str"},
+            "whilePrivate":{"type":"bool"}
+        },"indexes":{}},
+    "pi.agent-to-agent.grants":{"version":1,"key":["request"],
+        "columns":{
+            "request":{"type":"str"},
+            "from":{"type":"str"},
+            "to":{"type":"str"},
+            "at":{"type":"int"}
+        },"indexes":{"by_pair":["to","from","at"],"by_from":["from"]}},
+    "pi.agent-to-agent.sends":{"version":1,"key":["request"],
+        "columns":{
+            "request":{"type":"str"},
+            "from":{"type":"str"},
+            "to":{"type":"str"},
+            "as":{"type":"str"}
+        },"indexes":{"by_from":["from"],"by_to":["to"]}}
+}"#
+
+priv fn network_tables() -> Vec<pi.store.Table> fails { pi.core.Error } {
+    let .Ok(shapes) = try std.json.Value.parse(NETWORK_SCHEMAS) else { fail invalid("Invalid JSON shapes") }
+    let .Ok(tables) = try std.json.Value.parse(NETWORK_TABLES) else { fail invalid("Invalid tables") }
+    let result = Vec.new<pi.store.Table>()
+    for name in pi.keys(tables) {
+        let def = pi.field(tables, name)
+        let columns = pi.field(def, "columns")
+        let entries = Vec.new<(str, std.json.Value)>()
+        for field in pi.keys(columns) {
+            let c = pi.field(columns, field)
+            if pi.text(c, "type") == "json" {
+                let index = pi.count(c, "schema", std.u64.MAX)
+                if index >= pi.items(shapes).len { fail invalid("Missing schema for $name.$field") }
+                c = pi.extend(move c, [("schema", pi.items(shapes)[index].clone())])
+            }
+            entries.push((field.clone(), c))
+        }
+        let full = pi.extend(move def, [("columns", pi.obj(move entries))])
+        result.push(pi.store.define("pi.agent-to-agent.store", name, full)?)
+    }
+    result
+}

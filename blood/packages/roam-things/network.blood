@@ -1,0 +1,57 @@
+// A session's inbox follows its privacy mode. The network is the nearest applicable
+// tools thing, so moving or hiding it immediately changes who can start a conversation.
+namespace pi.things
+
+pub const MESSAGES: str = "pi.agent-to-agent.messages"
+pub const MESSAGE_INBOX: str = "pi.agent-to-agent.inbox"
+priv const NETWORK_STATE: str = "pi.agent-to-agent.network-in-effect"
+priv const INBOXES: str = "pi.agent-to-agent.store:pi.agent-to-agent.inboxes"
+priv const GRANTS: str = "pi.agent-to-agent.store:pi.agent-to-agent.grants"
+priv const SENDS: str = "pi.agent-to-agent.store:pi.agent-to-agent.sends"
+
+priv fn prepare_network(mut w: World, mut db: pi.store.Store) needs { std.sys.Fs } fails { pi.core.Error } {
+    let tables = network_tables()?
+    for t in move tables {
+        let name = t.name.clone()
+        let _ = db.prepare(move t)?
+        let indexes = Vec.new<pi.store.Index>()
+        if name == GRANTS { indexes.push(pi.store.Index { name: "to", equals: ["to"] }) }
+        w.caches.insert(name.clone(), db.cache(name, indexes)?)
+    }
+}
+
+priv fn remove_network(mut writes: Vec<std.json.Value>, session: str) {
+    writes.push(pi.store.remove(INBOXES, one("session", session)))
+    for name in [GRANTS, SENDS] {
+        writes.push(pi.store.delete_where(name, test_eq("from", session)))
+        writes.push(pi.store.delete_where(name, test_eq("to", session)))
+    }
+}
+
+priv fn mailbox(w: World, db: pi.store.Store, id: str, set_to: str = "") -> std.json.Value fails { pi.core.Error } {
+    let row = at(w, db, INBOXES, one("session", id))?
+    let closed = pi.flag(w.place(db, id)?, "private")
+    let current = !row.is_null() && pi.flag(row, "whilePrivate") == closed
+    let mode = if !set_to.is_empty() { set_to.clone() } else if current { pi.text(row, "inbox") }
+        else if closed { "replies" } else { "open" }
+    pi.obj([("inbox", .Str(mode)), ("set", .Bool(current || !set_to.is_empty())), ("private", .Bool(closed))])
+}
+
+priv fn edit_mailbox(w: World, db: pi.store.Store, session: str, mode: str, mut writes: Vec<std.json.Value>)
+    -> std.json.Value fails { pi.core.Error }
+{
+    let result = mailbox(w, db, session, mode)?
+    writes.push(pi.store.put(INBOXES, pi.obj([
+        ("session", .Str(session.clone())), ("inbox", .Str(mode.clone())), ("whilePrivate", pi.field(result, "private")),
+    ])))
+    result
+}
+
+priv fn network_view(w: World, db: pi.store.Store, id: str, p: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    let item = w.effective(db, id, MESSAGES)?
+    if item.is_empty() || !w.answer(db, p, id, item)?.ticks.contains("read") { return one("kind", "none") }
+    let off = pi.string_list(pi.field(w.input(db, item)?, "disabled"))
+    if off.contains("send") && off.contains("answer") && off.contains("stop") { return one("kind", "none") }
+    let parent = w.place(db, w.home(db, item)?)?
+    pi.obj([("kind", .Str("network")), ("thing", .Str(item)), ("place", pick(parent, ["workspace", "kind", "name"]))])
+}

@@ -146,6 +146,15 @@ pub fn World.decide(w: World, db: pi.store.Store, ctx: pi.host.Context) -> pi.ho
     let role = w.role(db, p, id)?
     let target = pi.text(args, "thing")
     match ctx.name {
+        name if name == NETWORK_STATE && role > 0 => return allowed([], pi.obj([]))
+        name if name == MESSAGE_INBOX => {
+            let session = pi.text(args, "session")
+            let target = w.place(db, session)?
+            let rank = w.role(db, p, session)?
+            if rank == 0 || !live(target) || pi.text(target, "kind") != SESSION { return .Deny("denied") }
+            if rank == ADMIN || (human && rank >= EDITOR) { return allowed(["edit"], pi.obj([])) }
+            return allowed([], pi.obj([]))
+        }
         "pi.things.me" => return allowed()
         "pi.things.move-preview" => { if can_move(w, db, p, args)? { return allowed() } }
         "pi.things.agents-picker" => { if role == ADMIN { return allowed() } }

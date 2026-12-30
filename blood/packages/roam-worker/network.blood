@@ -1,0 +1,80 @@
+// All cross-session effects go through the server's worker pool. The sending
+// identity comes from the object principal or the worker, never the message.
+namespace pi.worker
+
+priv const NETWORK_PREFIX: str = "pi__agent_to_agent__messages__"
+
+pub fn Pool.broker(mut pool: Pool, w: pi.things.World, mut db: pi.store.Store, ctx: pi.host.Context, method: str, args: std.json.Value)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    if ctx.name != pi.things.MESSAGES { fail denied() }
+    w.authorize(db, ctx, method, args)?
+    let network = pi.text(ctx.params, "thing")
+    if method == "list" { return w.network_sessions(db, ctx.principal, network, args)? }
+    let plan = w.message_plan(db, ctx.principal, network, method, args)?
+    if !plan.previous.is_empty() { return one("as", plan.previous) }
+    let i = start(mut pool, w, db, plan.target)?
+    let main = pi.text(w.agents.row(db, pool.workers[i].agent)?, "main")
+    let c = conversation(pool.workers[i].h.session, main)?
+    pool.workers[i].last_used = w.now
+    if method == "answer" { return pi.transcript.answers(pool.workers[i].h.session, c, pi.count(args, "entries", 1))? }
+    if method == "stop" {
+        let live = pool.workers[i].h.session.snapshot(pi.durable.builtin("pi.live", c))?
+        let busy = pi.has(live, "run")
+        if busy { pi.transcript.stop(mut pool.workers[i].h.session, c, w.now)?; pool.changed = true }
+        return pi.obj([("stopped", .Bool(busy))])
+    }
+    pool.workers[i].configured = pi.storage.CURRENT
+    configure(mut pool.workers[i], w, db)?
+    pi.things.reserve_reply(mut db, plan)?
+    if (try pool.workers[i].h.submit(c, pi.transcript.control(plan.input))) is .Err(why) {
+        if why.code == "invalid/args" || why.code == "forbidden" { pi.things.return_reply(mut db, plan)? }
+        fail why
+    }
+    pool.changed = true
+    pool.busy = true
+    pi.things.record_message(mut db, plan, w.now)?
+}
+
+priv fn network_call(mut pool: Pool, w: pi.things.World, mut db: pi.store.Store, i: u64, call: pi.harness.Call)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    let session = pool.workers[i].session.clone()
+    let main = pi.text(w.agents.row(db, pool.workers[i].agent)?, "main")
+    if main != "${call.conversation}" { fail denied() }
+    let caller = pi.things.agent(session)
+    let verb = call.name[NETWORK_PREFIX.len..call.name.len]
+    if verb == "inbox" {
+        if !may_manage(w, db, session, pi.things.MESSAGES)? { fail denied() }
+        let ctx = tool_context(pi.things.MESSAGE_INBOX, caller, select(call.args, ["session"]))
+        if pi.has(call.args, "inbox") { return w.invoke(mut db, ctx, "setInbox", select(call.args, ["inbox"]))? }
+        return pi.field(w.view_of(db, ctx)?, "inbox")
+    }
+    let id = w.effective(db, session, pi.things.MESSAGES)?
+    let params = pi.obj([("workspace", .Str(session.clone())), ("thing", .Str(id))])
+    let ctx = tool_context(pi.things.MESSAGES, caller, params)
+    let args = if verb == "send" { pi.extend(call.args.clone(), [("call", .Str("${call.id}"))]) } else { call.args.clone() }
+    pool.broker(w, mut db, ctx, verb, args)?
+}
+
+priv fn broker_tool(name: str) -> bool {
+    if !name.starts_with(NETWORK_PREFIX) { return false }
+    match name[NETWORK_PREFIX.len..name.len] {
+        "send" | "answer" | "stop" | "list" | "inbox" => true
+        _ => false
+    }
+}
+
+priv fn network_calls(mut pool: Pool, w: pi.things.World, mut db: pi.store.Store, i: u64)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    let calls = pool.workers[i].h.calls()
+    for call in calls {
+        if !broker_tool(call.name) || !pool.workers[i].h.permits(call.id)? { continue }
+        let result = match try network_call(mut pool, w, mut db, i, call) {
+            .Ok(value) => output(value.encode(), value)
+            .Err(why) => output(why.message)
+        }
+        let _ = pool.workers[i].h.complete(call.id, result)?
+    }
+}

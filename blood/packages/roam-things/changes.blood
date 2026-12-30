@@ -102,7 +102,9 @@ pub fn World.authorize(w: World, db: pi.store.Store, ctx: pi.host.Context, metho
     fails { pi.core.Error }
 {
     let .Allow { ticks, .. } = w.decide(db, ctx)? else { fail denied() }
-    let c = if w.knows(ctx.name) { thing_contract(ctx.name)? } else { contract(ctx.name)? }
+    let c = if w.knows(ctx.name) { thing_contract(ctx.name)? }
+        else if ctx.name == MESSAGE_INBOX || ctx.name == NETWORK_STATE { network_contract(ctx.name)? }
+        else { contract(ctx.name)? }
     if !c.bind(ticks)?.methods.contains(method) { fail denied() }
     let .Some(i) = c.find(method) else { fail invalid("Unknown method") }
     if !c.members[i].accepts(args) { fail invalid("Invalid arguments to $method") }
@@ -134,6 +136,7 @@ pub fn World.invoke(w: World, mut db: pi.store.Store, ctx: pi.host.Context, meth
                 }
             }
         }
+        name if name == MESSAGE_INBOX => result = edit_mailbox(w, db, pi.text(params, "session"), pi.text(args, "inbox"), mut writes)?
         "pi.things.person" => writes.push(patch("persons", params.clone(), one("name", check_name(args)?)))
         "pi.things.all-people" => manage_person(w, db, p, method, args, mut writes)?
         "pi.things.group" => change_group(w, db, p, pi.text(params, "group"), method, args, mut writes)?

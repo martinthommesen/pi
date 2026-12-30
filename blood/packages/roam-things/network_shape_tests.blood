@@ -1,0 +1,18 @@
+namespace pi.things
+
+test "network object versions match Roam v1" {
+    assert network_contract("pi.agent-to-agent.inbox")?.fingerprint == "372a9e89cc6aee38"
+    assert network_contract("pi.agent-to-agent.network-in-effect")?.fingerprint == "cd8f19a5bb20b4c2"
+}
+
+test "network storage versions match Roam v1" {
+    for table in network_tables()? {
+        let expected = match table.name {
+            "pi.agent-to-agent.store:pi.agent-to-agent.inboxes" => "6aac2c06ce9c0847"
+            "pi.agent-to-agent.store:pi.agent-to-agent.grants" => "a9d5c8fe36e87a65"
+            "pi.agent-to-agent.store:pi.agent-to-agent.sends" => "5bfb54414ade922a"
+            _ => ""
+        }
+        assert table.fingerprint == expected
+    }
+}

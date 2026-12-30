@@ -1,0 +1,71 @@
+namespace pi.things
+
+priv fn envelope(to: str, id: str) -> std.json.Value {
+    pi.obj([("session", .Str(to.clone())), ("call", .Str(id.clone())), ("message", .Str("Hello"))])
+}
+
+test "a message earns one durable reply, a pending receipt cannot be replayed and removal purges both sides" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = open(mut db, 100)?
+        let home = project(w, mut db)?
+        let a = session(w, mut db, home)?
+        let b = session(w, mut db, home)?
+        let who = agent(a)
+        let other = agent(b)
+        let through = w.effective(db, a, MESSAGES)?
+        let users = one("session", a)
+        let inbox = pi.host.Context { name: MESSAGE_INBOX, params: users, principal: person(w.owner), identity: "" }
+        let _ = w.invoke(mut db, inbox, "setInbox", one("inbox", "open"))?
+        let _ = w.invoke(mut db, ctx(w.owner, a), "setPrivate", pi.obj([("private", .Bool(true))]))?
+        let closed = pi.field(w.view_of(db, inbox)?, "inbox")
+        assert pi.text(closed, "inbox") == "replies" && !pi.flag(closed, "set") && pi.flag(closed, "private")
+        assert (try w.message_plan(db, who, through, "send", envelope(a, "self"))).is_err()
+        assert (try w.message_plan(db, other, through, "send", envelope(a, "no"))).is_err()
+        let sent = w.message_plan(db, who, through, "send", envelope(b, "41"))?
+        assert pi.text(pi.field(sent.input, "author"), "session") == a
+        assert pi.text(record_message(mut db, sent, w.now)?, "as") == "message"
+        assert w.message_plan(db, who, through, "send", envelope(b, "41"))?.previous == "message"
+        let sessions = pi.items(pi.field(w.network_sessions(db, other, through, pi.obj([]))?, "sessions"))
+        assert sessions.len == 1 && pi.text(sessions[0], "may") == "reply"
+        assert (try w.message_plan(db, other, through, "stop", one("session", a))).is_err()
+        assert (try w.message_plan(db, other, through, "answer", one("session", a))).is_err()
+        let reply = w.message_plan(db, other, through, "send", envelope(a, "1"))?
+        reserve_reply(mut db, reply)?
+        assert (try reserve_reply(mut db, reply)).is_err()
+        assert (try w.message_plan(db, other, through, "send", envelope(a, "1"))).is_err()
+        assert (try w.message_plan(db, other, through, "send", envelope(a, "2"))).is_err()
+        return_reply(mut db, reply)?
+        let retry = w.message_plan(db, other, through, "send", envelope(a, "2"))?
+        reserve_reply(mut db, retry)?
+        assert pi.text(record_message(mut db, retry, w.now)?, "as") == "reply"
+        assert w.message_plan(db, other, through, "send", envelope(a, "2"))?.previous == "reply"
+        assert (try w.message_plan(db, other, through, "send", envelope(a, "3"))).is_err()
+        let _ = w.invoke(mut db, ctx(w.owner, home), "removeWorkspace", one("workspace", a))?
+        assert by(w, db, SENDS)?.is_empty() && by(w, db, INBOXES)?.is_empty() && by(w, db, GRANTS)?.is_empty()
+    }
+}
+
+test "a network override fences both ways except for the target's administrators" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = open(mut db, 100)?
+        let home = project(w, mut db)?
+        let a = session(w, mut db, home)?
+        let b = session(w, mut db, home)?
+        let network = w.effective(db, a, MESSAGES)?
+        let spec = pi.obj([("kind", .Str(MESSAGES)), ("name", .Str("Separate")), ("input", pi.obj([("disabled", pi.array([]))]))])
+        let made = w.make(mut db, person(w.owner), b, spec, false)?
+        let second = pi.text(made, "thing")
+        assert (try w.message_plan(db, agent(a), network, "send", envelope(b, "a"))).is_err()
+        assert (try w.message_plan(db, agent(b), second, "send", envelope(a, "b"))).is_err()
+        let _ = w.invoke(mut db, ctx(w.owner, b), "setRole", assign(agent(a), "admin"))?
+        let list = pi.items(pi.field(w.network_sessions(db, agent(a), network, pi.obj([]))?, "sessions"))
+        assert list.len == 1 && pi.text(list[0], "by") == "admin"
+        assert w.message_plan(db, agent(a), network, "stop", one("session", b))?.target == b
+        let _ = w.invoke(mut db, ctx(w.owner, b), "setRole", assign(agent(a), "none"))?
+        assert (try w.message_plan(db, agent(a), network, "stop", one("session", b))).is_err()
+    }
+}

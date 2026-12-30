@@ -72,6 +72,7 @@ pub fn Pool.poll(mut pool: Pool, w: pi.things.World, mut db: pi.store.Store, mut
         pool.workers[i].h.poll()?
         forward(mut pool.workers[i], w, mut db)?
         if index_messages(mut index, mut pool.workers[i], w, db)? { pool.busy = true }
+        network_calls(mut pool, w, mut db, i)?
         dispatch(mut pool.workers[i], w, mut db, mut pool.shown, mut index)?
         if publish(mut pool.workers[i], w, mut db)? { pool.changed = true }
         if finish_archive(mut pool.workers[i], w, mut db)? {

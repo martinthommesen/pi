@@ -28,7 +28,7 @@ priv fn cut(w: World, db: pi.store.Store, row: std.json.Value, mut writes: Vec<s
         let id = pi.text(child, "workspace")
         for item in by(w, db, "places", "workspace", id)? {
             let target = pi.text(item, "thing")
-            if pi.text(item, "kind") == AGENT { pi.agents.remove(mut writes, target) }
+            if pi.text(item, "kind") == AGENT { pi.agents.remove(mut writes, target); remove_network(mut writes, id) }
             cut_thing(mut writes, target)
         }
         for group in by(w, db, "groups", "managedByKey", "workspace/$id")? {

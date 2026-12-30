@@ -175,10 +175,14 @@ priv fn activate(mut s: Server, ctx: pi.host.Context) -> std.json.Value
 }
 
 priv fn respond(mut s: Server, request: pi.host.Invocation) -> Option<pi.host.Value>
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env } fails { pi.core.Error }
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Process } fails { pi.core.Error }
 {
     let .Some(ctx) = s.objects.get_view(request.object) else { fail pi.host.error("released", "Object ended") }
     if identity(ctx.principal) != identity(request.principal) { fail pi.host.error("forbidden", "denied") }
+    if ctx.name == pi.things.MESSAGES && request.name != "switchTool" {
+        let answer = s.pool.broker(s.world, mut s.db, ctx, request.name, request.args.json)?
+        return .Some(pi.host.Value { json: answer })
+    }
     if pi.worker.search_object(ctx.name) {
         let results = pi.worker.search(mut s.messages, s.world, s.db, ctx, request.args.json)?
         return .Some(pi.host.Value { json: results })

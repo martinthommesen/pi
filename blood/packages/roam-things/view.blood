@@ -9,6 +9,8 @@ pub fn World.view_of(w: World, db: pi.store.Store, ctx: pi.host.Context, query: 
     let id = if named.is_empty() { w.root.clone() } else { named.clone() }
     let target = pi.text(args, "thing")
     match ctx.name {
+        name if name == NETWORK_STATE => pi.obj([("network", network_view(w, db, id, p)?)])
+        name if name == MESSAGE_INBOX => pi.obj([("inbox", mailbox(w, db, pi.text(args, "session"))?)])
         "pi.things.me" => {
             let who = party(p)
             if pi.text(who, "kind") == "person" { who = pi.merge(move who, person_info(w.person(db, pi.text(p, "person"))?)) }

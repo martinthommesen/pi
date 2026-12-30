@@ -1,0 +1,30 @@
+// Wire shapes from Pi Roam’s v1 declarations. The Blood contract reader validates and fingerprints each shape.
+namespace pi.things
+
+pub fn network_contract(name: str) -> pi.contract.Contract fails { pi.core.Error } {
+    let text = match name {
+        "pi.agent-to-agent.inbox" => r#"{
+            "version":1,
+            "params":{"session":{"type":"string"}},
+            "admission":{"additionalProperties":false,"properties":{},"type":"object"},
+            "state":{
+                "inbox":{"additionalProperties":false,"properties":{"inbox":{"anyOf":[{"const":"open","type":"string"},{"const":"replies","type":"string"}]},"private":{"type":"boolean"},"set":{"type":"boolean"}},"required":["inbox","private","set"],"type":"object"}
+            },
+            "methods":{
+                "setInbox":{"args":{"additionalProperties":false,"properties":{"inbox":{"anyOf":[{"const":"open","type":"string"},{"const":"replies","type":"string"}]}},"required":["inbox"],"type":"object"},"result":{"additionalProperties":false,"properties":{"inbox":{"anyOf":[{"const":"open","type":"string"},{"const":"replies","type":"string"}]},"private":{"type":"boolean"},"set":{"type":"boolean"}},"required":["inbox","private","set"],"type":"object"}}
+            },
+            "ticks":{"edit":{"gives":["setInbox"]}}
+        }"#
+        "pi.agent-to-agent.network-in-effect" => r#"{
+            "version":1,
+            "params":{"workspace":{"type":"string"}},
+            "admission":{"additionalProperties":false,"properties":{},"type":"object"},
+            "state":{
+                "network":{"anyOf":[{"additionalProperties":false,"properties":{"kind":{"const":"none","type":"string"}},"required":["kind"],"type":"object"},{"additionalProperties":false,"properties":{"kind":{"const":"network","type":"string"},"place":{"additionalProperties":false,"properties":{"kind":{"type":"string"},"name":{"type":"string"},"workspace":{"type":"string"}},"required":["kind","name","workspace"],"type":"object"},"thing":{"type":"string"}},"required":["kind","place","thing"],"type":"object"}]}
+            }
+        }"#
+        _ => fail pi.core.Error { code: "unavailable", message: "No contract for $name" }
+    }
+    let .Ok(shape) = try std.json.Value.parse(text) else { fail pi.core.Error { message: "Invalid contract $name" } }
+    pi.contract.declare(name, shape)?
+}

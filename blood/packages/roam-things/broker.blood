@@ -1,0 +1,174 @@
+// A send is identified by its originating durable task. The receiver deduplicates
+// that same id in its session. A one-use reply is spent before placing the input.
+namespace pi.things
+
+pub struct MessagePlan {
+    request: str = "",
+    priv revision: u64,
+    source: str,
+    target: str,
+    grant: std.json.Value = .Null,
+    previous: str = "",
+    input: std.json.Value = .Null,
+}
+
+priv fn refuse(message: str) -> pi.core.Error { pi.host.error("forbidden", "Agent to agent: $message") }
+
+priv fn as_session(w: World, db: pi.store.Store, p: std.json.Value) -> str fails { pi.core.Error } {
+    let id = pi.text(p, "session")
+    let row = w.place(db, id)?
+    if pi.text(p, "kind") != "agent" || id.is_empty() || !live(row) || pi.text(row, "kind") != SESSION { fail denied() }
+    id
+}
+
+priv fn right(w: World, db: pi.store.Store, p: std.json.Value, network: str, method: str) -> Vec<str> fails { pi.core.Error } {
+    let session = as_session(w, db, p)?
+    if network.is_empty() || w.effective(db, session, MESSAGES)? != network ||
+        !w.answer(db, p, session, network)?.ticks.contains("use") { fail refuse("These tools are no longer in effect here") }
+    let off = pi.string_list(pi.field(w.input(db, network)?, "disabled"))
+    if off.contains(method) { fail refuse("The $method tool is switched off here") }
+    off
+}
+
+priv fn owed(w: World, db: pi.store.Store, receiver: str) -> Map<str, std.json.Value> fails { pi.core.Error } {
+    let result = Map.new<str, std.json.Value>()
+    for row in by(w, db, GRANTS, "to", receiver)? {
+        let sender = pi.text(row, "from")
+        if result.get_view(sender) is .Some(first) && pi.count(first, "at") <= pi.count(row, "at") { continue }
+        result.insert(sender, row.clone())
+    }
+    result
+}
+
+priv fn can_start(w: World, db: pi.store.Store, p: std.json.Value, network: str, target: str) -> str fails { pi.core.Error } {
+    let other = w.effective(db, target, MESSAGES)?
+    if other.is_empty() { return "disabled" }
+    if other == network && pi.text(mailbox(w, db, target)?, "inbox") == "open" { return "network" }
+    if w.role(db, p, target)? == ADMIN { return "admin" }
+    if other == network { "closed" } else { "outside" }
+}
+
+priv fn message_cursor(args: std.json.Value) -> (str, str) fails { pi.core.Error } {
+    if !pi.has(args, "cursor") { return ("network", "") }
+    let bad = invalid("Pass the next cursor returned by list")
+    let .Ok(cursor) = try std.json.Value.parse(pi.text(args, "cursor")) else { fail bad }
+    let pass = pi.text(cursor, "pass")
+    if pass != "network" && pass != "admin" && pass != "replies" { fail bad }
+    if pi.has(cursor, "after") && pi.field(cursor, "after").as_str() is .None { fail bad }
+    (pass, pi.text(cursor, "after"))
+}
+
+pub fn World.network_sessions(w: World, db: pi.store.Store, p: std.json.Value, network: str, args: std.json.Value)
+    -> std.json.Value fails { pi.core.Error }
+{
+    let off = right(w, db, p, network, "list")?
+    let source = pi.text(p, "session")
+    let (start, after) = message_cursor(args)?
+    let replies = owed(w, db, source)?
+    let pages = Map.new<str, Vec<std.json.Value>>()
+    let sessions = Vec.new<str>()
+    for row in w.agents.all(db)? { sessions.push(pi.text(row, "session")) }
+    sessions.sort()
+    for target in sessions {
+        if target == source { continue }
+        let row = w.place(db, target)?
+        if !live(row) { continue }
+        let reason = can_start(w, db, p, network, target)?
+        let starts = reason == "network" || reason == "admin"
+        if !starts && (off.contains("send") || !replies.contains(target)) { continue }
+        let pass = if !starts { "replies" } else if w.effective(db, target, MESSAGES)? == network { "network" } else { "admin" }
+        let page = pages.remove(pass) ?? []
+        let item = pi.obj([("session", .Str(target.clone())), ("name", pi.field(row, "name"))])
+        if starts { item = pi.extend(move item, [("may", .Str("start")), ("by", .Str(reason))]) }
+        else { item = pi.extend(move item, [("may", .Str("reply"))]) }
+        page.push(item)
+        pages.insert(pass, page)
+    }
+    let rows = Vec.new<std.json.Value>()
+    let ready = false
+    let next = ""
+    for pass in ["network", "admin", "replies"] {
+        if pass == start { ready = true }
+        if !ready { continue }
+        let .Some(entries) = pages.get_view(pass) else { continue }
+        for row in entries {
+            let id = pi.text(row, "session")
+            if pass == start && id <= after { continue }
+            if rows.len() == 50 { return pi.obj([("sessions", pi.array(move rows)), ("next", .Str(next))]) }
+            rows.push(row.clone())
+            next = pi.obj([("pass", .Str(pass.clone())), ("after", .Str(id))]).encode()
+        }
+    }
+    pi.obj([("sessions", pi.array(move rows))])
+}
+
+pub fn World.message_plan(w: World, db: pi.store.Store, p: std.json.Value, network: str, verb: str, args: std.json.Value)
+    -> MessagePlan fails { pi.core.Error }
+{
+    let source = as_session(w, db, p)?
+    let target = pi.text(args, "session")
+    if target == source { fail refuse("That is your own session") }
+    let plan = MessagePlan { revision: db.meta.seq, source: source.clone(), target: target.clone() }
+    if verb == "send" {
+        let call = pi.text(args, "call")
+        if call.is_empty() || call.len > 600 || pi.text(args, "message").trim().is_empty() { fail invalid("Missing message or call id") }
+        plan.request = "a2a:$source:$call"
+        let previous = at(w, db, SENDS, one("request", plan.request))?
+        if !previous.is_null() {
+            if pi.text(previous, "to") != target { fail invalid("This call already addressed another session") }
+            plan.previous = pi.text(previous, "as")
+            if plan.previous == "pending" { fail pi.host.error("outcome-unknown", "Delivery is uncertain. The reply grant was spent.") }
+            return plan
+        }
+    } else if verb != "answer" && verb != "stop" { fail invalid("Unknown message operation") }
+    let _ = right(w, db, p, network, verb)?
+    let recipient = w.place(db, target)?
+    if !live(recipient) || pi.text(recipient, "kind") != SESSION { fail refuse("No live session $target") }
+    let reason = can_start(w, db, p, network, target)?
+    if reason != "network" && reason != "admin" {
+        if verb == "send" { plan.grant = owed(w, db, source)?.lookup(target) ?? .Null }
+        if plan.grant.is_null() {
+            if reason == "disabled" { fail refuse("The target session has no messaging tools in effect") }
+            if reason == "outside" { fail refuse("The target session is in another network") }
+            fail refuse("The target session takes only replies to its own messages")
+        }
+    }
+    if verb == "send" {
+        let name = pi.text(w.place(db, source)?, "name")
+        let author = pi.extend(agent(source), [("name", .Str(name))])
+        let when = if pi.flag(args, "steer") { "steer" } else { "followUp" }
+        plan.input = pi.obj([
+            ("author", author), ("requestId", .Str(plan.request.clone())), ("text", pi.field(args, "message")), ("whenBusy", .Str(when)),
+        ])
+    }
+    plan
+}
+
+priv fn send_receipt(plan: MessagePlan, result: str) -> std.json.Value {
+    pi.obj([
+        ("request", .Str(plan.request.clone())), ("from", .Str(plan.source.clone())),
+        ("to", .Str(plan.target.clone())), ("as", .Str(result.clone())),
+    ])
+}
+
+pub fn reserve_reply(mut db: pi.store.Store, plan: MessagePlan) needs { std.sys.Fs } fails { pi.core.Error } {
+    if plan.grant.is_null() { return }
+    let _ = db.commit([
+        pi.store.remove(GRANTS, pick(plan.grant, ["request"])),
+        pi.store.put(SENDS, send_receipt(plan, "pending")),
+    ], plan.revision)?
+}
+
+pub fn return_reply(mut db: pi.store.Store, plan: MessagePlan) needs { std.sys.Fs } fails { pi.core.Error } {
+    if plan.grant.is_null() { return }
+    let _ = db.commit([pi.store.remove(SENDS, one("request", plan.request)), pi.store.put(GRANTS, plan.grant.clone())], plan.revision + 1)?
+}
+
+pub fn record_message(mut db: pi.store.Store, plan: MessagePlan, now: u64) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error } {
+    let status = if plan.grant.is_null() { "message" } else { "reply" }
+    let row = send_receipt(plan, status)
+    let writes: Vec<std.json.Value> = [pi.store.put(SENDS, row.clone())]
+    if plan.grant.is_null() { writes.push(pi.store.put(GRANTS, pi.extend(pi.without(row, ["as"]), [("at", pi.number(now))]))) }
+    let _ = db.commit(writes, if plan.grant.is_null() { plan.revision } else { plan.revision + 1 })?
+    one("as", status)
+}
