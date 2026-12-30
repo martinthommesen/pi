@@ -9,6 +9,7 @@ from catalog import install
 import compaction_test
 import conpty
 import conversations
+import durable_test
 import mcp_test
 import psychoscript
 import resources_test
@@ -37,6 +38,7 @@ def main():
     pi = build("pi.coding.main", "pi")
     daemon = build("pi.envd.main", "pi-env")
     build("pi.stored.main", "pi-store")
+    build("pi.durabled.main", "pi-durable")
     with tempfile.TemporaryDirectory() as folder:
         version = subprocess.check_output([pi, "--version"], text=True, cwd=folder, timeout=10)
         if version.strip() != "1.12.0":
@@ -63,6 +65,7 @@ def main():
             raise RuntimeError(f"unexpected pi-env paths {paths!r}")
     conversations.main()
     rpc_test.main()
+    durable_test.main()
     mcp_test.main()
     resources_test.main()
     compaction_test.main()

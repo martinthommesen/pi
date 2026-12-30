@@ -1,0 +1,69 @@
+// Drive concurrent local process and remote tool effects. Each completion returns to its exact durable task.
+namespace pi.harness
+
+priv fn poll_tools(mut h: Harness, now: u64)
+    needs { std.sys.Process, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { pi.core.Error }
+{
+    poll_remote(mut h, now)?
+    poll_scripts(mut h, now)?
+    let i = 0u64
+    while i < h.runners.len_linear() {
+        let id = h.runners[i].id
+        if interrupted(h, id)? {
+            if move h.runners.try_remove(i) is .Some(r) { close_runner(move r) }
+            continue
+        }
+        let changed = h.runners[i].value.poll()
+        if h.runners[i].value.busy() {
+            if changed && h.runners[i].next_flush <= now {
+                let record = h.session.db.store.lookup("task", id)?
+                let text = pi.ai.content_text(pi.field(h.runners[i].value.output, "content"))
+                progress(mut h.session, record, text)?
+                let interval = pi.count(pi.field(h.host.settings, "progress"), "outputIntervalMs", 100)
+                h.runners[i].next_flush = now + pi.min(60000, interval)
+            }
+            i += 1
+            continue
+        }
+        let .Some(r) = move h.runners.try_remove(i) else { break }
+        let result = ToolResult { output: r.value.output.clone(), error: r.value.failed }
+        close_runner(move r)
+        let task = h.session.db.store.lookup("task", id)?
+        let call = call_for(h.session, task)?
+        settle_tool(mut h, task, call, result, .Null, now)?
+    }
+}
+
+priv fn poll_remote(mut h: Harness, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Process }
+    fails { pi.core.Error }
+{
+    let active = h.remote.len()
+    let at = 0u64
+    while at < h.remote.len() {
+        if interrupted(h, h.remote[at].id)? { let _ = h.remote.try_remove(at) }
+        else { at += 1 }
+    }
+    if active != 0 && h.remote.is_empty() { h.hub.cancel() }
+    for reply in h.hub.take_replies() {
+        let index = for i in 0..h.remote.len() { if h.remote[i].ticket == reply.ticket { break i } } else { h.remote.len() }
+        if index >= h.remote.len() { continue }
+        let task = h.session.db.store.lookup("task", h.remote[index].id)?
+        if reply.progress { progress(mut h.session, task, reply.value.as_str() ?? "Running")?; continue }
+        let .Some(ticket) = h.remote.try_remove(index) else { continue }
+        let call = call_for(h.session, task)?
+        if !reply.error.is_empty() { fail_tool(mut h, task, call, reply.error, now)?; continue }
+        if pi.text(pi.field(task, "input"), "kind") == "nested" {
+            // The guest API returns the MCP envelope, including isError and structuredContent.
+            let payload = pi.obj([("content", pi.field(reply.value, "content")), ("structuredContent", reply.value.clone())])
+            settle_tool(mut h, task, call, ToolResult { output: payload, error: pi.flag(reply.value, "isError") }, .Null, now)?
+            continue
+        }
+        match try pi.mcp.presentation(reply.value, h.host.tools.images, ticket.server) {
+            .Ok(output) => {
+                let result = ToolResult { output, error: pi.flag(reply.value, "isError") }
+                settle_tool(mut h, task, call, result, .Null, now)?
+            }
+            .Err(e) => fail_tool(mut h, task, call, e.message, now)?
+        }
+    }
+}

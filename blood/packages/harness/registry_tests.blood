@@ -1,0 +1,51 @@
+// Registration is atomic and caller selection never makes a hidden tool callable.
+namespace pi.harness
+
+priv fn first(_settings: std.json.Value, input: std.json.Value) -> std.json.Value {
+    pi.extend(input.clone(), [("order", .Str("a"))])
+}
+
+priv fn last(_settings: std.json.Value, input: std.json.Value) -> std.json.Value {
+    pi.extend(input.clone(), [("order", .Str("${pi.text(input, "order")}b"))])
+}
+
+test "resolve edits to separate model and nested tool lists and render extension sections in order" {
+    let reg = defaults()?
+    let def = pi.tools.definition("search_db", "Search a database", pi.schema.obj([]))
+    let tool = Tool { definition: def, deferred: true, nested: false }
+    let intro = Section { key: "intro", text: "Use Pi." }
+    assert (try reg.install(Extension { name: "sample", sections: [intro.clone(), intro.clone()], tools: [tool.clone()] })).is_err()
+    reg.install(Extension { name: "sample", sections: [intro], tools: [tool], hooks: [Hook { event: "custom", handle: first }] })?
+    reg.install(Extension { name: "second", hooks: [Hook { event: "custom", handle: last }] })?
+    assert (try reg.install(Extension { name: "sample" })).is_err()
+    let snapshot = pi.mcp.Snapshot {}
+    let conf = std.json.Value.parse(r#"{"tools":["read","search_db","ls","read","unknown","codemode"],"instructions":"Keep it short."}"#)?
+    let agent = reg.resolve(conf, snapshot)
+    assert pi.text(agent.hook("custom", pi.obj([])), "order") == "ab"
+    assert pi.text(agent.sections, "intro") == "<intro>\nUse Pi.\n</intro>"
+    assert pi.text(agent.sections, "instructions") == "Keep it short."
+    assert agent.tools.len() == 4 && agent.offered.len() == 3 && agent.nested.len() == 2
+    assert pi.text(agent.nested[0], "name") == "read" && pi.text(agent.nested[1], "name") == "ls"
+    let delta = std.json.Value.parse(r#"{"remove":["read"],"add":["search_db","ls","read","unknown"]}"#)?
+    let edited = reg.resolve(pi.extend(conf.clone(), [("modelTools", delta)]), snapshot)
+    assert edited.offered.len() == 3 && pi.text(edited.offered[2], "name") == "search_db"
+    let explicit = reg.resolve(pi.extend(conf.clone(), [("extensions", pi.strings(["coding-tools"])), ("modelTools", pi.strings(["ls"]))]), snapshot)
+    assert explicit.tools.len() == 2 && explicit.offered.len() == 1 && explicit.nested.len() == 2
+    assert !pi.has(explicit.sections, "intro")
+}
+
+test "system patches clear removed sections and tools and reestablish a baseline after a head marker" {
+    let reg = defaults()?
+    let agent = reg.resolve(std.json.Value.parse(r#"{"instructions":"Go","tools":["read"]}"#)?, pi.mcp.Snapshot {})
+    let draft = agent.system(.Null, 100)
+    let ctx = pi.obj([("messages", pi.field(draft, "model"))])
+    assert agent.system(ctx, 200).is_null()
+    let empty = reg.resolve(std.json.Value.parse(r#"{"tools":[]}"#)?, pi.mcp.Snapshot {})
+    let patch = pi.field(empty.system(ctx, 300), "model").at(0) ?? .Null
+    assert pi.has(pi.field(patch, "sections"), "instructions") && pi.field(pi.field(patch, "sections"), "instructions").is_null()
+    assert pi.text(pi.field(patch, "toolsRemoved").at(0) ?? .Null, "name") == "read"
+    let head = std.json.Value.parse(r#"{"head":{"id":11},"entries":[{"id":10,"kind":"pi.system"},{"id":11,"kind":"pi.reset"}]}"#)?
+    let baseline = agent.system(head, 400)
+    assert pi.count(pi.field(baseline, "edits").at(0) ?? .Null, "target") == 10
+    assert pi.items(pi.field(pi.field(baseline, "model").at(0) ?? .Null, "toolsAdded")).len == 1
+}

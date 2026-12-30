@@ -8,6 +8,7 @@ from pathlib import Path
 from conversations import answer, calls, project, results
 from compaction_test import checkpoint
 from rpc_test import Client
+from durable_test import client
 
 ROOT = Path(__file__).resolve().parents[2]
 VITEST = ROOT / "node_modules" / "vitest" / "dist" / "cli.js"
@@ -39,10 +40,38 @@ def sessions():
         assert '[null,"updated"]' in output[0][2]["content"][0]["text"], output
 
 
+def harness():
+    with project() as p:
+        for backend in ("jsonl", "sqlite"):
+            path = p.root / backend
+            p.send(calls(("codemode", {"code": "store('value', 17); return await tools.ls({})"})), answer("ok"))
+            with client(p, f"--{backend}", path, "--model", "fixture/echo", "--tools", "ls,codemode") as c:
+                c.settled(c.submit("Use a nested tool"))
+                fixture = {"docs": c.call("view")["docs"], "context": c.call("context")}
+                path.with_suffix(".json").write_text(json.dumps(fixture), encoding="utf-8")
+        subprocess.run(
+            ["node", VITEST, "--run", "test/harness.test.ts"],
+            cwd=ROOT / "blood", env={**os.environ, "PI_DURABLE_FIXTURES": str(p.root), "PI_OFFLINE": "1"},
+            check=True, timeout=120,
+        )
+        for backend in ("jsonl", "sqlite"):
+            path = p.root / backend
+            fixture = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+            with client(p, f"--{backend}", path) as c:
+                assert c.call("context") == fixture["context"]
+                assert c.call("context", conversationId=fixture["branch"]) == fixture["fork"]
+                assert c.call("snapshot", kind="pi.agent")["maxTurns"] == 4
+                p.send(calls(("codemode", {"code": "return load('value')"})), answer("A new answer"))
+                c.settled(c.call("continue"))
+                assert "17" in str(p.request()["messages"][-1])
+                assert "From Pi" in str(p.request()) and "Written by the reference harness" in str(p.request())
+
+
 def main():
     subprocess.run(["node", ROOT / "node_modules" / "typescript" / "bin" / "tsc", "-p", "test/tsconfig.json"],
                    cwd=ROOT / "blood", timeout=180, check=True)
     sessions()
+    harness()
     subprocess.run(["node", VITEST, "--run", "test/storage.test.ts"], cwd=ROOT / "blood", timeout=240, check=True)
     daemon = ROOT / "blood" / "bin" / ("pi-env.exe" if os.name == "nt" else "pi-env")
     if not daemon.is_file():

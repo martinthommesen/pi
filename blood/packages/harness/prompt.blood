@@ -1,0 +1,82 @@
+// Plan positional section and tool patches. After a head cut the first system entry is a complete baseline.
+namespace pi.harness
+
+/// Return a pi.system draft, or null when replay already yields the selected agent.
+pub fn Agent.system(agent: Agent, context: std.json.Value, now: u64) -> std.json.Value {
+    let head = pi.count(pi.field(context, "head"), "id")
+    let baseline = head != 0
+    let edits = Vec.new<std.json.Value>()
+    if baseline {
+        for record in pi.items(pi.field(context, "entries")) {
+            if pi.text(record, "kind") != "pi.system" { continue }
+            if pi.count(record, "id") > head { baseline = false; break }
+            edits.push(pi.obj([("action", .Str("omit")), ("target", pi.field(record, "id"))]))
+        }
+    }
+    let shown = pi.obj([])
+    let tools = Vec.new<std.json.Value>()
+    if !baseline {
+        for message in pi.items(pi.field(context, "messages")) {
+            if pi.text(message, "role") != "system" { continue }
+            let sections = pi.field(message, "sections")
+            for key in pi.keys(sections) {
+                let value = pi.field(sections, key)
+                if value.is_null() { shown = pi.without(shown, [key.clone()]) }
+                else { shown = pi.extend(move shown, [(key.clone(), value)]) }
+            }
+            for removed in pi.items(pi.field(message, "toolsRemoved")) {
+                let name = pi.text(removed, "name")
+                tools.retain(|tool: std.json.Value| -> bool { pi.text(tool, "name") != name })
+            }
+            for added in pi.items(pi.field(message, "toolsAdded")) { pi.ai.upsert_tool(mut tools, added) }
+        }
+    }
+    let desired = agent.hook("sections", agent.sections.clone())
+    let patch = Vec.new<(str, std.json.Value)>()
+    for key in pi.keys(shown) {
+        if pi.field(shown, key) != pi.field(desired, key) { patch.push((key.clone(), pi.field(desired, key))) }
+    }
+    for key in pi.keys(desired) { if !pi.has(shown, key) { patch.push((key.clone(), pi.field(desired, key))) } }
+    let removed = Vec.new<std.json.Value>()
+    let added = Vec.new<std.json.Value>()
+    for tool in tools {
+        if !unchanged(tool, agent.offered) { removed.push(pi.obj([("name", pi.field(tool, "name"))])) }
+    }
+    for tool in agent.offered { if !unchanged(tool, tools) { added.push(tool.clone()) } }
+    if !baseline && removed.is_empty() && added.is_empty() && patch.is_empty() { return .Null }
+    let msg = pi.ai.system("", [], now)
+    if baseline || !patch.is_empty() { msg = pi.extend(move msg, [("sections", pi.obj(move patch))]) }
+    if !removed.is_empty() { msg = pi.extend(move msg, [("toolsRemoved", pi.array(move removed))]) }
+    if !added.is_empty() { msg = pi.extend(move msg, [("toolsAdded", pi.array(move added))]) }
+    let record = pi.durable.entry("pi.system", move msg)
+    if baseline && !edits.is_empty() { record = pi.extend(move record, [("edits", pi.array(move edits))]) }
+    record
+}
+
+priv fn unchanged(tool: std.json.Value, tools: Vec<std.json.Value>) -> bool {
+    let name = pi.text(tool, "name")
+    for candidate in tools {
+        if pi.text(candidate, "name") == name { return pi.schema.equal(tool, candidate) }
+    }
+    false
+}
+
+priv fn answerable(context: std.json.Value) -> bool {
+    let messages = pi.field(context, "messages")
+    let index = pi.items(messages).len
+    while index != 0 {
+        index -= 1
+        match pi.text(pi.items(messages)[index], "role") {
+            "system" => continue
+            "toolResult" | "user" => return true
+            _ => return false
+        }
+    }
+    false
+}
+
+priv fn tail(context: std.json.Value) -> u64 {
+    let id = 0u64
+    for e in pi.items(pi.field(context, "entries")) { id = pi.max(id, pi.count(e, "id")) }
+    id
+}

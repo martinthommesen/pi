@@ -34,10 +34,29 @@ bin/pi --mode rpc
 
 Use a configured provider or a local service described by `models.json`. The default agent directory is `~/.pi/agent`. Use `--agent-dir <directory>` for isolated configuration and session storage. Tool calls run with your user permissions. The default tools include shell execution and file changes. Use `--no-tools` or an explicit allowlist to limit them.
 
+## Durable sessions
+
+Use `bin/pi-durable` to drive a session from a trusted local client over JSON lines. It keeps the session in memory unless you pass `--sqlite FILE` or `--jsonl DIR`. Use `--read-only` for inspection. Opening a writable session resumes pending work, including tool calls. Only open trusted session files this way. Pass `--mcp` for user servers and add `--approve` for project servers.
+
+```sh
+bin/pi-durable --sqlite session.db --model provider/model --tools read,ls,codemode
+```
+
+Replace `provider/model` with a configured model. The startup flags initialize a new root. Use `configure` to change an existing one. Each reply carries the command's `id` and either a `value` or an `error` with a `code`. Send the first two requests, wait for the second reply, then inspect the transcript.
+
+```jsonl
+{"id":1,"method":"submit","draft":{"type":"input","requestId":"first","content":"List the files in this directory."}}
+{"id":2,"method":"waitForIdle"}
+{"id":3,"method":"view"}
+```
+
+`requestId` identifies one submission in a conversation. Retrying it returns the existing record. Set `conversationId` to address a fork. The default is 1. While a turn runs, use `watch` and `next` for progress or `abort` to cancel it. The [control API](packages/harness/control.blood) lists the operations. EOF drains active work. `close` releases the host immediately and leaves unfinished checkpoints for the next open.
+
 ## Native components
 
 - `pi.delta` encodes path deltas for Chord and document history. `pi.storage` provides Durable's record indexes and commit semantics. `pi.backend` supports memory, JSONL and SQLite, using Blood's [bsqlite](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/bsqlite). The SQLite backend loads existing records into memory on open. Use a single writer per store.
 - `pi.durable` owns session transactions, versioned documents, forks, transcript views and model context. Tasks can checkpoint, join children, sleep on a signal, recover after restart, and drain owned work on cancellation. The [session tests](packages/durable/session_tests.blood) and [inbox tests](packages/durable/inbox_tests.blood) show how to embed the library. Each session has one writer. The caller drives reservations and polls watches. A commit persists synchronously before its changes become visible.
+- `pi.harness` runs model, tool and compaction tasks over a Durable session. A host supplies model access, extensions, tool settings and optional MCP connections. The [stdio host](packages/durable-cli/main.blood) shows how to open and drive it. The [process tests](scripts/durable_test.py) cover interruption, recovery and nested PsychoScript calls. The [interoperability tests](test/harness.test.ts) check conversation state in both directions.
 - `bin/pi-store` runs the storage protocol over standard input and output. Send one JSON request per line, for example `{"method":"open","args":["sqlite","session.db"]}` then `{"method":"mintId"}`. The test client in [storage.test.ts](test/storage.test.ts) runs the same storage conformance suite as Pi, including file interchange with the original backends.
 - `pi.tui` uses Blood's terminal, text editor, fuzzy matching, and Markdown libraries. The terminal and RPC use the same Pi session engine. Interactive tests open Pi through the new daemon and check resizing, input, streamed output, saved sessions and terminal restoration.
 - `pi-env` serves interactive terminals with Blood's [pty package](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/pty). Its Unix backend uses the package's C shim for OS calls. Windows uses Microsoft's [ConPTY](https://www.nuget.org/packages/Microsoft.Windows.Console.ConPTY/1.25.261109001) host. Keep `conpty.dll` and `OpenConsole.exe` beside `pi-env.exe` so the host can preserve terminal output, including hyperlinks. Terminal lifetime currently follows the connection.

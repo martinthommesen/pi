@@ -1,0 +1,15 @@
+// Transcript compaction must keep calls and their results together, even across steering.
+namespace pi.harness
+
+test "preserve a tool group and recent messages across a context cut" {
+    let ctx = std.json.Value.parse(r#"{"entries":[{"id":1},{"id":2},{"id":3},{"id":4},{"id":5}],"contributions":[[{"role":"user","content":"initial"}],[{"role":"assistant","content":[{"type":"toolCall","id":"t","name":"ls","arguments":{}}]}],[{"role":"user","content":"steer"}],[{"role":"toolResult","toolCallId":"t","content":"result"}],[{"role":"user","content":"now"}]]}"#)?
+    assert estimate(ctx, .Null) > 5
+    assert cut(ctx, 1000) == 0
+    assert cut(ctx, 1) == 4
+    assert cut(ctx, 3) == 4
+    assert cut(ctx, 6) == 1
+    let input = summary_context(summary_source(ctx, 4), "focus", 99)
+    let text = pi.ai.message_text(input.messages[0])
+    assert text.contains("result") && text.contains("ls({})") && text.contains("focus")
+    assert !text.contains("[user]: now")
+}

@@ -1,0 +1,96 @@
+// Stdio host for a single writable Durable session or a read-only snapshot.
+namespace pi.durabled
+
+pub fn main() -> u8 needs {
+    std.sys.Stdio, std.sys.Signals, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random,
+} {
+    provide { std.os.Libc, pi.env.Pipe } {
+        try { run(std.os.args())? } catch {
+            pi.core.Error { message, .. } => { std.sys.Stdio.eprintln("pi-durable: ${pi.visible(message, true)}"); 1u8 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("pi-durable: ${pi.visible(path)}: ${kind.message()}"); 1u8 }
+        }
+    }
+}
+
+priv fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Stdio, std.sys.Signals, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random,
+    std.os.Libc, pi.env.Pipe,
+} fails { pi.core.Error, std.sys.IoError } {
+    let flags = parse(args)?
+    if pi.flag(flags, "--help") {
+        std.sys.Stdio.write_out("Usage: pi-durable [--sqlite FILE | --jsonl DIR] [--read-only] [--fsync]\n  [--cwd DIR] [--agent-dir DIR] [--settings FILE] [--mcp] [--approve]\n  [--provider NAME] [--model ID] [--thinking LEVEL] [--tools NAMES]\n\nReads JSON requests on stdin. Model and tool flags initialize new sessions only.\nUse only with trusted session files and clients. For inspection use --read-only.\n")?
+        return 0
+    }
+    if pi.flag(flags, "--version") { std.sys.Stdio.write_out("${pi.core.VERSION}\n")?; return 0 }
+    let base = std.sys.Fs.resolve(".")?
+    let cwd = pi.env.resolve(base, pi.text(flags, "--cwd", "."))?
+    let dir = pi.env.resolve(base, pi.text(flags, "--agent-dir", pi.env.variable("PI_CODING_AGENT_DIR", pi.env.join(pi.env.home(), ".pi/agent"))))?
+    let settings = if pi.has(flags, "--settings") {
+        let config = pi.env.read_json(pi.env.resolve(base, pi.text(flags, "--settings"))?)?
+        if !config.is_object() { fail invalid("Expected a JSON object in --settings") }
+        config
+    } else { pi.obj([]) }
+    let host = pi.harness.local(dir, cwd, settings)?
+    let agent = initial(host, flags, cwd)?
+    let backend = if pi.has(flags, "--sqlite") { "sqlite" } else if pi.has(flags, "--jsonl") { "jsonl" } else { "memory" }
+    let read_only = pi.flag(flags, "--read-only")
+    if read_only && backend == "memory" { fail invalid("--read-only requires an on-disk session") }
+    let path = if backend == "memory" { "" } else { pi.env.resolve(base, pi.text(flags, "--$backend"))? }
+    let options = pi.obj([("readOnly", .Bool(read_only)), ("fsync", .Bool(pi.flag(flags, "--fsync")))])
+    let servers = if pi.flag(flags, "--mcp") && !read_only { pi.mcp.load(dir, cwd, pi.flag(flags, "--approve")) } else { pi.mcp.Config {} }
+    let session = pi.durable.open(backend, path, options)?
+    let h = pi.harness.open(move session, move host, agent, servers)?
+    defer pi.harness.Harness.close(move h)
+    let watched: Vec<std.sys.Signal> = if std.os.target() is .Windows { [.Int] } else { [.Int, .Term, .Hup] }
+    let signals = std.sys.Signals.open(watched)?
+    let code = try { serve(mut h, signals)? } catch {
+        pi.core.Error { message, .. } => { std.sys.Stdio.eprintln("pi-durable: ${pi.visible(message, true)}"); 1u8 }
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("pi-durable: ${pi.visible(path)}: ${kind.message()}"); 1u8 }
+    }
+    signals.close()?
+    code
+}
+
+priv fn parse(args: Vec<str>) -> std.json.Value fails { pi.core.Error } {
+    let flags = pi.obj([])
+    let i = 0u64
+    while i < args.len() {
+        let name = args[i]
+        i += 1
+        if pi.has(flags, name) { fail invalid("Duplicate option $name") }
+        let value: std.json.Value = match name {
+            "--fsync" | "--read-only" | "--help" | "--version" | "--approve" | "--mcp" => .Bool(true)
+            "--sqlite" | "--jsonl" | "--agent-dir" | "--cwd" | "--settings" | "--model" | "--provider" | "--tools" | "--thinking" => {
+                if i == args.len() || args[i].starts_with("--") { fail invalid("Missing argument for $name") }
+                i += 1
+                .Str(args[i - 1].clone())
+            }
+            _ => fail invalid("Unknown option $name")
+        }
+        flags = pi.extend(move flags, [(name.clone(), value)])
+    }
+    if pi.has(flags, "--sqlite") && pi.has(flags, "--jsonl") { fail invalid("Choose one session storage backend") }
+    flags
+}
+
+priv fn initial(host: pi.harness.Host, flags: std.json.Value, cwd: str) -> std.json.Value needs { std.sys.Env } fails { pi.core.Error } {
+    let config = pi.obj([("cwd", .Str(cwd.clone()))])
+    if pi.has(flags, "--tools") {
+        let tools = Vec.new<str>()
+        for name in pi.text(flags, "--tools").split(",") {
+            if !name.trim().is_empty() { tools.push(name.trim().clone()) }
+        }
+        config = pi.extend(move config, [("tools", pi.strings(tools))])
+    }
+    if pi.has(flags, "--model") || pi.has(flags, "--provider") {
+        let choice = host.catalog.select(host.credentials, pi.ai.Selection {
+            provider: pi.text(flags, "--provider"), id: pi.text(flags, "--model"), thinking: pi.text(flags, "--thinking", "off"),
+        })?
+        let model = pi.obj([("provider", .Str(choice.model.provider)), ("modelId", .Str(choice.model.id))])
+        config = pi.extend(move config, [("model", model), ("thinkingLevel", .Str(choice.thinking))])
+    } else if pi.has(flags, "--thinking") { config = pi.extend(move config, [("thinkingLevel", pi.field(flags, "--thinking"))]) }
+    pi.harness.check_agent(config)?
+    config
+}
+
+priv fn invalid(message: str) -> pi.core.Error { pi.core.Error { code: "InvalidOptions", message: message.clone() } }

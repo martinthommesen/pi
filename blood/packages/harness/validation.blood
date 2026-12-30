@@ -1,0 +1,56 @@
+// Validate local wire configuration before storing a malformed selection or granting unintended tools.
+namespace pi.harness
+
+/// Check a full agent or a partial agent change supplied by the host.
+pub fn check_agent(config: std.json.Value) fails { pi.core.Error } {
+    if !config.is_object() { fail error("Expected an agent object") }
+    for key in pi.keys(config) {
+        let value = pi.field(config, key)
+        if value.is_null() { continue }
+        let valid = match key {
+            "tools" | "modelTools" | "extensions" => valid_selection(key, value)
+            "model" => !pi.text(value, "provider").is_empty() && !pi.text(value, "modelId").is_empty()
+            "instructions" | "cwd" => value.as_str().is_some()
+            "thinkingLevel" => pi.ai.thinking_level(pi.text(config, key))
+            "maxTurns" => pi.count(config, key) > 0 && pi.count(config, key) <= pi.storage.MAX_ID
+            "compaction" => valid_policy(value)
+            _ => false
+        }
+        if !valid { fail error("Invalid agent property '$key'") }
+    }
+}
+
+priv fn valid_selection(key: str, value: std.json.Value) -> bool {
+    if value.is_array() { return names(value) }
+    if !value.is_object() || (key == "tools" && !pi.has(value, "remove")) { return false }
+    for field in pi.keys(value) {
+        if field != "remove" && (key == "tools" || field != "add") { return false }
+        if !names(pi.field(value, field)) { return false }
+    }
+    true
+}
+
+priv fn names(value: std.json.Value) -> bool {
+    if !value.is_array() { return false }
+    for name in pi.items(value) { if (name.as_str() ?? "").trim().is_empty() { return false } }
+    true
+}
+
+priv fn valid_policy(value: std.json.Value) -> bool {
+    if !value.is_object() { return false }
+    if !valid_fields(value) { return false }
+    if value.get_view("modelOverrides") is .Some(overrides) {
+        if !overrides.is_object() { return false }
+        for key in pi.keys(overrides) { if !valid_fields(pi.field(overrides, key)) { return false } }
+    }
+    true
+}
+
+priv fn valid_fields(value: std.json.Value) -> bool {
+    if !value.is_object() { return false }
+    if pi.has(value, "enabled") && !pi.field(value, "enabled").is_bool() { return false }
+    for key in ["reserveTokens", "keepRecentTokens", "backgroundTokens"] {
+        if pi.has(value, key) && pi.count(value, key, pi.storage.CURRENT) > pi.storage.MAX_ID { return false }
+    }
+    true
+}

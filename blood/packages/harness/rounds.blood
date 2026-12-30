@@ -1,0 +1,134 @@
+// Turn the committed assistant calls into owned tasks. Sequential rounds only create the next task when its predecessor drains.
+namespace pi.harness
+
+priv fn start_round(mut tx: pi.durable.Tx, mut h: Harness, task: std.json.Value, assistant: u64, calls: Vec<std.json.Value>)
+    fails { pi.core.Error }
+{
+    let c = pi.count(task, "conversationId")
+    let id = pi.count(task, "id")
+    let captured = h.session.context(c, pi.count(checkpoint(task), "cutoff"))?
+    let offered = pi.ai.normalize_json(captured).tools
+    let agent = h.agent(c)?
+    let sequential = pi.text(h.host.settings, "toolExecution") == "sequential"
+    for call in calls {
+        if lookup_tool(agent.tools, pi.text(call, "name")) is .Some(t) && t.sequential { sequential = true }
+    }
+    let slots = Vec.new<std.json.Value>()
+    let pending = Vec.new<str>()
+    let targets = Vec.new<u64>()
+    let seen = Set.new<str>()
+    for call in calls {
+        let name = pi.text(call, "name")
+        let call_id = pi.text(call, "id")
+        if call_id.is_empty() || seen.contains(call_id) { fail error("Missing or duplicate tool call ID") }
+        seen.insert(call_id.clone())
+        let slot = pi.obj([("callId", .Str(call_id.clone())), ("name", .Str(name.clone())), ("status", .Str("pending"))])
+        if !offered_name(offered, name) { slot = pi.extend(move slot, [("unoffered", .Bool(true))]) }
+        if sequential && !targets.is_empty() { pending.push(call_id) }
+        else {
+            let child = create_tool(mut tx, mut h.session, c, id, assistant, slot)?
+            targets.push(child)
+            slot = pi.extend(move slot, [("taskId", pi.number(child))])
+        }
+        slots.push(slot)
+    }
+    let d = pi.durable.builtin("pi.live", c)
+    let live = tx.doc(mut h.session, d)?
+    let next = pi.extend(pi.without(live, ["generation"]), [("tools", pi.array(move slots))])
+    tx.set_doc(mut h.session, d, move next)?
+    let ids = Vec.new<std.json.Value>()
+    for target in targets { ids.push(pi.number(target)) }
+    let state = pi.obj([
+        ("phase", .Str("tools")), ("assistant", pi.number(assistant)), ("tools", pi.array(move ids)), ("pending", pi.strings(pending)),
+    ])
+    tx.wait(h.session, id, move state, targets, .AllSettled)?
+}
+
+priv fn offered_name(offered: Vec<std.json.Value>, name: str) -> bool {
+    for tool in offered { if pi.text(tool, "name") == name { return true } }
+    false
+}
+
+priv fn create_tool(mut tx: pi.durable.Tx, mut s: pi.durable.Session, c: u64, owner: u64, assistant: u64, slot: std.json.Value)
+    -> u64 fails { pi.core.Error }
+{
+    let input = pi.obj([("kind", .Str("model")), ("assistant", pi.number(assistant)), ("callId", pi.field(slot, "callId"))])
+    if pi.flag(slot, "unoffered") { input = pi.extend(move input, [("unoffered", .Bool(true))]) }
+    tx.spawn(mut s, c, pi.durable.Task {
+        name: "pi.tool", version: 5, input, owner, checkpoint: pi.obj([("phase", .Str("call"))]),
+    })?
+}
+
+priv fn finish_round(mut h: Harness, task: std.json.Value, now: u64) needs { std.sys.Fs } fails { pi.core.Error } {
+    let id = pi.count(task, "id")
+    let c = pi.count(task, "conversationId")
+    let cp = checkpoint(task)
+    let assistant = pi.count(cp, "assistant")
+    let pending = pi.string_list(pi.field(cp, "pending"))
+    let tx = h.session.begin(id)?
+    if pending.try_remove(0) is .Some(call_id) {
+        let d = pi.durable.builtin("pi.live", c)
+        let live = tx.doc(mut h.session, d)?
+        let slots = pi.items(pi.field(live, "tools")).to_vec()
+        let child = 0u64
+        for i in 0..slots.len() {
+            if pi.text(slots[i], "callId") != call_id { continue }
+            child = create_tool(mut tx, mut h.session, c, id, assistant, slots[i])?
+            slots[i] = pi.extend(slots[i].clone(), [("taskId", pi.number(child))])
+            break
+        }
+        if child == 0 { fail error("Missing tool slot for $call_id") }
+        tx.set_doc(mut h.session, d, pi.extend(move live, [("tools", pi.array(move slots))]))?
+        let tools = pi.items(pi.field(cp, "tools")).to_vec()
+        tools.push(pi.number(child))
+        let next = pi.extend(cp, [("tools", pi.array(move tools)), ("pending", pi.strings(pending))])
+        tx.wait(h.session, id, move next, [child], .AllSettled)?
+    } else {
+        let control = controls(h, cp)?
+        if pi.has(control, "addTools") { add_tools(mut tx, mut h.session, c, pi.string_list(pi.field(control, "addTools")))? }
+        let decision = h.agent(c)?.hook("afterTools", control)
+        if pi.has(decision, "handoff") {
+            let message = pi.ai.user(pi.field(decision, "handoff"), now)
+            let reset = pi.extend(pi.durable.entry("pi.reset", move message), [("head", .Str("self"))])
+            let _ = tx.append(mut h.session, c, reset)?
+        }
+        if pi.flag(decision, "terminate") { tx.end_run(mut h.session, id, .Answer(assistant), now, h.host.settings)? }
+        else { tx.after_tools(mut h.session, id, assistant, now, h.host.settings)? }
+    }
+    let _ = h.session.commit(move tx)?
+}
+
+priv fn controls(h: Harness, cp: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    let added = Vec.new<str>()
+    let result = pi.obj([])
+    for id in pi.items(pi.field(cp, "tools")) {
+        let task = h.session.db.store.lookup("task", id.as_u64() ?? 0u64)?
+        let outcome = pi.field(pi.field(task, "state"), "outcome")
+        let control = pi.field(pi.field(outcome, "result"), "control")
+        for name in pi.string_list(pi.field(control, "addTools")) { if !added.contains(name) { added.push(name.clone()) } }
+        if pi.flag(control, "terminate") { result = pi.extend(move result, [("terminate", .Bool(true))]) }
+        if pi.has(control, "handoff") && !pi.has(result, "handoff") { result = pi.extend(move result, [("handoff", pi.field(control, "handoff"))]) }
+    }
+    if !added.is_empty() { result = pi.extend(move result, [("addTools", pi.strings(added))]) }
+    result
+}
+
+priv fn add_tools(mut tx: pi.durable.Tx, mut s: pi.durable.Session, c: u64, names: Vec<str>) fails { pi.core.Error } {
+    let d = pi.durable.builtin("pi.agent", c)
+    let config = tx.doc(mut s, d)?
+    for key in ["tools", "modelTools"] {
+        let current = pi.field(config, key)
+        if current.is_null() && key == "tools" { continue }
+        let list = if current.is_array() { pi.string_list(current) } else { pi.string_list(pi.field(current, "add")) }
+        for name in names { if !list.contains(name) { list.push(name.clone()) } }
+        let next = pi.strings(list)
+        if !current.is_array() {
+            let remove = pi.string_list(pi.field(current, "remove"))
+            remove.retain(|name: str| -> bool { !names.contains(name) })
+            next = pi.obj([("remove", pi.strings(remove))])
+            if key == "modelTools" { next = pi.extend(move next, [("add", pi.strings(list))]) }
+        }
+        config = pi.extend(move config, [(key.clone(), next)])
+    }
+    tx.set_doc(mut s, d, move config)?
+}

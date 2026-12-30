@@ -1,0 +1,68 @@
+// Bidirectional JSON lines. Watch pulls and idle waits never block the processing of an abort.
+namespace pi.durabled
+
+priv struct Reader {
+    input: std.bytes.Bytes = std.bytes.Bytes.new(),
+    eof: bool = false,
+    closing: bool = false,
+    waiters: Vec<std.json.Value> = [],
+}
+
+priv fn serve(mut h: pi.harness.Harness, signals: std.sys.SignalWatcher) -> u8 needs {
+    std.sys.Stdio, std.sys.Signals, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random,
+    std.os.Libc, pi.env.Pipe,
+} fails { pi.core.Error, std.sys.IoError } {
+    let reader = Reader {}
+    loop {
+        if std.sys.Signals.try_recv(signals)?.is_some() { return 130 }
+        h.poll()?
+        let busy = h.busy()
+        let idle = !busy && (h.session.db.store.read_only || h.session.deadline()?.is_none())
+        if idle {
+            for id in reader.waiters { reply(id, pi.number(h.session.db.store.seq))? }
+            reader.waiters.clear()
+            if reader.eof { return 0 }
+        }
+        if !reader.eof && pi.env.input_ready(if busy { 0u32 } else { 30u32 }) {
+            receive(mut reader, mut h)?
+            if reader.closing { return 0 }
+        } else if busy || reader.eof { std.sys.Clock.sleep(std.time.Duration { ns: 2000000 }) }
+    }
+}
+
+priv fn receive(mut r: Reader, mut h: pi.harness.Harness)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, pi.core.Error }
+{
+    let pos = r.input.len()
+    r.eof = std.sys.Stdio.read_in(mut r.input)? == 0
+    let start = 0u64
+    while start < r.input.len() {
+        let end = std.bytes.find_byte(r.input.view_of(), pos, r.input.len(), 10)
+        if end - start > 67108864 { fail invalid("Durable request exceeds 64 MiB") }
+        if end == r.input.len() && !r.eof { break }
+        if end > start {
+            let data = std.json.Value.parse_bytes(r.input.view_range(start, end)) ?? .Null
+            let id = pi.field(data, "id")
+            match pi.text(data, "method") {
+                "waitForIdle" => r.waiters.push(id)
+                "close" => { reply(id, .Null)?; r.closing = true; return }
+                _ => match try h.handle(data) {
+                    .Ok(result) => reply(id, move result)?
+                    .Err(e) => {
+                        let line = pi.obj([("id", id), ("code", .Str(e.code.clone())), ("error", .Str(e.message.clone()))])
+                        std.sys.Stdio.write_out("${line.encode()}\n")?
+                        if e.code == "SessionFailed" { fail e }
+                    }
+                }
+            }
+        }
+        start = pi.min(end + 1, r.input.len())
+        pos = start
+    }
+    r.input.consume(start)
+}
+
+priv fn reply(id: std.json.Value, move value: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = pi.obj([("id", id.clone()), ("value", value)])
+    std.sys.Stdio.write_out("${line.encode()}\n")?
+}

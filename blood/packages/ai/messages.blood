@@ -116,7 +116,12 @@ pub fn normalize(ctx: Context) -> Context {
             if !c.system.is_empty() { c.system.push("\n\n") }
             c.system.push(prompt)
         }
-        sections = pi.merge(move sections, pi.field(m, "sections"))
+        let updates = pi.field(m, "sections")
+        for key in pi.keys(updates) {
+            let value = pi.field(updates, key)
+            if value.is_null() { sections = pi.without(sections, [key.clone()]) }
+            else { sections = pi.extend(move sections, [(key.clone(), value)]) }
+        }
         if m.get_view("toolsRemoved") is .Some(items) {
             for item in pi.items(items) {
                 let name = pi.text(item, "name")
@@ -129,7 +134,9 @@ pub fn normalize(ctx: Context) -> Context {
     }
     for key in pi.keys(sections) {
         let value = pi.text(sections, key)
-        if !value.is_empty() { c.system.push(value) }
+        if value.is_empty() { continue }
+        if !c.system.is_empty() { c.system.push("\n\n") }
+        c.system.push(value)
     }
     c
 }
@@ -180,7 +187,9 @@ priv fn function_tool(t: std.json.Value) -> std.json.Value {
 
 test "system transcript applies ordered sections and tool changes" {
     let ctx = normalize_json(std.json.Value.parse(r#"{"systemPrompt":"base","tools":[{"name":"read"}],"messages":[{"role":"system","sections":{"one":"1","two":"2"},"toolsAdded":[{"name":"edit"}]},{"role":"user","content":"go"},{"role":"system","sections":{"one":null,"two":"replace"},"toolsRemoved":[{"name":"read"}]}]}"#)?)
-    assert ctx.system == "basereplace"
+    assert ctx.system == "base\n\nreplace"
+    let edits = normalize_json(std.json.Value.parse(r#"{"messages":[{"role":"system","sections":{"a":"one","b":"two"}},{"role":"system","sections":{"a":null}},{"role":"system","sections":{"a":"three"}}]}"#)?)
+    assert edits.system == "two\n\nthree"
     assert ctx.tools.len() == 1 && pi.text(ctx.tools[0], "name") == "edit"
     assert ctx.messages.len() == 1 && message_text(ctx.messages[0]) == "go"
 }

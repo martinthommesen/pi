@@ -1,0 +1,191 @@
+// Resolve a conversation's agent against the installed Blood extensions and MCP connections.
+namespace pi.harness
+
+pub struct Registry {
+    priv extensions: Vec<Extension> = [],
+    priv names: Set<str> = Set.new<str>(),
+    priv tools: Set<str> = Set.new<str>(),
+    priv sections: Set<str> = Set.new<str>(),
+}
+
+pub struct Extension {
+    name: str,
+    tools: Vec<Tool> = [],
+    sections: Vec<Section> = [],
+    hooks: Vec<Hook> = [],
+    enabled: bool = true,
+}
+
+pub struct Section {
+    key: str,
+    text: str,
+    tag: bool = true,
+}
+
+pub struct Tool {
+    definition: std.json.Value,
+    handler: Option<fn(std.json.Value, std.json.Value) -> ToolResult> = .None,
+    deferred: bool = false,
+    model: bool = true,
+    nested: bool = true,
+    safe: bool = false,
+    sequential: bool = false,
+}
+
+pub struct ToolResult {
+    output: std.json.Value,
+    error: bool = false,
+    control: std.json.Value = .Null,
+}
+
+pub struct Hook {
+    event: str,
+    handle: fn(std.json.Value, std.json.Value) -> std.json.Value,
+}
+
+pub struct Agent {
+    settings: std.json.Value,
+    sections: std.json.Value,
+    tools: Vec<Tool> = [],
+    offered: Vec<std.json.Value> = [],
+    nested: Vec<std.json.Value> = [],
+    namespaces: Vec<std.json.Value> = [],
+    hooks: Vec<Hook> = [],
+}
+
+/// Build the local coding extensions. The caller chooses which names the conversation enables.
+pub fn defaults() -> Registry fails { pi.core.Error } {
+    let registry = Registry {}
+    let coding = Extension { name: "coding-tools" }
+    for tool in pi.tools.builtins() {
+        let name = pi.text(tool, "name")
+        if name == "powershell" && !(std.os.target() is .Windows) { continue }
+        let safe = name == "read" || name == "find" || name == "grep" || name == "ls"
+        coding.tools.push(Tool { definition: tool.clone(), safe, sequential: !safe })
+    }
+    registry.install(move coding)?
+    registry.install(Extension { name: "codemode", tools: [
+        Tool { definition: pi.codemode.definition(), nested: false, sequential: true },
+    ] })?
+    let params = pi.schema.obj([
+        pi.schema.field("query", pi.schema.string("Search query")),
+        pi.schema.opt("limit", pi.schema.integer("Maximum number of results")),
+    ])
+    let search = pi.tools.definition("tool_search", "Search available tool names and descriptions. Load matches for the next turn.", move params)
+    registry.install(Extension { name: "tool-search", tools: [Tool { definition: search, safe: true, nested: false }] })?
+    registry
+}
+
+/// Validate a complete extension before adding any part of it.
+pub fn Registry.install(mut registry: Registry, move extension: Extension) fails { pi.core.Error } {
+    if extension.name.is_empty() || registry.names.contains(extension.name) { fail error("Duplicate or empty extension name: ${extension.name}") }
+    let tools = Set.new<str>()
+    for tool in extension.tools {
+        let name = pi.text(tool.definition, "name")
+        if name.is_empty() || registry.tools.contains(name) || tools.contains(name) { fail error("Duplicate or empty tool name: $name") }
+        let _ = pi.schema.compile(pi.field(tool.definition, "parameters"))?
+        tools.insert(name)
+    }
+    let keys = Set.new<str>()
+    for section in extension.sections {
+        if section.key.is_empty() || section.key == "instructions" || keys.contains(section.key) || registry.sections.contains(section.key) {
+            fail error("Duplicate, reserved or empty prompt section: ${section.key}")
+        }
+        keys.insert(section.key.clone())
+    }
+    registry.names.insert(extension.name.clone())
+    for tool in extension.tools { registry.tools.insert(pi.text(tool.definition, "name")) }
+    for section in extension.sections { registry.sections.insert(section.key.clone()) }
+    registry.extensions.push(extension)
+}
+
+/// Select extensions, tools, and model-visible declarations in their requested order.
+pub fn Registry.resolve(registry: Registry, config: std.json.Value, servers: pi.mcp.Snapshot) -> Agent {
+    let selected = pi.field(config, "extensions")
+    let names = Vec.new<str>()
+    for extension in registry.extensions { if extension.enabled { names.push(extension.name.clone()) } }
+    let sections = Vec.new<(str, std.json.Value)>()
+    let agent = Agent { settings: config.clone(), sections: .Null }
+    let all = Vec.new<Tool>()
+    for name in selection(names, selected) {
+        for e in registry.extensions {
+            if e.name != name { continue }
+            for section in e.sections {
+                let text = if section.tag { "<${section.key}>\n${section.text}\n</${section.key}>" } else { section.text.clone() }
+                sections.push((section.key.clone(), .Str(text)))
+            }
+            all.append_cloned(e.tools)
+            agent.hooks.append_cloned(e.hooks)
+            break
+        }
+    }
+    if pi.has(config, "instructions") { sections.push(("instructions", pi.field(config, "instructions"))) }
+    agent.sections = pi.obj(move sections)
+    let mcp = if selected.is_array() { pi.string_list(selected).contains("mcp") } else {
+        !pi.string_list(pi.field(selected, "remove")).contains("mcp")
+    }
+    if mcp {
+        for t in servers.tools {
+            if t.exposure == "hidden" || registry.tools.contains(t.name) { continue }
+            let model = t.exposure != "codemode" && pi.mcp.portable(pi.field(t.definition, "parameters"))
+            all.push(Tool { definition: t.definition.clone(), model, deferred: t.exposure != "direct" })
+        }
+    }
+    let enabled = Vec.new<str>()
+    for tool in all { enabled.push(pi.text(tool.definition, "name")) }
+    let available = Vec.new<str>()
+    for name in selection(enabled, pi.field(config, "tools")) {
+        let .Some(t) = lookup_tool(all, name) else { continue }
+        if t.nested { agent.nested.push(t.definition.clone()) }
+        if t.model && !t.deferred { available.push(name.clone()) }
+        agent.tools.push(t)
+    }
+    // Hide instructions for servers outside the conversation's allowlist.
+    if mcp {
+        for status in servers.status {
+            let prefix = pi.mcp.server_key(pi.text(status, "name"))
+            let visible = false
+            for i in 0..agent.nested.len() {
+                if !pi.text(agent.nested[i], "name").starts_with("${prefix}__") { continue }
+                visible = true
+                agent.nested[i] = pi.extend(agent.nested[i].clone(), [("summary", pi.field(status, "summary"))])
+            }
+            if visible {
+                agent.namespaces.push(pi.obj([
+                    ("name", .Str(prefix)), ("description", pi.field(status, "summary")), ("instructions", pi.field(status, "instructions")),
+                ]))
+            }
+        }
+    }
+    let model = pi.field(config, "modelTools")
+    for name in selection(available, model) {
+        if lookup_tool(agent.tools, name) is .Some(t) && t.model { agent.offered.push(t.definition.clone()) }
+    }
+    agent
+}
+
+priv fn selection(move names: Vec<str>, edit: std.json.Value) -> Vec<str> {
+    let add = pi.string_list(if edit.is_array() { edit.clone() } else { pi.field(edit, "add") })
+    let remove = pi.string_list(pi.field(edit, "remove"))
+    if edit.is_array() { names.clear() }
+    names.retain(|key: str| -> bool { !remove.contains(key) })
+    for key in add { if !names.contains(key) && !remove.contains(key) { names.push(key.clone()) } }
+    names
+}
+
+priv fn lookup_tool(tools: Vec<Tool>, name: str) -> Option<Tool> {
+    for tool in tools { if pi.text(tool.definition, "name") == name { return .Some(tool.clone()) } }
+    .None
+}
+
+/// Run selected hooks in extension order. A null result preserves the event.
+pub fn Agent.hook(agent: Agent, event: str, move value: std.json.Value) -> std.json.Value {
+    for hook in agent.hooks {
+        if hook.event != event { continue }
+        let next = (hook.handle)(agent.settings, value)
+        if !next.is_null() { value = next.clone() }
+    }
+    value
+}
+
+priv fn error(message: str) -> pi.core.Error { pi.core.Error { code: "HarnessError", message: message.clone() } }

@@ -1,0 +1,120 @@
+// Single-session operations for a trusted local host. Transport-specific routing stays outside the harness.
+namespace pi.harness
+
+/// Handle one request at a committed boundary, leaving model and tool progress to poll.
+pub fn Harness.handle(mut h: Harness, request: std.json.Value)
+    -> std.json.Value needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env } fails { pi.core.Error }
+{
+    let method = pi.text(request, "method")
+    let c = pi.count(request, "conversationId", if pi.has(request, "conversationId") { 0u64 } else { 1u64 })
+    if c == 0 || c > pi.storage.MAX_ID { fail error("Invalid conversationId") }
+    match method {
+        "submit" => {
+            let draft = pi.field(request, "draft")
+            validate_submission(draft)?
+            h.submit(c, draft)?
+        }
+        "continue" | "reset" => {
+            let draft = if method == "continue" { pi.obj([("type", .Str("continue"))]) } else {
+                let reset = pi.obj([("kind", .Str("pi.reset")), ("head", .Str("self"))])
+                pi.obj([("type", .Str("write")), ("entry", reset)])
+            }
+            if pi.has(request, "requestId") { draft = pi.extend(move draft, [("requestId", pi.field(request, "requestId"))]) }
+            h.submit(c, draft)?
+        }
+        "withdraw" => .Str(h.session.withdraw(pi.count(request, "submissionId"), pi.now())?)
+        "abort" => h.session.abort(c, pi.now(), pi.flag(request, "includeBackground"))?
+        "abortTask" => {
+            let tx = h.session.begin()?
+            let result = tx.abort_task(h.session, pi.count(request, "taskId"), pi.now())?
+            let _ = h.session.commit(move tx)?
+            .Str(result)
+        }
+        "create" | "fork" | "configure" => change(mut h.session, method, c, request)?
+        "compact" => pi.number(h.compact_conversation(c, pi.text(request, "instructions"))?)
+        "view" => h.session.view_conversation(c, window(request))?
+        "context" => h.session.context(c, pi.count(request, "at"))?
+        "graph" => h.session.task_graph()?
+        "snapshot" => h.session.snapshot(document(c, request)?)?
+        "watch" => pi.number(h.session.watch(subscription(c, request)?)?)
+        "next" => h.session.poll_watch(pi.count(request, "watchId"))?
+        "unwatch" => { h.session.unwatch(pi.count(request, "watchId")); .Null }
+        "storage" => h.session.db.store.read(pi.text(request, "read"), pi.field(request, "args"))?
+        "status" => pi.obj([
+            ("seq", pi.number(h.session.db.store.seq)), ("readOnly", .Bool(h.session.db.store.read_only)),
+            ("busy", .Bool(h.busy())), ("live", pi.number(h.session.live_tasks()?.len())),
+            ("servers", pi.array(h.servers.status.clone())), ("problems", pi.strings(h.servers.problems)),
+        ])
+        "agent" => {
+            let agent = h.agent(c)?
+            pi.obj([
+                ("settings", agent.settings), ("sections", agent.sections), ("tools", pi.array(agent.offered)),
+                ("callable", pi.array(agent.nested)),
+            ])
+        }
+        "listModels" => {
+            let models = Vec.new<std.json.Value>()
+            let catalog = h.host.catalog
+            let available = catalog.available(h.host.credentials)
+            for i in catalog.search(pi.text(request, "query"), available, "chat", pi.flag(request, "all")) {
+                models.push(catalog.models[i].describe())
+            }
+            pi.array(move models)
+        }
+        _ => fail error("Unknown harness operation '$method'")
+    }
+}
+
+priv fn validate_submission(draft: std.json.Value) fails { pi.core.Error } {
+    if pi.text(draft, "type") != "input" { return }
+    let content = pi.field(draft, "content")
+    if !content.is_array() && content.as_str().is_none() { fail error("Expected input content as a string or blocks") }
+    match pi.text(draft, "whenBusy", "followUp") {
+        "steer" | "followUp" | "reject" => ()
+        _ => fail error("Invalid whenBusy policy")
+    }
+}
+
+priv fn change(mut s: pi.durable.Session, method: str, c: u64, request: std.json.Value)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let agent = pi.field(request, "agent")
+    if !agent.is_null() { check_agent(agent)? }
+    let tx = s.begin()?
+    let id = c
+    if method == "configure" { tx.configure(mut s, id, agent)? }
+    else {
+        let options = pi.durable.Conversation { agent }
+        if method == "fork" {
+            options.parent = c
+            options.at = pi.count(request, "at")
+        }
+        id = tx.create(mut s, options)?
+    }
+    let _ = s.commit(move tx)?
+    pi.number(id)
+}
+
+priv fn window(request: std.json.Value) -> pi.durable.Window {
+    let options = pi.field(request, "window")
+    pi.durable.Window { min: pi.count(options, "min", 50), max: pi.count(options, "max"), start: pi.count(options, "start") }
+}
+
+priv fn document(c: u64, request: std.json.Value) -> pi.durable.Doc fails { pi.core.Error } {
+    let kind = pi.text(request, "kind")
+    match kind {
+        "pi.agent" | "pi.inbox" | "pi.live" | "pi.provider" | "pi.usage" => pi.durable.builtin(kind, c)
+        "pi.codemode.store" => script_store(c)
+        _ => fail error("Unknown built-in document '$kind'")
+    }
+}
+
+priv fn subscription(c: u64, request: std.json.Value) -> pi.durable.Subject fails { pi.core.Error } {
+    match pi.text(request, "subject", "conversation") {
+        "conversation" => .Conversation { id: c, window: window(request) }
+        "commits" => .Commits
+        "document" => .Document(document(c, request)?)
+        "graph" => .TaskGraph
+        _ => fail error("Unknown watch subject")
+    }
+}

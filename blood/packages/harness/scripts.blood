@@ -1,0 +1,179 @@
+// PsychoScript replays the user's script against task-scoped call receipts. External effects always run in Pi.
+namespace pi.harness
+
+priv linear struct Script {
+    id: u64,
+    run: pi.codemode.Run,
+    waiting: Vec<Child> = [],
+}
+
+priv struct Child {
+    task: u64,
+    pending: pi.codemode.External,
+}
+
+priv fn close_script(move script: Script) needs { std.sys.Process } {
+    let Script { run, .. } = move script
+    let _ = run.close()
+}
+
+priv fn script_store(c: u64) -> pi.durable.Doc {
+    pi.durable.Doc {
+        kind: "pi.codemode.store", scope: .Conversation(c), history: "rewindable", fork: "asOf",
+        initial: pi.obj([("values", pi.obj([]))]), checkpoint: { _value, _ops, deltas => deltas >= 64 },
+    }
+}
+
+priv fn nested_doc(id: u64, key: str) -> pi.durable.Doc {
+    pi.durable.Doc {
+        kind: "pi.tool.nested-call", scope: .Task(id), key: .Some(key.clone()), initial: pi.obj([]),
+        checkpoint: { _value, _ops, _deltas => false },
+    }
+}
+
+priv fn launch_script(mut h: Harness, task: std.json.Value, agent: Agent, call: std.json.Value, code: str, settings: pi.tools.Settings)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { pi.core.Error }
+{
+    let c = pi.count(task, "conversationId")
+    let id = pi.count(task, "id")
+    let tx = h.session.begin(id)?
+    // Take a stable initial snapshot even if the worker is restarted after other writes.
+    let current = pi.field(tx.doc(mut h.session, script_store(c))?, "values")
+    let values = tx.memo(h.session, id, "pi.psychoscript.initial", move current)?
+    let _ = h.session.commit(move tx)?
+    let tools = Vec.new<std.json.Value>()
+    for tool in agent.nested {
+        if pi.text(tool, "name") != "codemode" { tools.push(pi.extend(tool.clone(), [("external", .Bool(true))])) }
+    }
+    let run = pi.codemode.start(pi.text(call, "id"), code, settings, tools, values, agent.namespaces)?
+    h.scripts.push_linear(Script { id, run: move run })
+}
+
+priv fn schedule_nested(mut s: pi.durable.Session, parent: std.json.Value, move pending: pi.codemode.External)
+    -> Child needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let id = pi.count(parent, "id")
+    let c = pi.count(parent, "conversationId")
+    let key = "c${pending.index + 1}"
+    let d = nested_doc(id, key)
+    let existing = s.snapshot(d)?
+    if pi.has(existing, "taskId") {
+        let child = pi.count(existing, "taskId")
+        let record = s.db.store.lookup("task", child)?
+        let call = pi.field(pi.field(record, "input"), "call")
+        if pi.text(call, "name") != pending.name || !pi.schema.equal(pi.field(call, "arguments"), pending.args) {
+            fail error("Nested call $key changed during script replay")
+        }
+        return Child { task: child, pending }
+    }
+    let tx = s.begin(id)?
+    let _ = tx.memo(s, id, "pi.tool.madeNestedCalls", .Bool(true))?
+    let parent_call = pi.text(call_for(s, parent)?, "id")
+    let call_id = "$parent_call/$key"
+    let call = pi.obj([
+        ("type", .Str("toolCall")), ("id", .Str(call_id.clone())), ("name", .Str(pending.name.clone())), ("arguments", pending.args.clone()),
+    ])
+    let input = pi.obj([
+        ("kind", .Str("nested")), ("parent", pi.number(id)), ("parentCallId", .Str(parent_call.clone())), ("key", .Str(key)), ("call", call),
+    ])
+    let task_id = tx.spawn(mut s, c, pi.durable.Task {
+        name: "pi.tool", version: 5, owner: id, input, checkpoint: pi.obj([("phase", .Str("call"))]),
+    })?
+    tx.set_doc(mut s, d, pi.obj([("kind", .Str("nested")), ("taskId", pi.number(task_id))]))?
+    let live_doc = pi.durable.builtin("pi.live", c)
+    let live = tx.doc(mut s, live_doc)?
+    let slots = pi.items(pi.field(live, "nestedTools")).to_vec()
+    slots.push(pi.obj([
+        ("taskId", pi.number(task_id)), ("parentTaskId", pi.number(id)), ("parentCallId", .Str(parent_call)),
+        ("callId", .Str(call_id)), ("name", .Str(pending.name.clone())), ("arguments", pending.args.clone()), ("status", .Str("pending")),
+    ]))
+    tx.set_doc(mut s, live_doc, pi.extend(move live, [("nestedTools", pi.array(move slots))]))?
+    let _ = s.commit(move tx)?
+    Child { task: task_id, pending }
+}
+
+priv fn nested_result(mut tx: pi.durable.Tx, mut s: pi.durable.Session, task: std.json.Value, output: std.json.Value, failed: bool, now: u64)
+    fails { pi.core.Error }
+{
+    let input = pi.field(task, "input")
+    let doc = nested_doc(pi.count(input, "parent"), pi.text(input, "key"))
+    let content = pi.field(output, "content")
+    let text = pi.ai.content_text(content)
+    let value = if pi.has(output, "structuredContent") { pi.field(output, "structuredContent") } else { std.json.Value.Str(text.clone()) }
+    let duration = now - pi.min(now, pi.count(task, "startedAt", now))
+    let result = pi.obj([
+        ("taskId", pi.field(task, "id")), ("isError", .Bool(failed)), ("structuredOutput", value),
+        ("durationMs", pi.number(duration)), ("diagnostics", pi.array([])),
+    ])
+    if pi.has(output, "structuredContent") { result = pi.extend(move result, [("structured", .Bool(true))]) }
+    if pi.has(output, "details") { result = pi.extend(move result, [("details", pi.field(output, "details"))]) }
+    let memo = tx.doc(mut s, doc)?
+    tx.set_doc(mut s, doc, pi.extend(move memo, [("result", result)]))?
+    let summary = pi.obj([("isError", .Bool(failed)), ("durationMs", pi.number(duration))])
+    if failed {
+        let brief = std.text.from_utf8_lossy(text[0..pi.min(500, text.len)])
+        summary = pi.extend(move summary, [("error", .Str(brief))])
+    }
+    slot(mut tx, mut s, task, pi.obj([("status", .Str("done")), ("summary", summary)]))?
+}
+
+priv fn resume_children(s: pi.durable.Session, mut script: Script) needs { std.sys.Clock } fails { pi.core.Error } {
+    let i = 0u64
+    while i < script.waiting.len() {
+        let record = s.db.store.lookup("task", script.waiting[i].task)?
+        if pi.text(pi.field(record, "state"), "status") != "terminal" { i += 1; continue }
+        let .Some(child) = script.waiting.try_remove(i) else { break }
+        let memo = s.snapshot(nested_doc(script.id, "c${child.pending.index + 1}"))?
+        let result = pi.field(memo, "result")
+        let value = pi.field(result, "structuredOutput")
+        if result.is_null() { script.run.resume(child.pending, .Null, "Nested tool did not return a result") }
+        else if pi.flag(result, "isError") && !pi.flag(result, "structured") {
+            script.run.resume(child.pending, .Null, value.as_str() ?? "Nested tool failed")
+        } else { script.run.resume(child.pending, value) }
+    }
+}
+
+priv fn poll_scripts(mut h: Harness, now: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random }
+    fails { pi.core.Error }
+{
+    let i = 0u64
+    while i < h.scripts.len_linear() {
+        let id = h.scripts[i].id
+        if interrupted(h, id)? {
+            if move h.scripts.try_remove(i) is .Some(script) { close_script(move script) }
+            continue
+        }
+        let parent = h.session.db.store.lookup("task", id)?
+        resume_children(h.session, mut h.scripts[i])?
+        if !h.scripts[i].run.poll() {
+            for pending in h.scripts[i].run.take_external() {
+                match try schedule_nested(mut h.session, parent, pending.clone()) {
+                    .Ok(child) => h.scripts[i].waiting.push(child)
+                    .Err(e) => {
+                        if e.code == "SessionFailed" { fail e }
+                        h.scripts[i].run.resume(pending, .Null, e.message)
+                    }
+                }
+            }
+            i += 1
+            continue
+        }
+        let .Some(script) = move h.scripts.try_remove(i) else { break }
+        let Script { run, waiting, .. } = move script
+        let state = run.close()
+        if !waiting.is_empty() {
+            let abort = h.session.begin(id)?
+            for pending in waiting { let _ = abort.abort_task(h.session, pending.task, now)? }
+            let _ = h.session.commit(move abort)?
+        }
+        let call = call_for(h.session, parent)?
+        match try state.result(now) {
+            .Ok(output) => {
+                let result = ToolResult { output, error: !state.error.is_empty() }
+                let store = if state.edited { state.store.clone() } else { std.json.Value.Null }
+                settle_tool(mut h, parent, call, result, store, now)?
+            }
+            .Err(err) => fail_tool(mut h, parent, call, err.message, now)?
+        }
+    }
+}

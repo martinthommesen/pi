@@ -1,0 +1,145 @@
+// A stream belongs to one recorded request or summarization checkpoint.
+namespace pi.harness
+
+priv linear struct Request {
+    id: u64,
+    c: u64,
+    summary: bool,
+    next_flush: u64,
+    stream: pi.ai.Stream,
+}
+
+priv fn close_request(move r: Request) needs { std.sys.Net, std.sys.Process } {
+    let Request { stream, .. } = move r
+    let _ = stream.close()
+}
+
+priv fn reference(model: pi.ai.Model) -> std.json.Value {
+    pi.obj([("provider", .Str(model.provider.clone())), ("modelId", .Str(model.id.clone()))])
+}
+
+priv fn model_for(h: Harness, ref: std.json.Value) -> Option<pi.ai.Model> {
+    h.host.catalog.find(pi.text(ref, "provider"), pi.text(ref, "modelId"))
+}
+
+priv fn options_for(settings: std.json.Value, thinking: str, session_id: str) -> pi.ai.Options {
+    let options = pi.ai.Options {
+        session_id: session_id.clone(), thinking: thinking.clone(),
+        max_tokens: pi.count(settings, "maxTokens"), cache: pi.text(settings, "cacheRetention", "short"),
+        timeout_ms: pi.count(settings, "timeoutMs", 120000), idle_ms: pi.count(settings, "idleTimeoutMs", 300000),
+    }
+    if pi.has(settings, "temperature") { options.temperature = .Some(pi.real(settings, "temperature")) }
+    options
+}
+
+priv fn stream_settings(settings: std.json.Value) -> std.json.Value {
+    // Never persist credentials, headers or a complete provider configuration in the checkpoint.
+    let stream = pi.field(settings, "stream")
+    let fields = Vec.new<(str, std.json.Value)>()
+    for key in ["temperature", "timeoutMs", "idleTimeoutMs", "maxTokens", "cacheRetention"] {
+        if pi.has(stream, key) { fields.push((key.clone(), pi.field(stream, key))) }
+    }
+    pi.obj(move fields)
+}
+
+priv fn launch(mut h: Harness, task: std.json.Value, model: pi.ai.Model, context: pi.ai.Context, now: u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env } fails { pi.core.Error }
+{
+    let id = pi.count(task, "id")
+    let c = pi.count(task, "conversationId")
+    let summary = pi.text(task, "kind") == "pi.compaction"
+    let cp = checkpoint(task)
+    let session = h.session.snapshot(pi.durable.builtin("pi.provider", c))?
+    let options = options_for(pi.field(cp, "streamOptions"), pi.text(cp, "thinkingLevel"), pi.text(session, "sessionId"))
+    let started = try {
+        let access = h.host.credentials.resolve(model)?
+        pi.ai.stream(model, access, context, options, false)?
+    } catch { pi.core.Error { message, code } => {
+        let assistant = pi.ai.Assistant.new(model, now, options.thinking)
+        assistant.stop(message, 0)
+        receive(mut h, task, assistant.message(), code, 0, now)?
+        return
+    } }
+    h.requests.push_linear(Request { id, c, summary, next_flush: now, stream: move started })
+}
+
+priv fn poll_requests(mut h: Harness, now: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Fs } fails { pi.core.Error } {
+    let i = 0u64
+    while i < h.requests.len_linear() {
+        let id = h.requests[i].id
+        let c = h.requests[i].c
+        if interrupted(h, id)? {
+            if move h.requests.try_remove(i) is .Some(r) { close_request(move r) }
+            continue
+        }
+        if h.requests[i].stream.poll() {
+            let .Some(r) = move h.requests.try_remove(i) else { break }
+            let Request { stream, .. } = move r
+            let code = stream.code.clone()
+            let delay = stream.retry_ms()
+            let assistant = stream.close()
+            let task = h.session.db.store.lookup("task", id)?
+            receive(mut h, task, assistant.message(), code, delay, now)?
+            continue
+        }
+        if !h.requests[i].summary && h.requests[i].next_flush <= now && h.requests[i].stream.assistant.received {
+            let message = h.requests[i].stream.assistant.message()
+            let interval = pi.count(pi.field(h.host.settings, "progress"), "partialIntervalMs", 100)
+            h.requests[i].next_flush = now + pi.min(interval, 60000)
+            partial(mut h.session, c, id, move message)?
+        }
+        i += 1
+    }
+}
+
+priv fn partial(mut s: pi.durable.Session, c: u64, id: u64, move message: std.json.Value) needs { std.sys.Fs } fails { pi.core.Error } {
+    let tx = s.begin(id)?
+    let d = pi.durable.builtin("pi.live", c)
+    let live = tx.doc(mut s, d)?
+    if pi.count(pi.field(live, "run"), "taskId") != id { return }
+    let gen = pi.extend(pi.field(live, "generation"), [("message", message)])
+    tx.set_doc(mut s, d, pi.extend(move live, [("generation", gen)]))?
+    let _ = s.commit(move tx)?
+}
+
+priv fn receive(mut h: Harness, task: std.json.Value, move message: std.json.Value, code: str, hint: u64, now: u64)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    if pi.text(task, "kind") == "pi.compaction" { summary_response(mut h, task, message, code, hint, now)? }
+    else { response(mut h, task, move message, code, hint, now)? }
+}
+
+priv fn account(mut tx: pi.durable.Tx, mut s: pi.durable.Session, c: u64, message: std.json.Value) fails { pi.core.Error } {
+    if !pi.has(message, "usage") { return }
+    let bucket = "${pi.text(message, "provider")}/${pi.text(message, "model")}"
+    tx.record_usage(mut s, c, "models", bucket, pi.field(message, "usage"))?
+}
+
+priv fn overflow(message: std.json.Value) -> bool {
+    let value = std.text.ascii_lower_str(pi.text(message, "errorMessage"))
+    for phrase in ["context length", "context window", "input is too long", "prompt is too long", "context_length_exceeded", "too many tokens", "maximum context"] {
+        if value.contains(phrase) { return true }
+    }
+    false
+}
+
+priv fn delay_for(settings: std.json.Value, attempt: u64, message: std.json.Value, code: str, hint: u64) -> Option<u64> {
+    let retry = pi.field(settings, "retry")
+    let max = pi.count(retry, "maxAgentDelayMs", 60000)
+    if !pi.flag(retry, "enabled", true) || attempt > pi.count(retry, "maxRetries", 3) || hint > max || overflow(message) { return .None }
+    let transient = match code {
+        "408" | "409" | "425" | "429" | "500" | "502" | "503" | "504" | "529" | "interrupted" |
+        "ECONNREFUSED" | "ECONNRESET" | "ETIMEDOUT" | "ENOTFOUND" | "EPIPE" => true
+        _ => false
+    }
+    if !transient {
+        let text = std.text.ascii_lower_str(pi.text(message, "errorMessage"))
+        for word in ["overloaded", "rate limit", "timed out", "try again", "internal server error", "temporarily unavailable", "connection reset"] {
+            if text.contains(word) { transient = true }
+        }
+    }
+    if !transient { return .None }
+    let delay = pi.min(pi.count(retry, "baseDelayMs", 2000), pi.min(86400000, max))
+    for _ in 1..pi.min(16, attempt) { delay = pi.min(delay * 2, max) }
+    .Some(pi.max(delay, hint))
+}

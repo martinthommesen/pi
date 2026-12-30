@@ -1,0 +1,224 @@
+// Select an immutable summary range, persist the cutoff and place its result through the owning generation or inbox.
+namespace pi.harness
+
+/// Request manual compaction without disturbing an in-flight turn.
+pub fn Harness.compact_conversation(mut h: Harness, c: u64, instructions: str = "") -> u64
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let tx = h.session.begin()?
+    let id = start_compaction(mut tx, mut h.session, c, 0, "manual", instructions)?
+    let _ = h.session.commit(move tx)?
+    id
+}
+
+priv fn start_compaction(mut tx: pi.durable.Tx, mut s: pi.durable.Session, c: u64, owner: u64, reason: str, instructions: str = "")
+    -> u64 fails { pi.core.Error }
+{
+    let input = pi.obj([("reason", .Str(reason.clone()))])
+    if !instructions.is_empty() { input = pi.extend(move input, [("instructions", .Str(instructions.clone()))]) }
+    let id = tx.spawn(mut s, c, pi.durable.Task {
+        name: "pi.compaction", input, owner, background: owner == 0 && reason != "manual",
+        checkpoint: pi.obj([("phase", .Str("select"))]),
+    })?
+    let d = pi.durable.builtin("pi.live", c)
+    let live = tx.doc(mut s, d)?
+    let entries = pi.items(pi.field(live, "compactions")).to_vec()
+    entries.push(pi.obj([
+        ("taskId", pi.number(id)), ("trigger", .Str(reason.clone())), ("blocking", .Bool(owner != 0)), ("attempt", pi.number(1)),
+    ]))
+    if owner != 0 { live = pi.without(live, ["generation"]) }
+    tx.set_doc(mut s, d, pi.extend(move live, [("compactions", pi.array(move entries))]))?
+    id
+}
+
+priv fn policy(h: Harness, agent: Agent, model: pi.ai.Model) -> std.json.Value {
+    let global = pi.field(h.host.settings, "compaction")
+    let local = pi.field(agent.settings, "compaction")
+    let key = model.reference()
+    let result = pi.merge(global.clone(), local)
+    result = pi.merge(move result, pi.field(pi.field(global, "modelOverrides"), key))
+    if !pi.flag(local, "enabled", true) { result = pi.extend(move result, [("enabled", .Bool(false))]) }
+    pi.merge(move result, pi.field(pi.field(local, "modelOverrides"), key))
+}
+
+priv fn maybe_compact(mut h: Harness, task: std.json.Value, context: std.json.Value, system: std.json.Value, model: pi.ai.Model, agent: Agent, now: u64)
+    -> bool needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let cp = checkpoint(task)
+    if pi.has(cp, "compacted") {
+        let previous = h.session.db.store.lookup("task", pi.count(cp, "compacted"))?
+        let outcome = pi.field(pi.field(previous, "state"), "outcome")
+        let failed = pi.text(outcome, "status") != "completed"
+        if (pi.has(cp, "overflow") && !pi.has(pi.field(outcome, "result"), "entryId")) || failed {
+            let detail = pi.text(cp, "overflow", pi.text(pi.field(outcome, "error"), "message", "Compaction failed"))
+            fail_run(mut h, task, "model_error", detail, now)?
+            return true
+        }
+        return false
+    }
+    let limits = policy(h, agent, model)
+    if !pi.flag(limits, "enabled", true) || model.context_window == 0 { return false }
+    let tokens = estimate(context, system)
+    let limit = model.context_window - pi.min(model.context_window, pi.count(limits, "reserveTokens", 16384))
+    let margin = pi.count(limits, "backgroundTokens", 32768)
+    if tokens <= limit - pi.min(limit, margin) || cut(context, pi.count(limits, "keepRecentTokens", 20000)) == 0 { return false }
+    let id = pi.count(task, "id")
+    let c = pi.count(task, "conversationId")
+    let live = h.session.snapshot(pi.durable.builtin("pi.live", c))?
+    if tokens <= limit && !pi.items(pi.field(live, "compactions")).is_empty() { return false }
+    let tx = h.session.begin(id)?
+    if tokens > limit { hold_for_summary(mut tx, mut h.session, task, "threshold", "")? }
+    else { let _ = start_compaction(mut tx, mut h.session, c, 0, "threshold")? }
+    let _ = h.session.commit(move tx)?
+    tokens > limit
+}
+
+priv fn retry_compacted(mut tx: pi.durable.Tx, mut h: Harness, task: std.json.Value, agent: Agent, detail: str)
+    -> bool fails { pi.core.Error }
+{
+    let cp = checkpoint(task)
+    if pi.has(cp, "compacted") { return false }
+    let .Some(model) = model_for(h, pi.field(cp, "model")) else { return false }
+    let limits = policy(h, agent, model)
+    if !pi.flag(limits, "enabled", true) { return false }
+    let ctx = h.session.context(pi.count(task, "conversationId"), pi.count(cp, "cutoff"))?
+    if cut(ctx, pi.count(limits, "keepRecentTokens", 20000)) == 0 { return false }
+    hold_for_summary(mut tx, mut h.session, task, "overflow", detail)?
+    true
+}
+
+priv fn hold_for_summary(mut tx: pi.durable.Tx, mut s: pi.durable.Session, task: std.json.Value, trigger: str, detail: str)
+    fails { pi.core.Error }
+{
+    let id = pi.count(task, "id")
+    let child = start_compaction(mut tx, mut s, pi.count(task, "conversationId"), id, trigger)?
+    let cp = pi.obj([
+        ("phase", .Str("prepare")), ("attempt", pi.number(pi.count(checkpoint(task), "attempt", 1))),
+        ("compacted", pi.number(child)), (trigger.clone(), if trigger == "overflow" { .Str(detail.clone()) } else { .Bool(true) }),
+    ])
+    tx.wait(s, id, move cp, [child], .AllSettled)?
+}
+
+priv fn compact(mut h: Harness, task: std.json.Value, now: u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net } fails { pi.core.Error }
+{
+    let id = pi.count(task, "id")
+    let c = pi.count(task, "conversationId")
+    if pi.flag(task, "abortRequested") { conclude(mut h, task, 0, "", "aborted", .Null, now)?; return }
+    let agent = h.agent(c)?
+    let cp = checkpoint(task)
+    let select = pi.text(cp, "phase") == "select"
+    let ref = if select { pi.field(agent.settings, "model") } else { pi.field(cp, "model") }
+    let .Some(model) = model_for(h, ref) else { conclude(mut h, task, 0, "", "No model configured", .Null, now)?; return }
+    let ctx = h.session.context(c, pi.count(cp, "tail"))?
+    let records = pi.field(ctx, "entries")
+    let index = if select { cut(ctx, pi.count(policy(h, agent, model), "keepRecentTokens", 20000)) }
+        else { find_cut(records, pi.count(cp, "firstKept")) }
+    if index == 0 { conclude(mut h, task, 0, "", "", .Null, now)?; return }
+    let first = pi.count(pi.items(records)[index], "id")
+    let source = summary_source(ctx, index)
+    if select {
+        let hook = agent.hook("beforeCompact", pi.obj([("firstKept", pi.number(first)), ("messages", pi.array(source.clone()))]))
+        if pi.text(hook, "kind") == "decline" { conclude(mut h, task, 0, "", "", .Null, now)?; return }
+        if pi.text(hook, "kind") == "summary" { conclude(mut h, task, first, pi.text(hook, "summary"), "", .Null, now)?; return }
+        let opts = pi.extend(pi.without(stream_settings(h.host.settings), ["maxTokens"]), [("cacheRetention", .Str("none"))])
+        cp = pi.obj([
+            ("phase", .Str("summarize")), ("attempt", pi.number(1)), ("model", reference(model)),
+            ("tail", pi.number(tail(ctx))), ("firstKept", pi.number(first)), ("streamOptions", opts),
+            ("thinkingLevel", .Str(model.level(pi.text(agent.settings, "thinkingLevel", "off")))),
+        ])
+    } else if pi.text(cp, "phase") == "retry" {
+        let attempt = pi.count(cp, "attempt") + 1
+        cp = pi.extend(pi.without(cp, ["until"]), [("phase", .Str("summarize")), ("attempt", pi.number(attempt))])
+    } else if pi.count(task, "restarts") >= pi.max(1, pi.count(h.host.settings, "restartLimit", 5)) {
+        conclude(mut h, task, 0, "", "Compaction restart limit", .Null, now)?
+        return
+    }
+    if pi.text(checkpoint(task), "phase") != "summarize" {
+        let tx = h.session.begin(id)?
+        tx.checkpoint(h.session, id, cp.clone())?
+        update_compaction(mut tx, mut h.session, task, pi.obj([("attempt", pi.field(cp, "attempt"))]))?
+        let _ = h.session.commit(move tx)?
+    }
+    let request = summary_context(source, pi.text(pi.field(task, "input"), "instructions"), now)
+    let record = h.session.db.store.lookup("task", id)?
+    launch(mut h, record, model, request, now)?
+}
+
+priv fn summary_response(mut h: Harness, task: std.json.Value, reply: std.json.Value, code: str, hint: u64, now: u64)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let cp = checkpoint(task)
+    let text = pi.ai.message_text(reply)
+    let reason = pi.text(reply, "stopReason")
+    if reason == "stop" && !text.trim().is_empty() && pi.ai.tool_calls(reply).is_empty() {
+        conclude(mut h, task, pi.count(cp, "firstKept"), text, "", reply, now)?
+        return
+    }
+    let message = pi.text(reply, "errorMessage", "Summarization returned no complete answer ($reason)")
+    if reason == "error" && delay_for(h.host.settings, pi.count(cp, "attempt"), reply, code, hint) is .Some(delay) {
+        let id = pi.count(task, "id")
+        let tx = h.session.begin(id)?
+        account(mut tx, mut h.session, pi.count(task, "conversationId"), reply)?
+        let until = now + pi.min(delay, 86400000)
+        let next = pi.extend(cp, [("phase", .Str("retry")), ("until", pi.number(until))])
+        let backoff = pi.obj([("from", pi.number(now)), ("at", pi.number(until)), ("error", .Str(message))])
+        update_compaction(mut tx, mut h.session, task, pi.obj([("retry", backoff)]))?
+        tx.sleep_until(h.session, id, move next, until)?
+        let _ = h.session.commit(move tx)?
+        return
+    }
+    conclude(mut h, task, 0, "", message, reply, now)?
+}
+
+priv fn update_compaction(mut tx: pi.durable.Tx, mut s: pi.durable.Session, task: std.json.Value, patch: std.json.Value)
+    fails { pi.core.Error }
+{
+    let d = pi.durable.builtin("pi.live", pi.count(task, "conversationId"))
+    let live = tx.doc(mut s, d)?
+    let statuses = Vec.new<std.json.Value>()
+    for item in pi.items(pi.field(live, "compactions")) {
+        if pi.count(item, "taskId") != pi.count(task, "id") { statuses.push(item.clone()) }
+        else if !patch.is_null() { statuses.push(pi.merge(pi.without(item, ["retry"]), patch)) }
+    }
+    if statuses.is_empty() { live = pi.without(live, ["compactions"]) }
+    else { live = pi.extend(move live, [("compactions", pi.array(move statuses))]) }
+    tx.set_doc(mut s, d, move live)?
+}
+
+priv fn conclude(mut h: Harness, task: std.json.Value, first: u64, text: str, failure: str, reply: std.json.Value, now: u64)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let id = pi.count(task, "id")
+    let c = pi.count(task, "conversationId")
+    let tx = h.session.begin(id)?
+    let trigger = pi.text(pi.field(task, "input"), "reason")
+    let d = pi.durable.builtin("pi.live", c)
+    update_compaction(mut tx, mut h.session, task, .Null)?
+    account(mut tx, mut h.session, c, reply)?
+    let live = tx.doc(mut h.session, d)?
+    let outcome: pi.durable.Outcome = .Completed(pi.obj([]))
+    if failure == "aborted" { outcome = .Aborted("aborted") }
+    else if !failure.is_empty() {
+        let failed = pi.obj([("taskId", pi.number(id)), ("trigger", .Str(trigger.clone())), ("error", .Str(failure.clone()))])
+        tx.set_doc(mut h.session, d, pi.extend(move live, [("compactionFailure", failed)]))?
+        outcome = .Failed { message: failure.clone(), detail: .Null }
+    } else if first != 0 {
+        tx.set_doc(mut h.session, d, pi.without(live, ["compactionFailure"]))?
+        let summary = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n$text\n</summary>"
+        let user = pi.ai.user(pi.array([pi.ai.text_block(summary)]), now)
+        let entry = pi.extend(pi.durable.entry("pi.compaction", move user), [
+            ("head", pi.number(first)), ("data", pi.obj([("reason", .Str(trigger))])),
+        ])
+        if pi.has(task, "owner") {
+            let placed = tx.append(mut h.session, c, entry)?
+            outcome = .Completed(pi.obj([("entryId", pi.field(placed, "id"))]))
+        } else {
+            let draft = pi.obj([("type", .Str("write")), ("requestId", .Str("compaction:$id")), ("entry", entry)])
+            let submission = tx.admit(mut h.session, c, draft, now, h.host.settings)?
+            outcome = .Completed(pi.obj([("submissionId", pi.number(submission))]))
+        }
+    }
+    tx.finish(h.session, id, move outcome, now)?
+    let _ = h.session.commit(move tx)?
+}

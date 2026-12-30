@@ -1,0 +1,155 @@
+// Durable model turns. Commit intent and the exact conversation cutoff before opening the network stream.
+namespace pi.harness
+
+priv fn generation(mut h: Harness, task: std.json.Value, now: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random } fails { pi.core.Error }
+{
+    let id = pi.count(task, "id")
+    let c = pi.count(task, "conversationId")
+    let cp = checkpoint(task)
+    let phase = pi.text(cp, "phase")
+    if pi.flag(task, "abortRequested") { fail_run(mut h, task, "aborted", "", now)?; return }
+    if phase == "request" && pi.count(task, "restarts") > 0 {
+        interrupted_request(mut h, task, now)?
+        return
+    }
+    if pi.count(task, "restarts") >= pi.max(1, pi.count(h.host.settings, "restartLimit", 5)) {
+        fail_run(mut h, task, "restart_limit", "Interrupted repeatedly in $phase", now)?
+        return
+    }
+    if phase == "tools" { finish_round(mut h, task, now)?; return }
+    if phase != "prepare" && phase != "retry" && phase != "request" { fail error("Unsupported generation phase $phase") }
+    let agent = h.agent(c)?
+    let ref = if phase == "request" { pi.field(cp, "model") } else { pi.field(agent.settings, "model") }
+    let .Some(model) = model_for(h, ref) else {
+        fail_run(mut h, task, "no_model", "Model unavailable: ${pi.text(ref, "provider")}/${pi.text(ref, "modelId")}", now)?
+        return
+    }
+    if phase == "request" { send_request(mut h, task, model, now)?; return }
+    let attempt = pi.count(cp, "attempt", 1) + (if phase == "retry" { 1u64 } else { 0u64 })
+    let context = h.session.context(c)?
+    if !answerable(context) { fail_run(mut h, task, "nothing_to_answer", "", now)?; return }
+    let system = agent.system(context, now)
+    if maybe_compact(mut h, task, context, system, model, agent, now)? { return }
+    let tx = h.session.begin(id)?
+    let cutoff = tail(context)
+    if !system.is_null() { cutoff = pi.count(tx.append(mut h.session, c, system)?, "id") }
+    let d = pi.durable.builtin("pi.live", c)
+    let live = tx.doc(mut h.session, d)?
+    let gen = pi.obj([("attempt", pi.number(attempt))])
+    tx.set_doc(mut h.session, d, pi.extend(move live, [("generation", gen)]))?
+    let provider = pi.durable.builtin("pi.provider", c)
+    if h.session.snapshot(provider)?.is_null() {
+        tx.set_doc(mut h.session, provider, pi.obj([("sessionId", .Str(pi.uuid()?))]))?
+    }
+    let next = pi.obj([
+        ("phase", .Str("request")), ("attempt", pi.number(attempt)), ("cutoff", pi.number(cutoff)),
+        ("model", reference(model)), ("thinkingLevel", .Str(model.level(pi.text(agent.settings, "thinkingLevel", "off")))),
+        ("streamOptions", stream_settings(h.host.settings)),
+    ])
+    if pi.has(cp, "compacted") { next = pi.extend(move next, [("compacted", pi.field(cp, "compacted"))]) }
+    tx.checkpoint(h.session, id, move next)?
+    let _ = h.session.commit(move tx)?
+    let current = h.session.db.store.lookup("task", id)?
+    send_request(mut h, current, model, now)?
+}
+
+priv fn send_request(mut h: Harness, task: std.json.Value, model: pi.ai.Model, now: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock } fails { pi.core.Error }
+{
+    let c = pi.count(task, "conversationId")
+    let ctx = h.session.context(c, pi.count(checkpoint(task), "cutoff"))?
+    let agent = h.agent(c)?
+    let messages = agent.hook("context", pi.field(ctx, "messages"))
+    let request = pi.ai.normalize(pi.ai.Context { messages: pi.items(messages).to_vec() })
+    launch(mut h, task, model, request, now)?
+}
+
+priv fn fail_run(mut h: Harness, task: std.json.Value, reason: str, detail: str, now: u64) needs { std.sys.Fs } fails { pi.core.Error } {
+    let id = pi.count(task, "id")
+    let c = pi.count(task, "conversationId")
+    let tx = h.session.begin(id)?
+    if reason == "aborted" || reason == "interrupted" {
+        let live = tx.doc(mut h.session, pi.durable.builtin("pi.live", c))?
+        let partial = pi.field(pi.field(live, "generation"), "message")
+        if !partial.is_null() { append_interrupted(mut tx, mut h.session, c, partial, reason)? }
+    }
+    tx.end_run(mut h.session, id, .Failure { reason: reason.clone(), detail: detail.clone() }, now, h.host.settings)?
+    let _ = h.session.commit(move tx)?
+}
+
+priv fn append_interrupted(mut tx: pi.durable.Tx, mut s: pi.durable.Session, c: u64, message: std.json.Value, why: str) fails { pi.core.Error } {
+    let stop = if why == "aborted" { "aborted" } else { "error" }
+    let interrupted = pi.extend(message.clone(), [("stopReason", .Str(stop)), ("errorMessage", .Str("Generation $why"))])
+    account(mut tx, mut s, c, interrupted)?
+    let _ = tx.append(mut s, c, pi.durable.entry("pi.assistant", move interrupted))?
+}
+
+priv fn interrupted_request(mut h: Harness, task: std.json.Value, now: u64) needs { std.sys.Fs } fails { pi.core.Error } {
+    let cp = checkpoint(task)
+    let attempt = pi.count(cp, "attempt", 1)
+    let reason = "Model request interrupted by a host restart"
+    let .Some(delay) = delay_for(h.host.settings, attempt, .Null, "interrupted", 0) else {
+        fail_run(mut h, task, "interrupted", reason, now)?
+        return
+    }
+    let id = pi.count(task, "id")
+    let c = pi.count(task, "conversationId")
+    let tx = h.session.begin(id)?
+    let live = tx.doc(mut h.session, pi.durable.builtin("pi.live", c))?
+    let partial = pi.field(pi.field(live, "generation"), "message")
+    if !partial.is_null() { append_interrupted(mut tx, mut h.session, c, partial, "interrupted")? }
+    retry(mut tx, mut h.session, task, reason, now, delay)?
+    let _ = h.session.commit(move tx)?
+}
+
+priv fn retry(mut tx: pi.durable.Tx, mut s: pi.durable.Session, task: std.json.Value, reason: str, now: u64, delay: u64)
+    fails { pi.core.Error }
+{
+    let c = pi.count(task, "conversationId")
+    let cp = checkpoint(task)
+    let attempt = pi.count(cp, "attempt", 1)
+    let until = now + pi.min(86400000, delay)
+    let backoff = pi.obj([("from", pi.number(now)), ("at", pi.number(until)), ("error", .Str(reason.clone()))])
+    let generation = pi.obj([("attempt", pi.number(attempt)), ("retry", backoff)])
+    let d = pi.durable.builtin("pi.live", c)
+    let live = tx.doc(mut s, d)?
+    tx.set_doc(mut s, d, pi.extend(move live, [("generation", generation)]))?
+    let next = pi.obj([("phase", .Str("retry")), ("attempt", pi.number(attempt)), ("until", pi.number(until))])
+    if pi.has(cp, "compacted") { next = pi.extend(move next, [("compacted", pi.field(cp, "compacted"))]) }
+    tx.sleep_until(s, pi.count(task, "id"), move next, until)?
+}
+
+priv fn response(mut h: Harness, task: std.json.Value, move message: std.json.Value, code: str, hint: u64, now: u64)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let id = pi.count(task, "id")
+    let c = pi.count(task, "conversationId")
+    let cp = checkpoint(task)
+    let agent = h.agent(c)?
+    let reply = agent.hook("afterResponse", move message)
+    let reason = pi.text(reply, "stopReason")
+    let calls = pi.ai.tool_calls(reply)
+    let tx = h.session.begin(id)?
+    account(mut tx, mut h.session, c, reply)?
+    let record = tx.append(mut h.session, c, pi.durable.entry("pi.assistant", reply.clone()))?
+    let assistant = pi.count(record, "id")
+    if reason == "error" || reason == "aborted" || reason == "deferred" {
+        let detail = pi.text(reply, "errorMessage", "Model stopped: $reason")
+        let attempt = pi.count(cp, "attempt", 1)
+        if reason == "error" && overflow(reply) && retry_compacted(mut tx, mut h, task, agent, detail)? {
+            let _ = h.session.commit(move tx)?
+            return
+        }
+        if reason == "error" && delay_for(h.host.settings, attempt, reply, code, hint) is .Some(delay) {
+            retry(mut tx, mut h.session, task, detail, now, delay)?
+        } else {
+            tx.end_run(mut h.session, id, .Failure { reason: "model_error", detail }, now, h.host.settings)?
+        }
+    } else if !calls.is_empty() && reason != "length" {
+        start_round(mut tx, mut h, task, assistant, calls)?
+    } else {
+        tx.end_run(mut h.session, id, .Answer(assistant), now, h.host.settings)?
+    }
+    let _ = h.session.commit(move tx)?
+}
