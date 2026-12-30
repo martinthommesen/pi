@@ -1,0 +1,119 @@
+// Group edits before committing so a failing operation cannot change any count, text or shape.
+namespace pi.things
+
+pub const BOARD: str = "pi.canvas.board"
+pub const BOARD_VIEWER: str = "pi.canvas.viewer"
+pub const BOARD_TEXT: str = "pi.canvas.text-view"
+priv const DRAWINGS: str = "pi.canvas.store:pi.canvas.items"
+priv const BOARD_COUNTS: str = "pi.canvas.store:pi.canvas.boards"
+priv const ERASED: str = "pi.canvas.store:pi.canvas.erased"
+priv const LABELS: str = "pi.roam.store:pi.roam.board-texts"
+
+priv fn prepare_boards(mut w: World, mut db: pi.store.Store) needs { std.sys.Fs } fails { pi.core.Error } {
+    let tables = board_tables()?
+    let .Ok(shape) = try std.json.Value.parse(r#"{
+        "version":1,"key":["board","item"],"columns":{
+            "board":{"type":"str"},"item":{"type":"str"},"data":{"type":"json","version":1,"schema":{}}
+        }
+    }"#) else { fail invalid("Invalid board text table") }
+    tables.push(pi.store.define("pi.roam.store", "pi.roam.board-texts", shape)?)
+    for t in move tables {
+        let name = t.name.clone()
+        let _ = db.prepare(move t)?
+        w.caches.insert(name.clone(), db.cache(name, [pi.store.Index { name: "board", equals: ["board"] }])?)
+    }
+}
+
+priv fn board_key(board: str, item: str) -> std.json.Value {
+    pi.extend(one("board", board), [("item", .Str(item.clone()))])
+}
+
+priv fn remove_board(mut writes: Vec<std.json.Value>, id: str, remove: bool) {
+    for t in [DRAWINGS, ERASED, LABELS] { writes.push(pi.store.delete_where(t, test_eq("board", id))) }
+    if remove { writes.push(pi.store.remove(BOARD_COUNTS, one("board", id))) }
+}
+
+priv fn drawings(w: World, db: pi.store.Store, board: str) -> Vec<std.json.Value> fails { pi.core.Error } {
+    let rows = Vec.new<std.json.Value>()
+    for row in by(w, db, DRAWINGS, "board", board)? {
+        rows.push(pi.extend(pi.without(row, ["board", "item", "points"]), [("id", pi.field(row, "item"))]))
+    }
+    rows.sort_by { a, b => pi.count(a, "z").cmp(pi.count(b, "z")) }
+    rows
+}
+
+pub fn World.board_items(w: World, db: pi.store.Store, p: std.json.Value, place: str, board: str)
+    -> Vec<std.json.Value> fails { pi.core.Error }
+{
+    let answer = w.answer(db, p, place, board)?
+    if answer.kind != BOARD || !answer.ticks.contains("read") { fail denied() }
+    drawings(w, db, board)?
+}
+
+priv fn read_board(w: World, db: pi.store.Store, board: str, args: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    let rows = Vec.new<std.json.Value>()
+    let more = 0u64
+    let first = pi.count(args, "first", 5000)
+    let after = pi.real(args, "after", -1.0)
+    let area = pi.field(args, "region")
+    let data = drawings(w, db, board)?
+    for row in move data {
+        if pi.real(row, "z") <= after || !pi.canvas.meets(row, area) { continue }
+        if rows.len() < first { rows.push(move row) } else { more += 1 }
+    }
+    pi.obj([("items", pi.array(move rows)), ("more", pi.number(more))])
+}
+
+@derive(Copy)
+priv struct BoardCounts {
+    z: u64 = 0, items: u64 = 0, points: u64 = 0, chars: u64 = 0, erased: u64 = 0,
+}
+
+priv fn counts(w: World, db: pi.store.Store, id: str) -> BoardCounts fails { pi.core.Error } {
+    let row = at(w, db, BOARD_COUNTS, one("board", id))?
+    BoardCounts { z: pi.count(row, "nextZ"), items: pi.count(row, "items"), points: pi.count(row, "points"),
+        chars: pi.count(row, "chars"), erased: pi.count(row, "erased") }
+}
+
+priv fn write_counts(mut writes: Vec<std.json.Value>, board: str, n: BoardCounts) fails { pi.core.Error } {
+    if n.items > 5000 { fail invalid("A board holds at most 5000 items") }
+    if n.points > 200000 { fail invalid("A board holds at most 200000 pencil points") }
+    if n.chars > 500000 { fail invalid("A board holds at most 500000 characters") }
+    writes.push(pi.store.put(BOARD_COUNTS, pi.obj([
+        ("board", .Str(board.clone())), ("nextZ", pi.number(n.z)), ("items", pi.number(n.items)),
+        ("points", pi.number(n.points)), ("chars", pi.number(n.chars)), ("erased", pi.number(n.erased)),
+    ])))
+}
+
+priv fn characters(row: std.json.Value) -> u64 { std.text.char_count(pi.text(pi.field(row, "body"), "text")) }
+
+priv fn save_label(mut writes: Vec<std.json.Value>, key: std.json.Value, move data: std.json.Value) {
+    writes.push(pi.store.put(LABELS, pi.extend(key.clone(), [("data", data)])))
+}
+
+priv fn place_item(mut writes: Vec<std.json.Value>, mut n: BoardCounts, key: std.json.Value, move row: std.json.Value)
+    needs { std.sys.Random } fails { pi.core.Error }
+{
+    n.items += 1
+    n.chars += characters(row)
+    n.points += pi.count(row, "points")
+    let body = pi.field(row, "body")
+    if pi.text(body, "kind") == "text" { save_label(mut writes, key, pi.texts.start(pi.text(body, "text"))?) }
+    writes.push(pi.store.put(DRAWINGS, move row))
+}
+
+priv fn trim_erased(mut writes: Vec<std.json.Value>, w: World, db: pi.store.Store, board: str, fresh: Set<str>) -> u64 fails { pi.core.Error } {
+    let rows = Vec.new<std.json.Value>()
+    for old in by(w, db, ERASED, "board", board)? {
+        let id = pi.text(old, "item")
+        if !fresh.contains(id) { rows.push(pick(old, ["item", "erasedAt"])) }
+    }
+    for item in fresh.items_view() { rows.push(pi.extend(one("item", item), [("erasedAt", pi.number(w.now))])) }
+    if rows.len() <= 1000 { return rows.len() }
+    rows.sort_by { a, b =>
+        if pi.count(a, "erasedAt") == pi.count(b, "erasedAt") { return pi.text(a, "item").cmp(pi.text(b, "item")) }
+        pi.count(a, "erasedAt").cmp(pi.count(b, "erasedAt"))
+    }
+    for i in 0..(rows.len() - 1000) { writes.push(pi.store.remove(ERASED, board_key(board, pi.text(rows[i], "item")))) }
+    1000
+}

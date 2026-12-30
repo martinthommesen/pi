@@ -5,6 +5,7 @@ pub linear struct Server {
     host: pi.host.Host,
     world: pi.things.World,
     priv pool: pi.worker.Pool,
+    priv boards: Boards = Boards {},
     priv messages: pi.search.Index,
     priv published: u64 = 0,
     priv expires: u64 = 0,
@@ -106,6 +107,7 @@ pub fn Server.accept(s: Server, move principal: std.json.Value, now: u64) -> pi.
 
 priv fn initial(mut s: Server, ctx: pi.host.Context) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error } {
     match ctx.name {
+        name if name == pi.things.BOARD => board_view(s, ctx)?
         name if name == pi.preferences.NAME => {
             let current = s.preferences.read(mut s.db, pi.text(ctx.admitted, "person"), pi.text(ctx.params, "key"))?
             pi.obj([("current", current)])
@@ -149,13 +151,19 @@ priv fn invoke(mut s: Server, request: pi.host.Invocation) -> pi.host.Value need
         }
         _ => {
             if identity(ctx.principal) != identity(request.principal) { fail pi.host.error("forbidden", "denied") }
-            if ctx.name == pi.things.MARKDOWN {
-                let id = pi.text(ctx.params, "thing")
-                let response = s.world.document(mut s.db, ctx, request.name, request.args.json)?
+            if ctx.name == pi.things.BOARD_VIEWER || (ctx.name == pi.things.BOARD && (request.name == "point" || request.name == "sketch")) {
+                let held = ctx.to_owned()
+                if held.name == pi.things.BOARD_VIEWER { look(mut s, held, request)? }
+                else { sketch(mut s, held, request)? }
+                return pi.host.Value {}
+            }
+            if ctx.name == pi.things.MARKDOWN || ctx.name == pi.things.BOARD_TEXT {
+                let response = if ctx.name == pi.things.BOARD_TEXT { s.world.board_text(mut s.db, ctx, request.name, request.args.json)? }
+                    else { s.world.document(mut s.db, ctx, request.name, request.args.json)? }
                 if !response.cursor.is_null() {
                     for target in s.objects.keys() {
                         let .Some(other) = s.objects.get_view(target) else { continue }
-                        if other.name == pi.things.MARKDOWN && pi.text(other.params, "thing") == id && s.host.active(target) {
+                        if other.name == ctx.name && pi.schema.equal(other.params, ctx.params) && s.host.active(target) {
                             s.host.emit(target, "textCursors", response.cursor, s.world.now)?
                         }
                     }
@@ -180,6 +188,10 @@ priv fn respond(mut s: Server, request: pi.host.Invocation) -> Option<pi.host.Va
 {
     let .Some(ctx) = s.objects.get_view(request.object) else { fail pi.host.error("released", "Object ended") }
     if identity(ctx.principal) != identity(request.principal) { fail pi.host.error("forbidden", "denied") }
+    if ctx.name == pi.things.BOARD && request.name == "send" {
+        s.pool.forward_selection(s.world, mut s.db, ctx, request.args.json)?
+        return .Some(pi.host.Value {})
+    }
     if ctx.name == pi.things.MESSAGES && request.name != "switchTool" {
         let answer = s.pool.broker(s.world, mut s.db, ctx, request.name, request.args.json)?
         return .Some(pi.host.Value { json: answer })
@@ -237,6 +249,10 @@ pub fn Server.drive(mut s: Server, now: u64)
                 .Close { object, .. } => {
                     if s.objects.remove(object) is .Some(ctx) {
                         if ctx.name == pi.sessions.PRESENCE { s.membership_changed = true }
+                        if ctx.name == pi.things.BOARD_VIEWER {
+                            let _ = s.boards.looks.remove(object)
+                            s.membership_changed = true
+                        }
                         if paged(ctx.name) { let _ = s.pages.remove(ctx.identity) }
                     }
                     let _ = s.views.remove(object)

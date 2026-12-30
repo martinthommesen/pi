@@ -1,0 +1,88 @@
+namespace pi.things
+
+priv fn new_board(w: World, mut db: pi.store.Store, home: str) -> pi.host.Context
+    needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let args = pi.obj([("kind", .Str(BOARD)), ("name", .Str("Garden")), ("input", pi.obj([]))])
+    let who = person(w.owner)
+    let id = pi.text(w.make(mut db, who, home, args, false)?, "thing")
+    let params = pi.obj([("thing", .Str(id)), ("workspace", .Str(home.clone()))])
+    pi.host.Context { name: BOARD, params, identity: "", principal: who }
+}
+
+test "board retries, clipped reads, partial patches, undo and clear keep the next stacking number" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = open(mut db, 100)?
+        let home = project(w, mut db)?
+        let c = new_board(w, mut db, home)?
+        let id = pi.text(c.params, "thing")
+        let a = pi.canvas.new_item(std.json.Value.parse(r#"{"kind":"text","x":2,"y":3,"text":"𐐀a"}"#)?)?
+        let b = pi.canvas.new_item(std.json.Value.parse(r#"{"kind":"line","x1":101,"y1":101,"x2":109,"y2":108}"#)?)?
+        let many = pi.obj([("items", pi.array([a.clone(), b.clone(), a.clone()]))])
+        let made = w.invoke(mut db, c, "add", many)?
+        assert pi.items(made).len == 2
+        assert pi.schema.equal(w.invoke(mut db, c, "add", many)?, made)
+        assert counts(w, db, id)?.chars == 2 && counts(w, db, id)?.z == 2
+        let first = w.invoke(mut db, c, "readItems", std.json.Value.parse(r#"{"first":1}"#)?)?
+        assert pi.count(first, "more") == 1 && pi.count(pi.items(pi.field(first, "items"))[0], "z", 17) == 0
+        let words = pi.text(a, "id")
+        let key = board_key(id, words)
+        let changes = pi.obj([("changes", pi.array([
+            pi.extend(one("item", words), [("color", .Str("violet"))]),
+            pi.extend(one("item", words), [("text", .Str("Fern"))]),
+        ]))])
+        let _ = w.invoke(mut db, c, "change", changes)?
+        let stored = at(w, db, DRAWINGS, key)?
+        assert pi.text(pi.field(stored, "style"), "color") == "violet"
+        assert counts(w, db, id)?.chars == 4 && pi.texts.read(label_data(w, db, key)?) == "Fern"
+        let params = pi.extend(key.clone(), [("workspace", .Str(home.clone()))])
+        let view = pi.host.Context { name: BOARD_TEXT, identity: "", params, principal: person(w.owner) }
+        let text = w.invoke(mut db, view, "textOpen", pi.obj([]))?
+        assert pi.text(pi.field(text, "snapshot"), "text") == "Fern"
+        let take = pi.obj([("items", pi.strings([words.clone(), words.clone()]))])
+        assert pi.items(w.invoke(mut db, c, "erase", take)?).len == 1
+        assert counts(w, db, id)?.chars == 0 && label_data(w, db, key)?.is_null()
+        assert (try w.invoke(mut db, view, "textOpen", pi.obj([]))).is_err()
+        assert pi.items(w.invoke(mut db, c, "restore", take)?).len == 1
+        assert pi.schema.equal(at(w, db, DRAWINGS, key)?, stored)
+        let _ = w.invoke(mut db, c, "erase", take)?
+        let _ = w.invoke(mut db, c, "clear", .Null)?
+        assert pi.items(w.invoke(mut db, c, "restore", take)?).len == 0
+        let _ = w.invoke(mut db, c, "add", many)?
+        let rows = drawings(w, db, id)?
+        assert rows.len() == 2 && pi.count(rows[0], "z") == 2
+        let _ = w.invoke(mut db, ctx(w.owner, home), "removeThing", one("thing", id))?
+        assert by(w, db, LABELS)?.is_empty() && by(w, db, DRAWINGS)?.is_empty() && by(w, db, BOARD_COUNTS)?.is_empty()
+    }
+}
+
+test "malformed strokes and text on shapes cannot commit preceding changes or forge authors" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = open(mut db, 200)?
+        let c = new_board(w, mut db, w.root)?
+        let id = pi.text(c.params, "thing")
+        let a = pi.canvas.new_item(std.json.Value.parse(r#"{"kind":"rect","x":2,"y":3,"w":7,"h":40}"#)?)?
+        let body = std.json.Value.parse(r#"{"kind":"pencil","points":[0,0,0.3,0.5,1]}"#)?
+        let b = pi.extend(a.clone(), [("body", body), ("id", .Str("bad"))])
+        let invalid = pi.obj([("items", pi.array([a.clone(), b]))])
+        assert (try w.invoke(mut db, c, "add", invalid)).is_err()
+        assert drawings(w, db, id)?.is_empty()
+        let made = w.invoke(mut db, c, "add", pi.obj([("items", pi.array([a.clone()]))]))?
+        let item = pi.text(a, "id")
+        let bad = pi.obj([("changes", pi.array([
+            pi.extend(one("item", item), [("x", pi.number(123))]),
+            pi.extend(one("item", item), [("text", .Str("new"))]),
+        ]))])
+        assert (try w.invoke(mut db, c, "change", bad)).is_err()
+        let region_args = std.json.Value.parse(r#"{"region":{"x":0,"y":0,"w":5,"h":5}}"#)?
+        let page = w.invoke(mut db, c, "readItems", region_args)?
+        let rows = pi.items(pi.field(page, "items"))
+        assert rows.len == 1 && pi.real(rows[0], "x") == 2.0
+        assert pi.schema.equal(pi.field(rows[0], "author"), person(w.owner))
+        assert pi.items(made).len == 1
+    }
+}

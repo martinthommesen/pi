@@ -1,0 +1,74 @@
+// Pi Roam's durable table declarations. Columns with the same JSON shape share a schema index.
+namespace pi.things
+
+priv const BOARD_SCHEMAS: str = r#"[
+    {"anyOf":[{"type":"object","properties":{"kind":{"type":"string","const":"person"},"person":{"type":"string"}},"required":["kind","person"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"agent"},"session":{"type":"string"}},"required":["kind","session"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"server"}},"required":["kind"],"additionalProperties":false}]},
+    {"type":"object","properties":{"color":{"anyOf":[{"type":"string","const":"ink"},{"type":"string","const":"gray"},{"type":"string","const":"red"},{"type":"string","const":"orange"},{"type":"string","const":"yellow"},{"type":"string","const":"green"},{"type":"string","const":"blue"},{"type":"string","const":"violet"}]},"stroke":{"anyOf":[{"type":"string","const":"thin"},{"type":"string","const":"medium"},{"type":"string","const":"thick"}]},"fill":{"anyOf":[{"type":"string","const":"none"},{"type":"string","const":"tint"},{"type":"string","const":"solid"}]}},"required":["color","stroke","fill"],"additionalProperties":false},
+    {"anyOf":[{"type":"object","properties":{"kind":{"type":"string","const":"pencil"},"points":{"type":"array","items":{"type":"number","minimum":0,"maximum":1},"minItems":4,"maxItems":4000}},"required":["kind","points"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"rect"}},"required":["kind"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"ellipse"}},"required":["kind"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"line"},"x1":{"type":"number","minimum":0,"maximum":1},"y1":{"type":"number","minimum":0,"maximum":1},"x2":{"type":"number","minimum":0,"maximum":1},"y2":{"type":"number","minimum":0,"maximum":1},"arrow":{"anyOf":[{"type":"string","const":"none"},{"type":"string","const":"end"},{"type":"string","const":"both"}]}},"required":["kind","x1","y1","x2","y2","arrow"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"text"},"text":{"type":"string","minLength":1,"maxLength":2000},"size":{"type":"number","minimum":4,"maximum":400}},"required":["kind","text","size"],"additionalProperties":false}]}
+]"#
+
+priv const BOARD_TABLES: str = r#"{
+    "pi.canvas.items":{"version":1,"key":["board","item"],
+        "columns":{
+            "board":{"type":"str"},
+            "item":{"type":"str"},
+            "z":{"type":"int"},
+            "author":{"type":"json","version":1,"schema":0},
+            "x":{"type":"num"},
+            "y":{"type":"num"},
+            "w":{"type":"num"},
+            "h":{"type":"num"},
+            "rotation":{"type":"num"},
+            "style":{"type":"json","version":1,"schema":1},
+            "body":{"type":"json","version":1,"schema":2},
+            "points":{"type":"int"}
+        },"indexes":{"by_z":["board","z"]}},
+    "pi.canvas.boards":{"version":1,"key":["board"],
+        "columns":{
+            "board":{"type":"str"},
+            "nextZ":{"type":"int"},
+            "items":{"type":"int"},
+            "points":{"type":"int"},
+            "chars":{"type":"int","default":0},
+            "erased":{"type":"int","default":0}
+        },"indexes":{}},
+    "pi.canvas.erased":{"version":1,"key":["board","item"],
+        "columns":{
+            "board":{"type":"str"},
+            "item":{"type":"str"},
+            "z":{"type":"int"},
+            "author":{"type":"json","version":1,"schema":0},
+            "x":{"type":"num"},
+            "y":{"type":"num"},
+            "w":{"type":"num"},
+            "h":{"type":"num"},
+            "rotation":{"type":"num"},
+            "style":{"type":"json","version":1,"schema":1},
+            "body":{"type":"json","version":1,"schema":2},
+            "points":{"type":"int"},
+            "erasedAt":{"type":"int"}
+        },"indexes":{"by_erased":["board","erasedAt","item"]}}
+}"#
+
+priv fn board_tables() -> Vec<pi.store.Table> fails { pi.core.Error } {
+    let .Ok(shapes) = try std.json.Value.parse(BOARD_SCHEMAS) else { fail invalid("Invalid JSON shapes") }
+    let .Ok(tables) = try std.json.Value.parse(BOARD_TABLES) else { fail invalid("Invalid tables") }
+    let result = Vec.new<pi.store.Table>()
+    for name in pi.keys(tables) {
+        let def = pi.field(tables, name)
+        let columns = pi.field(def, "columns")
+        let entries = Vec.new<(str, std.json.Value)>()
+        for field in pi.keys(columns) {
+            let c = pi.field(columns, field)
+            if pi.text(c, "type") == "json" {
+                let index = pi.count(c, "schema", std.u64.MAX)
+                if index >= pi.items(shapes).len { fail invalid("Missing schema for $name.$field") }
+                c = pi.extend(move c, [("schema", pi.items(shapes)[index].clone())])
+            }
+            entries.push((field.clone(), c))
+        }
+        let full = pi.extend(move def, [("columns", pi.obj(move entries))])
+        result.push(pi.store.define("pi.canvas.store", name, full)?)
+    }
+    result
+}

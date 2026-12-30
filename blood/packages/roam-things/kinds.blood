@@ -230,5 +230,10 @@ priv const KINDS: str = r#"{
         "placeAtLeast":{"people":"admin","agents":"admin"},
         "input":{"type":"object","properties":{"disabled":{"type":"array","items":{"anyOf":[{"type":"string","const":"send"},{"type":"string","const":"answer"},{"type":"string","const":"stop"},{"type":"string","const":"list"},{"type":"string","const":"manage"}]}}},"required":["disabled"],"additionalProperties":false},
         "permissions":{"read":{"for":"all","here":false,"people":"viewer","agents":"viewer"},"use":{"for":"agents","here":false,"people":"viewer","agents":"viewer"},"edit":{"for":"all","here":false,"people":"admin","agents":"admin"}}
+    },
+    "pi.canvas.board":{
+        "make":{"atLeast":{"people":"editor","agents":"editor"},"for":"all"},
+        "input":{"type":"object","properties":{},"additionalProperties":false},
+        "permissions":{"read":{"for":"all","here":false,"people":"viewer","agents":"viewer"},"draw":{"for":"all","here":false,"people":"participant","agents":"participant"},"wipe":{"for":"people","here":false,"people":"admin","agents":"admin"}}
     }
 }"#

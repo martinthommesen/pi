@@ -1,0 +1,82 @@
+namespace pi.worker
+
+priv const BOARD_PREFIX: str = "pi__canvas__board__"
+
+priv fn board_tool(w: pi.things.World, mut db: pi.store.Store, session: str, call: pi.harness.Call)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    let verb = call.name[BOARD_PREFIX.len..call.name.len]
+    let args = call.args
+    let p = pi.things.agent(session)
+    if verb == "make" {
+        let request = pi.obj([("kind", .Str(pi.things.BOARD)), ("name", pi.field(args, "name")), ("input", pi.obj([]))])
+        let made = w.make(mut db, p, pi.text(args, "workspace", session), request, false)?
+        return one("board", pi.text(made, "thing"))
+    }
+    let id = pi.text(args, "board")
+    let a = w.open_at(db, p, id)?
+    if a.kind != pi.things.BOARD || a.ticks.is_empty() { fail denied() }
+    if verb == "read" || verb == "view" {
+        return pi.canvas.page(w.board_items(db, p, a.place, id)?, args, verb == "view")?
+    }
+    let params = pi.obj([("thing", .Str(id)), ("workspace", .Str(a.place.clone()))])
+    let ctx = tool_context(pi.things.BOARD, p, params)
+    let input = pi.field(args, "items")
+    let method = if verb == "draw" { "add" } else { verb.clone() }
+    if verb == "draw" {
+        let items = Vec.new<std.json.Value>()
+        for drawing in pi.items(input) { items.push(pi.canvas.new_item(drawing)?) }
+        input = pi.array(move items)
+    }
+    let key = if verb == "change" { "changes" } else { "items" }
+    let ids = w.invoke(mut db, ctx, method, pi.obj([(key, input)]))?
+    pi.obj([("items", ids)])
+}
+
+priv fn board_message(board: str, name: str, args: std.json.Value) -> (str, std.json.Value) {
+    let area = pi.field(args, "region")
+    let x = pi.field(area, "x").encode()
+    let y = pi.field(area, "y").encode()
+    let width = pi.field(area, "w").encode()
+    let height = pi.field(area, "h").encode()
+    let text = "<canvas-send board=\"${html.escape_attr(board)}\" name=\"${html.escape_attr(name)}\">\n"
+    text.push("<region x=\"$x\" y=\"$y\" w=\"$width\" h=\"$height\"/>\n")
+    if pi.has(args, "note") { text.push("<note>${html.escape_attr(pi.text(args, "note"))}</note>\n") }
+    text.push("</canvas-send>")
+    let selection = pi.obj([("kind", .Str("region")), ("region", area)])
+    let data = pi.obj([
+        ("board", .Str(board.clone())), ("name", .Str(name.clone())), ("selection", selection), ("note", pi.field(args, "note")),
+    ])
+    (text, pi.obj([("kind", .Str("pi.canvas.send")), ("data", data)]))
+}
+
+// Only people with Send at the thing's actual session may forward a selection. Deduplicate per sender and thing.
+pub fn Pool.forward_selection(mut pool: Pool, w: pi.things.World, mut db: pi.store.Store, ctx: pi.host.Context, args: std.json.Value)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    if ctx.name != pi.things.BOARD || pi.text(ctx.principal, "kind") != "person" { fail denied() }
+    w.authorize(db, ctx, "send", args)?
+    let id = pi.text(ctx.params, "thing")
+    let session = w.home(db, id)?
+    if session != pi.text(ctx.params, "workspace") || !live(w, db, session)? { fail invalid("Selection must be sent from its own session") }
+    let agent = w.fixed(db, session, pi.things.AGENT)?
+    if !w.answer(db, ctx.principal, session, agent)?.ticks.contains("send") { fail denied() }
+    let who = pi.text(ctx.principal, "person")
+    let author = pi.extend(pi.things.person(who), [("name", pi.field(w.person(db, who)?, "name"))])
+    let name = pi.text(w.thing(db, id)?, "name")
+    let (text, entry) = board_message(id, name, args)
+    let input = pi.obj([
+        ("text", .Str(text)), ("entry", entry), ("author", author),
+        ("requestId", .Str("$id:${pi.text(args, "requestId")}")), ("whenBusy", .Str("followUp")),
+    ])
+    let i = start(mut pool, w, db, session)?
+    let main = pi.text(w.agents.row(db, agent)?, "main")
+    let c = conversation(pool.workers[i].h.session, main)?
+    pool.workers[i].last_used = w.now
+    pool.workers[i].configured = pi.storage.CURRENT
+    configure(mut pool.workers[i], w, db)?
+    let _ = pool.workers[i].h.submit(c, pi.transcript.control(input))?
+    pool.busy = true
+    pool.changed = true
+    let _ = publish(mut pool.workers[i], w, mut db)?
+}

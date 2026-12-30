@@ -11,6 +11,13 @@ import { join, resolve } from "node:path";
 import { it } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { NetworkInEffect, SessionInbox } from "../../apps/roam/plugins/agent-to-agent/own.ts";
+import {
+	type BoardId,
+	BoardKind,
+	BoardTextView,
+	BoardViewer,
+	type TabId,
+} from "../../apps/roam/plugins/canvas/contract.ts";
 import { Project } from "../../apps/roam/plugins/coding/contract.ts";
 import { CodemodeKind } from "../../apps/roam/plugins/harness/codemode-kind.ts";
 import { ShownThings } from "../../apps/roam/plugins/harness/contract.ts";
@@ -1641,3 +1648,109 @@ it("reads the packaged Roam manual by key, page and section and rejects paths", 
 		},
 	);
 });
+
+it(
+	"draws with PsychoScript and exchanges labels, cursors and selections with a live Pi board",
+	{ timeout: 60000 },
+	async () => {
+		const code = `
+const {board}=await tools.pi__canvas__board__make({name:"Plan <A>"})
+const {items}=await tools.pi__canvas__board__draw({board,items:[
+ {kind:"text",x:2,y:3,text:"Oak",size:16},{kind:"line",x1:2,y1:26,x2:60,y2:26,arrow:"both"},
+ {kind:"pencil",points:[25,68,29,70,44,77],color:"blue"}]})
+await tools.pi__canvas__board__change({board,items:[{item:items[0],text:"Elm"}]})
+const clip=await tools.pi__canvas__board__read({board,after:1})
+const view=await tools.pi__canvas__board__view({board,region:{x:0,y:0,w:120,h:80}})
+text([view.image.mimeType,view.image.data.slice(0,8),view.items[0].text,view.items[0].by.kind,clip.items.length,clip.items[0].points])
+await tools.pi__canvas__board__erase({board,items:[items[2]]})
+`;
+		let saved: ThingId;
+		await scriptedSession(
+			(_request, i) =>
+				i === 0 ? { tool: "codemode", args: { code } } : i === 1 ? "board finished" : "region received",
+			async (client, workspace, turns) => {
+				const chat = await mainChat(client, workspace);
+				await chat.submit({ requestId: "boards", parts: ["make a board"], whenBusy: "followUp" }, context);
+				await eventually(
+					() => JSON.stringify(chat.view.value).includes("board finished"),
+					() => chat.view.value,
+				);
+				assert.match(JSON.stringify(turns[1]!.messages.at(-1)), /image\/png.*iVBORw0K.*Elm.*agent.*1,3/);
+				const list = await client.get(ThingsList, { workspace, from: "here", kind: BoardKind.name }, context, {
+					follow: "all",
+				});
+				saved = list.list.value.rows[0]!.thing;
+				const board = saved as BoardId;
+				const tab = "tab_1" as TabId;
+				const open = withTicks(
+					await client.get(BoardKind.contract, { workspace, thing: saved }, context, { follow: "all" }),
+					"draw",
+					"wipe",
+				);
+				assert.ok(open);
+				assert.equal(open.items.value.rows.length, 2);
+				const item = open.items.value.rows[0]!.id;
+				const editor = await client.get(BoardTextView, { workspace, board, item }, context, { follow: "all" });
+				const clientText = new TextClient(await editor.textOpen({}, context));
+				assert.equal(clientText.text.toString(), "Elm");
+				clientText.edit(changeOf("Elm", "Elm 𐐀"));
+				const edit = clientText.send();
+				assert.ok(edit);
+				assert.deepEqual(await editor.textEdit(edit, context), { kind: "applied" });
+				const words = (await open.readItems({ first: 1 }, context)).items[0]!.body;
+				assert.ok(words.kind === "text");
+				assert.equal(words.text, "Elm 𐐀");
+				const watcher = await client.get(BoardViewer, { workspace, board, tab }, context);
+				const region = { x: 0, y: 0, w: 120, h: 80 };
+				await watcher.look({ viewport: region, cursor: { x: 4, y: 6 } }, context);
+				await eventually(
+					() => open.here.value.some((row) => row.tab === tab),
+					() => open.here.value,
+				);
+				const motion: string[] = [];
+				const watch = await open.motion.on(({ value }) => {
+					motion.push(`${value.kind}-${value.who.kind}`);
+				}, context);
+				await open.point({ x: 22, y: 16 }, context);
+				await open.sketch({ kind: "end", item }, context);
+				await eventually(
+					() => motion.length === 2,
+					() => motion,
+				);
+				assert.deepEqual(motion, ["cursor-person", "end-person"]);
+				await watch.stop();
+				await watcher.leave(context);
+				await eventually(
+					() => !open.here.value.length,
+					() => open.here.value,
+				);
+				watcher.release();
+				editor.release();
+				const selection = { region, requestId: "selected", note: "is <that> right?" };
+				await open.send(selection, context);
+				await eventually(
+					() => JSON.stringify(chat.view.value).includes("region received"),
+					() => chat.view.value,
+				);
+				await open.send(selection, context);
+				const last = JSON.stringify(turns[2]!.messages);
+				assert.match(last, /canvas-send.*Plan &lt;A&gt;.*region.*is &lt;that&gt; right/);
+				await open.erase({ items: [item] }, context);
+				await open.restore({ items: [item] }, context);
+				assert.equal(open.items.value.rows[0]?.id, item);
+				assert.equal(turns.length, 3);
+				open.release();
+				list.release();
+				chat.release();
+			},
+			async (client, workspace) => {
+				const open = withTicks(await client.get(BoardKind.contract, { workspace, thing: saved }, context), "read");
+				assert.ok(open);
+				const body = (await open.readItems({}, context)).items[0]!.body;
+				assert.ok(body.kind === "text");
+				assert.equal(body.text, "Elm 𐐀");
+				open.release();
+			},
+		);
+	},
+);

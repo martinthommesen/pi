@@ -1,0 +1,73 @@
+// Views are live holds, scoped to one workspace. Cursors and sketches never enter SQLite.
+namespace pi.roam
+
+priv struct Boards {
+    looks: Map<u64, std.json.Value> = Map.new<u64, std.json.Value>(),
+    cursors: Map<str, std.json.Value> = Map.new<str, std.json.Value>(),
+    second: u64 = 0,
+    sent: Map<str, u64> = Map.new<str, u64>(),
+}
+
+priv fn board_view(s: Server, ctx: pi.host.Context) -> std.json.Value fails { pi.core.Error } {
+    let rows = Vec.new<std.json.Value>()
+    let board = pi.text(ctx.params, "thing")
+    let workspace = pi.text(ctx.params, "workspace")
+    let order = s.boards.looks.keys()
+    order.sort()
+    for id in order {
+        let .Some(viewer) = s.objects.get_view(id) else { continue }
+        if pi.text(viewer.params, "board") != board || !s.host.active(id) || pi.text(viewer.params, "workspace") != workspace { continue }
+        let .Some(row) = s.boards.looks.lookup(id) else { continue }
+        rows.push(row)
+    }
+    pi.extend(s.world.view_of(s.db, ctx)?, [("here", pi.array(move rows))])
+}
+
+priv fn look(mut s: Server, ctx: pi.host.Context, request: pi.host.Invocation) fails { pi.core.Error } {
+    let args = request.args.json
+    s.world.authorize(s.db, ctx, request.name, args)?
+    let id = request.object
+    let old = s.boards.looks.remove(id) ?? .Null
+    s.membership_changed = true
+    if request.name == "leave" { return }
+    let person = pi.text(ctx.principal, "person")
+    let key = pi.contract.join([pi.text(ctx.params, "board"), person.clone()])
+    let cursor = pi.field(args, "cursor")
+    if cursor.is_null() { cursor = s.boards.cursors.lookup(key) ?? .Null }
+    else {
+        if s.boards.cursors.len() >= 4096 && !s.boards.cursors.contains(key) { s.boards.cursors = Map.new<str, std.json.Value>() }
+        s.boards.cursors.insert(key, cursor.clone())
+    }
+    let row = pi.obj([
+        ("by", pi.things.person(person)), ("tab", pi.field(ctx.params, "tab")),
+        ("name", pi.field(s.world.person(s.db, person)?, "name")), ("since", pi.number(pi.count(old, "since", s.world.now))),
+        ("cursor", cursor), ("viewport", pi.field(args, "viewport")),
+    ])
+    s.boards.looks.insert(id, row)
+}
+
+priv fn sketch(mut s: Server, ctx: pi.host.Context, request: pi.host.Invocation) fails { pi.core.Error } {
+    let args = request.args.json
+    s.world.authorize(s.db, ctx, request.name, args)?
+    let by = pi.things.person(pi.text(ctx.principal, "person"))
+    let motion = pi.extend(args.clone(), [("who", by.clone())])
+    if request.name == "point" { motion = pi.extend(move motion, [("kind", .Str("cursor"))]) }
+    let kind = pi.text(motion, "kind")
+    let second = s.world.now / 1000
+    if s.boards.second != second {
+        s.boards.second = second
+        s.boards.sent = Map.new<str, u64>()
+    }
+    if kind != "end" && kind != "cancel" {
+        let key = pi.contract.join([pi.host.canonical(ctx.params), pi.things.key(by)])
+        let count = s.boards.sent.lookup(key) ?? 0
+        if count >= 60 { return }
+        s.boards.sent.insert(key, count + 1)
+    }
+    for target in s.objects.keys() {
+        let .Some(other) = s.objects.get_view(target) else { continue }
+        if other.name == pi.things.BOARD && pi.schema.equal(other.params, ctx.params) && s.host.active(target) {
+            s.host.emit(target, "motion", motion, s.world.now)?
+        }
+    }
+}

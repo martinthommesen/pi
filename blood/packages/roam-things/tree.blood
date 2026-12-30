@@ -16,7 +16,8 @@ priv fn prune(mut writes: Vec<std.json.Value>, id: str) {
     writes.push(pi.store.remove(SETUP, one("id", id)))
 }
 
-priv fn cut_thing(mut writes: Vec<std.json.Value>, id: str) {
+priv fn cut_thing(mut writes: Vec<std.json.Value>, id: str, kind: str) {
+    if kind == BOARD { remove_board(mut writes, id, true) }
     prune(mut writes, id)
     writes.push(drop("things", one("thing", id)))
     writes.push(drop("places", one("thing", id)))
@@ -29,7 +30,7 @@ priv fn cut(w: World, db: pi.store.Store, row: std.json.Value, mut writes: Vec<s
         for item in by(w, db, "places", "workspace", id)? {
             let target = pi.text(item, "thing")
             if pi.text(item, "kind") == AGENT { pi.agents.remove(mut writes, target); remove_network(mut writes, id) }
-            cut_thing(mut writes, target)
+            cut_thing(mut writes, target, pi.text(item, "kind"))
         }
         for group in by(w, db, "groups", "managedByKey", "workspace/$id")? {
             remove_group(mut writes, pi.text(group, "group"))

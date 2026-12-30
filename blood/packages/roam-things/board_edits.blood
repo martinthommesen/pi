@@ -1,0 +1,99 @@
+namespace pi.things
+
+// Merge repeated patches to one item before updating the text log or counting its words.
+priv fn patch_items(w: World, db: pi.store.Store, board: str, changes: std.json.Value, mut writes: Vec<std.json.Value>)
+    -> std.json.Value needs { std.sys.Random } fails { pi.core.Error }
+{
+    let ids = Vec.new<str>()
+    let patches = Map.new<str, std.json.Value>()
+    for part in pi.items(changes) {
+        let id = pi.text(part, "item")
+        if !patches.contains(id) { ids.push(id.clone()) }
+        let before = patches.remove(id) ?? pi.obj([])
+        patches.insert(id.clone(), pi.merge(move before, part))
+    }
+    let n = counts(w, db, board)?
+    let changed = Vec.new<str>()
+    for item in ids {
+        let key = board_key(board, item)
+        let row = at(w, db, DRAWINGS, key)?
+        if row.is_null() { continue }
+        let .Some(part) = patches.get_view(item) else { continue }
+        let body = pi.field(row, "body")
+        if pi.has(part, "text") {
+            if pi.text(body, "kind") != "text" { fail invalid("Item $item has no text") }
+            let data = pi.field(at(w, db, LABELS, key)?, "data")
+            let args = one("markdown", pi.text(part, "text"))
+            let updated = pi.texts.update(data, "", "writeText", args)?
+            if !updated.next.is_null() {
+                n.chars -= characters(row)
+                let words = pi.texts.read(updated.next)
+                n.chars += std.text.char_count(words)
+                body = pi.extend(move body, [("text", .Str(words))])
+                save_label(mut writes, key, updated.next.clone())
+            }
+        }
+        let style = pi.merge(pi.field(row, "style"), pick(part, ["color", "fill", "stroke"]))
+        let fields = pick(part, ["x", "y", "w", "h", "rotation"])
+        writes.push(pi.store.update(DRAWINGS, key, pi.extend(move fields, [("style", style), ("body", body)])))
+        changed.push(item.clone())
+    }
+    if !changed.is_empty() { write_counts(mut writes, board, n)? }
+    pi.strings(changed)
+}
+
+priv fn board_operation(w: World, db: pi.store.Store, p: std.json.Value, board: str, method: str, args: std.json.Value,
+    mut writes: Vec<std.json.Value>) -> std.json.Value needs { std.sys.Random } fails { pi.core.Error }
+{
+    if method == "readItems" { return read_board(w, db, board, args)? }
+    if method == "change" { return patch_items(w, db, board, pi.field(args, "changes"), mut writes)? }
+    let n = counts(w, db, board)?
+    if method == "clear" {
+        remove_board(mut writes, board, false)
+        write_counts(mut writes, board, BoardCounts { z: n.z })?
+        return .Null
+    }
+    if method != "add" && method != "erase" && method != "restore" { fail invalid("Unknown board operation $method") }
+    let answer = Vec.new<str>()
+    let seen = Set.new<str>()
+    let erased = Set.new<str>()
+    for input in pi.items(pi.field(args, "items")) {
+        let item = if method == "add" { pi.text(input, "id") } else { (input.as_str() ?? "").clone() }
+        if seen.contains(item) { continue }
+        seen.insert(item.clone())
+        let key = board_key(board, item)
+        let old = at(w, db, DRAWINGS, key)?
+        if method == "add" {
+            if old.is_null() {
+                let coords = pi.items(pi.field(pi.field(input, "body"), "points")).len
+                if coords % 2 != 0 { fail invalid("Pencil coordinates must come in pairs") }
+                let row = pi.extend(pi.without(input, ["id"]), [
+                    ("board", .Str(board.clone())), ("item", .Str(item.clone())), ("z", pi.number(n.z)),
+                    ("points", pi.number(coords / 2)), ("author", party(p)),
+                ])
+                place_item(mut writes, mut n, key, move row)?
+                n.z += 1
+            }
+        } else if method == "erase" {
+            if old.is_null() { continue }
+            n.items -= 1
+            n.points -= pi.count(old, "points")
+            n.chars -= characters(old)
+            erased.insert(item.clone())
+            writes.push(pi.store.remove(DRAWINGS, key.clone()))
+            writes.push(pi.store.remove(LABELS, key))
+            writes.push(pi.store.put(ERASED, pi.extend(move old, [("erasedAt", pi.number(w.now))])))
+        } else {
+            if !old.is_null() { continue }
+            let back = at(w, db, ERASED, key)?
+            if back.is_null() { continue }
+            place_item(mut writes, mut n, key, pi.without(back, ["erasedAt"]))?
+            writes.push(pi.store.remove(ERASED, key))
+            n.erased -= 1
+        }
+        answer.push(move item)
+    }
+    if !erased.is_empty() { n.erased = trim_erased(mut writes, w, db, board, erased)? }
+    if !writes.is_empty() { write_counts(mut writes, board, n)? }
+    pi.strings(answer)
+}

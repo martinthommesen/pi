@@ -39,7 +39,7 @@ priv fn thing_change(w: World, db: pi.store.Store, p: std.json.Value, id: str, m
     match method {
         "removeThing" => {
             if pi.flag(row, "fixed") { fail invalid("A fixed thing stays in place") }
-            cut_thing(mut writes, target)
+            cut_thing(mut writes, target, pi.text(row, "kind"))
         }
         "renameThing" => writes.push(patch("things", one("thing", target), one("name", check_name(args)?)))
         "setView" => writes.push(patch("things", one("thing", target), one("view", pi.text(args, "view"))))
@@ -103,6 +103,7 @@ pub fn World.authorize(w: World, db: pi.store.Store, ctx: pi.host.Context, metho
 {
     let .Allow { ticks, .. } = w.decide(db, ctx)? else { fail denied() }
     let c = if w.knows(ctx.name) { thing_contract(ctx.name)? }
+        else if ctx.name == BOARD_TEXT || ctx.name == BOARD_VIEWER { board_contract(ctx.name)? }
         else if ctx.name == MESSAGE_INBOX || ctx.name == NETWORK_STATE { network_contract(ctx.name)? }
         else { contract(ctx.name)? }
     if !c.bind(ticks)?.methods.contains(method) { fail denied() }
@@ -113,6 +114,7 @@ pub fn World.authorize(w: World, db: pi.store.Store, ctx: pi.host.Context, metho
 pub fn World.invoke(w: World, mut db: pi.store.Store, ctx: pi.host.Context, method: str, args: std.json.Value)
     -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
 {
+    if ctx.name == BOARD_TEXT { return w.board_text(mut db, ctx, method, args)?.reply.clone() }
     if ctx.name == MARKDOWN { return w.document(mut db, ctx, method, args)?.reply.clone() }
     w.authorize(db, ctx, method, args)?
     let p = ctx.principal
@@ -136,6 +138,7 @@ pub fn World.invoke(w: World, mut db: pi.store.Store, ctx: pi.host.Context, meth
                 }
             }
         }
+        name if name == BOARD => result = board_operation(w, db, p, pi.text(params, "thing"), method, args, mut writes)?
         name if name == MESSAGE_INBOX => result = edit_mailbox(w, db, pi.text(params, "session"), pi.text(args, "inbox"), mut writes)?
         "pi.things.person" => writes.push(patch("persons", params.clone(), one("name", check_name(args)?)))
         "pi.things.all-people" => manage_person(w, db, p, method, args, mut writes)?

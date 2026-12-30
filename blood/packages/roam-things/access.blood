@@ -146,6 +146,12 @@ pub fn World.decide(w: World, db: pi.store.Store, ctx: pi.host.Context) -> pi.ho
     let role = w.role(db, p, id)?
     let target = pi.text(args, "thing")
     match ctx.name {
+        name if name == BOARD_VIEWER || name == BOARD_TEXT => {
+            let a = w.answer(db, p, id, pi.text(args, "board"))?
+            if a.kind == BOARD && a.ticks.contains("read") && (name == BOARD_VIEWER || !label_data(w, db, args)?.is_null()) {
+                return allowed([], pi.obj([]))
+            }
+        }
         name if name == NETWORK_STATE && role > 0 => return allowed([], pi.obj([]))
         name if name == MESSAGE_INBOX => {
             let session = pi.text(args, "session")

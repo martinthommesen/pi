@@ -1,0 +1,6 @@
+namespace pi.things
+
+test "board contract versions match Roam v1" {
+    assert board_contract("pi.canvas.text-view")?.fingerprint == "548db82d2a1b3164"
+    assert board_contract("pi.canvas.viewer")?.fingerprint == "cd53e3d9c3394186"
+}

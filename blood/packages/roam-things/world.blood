@@ -72,6 +72,7 @@ priv fn prepare(mut db: pi.store.Store) -> World needs { std.sys.Fs } fails { pi
         w.caches.insert(short, db.cache(name, indexes)?)
     }
     prepare_network(mut w, mut db)?
+    prepare_boards(mut w, mut db)?
     prepare_inputs(mut db)?
     w.caches.insert("inputs", db.cache(SETUP, [])?)
     w
@@ -182,6 +183,7 @@ pub fn World.providers(w: World) -> Vec<pi.host.Provider> fails { pi.core.Error 
         "pi.things.move-preview",
         "pi.things.agents-picker",
     ] { result.push(provider(contract(name)?)) }
+    for name in [BOARD_VIEWER, BOARD_TEXT] { result.push(provider(board_contract(name)?)) }
     for name in [NETWORK_STATE, MESSAGE_INBOX] { result.push(provider(network_contract(name)?)) }
     for key in pi.keys(w.kinds) {
         if !pi.flag(pi.field(w.kinds, key), "workspace") { result.push(provider(thing_contract(key)?)) }

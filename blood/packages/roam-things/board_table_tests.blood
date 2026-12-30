@@ -1,0 +1,13 @@
+namespace pi.things
+
+test "board storage versions match Roam v1" {
+    for table in board_tables()? {
+        let expected = match table.name {
+            "pi.canvas.store:pi.canvas.items" => "091149ad2558ceae"
+            "pi.canvas.store:pi.canvas.boards" => "069159b5d806e3f2"
+            "pi.canvas.store:pi.canvas.erased" => "4baf445bcf9717ee"
+            _ => ""
+        }
+        assert table.fingerprint == expected
+    }
+}

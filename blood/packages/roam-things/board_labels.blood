@@ -1,0 +1,50 @@
+namespace pi.things
+
+priv fn label_data(w: World, db: pi.store.Store, params: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    let key = board_key(pi.text(params, "board"), pi.text(params, "item"))
+    pi.field(at(w, db, LABELS, key)?, "data")
+}
+
+pub fn World.board_text(w: World, mut db: pi.store.Store, ctx: pi.host.Context, method: str, args: std.json.Value)
+    -> DocumentChange needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    if ctx.name != BOARD_TEXT { fail denied() }
+    w.authorize(db, ctx, method, args)?
+    let board = pi.text(ctx.params, "board")
+    let item = pi.text(ctx.params, "item")
+    let key = board_key(board, item)
+    let p = ctx.principal
+    let a = w.answer(db, p, pi.text(ctx.params, "workspace"), board)?
+    if method == "textEdit" && !a.ticks.contains("draw") { fail denied() }
+    let data = label_data(w, db, ctx.params)?
+    if data.is_null() { fail denied() }
+    let who = pi.text(p, "person")
+    let session = pi.text(p, "session")
+    let owner = if !who.is_empty() { "person:$who" } else { "worker:$session" }
+    let updated = pi.texts.update(data, owner, method, args)?
+    if !updated.next.is_null() {
+        let words = pi.texts.read(updated.next)
+        let chars = std.text.char_count(words)
+        if chars > 2000 { fail invalid("Board text exceeds 2000 characters") }
+        let writes = Vec.new<std.json.Value>()
+        save_label(mut writes, key, updated.next.clone())
+        // The item itself must have at least one character even while an editor is empty.
+        if chars != 0 && words != pi.texts.read(data) {
+            let row = at(w, db, DRAWINGS, key)?
+            let body = pi.extend(pi.field(row, "body"), [("text", .Str(words))])
+            let n = counts(w, db, board)?
+            n.chars = n.chars - characters(row) + chars
+            write_counts(mut writes, board, n)?
+            writes.push(pi.store.update(DRAWINGS, key, pi.obj([("body", body)])))
+        }
+        let _ = db.commit(writes)?
+    }
+    let result = DocumentChange { reply: updated.result.clone() }
+    if updated.cursor {
+        let visible = if who.is_empty() { agent(session) } else {
+            pi.obj([("kind", .Str("person")), ("name", pi.field(w.person(db, who)?, "name"))])
+        }
+        result.cursor = pi.merge(visible, args)
+    }
+    result
+}
