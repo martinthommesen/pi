@@ -1,0 +1,284 @@
+// The Pi Roam desktop entry point: command line, the window loop and the bridge between them.
+namespace pi.desktop
+
+priv struct Options {
+    dir: str = "",
+    agent_dir: str = "",
+    pi_name: str = "default",
+    help: bool = false,
+    bad: str = "",
+}
+
+pub fn main() -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net }
+{
+    provide { std.os.Libc, pi.env.Pipe, pty.PtySys, ui.WindowHost } {
+        try { run(std.os.args())? } catch {
+            pi.core.Error { message, .. } => { std.sys.Stdio.eprintln("pi-roam-desktop: ${pi.visible(message, true)}"); 1u8 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("pi-roam-desktop: ${pi.visible(path)}: ${kind.message()}"); 1u8 }
+        }
+    }
+}
+
+priv fn usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("Usage: pi-roam-desktop [--pi NAME | --dir PATH] [--agent-dir PATH]\nOpens a native window on a local Pi: its workspaces, sessions, transcripts and composer.\nThe app owns the Pi's store while it runs; no other Pi may use the same data directory then.\n")?
+}
+
+priv fn parse(args: Vec<str>) -> Options {
+    let opts = Options {}
+    let i = 0u64
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--help" || flag == "-h" {
+            opts.help = true
+            i += 1u64
+        } else if flag == "--pi" || flag == "--dir" || flag == "--agent-dir" {
+            if i + 1u64 >= args.len() || args[i + 1u64].is_empty() {
+                opts.bad = "Missing value for $flag"
+                return opts
+            }
+            let value = args[i + 1u64]
+            if flag == "--pi" {
+                if !opts.dir.is_empty() || opts.pi_name != "default" { opts.bad = "Choose one --pi NAME or --dir PATH"; return opts }
+                opts.pi_name = value.clone()
+            } else if flag == "--dir" {
+                if !opts.dir.is_empty() || opts.pi_name != "default" { opts.bad = "Choose one --pi NAME or --dir PATH"; return opts }
+                opts.dir = value.clone()
+            } else {
+                if !opts.agent_dir.is_empty() { opts.bad = "Choose one --agent-dir PATH"; return opts }
+                opts.agent_dir = value.clone()
+            }
+            i += 2u64
+        } else {
+            opts.bad = "Unknown option $flag"
+            return opts
+        }
+    }
+    opts
+}
+
+priv fn resolve(opts: Options) -> (str, str)
+    needs { std.sys.Fs, std.sys.Env } fails { pi.core.Error }
+{
+    if !valid_pi_name(opts.pi_name) { fail pi.host.error("invalid/args", "Invalid Pi name") }
+    let cwd = std.sys.Fs.resolve(".") catch { _ => fail pi.host.error("io", "Cannot read the current directory") }
+    if !opts.dir.is_empty() {
+        let root = pi.env.resolve(cwd, opts.dir)?
+        let agent = if opts.agent_dir.is_empty() { pi.env.join(root, "agent") } else { pi.env.resolve(cwd, opts.agent_dir)? }
+        return (root, agent)
+    }
+    let paths = pi.env.paths(opts.pi_name)
+    let dir = paths.server.data.clone()
+    let agent = if opts.agent_dir.is_empty() { pi.env.join(paths.server.config, "agent") } else { pi.env.resolve(cwd, opts.agent_dir)? }
+    (dir, agent)
+}
+
+priv fn open_desk(dir: str, agent: str) -> Result<Desk, str>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Net, std.os.Libc, pty.PtySys }
+{
+    try { .Ok(Desk.open(dir, agent)?) } catch { e => .Err(describe(e)) }
+}
+
+priv fn draw_main(_id: ui.app.Main, app: App, mut v: ui.View<Msg>) {
+    draw(app, mut v)
+}
+
+priv fn on_msg(mut app: App, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    update(mut app, move msg)
+}
+
+priv fn shell_main(_app: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window(ui.app.MAIN, "Pi Roam", 1080.0, 720.0)
+    sh.every("poll", std.time.millis(60), Msg.Poll)
+}
+
+// ---- effects: the only place the pure model touches the Pi ----
+
+priv fn apply_effect(mut desk: Desk, effect: Effect) -> Option<Done> needs { std.sys.Random } {
+    match effect.kind {
+        .OpenWorkspace => {
+            let result = desk.show_workspace(effect.id)
+            if result is .Err(why) { return .Some(Done { kind: .OpenWorkspace, ok: false, detail: why, id: "", item: 0u64 }) }
+        }
+        .OpenSession => {
+            if desk.open_session(effect.id) is .Err(why) {
+                return .Some(Done { kind: .OpenSession, ok: false, detail: why, id: "", item: 0u64 })
+            }
+        }
+        .CloseSession => { desk.release_session() }
+        .CreateSession => {
+            if desk.create_session(effect.text) is .Err(why) {
+                return .Some(Done { kind: .CreateSession, ok: false, detail: why, id: "", item: 0u64 })
+            }
+        }
+        .Submit => {
+            if desk.submit(effect.text, effect.when_busy) is .Err(why) {
+                return .Some(Done { kind: .Submit, ok: false, detail: why, id: effect.id.clone(), item: 0u64 })
+            }
+        }
+        .Abort => {
+            if desk.abort() is .Err(why) { return .Some(Done { kind: .Abort, ok: false, detail: why, id: effect.id.clone(), item: 0u64 }) }
+        }
+        .Take => {
+            if desk.take_draft(effect.item) is .Err(why) {
+                return .Some(Done { kind: .Take, ok: false, detail: why, id: effect.id.clone(), item: effect.item })
+            }
+        }
+        .Refresh | .Restart => {}
+    }
+    .None
+}
+
+/// Runs queued effects against the Pi until none remain. Returns true when the window asked to reopen the Pi.
+priv fn drain(mut app: App, mut desk: Desk, mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { ui.WindowHost, std.sys.Random } {
+    let restart = false
+    loop {
+        if app.outbox.is_empty() { break }
+        let effects = std.mem.replace(mut app.outbox, Vec.new<Effect>())
+        for effect in effects {
+            if effect.kind == .Restart { restart = true; continue }
+            if apply_effect(mut desk, effect) is .Some(done) {
+                let _ = r.send(mut app, ui.app.MAIN, .Done { kind: done.kind, ok: done.ok, detail: done.detail, id: done.id, item: done.item }, on_msg)
+            }
+        }
+    }
+    restart
+}
+
+/// Copies the Pi's current snapshots into the window when anything changed or the window waits for data.
+priv fn sync(mut app: App, mut desk: Desk, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
+    if app.stage != .Ready { return }
+    let changed = desk.take_changed()
+    let waiting = app.workspace_loading || app.session_loading || app.workspace.is_none()
+        || (!app.session_id.is_empty() && app.session.is_none())
+    if !changed && !waiting { return }
+    let owner = desk.owner_name()
+    if !owner.is_empty() && owner != app.owner {
+        let _ = r.send(mut app, ui.app.MAIN, .Owner { name: owner }, on_msg)
+    }
+    if desk.workspace_info() is .Some(info) {
+        if changed || app.workspace.is_none() {
+            let _ = r.send(mut app, ui.app.MAIN, .Workspace { info }, on_msg)
+        }
+    }
+    if !app.session_id.is_empty() {
+        if desk.session_view() is .Some(view) {
+            let _ = r.send(mut app, ui.app.MAIN, .Session { view }, on_msg)
+        }
+    }
+}
+
+// ---- the window loops ----
+
+priv fn run_desktop(mut app: App, mut desk: Desk) -> u8
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Process, std.os.Libc, pty.PtySys, ui.WindowHost, pi.env.Pipe }
+{
+    {
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        let opened = false
+        let running = true
+        let outcome = 0u8
+        while running && outcome == 0u8 {
+            running = r.next(mut app, shell_main, draw_main, on_msg)
+            if !running { break }
+            if !opened {
+                if !r.is_open(ui.app.MAIN) { outcome = 2u8; break }
+                opened = true
+                app.stage = .Ready
+                app.stage_detail = ""
+                match desk.hold_root() {
+                    .Ok(_) => {}
+                    .Err(why) => {
+                        app.stage = .Failed
+                        app.stage_detail = why
+                        let _ = r.send(mut app, ui.app.MAIN, .Status { stage: .Failed, detail: app.stage_detail.clone() }, on_msg)
+                    }
+                }
+            }
+            if drain(mut app, mut desk, mut r) { outcome = 1u8; break }
+            desk.pump()
+            for done in desk.poll_done() {
+                let _ = r.send(mut app, ui.app.MAIN, .Done { kind: done.kind, ok: done.ok, detail: done.detail.clone(), id: done.id.clone(), item: done.item }, on_msg)
+            }
+            if drain(mut app, mut desk, mut r) { outcome = 1u8; break }
+            sync(mut app, mut desk, mut r)
+            if drain(mut app, mut desk, mut r) { outcome = 1u8; break }
+            if !desk.failure.is_empty() {
+                let why = desk.failure.clone()
+                desk.failure = ""
+                let _ = r.send(mut app, ui.app.MAIN, .Status { stage: .Failed, detail: why }, on_msg)
+            }
+        }
+        outcome
+    }
+}
+
+/// A window for a Pi that did not open: it says why and offers Try again, which reopens the Pi.
+priv fn run_failure(mut app: App) -> u8 needs { ui.WindowHost } {
+    {
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        let opened = false
+        let running = true
+        let restart = false
+        while running && !restart {
+            running = r.next(mut app, shell_main, draw_main, on_msg)
+            if !running { break }
+            if !opened {
+                if !r.is_open(ui.app.MAIN) { return 2u8 }
+                opened = true
+            }
+            let effects = std.mem.replace(mut app.outbox, Vec.new<Effect>())
+            for effect in effects {
+                if effect.kind == .Restart { restart = true }
+            }
+        }
+        if restart { 1u8 } else { 0u8 }
+    }
+}
+
+priv fn run(args: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.os.Libc, pi.env.Pipe, pty.PtySys, ui.WindowHost }
+    fails { pi.core.Error, std.sys.IoError }
+{
+    let opts = parse(args)
+    if opts.help { usage()?; return 0u8 }
+    if !opts.bad.is_empty() {
+        std.sys.Stdio.eprintln("pi-roam-desktop: ${opts.bad}")
+        usage()?
+        return 2u8
+    }
+    let (dir, agent) = resolve(opts)?
+    let app = App {}
+    let keep = true
+    while keep {
+        let opened = open_desk(dir, agent)
+        match opened {
+            .Ok(desk) => {
+                let outcome = run_desktop(mut app, mut desk)
+                Desk.close(move desk)
+                if outcome == 2u8 {
+                    std.sys.Stdio.eprintln("pi-roam-desktop: the window could not be opened (is a display and a graphics driver available?)")
+                    return 2u8
+                }
+                keep = outcome == 1u8
+                if keep { reset_for_restart(mut app, "Opening the Pi again") }
+            }
+            .Err(message) => {
+                reset_for_restart(mut app, message.clone())
+                app.stage = .Failed
+                app.stage_detail = message.clone()
+                app.notice = ""
+                let failed = run_failure(mut app)
+                if failed == 2u8 {
+                    std.sys.Stdio.eprintln("pi-roam-desktop: the window could not be opened (is a display and a graphics driver available?)")
+                    return 2u8
+                }
+                keep = failed == 1u8
+                if keep { reset_for_restart(mut app, "Opening the Pi again") }
+            }
+        }
+    }
+    0u8
+}
