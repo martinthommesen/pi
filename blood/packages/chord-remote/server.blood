@@ -1,0 +1,145 @@
+// One provider side per authenticated connection. Relayed origins have independent windows and id spaces.
+namespace pi.remote
+
+@derive(Copy, Eq)
+pub enum Role { Child, Parent, Route }
+
+pub struct Peer {
+    role: Role,
+    principal: std.json.Value,
+    incarnation: str,
+    trusted: bool = false,
+    limits: pi.link.Limits = pi.link.Limits {},
+    calls: u64 = 10000,
+    event_window: u64 = 32,
+    compress: bool = true,
+}
+
+pub struct Server {
+    priv peer: Peer,
+    priv address: pi.contract.Address,
+    priv origins: Map<u64, Origin> = Map.new<u64, Origin>(),
+    priv outgoing: Vec<pi.link.Message> = [],
+    priv closed: bool = false,
+    dropped: u64 = 0,
+}
+
+priv struct Origin {
+    id: u64,
+    holds: Map<u64, Hold> = Map.new<u64, Hold>(),
+    calls: Map<u64, Call> = Map.new<u64, Call>(),
+    flying: Vec<Fence> = [],
+    events: u64 = 0,
+    turn: bool = false,
+}
+
+priv struct Fence {
+    // A state message consumes a slot with an empty table. A bound message also advances these method tables.
+    methods: Map<u64, Vec<str>> = Map.new<u64, Vec<str>>(),
+}
+
+priv struct Hold {
+    reference: u64,
+    name: str,
+    version: u64,
+    limits: pi.link.Limits,
+    follows: pi.link.FollowSet,
+    followed: Vec<str> = [],
+    fresh: Map<str, u64> = Map.new<str, u64>(),
+    wired: bool = false,
+    answered: bool = false,
+    phase: str = "",
+    object: u64 = 0,
+    revision: u64 = 0,
+    binding: pi.contract.Binding = pi.contract.Binding {},
+    methods: Option<Vec<str>> = .None,
+    replicas: Map<str, Sent> = Map.new<str, Sent>(),
+}
+
+priv struct Sent {
+    value: std.json.Value = .Null,
+    encoder: pi.delta.Encoder = pi.delta.Encoder.new(),
+    failed: bool = false,
+}
+
+@derive(Copy)
+priv struct Call { hold: u64, token: u64 }
+
+pub fn serve(move address: pi.contract.Address, move peer: Peer) -> Server { Server { address, peer } }
+
+pub fn Server.take(mut s: Server) -> Vec<pi.link.Message> {
+    std.mem.replace(mut s.outgoing, Vec.new<pi.link.Message>())
+}
+
+pub fn Server.origins(s: Server) -> u64 { s.origins.len() }
+
+priv fn send(mut s: Server, origin: u64, move body: pi.link.Body) {
+    s.outgoing.push(pi.link.message(move body, origin))
+}
+
+priv fn save(mut s: Server, move o: Origin) {
+    if o.holds.len() > 0 || o.calls.len() > 0 || !o.flying.is_empty() || o.events != 0 {
+        let id = o.id
+        s.origins.insert(id, o)
+    }
+}
+
+priv fn drop_call(mut h: pi.host.Host, mut o: Origin, call: u64) {
+    if o.calls.remove(call) is .Some(p) {
+        h.abort(p.token)
+        let _ = h.result(p.token)
+    }
+}
+
+priv fn release(mut h: pi.host.Host, mut o: Origin, id: u64) {
+    let .Some(item) = o.holds.remove(id) else { return }
+    for call in o.calls.keys() {
+        if o.calls.get_view(call) is .Some(p) && p.hold == id { drop_call(mut h, mut o, call) }
+    }
+    for i in 0..o.flying.len() { let _ = o.flying[i].methods.remove(id) }
+    h.release(item.reference)
+}
+
+priv fn end(mut h: pi.host.Host, mut o: Origin) {
+    for id in o.holds.keys() { release(mut h, mut o, id) }
+    o.flying = []
+    o.events = 0
+}
+
+pub fn Server.close(mut s: Server, mut h: pi.host.Host) {
+    if s.closed { return }
+    s.closed = true
+    for origin in s.origins.keys() {
+        if s.origins.remove(origin) is .Some(o) { end(mut h, mut o) }
+    }
+    s.outgoing = []
+}
+
+pub fn Server.update(mut s: Server, mut h: pi.host.Host, principal: std.json.Value) fails { pi.core.Error } {
+    if s.peer.role == .Parent { fail pi.host.error("invalid/args", "Parent updates are per hold") }
+    if h.principal_key(s.peer.principal) != h.principal_key(principal) || pi.text(principal, "kind") != pi.text(s.peer.principal, "kind") {
+        fail pi.host.error("invalid/args", "Wrong caller")
+    }
+    let ids = Vec.new<u64>()
+    for origin in s.origins.keys() {
+        let .Some(o) = s.origins.get_view(origin) else { continue }
+        for hold in o.holds.keys() {
+            if o.holds.get_view(hold) is .Some(r) { ids.push(r.reference) }
+        }
+    }
+    h.update_principal(ids, principal)?
+    s.peer.principal = principal.clone()
+}
+
+priv fn acknowledge(mut o: Origin, events: u64) {
+    if events != 0 {
+        o.events -= pi.min(o.events, events)
+        return
+    }
+    let .Some(fence) = o.flying.try_remove(0) else { return }
+    for id in fence.methods.keys() {
+        let .Some(r) = o.holds.remove(id) else { continue }
+        r.methods = fence.methods.lookup(id)
+        o.holds.insert(id, r)
+    }
+}

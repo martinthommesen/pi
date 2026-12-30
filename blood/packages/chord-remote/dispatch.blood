@@ -1,0 +1,145 @@
+namespace pi.remote
+
+priv fn dispatch(mut s: Server, mut h: pi.host.Host, mut o: Origin, body: pi.link.Body) fails { pi.core.Error } {
+    match body {
+        .Hold(request) => accept(mut s, mut h, mut o, request)?
+        .Release(id) => release(mut h, mut o, id)
+        .Abort(call) => drop_call(mut h, mut o, call)
+        .Call(request) => invoke(mut s, mut h, mut o, request)?
+        .Retry { hold, .. } => {
+            if o.holds.get_view(hold) is .Some(r) { h.retry(r.reference) }
+        }
+        .Follow { hold, follows } => {
+            if o.holds.index_of_opt(hold) is .Some(i) {
+                o.holds.with_value_mut(i) { mut r =>
+                    r.follows = follows.clone()
+                    r.wired = false
+                }
+                wire_follow(mut o, mut h, hold)?
+            }
+        }
+        .Ack(events) => acknowledge(mut o, events)
+        .Closed => end(mut h, mut o)
+        .Principal { holds, principal } => {
+            if s.peer.role != .Parent { return }
+            let ids = Vec.new<u64>()
+            for id in holds {
+                if o.holds.get_view(id) is .Some(r) { ids.push(r.reference) }
+            }
+            h.update_principal(ids, principal)?
+        }
+        _ => fail protocol("Expected a provider message")
+    }
+}
+
+pub fn Server.handle(mut s: Server, mut h: pi.host.Host, msg: pi.link.Message) fails { pi.core.Error } {
+    if s.closed { fail pi.host.error("released", "Connection closed") }
+    if msg.origin != 0 && s.peer.role == .Child {
+        s.close(mut h)
+        fail protocol("Child links cannot assign origins")
+    }
+    if msg.body is .Revoke(revocation) {
+        if s.peer.role == .Parent { h.revoke(revocation) }
+        return
+    }
+    if !s.origins.contains(msg.origin) && !(msg.body is .Hold(_)) { return }
+    let o = s.origins.remove(msg.origin) ?? Origin { id: msg.origin }
+    if (try dispatch(mut s, mut h, mut o, msg.body)) is .Err(why) {
+        end(mut h, mut o)
+        s.close(mut h)
+        fail why
+    }
+    save(mut s, move o)
+}
+
+priv fn accept(mut s: Server, mut h: pi.host.Host, mut o: Origin, r: pi.link.Hold) fails { pi.core.Error } {
+    if o.holds.contains(r.hold) { fail protocol("Hold id already in use") }
+    if r.params.deflated { fail protocol("Compressed hold parameters") }
+    let limits = s.peer.limits
+    let principal = s.peer.principal.clone()
+    let incarnation = s.peer.incarnation.clone()
+    if s.peer.role == .Parent {
+        if !r.principal.is_null() { principal = r.principal.clone() }
+        if !r.incarnation.is_empty() { incarnation = r.incarnation.clone() }
+        if r.limit is .Some(limit) { limits.decoded = pi.min(limit, limits.decoded) }
+    }
+    let params = match try r.params.open(limits) {
+        .Ok(values) => values
+        .Err(why) => {
+            if why.code != "too_large" { fail why }
+            send(mut s, o.id, .Failed(pi.link.Failure { hold: r.hold, cause: .Broken, error: wire(why) }))
+            return
+        }
+    }
+    let chain = Vec.new<str>()
+    if s.peer.trusted && r.chain is .Some(ids) { chain = ids.clone() }
+    let here = r.address.kind == s.address.kind && pi.schema.equal(r.address.params, s.address.params)
+    let ref = h.hold(pi.host.Request {
+        name: r.name.clone(), params, principal, incarnation, incoming: true,
+        version: r.version, fingerprint: r.fingerprint.clone(), chain,
+        address: if here { s.address.key.clone() } else { "#wrong-host" },
+    })?
+    let follows = if r.follows is .Some(f) { f.clone() } else { pi.link.FollowSet {} }
+    o.holds.insert(r.hold, Hold {
+        reference: ref, name: r.name.clone(), version: r.version, limits, follows, answered: r.rebind,
+    })
+    wire_follow(mut o, mut h, r.hold)?
+}
+
+priv fn wire_follow(mut o: Origin, mut h: pi.host.Host, hold: u64) fails { pi.core.Error } {
+    let .Some(r) = o.holds.get_view(hold) else { return }
+    if r.wired { return }
+    let .Ok(c) = try h.contract(r.name, r.version) else { return }
+    if !c.remote { return }
+    let names = states(c)
+    let named = Vec.new<str>()
+    for index in r.follows.members {
+        if index >= names.len() { fail protocol("No state at follow index $index") }
+        let name = names[index]
+        let .Some(i) = c.find(name) else { fail protocol("Unknown followed state") }
+        if !c.members[i].followed { fail protocol("Member $name does not require a follow") }
+        if !named.contains(name) { named.push(name.clone()) }
+    }
+    if h.status(r.reference) is .Failed { cause: .Waiting, .. } { return }
+    h.follow(r.reference, named.clone())?
+    let .Some(item) = o.holds.remove(hold) else { return }
+    for name in item.followed {
+        if !named.contains(name) {
+            let _ = item.replicas.remove(name)
+            let _ = item.fresh.remove(name)
+        }
+    }
+    for name in named {
+        if !item.followed.contains(name) { item.fresh.insert(name.clone(), item.follows.n) }
+    }
+    item.followed = named
+    item.wired = true
+    o.holds.insert(hold, item)
+}
+
+priv fn invoke(mut s: Server, mut h: pi.host.Host, mut o: Origin, req: pi.link.Call) fails { pi.core.Error } {
+    let .Some(item) = o.holds.get_view(req.hold) else { return }
+    if o.calls.contains(req.call) { fail protocol("Call id already in use") }
+    if !s.peer.trusted && o.calls.len() >= s.peer.calls { fail protocol("Call window exceeded") }
+    if s.peer.role == .Child && req.args.part is .Some(part) && part.deflated { fail protocol("Compressed child call") }
+    let attempt = try start_call(mut h, item, req)
+    match attempt {
+        .Ok(token) => o.calls.insert(req.call, Call { hold: req.hold, token })
+        .Err(why) => {
+            if why.code == "protocol_error" { fail why }
+            send(mut s, o.id, .Error { call: req.call, error: wire(why) })
+        }
+    }
+}
+
+priv fn start_call(mut h: pi.host.Host, item: Hold, req: pi.link.Call) -> u64 fails { pi.core.Error } {
+    match h.status(item.reference) {
+        .Failed { error: why, .. } | .Ended(why) => fail why
+        .Loading => fail pi.host.error("not_ready", "Waiting for provider")
+        .Live => ()
+    }
+    let .Some(names) = item.methods else { fail pi.host.error("not_ready", "Binding not acknowledged") }
+    if req.method >= names.len() { fail protocol("Invalid method index ${req.method}") }
+    let args = unpack(req.args, item.limits)?
+    h.call(item.reference, names[req.method], move args)?
+}

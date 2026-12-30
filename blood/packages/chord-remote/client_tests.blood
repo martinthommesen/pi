@@ -1,0 +1,126 @@
+namespace pi.remote
+
+priv fn connected() -> Client fails { pi.core.Error } {
+    let c = Client {}
+    c.connected(pi.link.Hello { incarnation: SERVER, calls: 1 })?
+    c
+}
+
+priv fn up(mut c: Client, mut s: Server, mut h: pi.host.Host) fails { pi.core.Error } {
+    for m in c.take() { s.handle(mut h, pi.link.read_binary(pi.link.binary(m)?)?)? }
+}
+
+priv fn down(mut c: Client, mut s: Server, mut h: pi.host.Host) fails { pi.core.Error } {
+    s.flush(mut h, 0)?
+    for m in s.take() { c.handle(pi.link.read_binary(pi.link.binary(m)?)?)? }
+}
+
+test "shared references follow on demand, use one call window and disconnect without retrying a call" {
+    let h = host()?
+    let s = remote()?
+    let c = connected()?
+    let a = c.hold(board()?, pi.obj([]), address()?)?
+    let b = c.hold(board()?, pi.obj([]), address()?)?
+    let life = c.watch(a)?
+    let log = c.watch(a, "log")?
+    c.listen(b, ["edit"])?
+    up(mut c, mut s, mut h)?
+    assert pi.count(h.activity(), "references") == 1
+    let object = open_board(mut h)?
+    down(mut c, mut s, mut h)?
+    assert c.status(a) is .Live && c.status(b) is .Live && c.binding(b)?.methods == ["ask", "read"]
+    assert c.next_call(log)? is .Some(.Initial(value)) && value.as_str() == .Some("original")
+    assert c.next_call(life)? is .Some(.Initial(x)) && pi.text(x, "kind") == "loading"
+    assert c.next_call(life)? is .Some(.Value { value: x, .. }) && pi.text(x, "kind") == "live"
+    let doomed = c.call(a, "ask")?
+    let queued = c.call(a, "read")?
+    let ok = c.call(b, "read")?
+    up(mut c, mut s, mut h)?
+    assert invocation(mut h)?.name == "ask" && pi.count(h.activity(), "calls") == 1
+    c.release(a)
+    assert c.next_call(life)? is .Some(.End) && c.next_call(log)? is .Some(.End)
+    assert c.result(doomed) is .Some(.Err(e)) && e.code == "released"
+    assert c.result(queued) is .Some(.Err(e)) && e.code == "released"
+    up(mut c, mut s, mut h)?
+    let current = invocation(mut h)?
+    assert current.name == "read"
+    h.emit(object, "edit", .Str("hello"), 10)?
+    assert h.complete(current.id, .Ok(pi.host.Value { json: .Str("done") }))
+    down(mut c, mut s, mut h)?
+    assert c.result(ok) is .Some(.Ok(value)) && value.json.as_str() == .Some("done")
+    assert c.events(b)[0].at == 10
+    assert (try c.read(b, "log")).is_err()
+    let pending = c.call(b, "ask")?
+    up(mut c, mut s, mut h)?
+    c.disconnected()
+    s.close(mut h)
+    assert c.status(b) is .Loading && c.result(pending) is .Some(.Err(e)) && e.code == "unavailable"
+    assert c.read(b, "name")?.as_str() == .Some("A")
+    c.connected(pi.link.Hello { incarnation: SERVER, calls: 1 })?
+    s = remote()?
+    up(mut c, mut s, mut h)?
+    let other = open_board(mut h)?
+    assert object != other && pi.count(h.activity(), "calls") == 0
+    update(mut h, other, "new")?
+    down(mut c, mut s, mut h)?
+    assert c.read(b, "name")?.as_str() == .Some("new")
+    c.release(b)
+    up(mut c, mut s, mut h)?
+    assert s.origins() == 0 && pi.count(h.activity(), "references") == 0
+    c.close()
+    s.close(mut h)
+    h.close()
+}
+
+priv fn name_base(id: u64) -> pi.link.Bound {
+    pi.link.Bound { hold: id, members: [pi.link.Member { member: 1, value: pi.link.part(.Str("old")) }] }
+}
+
+priv fn patch(id: u64, index: u64, value: str) -> pi.link.State {
+    pi.link.State { hold: id, members: [
+        pi.link.Member { member: index, value: pi.link.part(pi.delta.tuples([pi.delta.replace(.Str(value.clone()))])) },
+    ] }
+}
+
+test "a malformed second entry aborts the entire batch, unknown holds are ignored without opening parts" {
+    let c = connected()?
+    let a = c.hold(board()?, pi.obj([]), address()?)?
+    let b = c.hold(board()?, pi.obj([]), address()?, Caller { private_hold: true })?
+    let first = holder(c, a)?.request.hold
+    let other = holder(c, b)?.request.hold
+    assert first != other
+    c.handle(pi.link.message(.Bound([name_base(first), name_base(other)])))?
+    let corrupt = pi.link.State { hold: 100, members: [pi.link.Member { member: 2, value: pi.link.Part { bytes: [255] } }] }
+    c.handle(pi.link.message(.State([corrupt])))?
+    assert c.status(a) is .Live
+    let batch = pi.link.message(.State([patch(first, 1, "new"), patch(other, 90, "bad")]))
+    assert (try c.handle(batch)).is_err()
+    assert c.status(a) is .Loading && c.read(a, "name")?.as_str() == .Some("old")
+    assert c.read(b, "name")?.as_str() == .Some("old") && c.take().is_empty()
+    c.close()
+}
+
+test "stale follow replies after a stop and restart are skipped until the requested generation" {
+    let c = connected()?
+    let a = c.hold(board()?, pi.obj([]), address()?)?
+    let wire_id = holder(c, a)?.request.hold
+    c.handle(pi.link.message(.Bound([name_base(wire_id)])))?
+    c.follow(a, ["log"])?
+    c.follow(a, [])?
+    c.follow(a, ["log"])?
+    let old = patch(wire_id, 0, "stale")
+    old.fresh = [pi.link.Fresh { member: 0, n: 1 }]
+    c.handle(pi.link.message(.State([old.clone()])))?
+    assert (try c.read(a, "log")).is_err()
+    let next = patch(wire_id, 0, "fresh")
+    next.fresh = [pi.link.Fresh { member: 0, n: 3 }]
+    c.handle(pi.link.message(.State([next.clone()])))?
+    assert c.read(a, "log")?.as_str() == .Some("fresh")
+    let call = c.call(a, "ask")?
+    c.abort(call)
+    assert c.result(call) is .Some(.Err(e)) && e.code == "aborted"
+    c.retry(a)?
+    let key = c.watch(a)?
+    c.stop(key)
+    c.close()
+}

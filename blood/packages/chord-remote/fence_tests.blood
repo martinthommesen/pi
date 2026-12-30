@@ -1,0 +1,41 @@
+namespace pi.remote
+
+priv fn reference(s: Server) -> u64 fails { pi.core.Error } {
+    let .Some(o) = s.origins.get_view(0) else { fail protocol("Missing origin") }
+    let .Some(r) = o.holds.get_view(1) else { fail protocol("Missing hold") }
+    r.reference
+}
+
+priv fn invocation(mut h: pi.host.Host) -> pi.host.Invocation fails { pi.core.Error } {
+    for work in h.take() { if work is .Invoke(req) { return req.clone() } }
+    fail protocol("Missing invocation")
+}
+
+test "each acknowledged grant set selects its own method indexes even with two changes in flight" {
+    let h = host()?
+    let s = remote(.Child, "owner")?
+    recv(mut s, mut h, .Hold(hold(1)?))?
+    let id = reference(s)?
+    let _ = open_board(mut h)?
+    s.flush(mut h, 0)?
+    let _ = s.take()
+    recv(mut s, mut h, .Ack(0))?
+    h.decide(id, .Allow { ticks: [], data: .Null })?
+    let _ = open_board(mut h)?
+    s.flush(mut h, 0)?
+    s.handle(mut h, call(10, 0))?
+    let declined = s.take()
+    assert declined.len() == 2 && declined[1].body is .Error { error: e, .. } && read_error(e)?.code == "forbidden"
+    h.decide(id, .Allow { ticks: ["owner"], data: .Null })?
+    let _ = open_board(mut h)?
+    s.flush(mut h, 0)?
+    recv(mut s, mut h, .Ack(0))?
+    s.handle(mut h, call(11, 0))?
+    assert invocation(mut h)?.name == "ask"
+    recv(mut s, mut h, .Abort(11))?
+    recv(mut s, mut h, .Ack(0))?
+    s.handle(mut h, call(12, 0))?
+    assert invocation(mut h)?.name == "add"
+    s.close(mut h)
+    h.close()
+}

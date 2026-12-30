@@ -1,0 +1,115 @@
+namespace pi.remote
+
+priv fn room(c: Client) -> bool { c.online && (c.window == 0 || c.sent < c.window) }
+
+priv fn pump(mut c: Client) {
+    while room(c) {
+        let .Some(id) = c.waiting.try_remove(0) else { return }
+        let .Some(p) = c.pending.remove(id) else { continue }
+        if std.mem.replace(mut p.frame, Option.None) is .Some(frame) {
+            tell(mut c, .Call(frame))
+            c.sent += 1
+        }
+        c.pending.insert(id, p)
+    }
+}
+
+priv fn finish(mut c: Client, call: u64, move result: Result<pi.host.Value, pi.core.Error>, abort: bool = false) {
+    let .Some(p) = c.pending.remove(call) else { return }
+    if p.frame.is_none() {
+        c.sent -= 1
+        if abort { tell(mut c, .Abort(call)) }
+    } else { c.waiting.retain(|id: u64| -> bool { id != call }) }
+    c.results.insert(call, result)
+}
+
+priv fn reject_calls(mut c: Client, wire_id: u64, id: u64, why: pi.core.Error, queued: bool, abort: bool) {
+    let targets = Vec.new<u64>()
+    for call in c.pending.keys() {
+        let .Some(p) = c.pending.get_view(call) else { continue }
+        if (id != 0 && p.reference != id) || (wire_id != 0 && p.hold != wire_id) || (queued && p.frame.is_none()) { continue }
+        targets.push(call)
+    }
+    targets.sort()
+    while targets.len() > 0 {
+        let .Some(call) = targets.try_remove(targets.len() - 1) else { break }
+        finish(mut c, call, .Err(why.clone()), abort)
+    }
+}
+
+pub fn Client.call(mut c: Client, id: u64, name: str, move args: pi.host.Value = pi.host.Value {}) -> u64 fails { pi.core.Error } {
+    let r = holder(c, id)?
+    match r.status {
+        .Live => ()
+        .Loading => fail loading()
+        .Failed { error: why, .. } | .Ended(why) => fail why.clone()
+    }
+    if !c.online { fail lost() }
+    let .Some(i) = r.contract.find(name) else { fail pi.host.error("invalid/member", name) }
+    if !r.binding.methods.contains(name) { fail pi.host.error("forbidden", "not_granted") }
+    let index = nth(r.binding.methods, name)?
+    let payload = pack(args, false)
+    if r.contract.members[i].args_bytes && payload.segments.is_none() { payload.segments = .Some([]) }
+    let _ = unpack(payload, c.limits)?
+    let hold_id = r.request.hold
+    let call = mint(mut c)
+    let frame = pi.link.Call { call, hold: hold_id, method: index, args: payload }
+    c.pending.insert(call, Waiting { reference: id, hold: hold_id, frame: .Some(frame) })
+    c.waiting.push(call)
+    pump(mut c)
+    call
+}
+
+pub fn Client.abort(mut c: Client, id: u64) {
+    finish(mut c, id, .Err(pi.host.error("aborted", "Call aborted")), true)
+    pump(mut c)
+}
+
+pub fn Client.result(mut c: Client, id: u64) -> Option<Result<pi.host.Value, pi.core.Error>> { c.results.remove(id) }
+
+priv fn unshare(mut c: Client, item: Holder) {
+    if !item.key.is_empty() && c.shares.lookup(item.key) == .Some(item.request.hold) {
+        let _ = c.shares.remove(item.key)
+    }
+}
+
+/// An interrupted call never moves to a new link. The next greeting replays only surviving holds.
+pub fn Client.disconnected(mut c: Client) {
+    c.online = false
+    c.outgoing = []
+    reject_calls(mut c, 0, 0, lost(), false, false)
+    for id in c.holders.keys() {
+        if c.holders.index_of_opt(id) is .Some(i) {
+            c.holders.with_value_mut(i) { mut item =>
+                if !(item.status is .Ended(_)) { item.status = .Loading }
+            }
+        }
+    }
+}
+
+pub fn Client.close(mut c: Client) {
+    c.closed = true
+    c.disconnected()
+    c.holders = Map.new<u64, Holder>()
+    c.shares = Map.new<str, u64>()
+    c.refs = Map.new<u64, Ref>()
+    for id in c.readers.keys() {
+        if c.readers.remove(id) is .Some(r) { c.graph.release(r.source) }
+    }
+}
+
+pub fn Client.release(mut c: Client, id: u64) {
+    let .Some(r) = c.refs.remove(id) else { return }
+    let .Some(item) = c.holders.remove(r.wire) else { return }
+    item.refs.retain(|ref: u64| -> bool { ref != id })
+    if item.refs.is_empty() {
+        if !(item.status is .Ended(_)) { tell(mut c, .Release(r.wire)) }
+        reject_calls(mut c, r.wire, 0, gone(), false, false)
+        unshare(mut c, item)
+    } else {
+        reject_calls(mut c, 0, id, gone(), false, true)
+        refollow(mut c, mut item)
+        c.holders.insert(r.wire, item)
+    }
+    pump(mut c)
+}

@@ -1,0 +1,122 @@
+namespace pi.remote
+
+priv fn part(value: std.json.Value, limits: pi.link.Limits, compress: bool) -> pi.link.Part fails { pi.core.Error } {
+    let encoded = pi.link.part(value, compress)
+    let decoded = if encoded.deflated { value.encode().len } else { encoded.bytes.len() }
+    if encoded.bytes.len() > limits.part || decoded > limits.decoded {
+        fail pi.host.error("too_large", "Value exceeds the connection limits")
+    }
+    encoded
+}
+
+priv fn selected(c: pi.contract.Contract, r: Hold, name: str) -> bool {
+    let .Some(index) = c.find(name) else { return false }
+    !c.members[index].followed || r.followed.contains(name)
+}
+
+priv fn snapshot(mut h: pi.host.Host, id: u64, mut r: Hold, snap: pi.host.Snapshot, compress: bool)
+    -> pi.link.Bound fails { pi.core.Error }
+{
+    let entry = pi.link.Bound { hold: id, granted: snap.binding.indexes.clone() }
+    if r.follows.n != 0 { entry.follows = .Some(r.follows.n) }
+    let c = h.contract(r.name, r.version)?
+    r.replicas = Map.new<str, Sent>()
+    for i in 0..snap.binding.state.len() {
+        let name = snap.binding.state[i]
+        if !selected(c, r, name) { continue }
+        let sent = Sent {}
+        if snap.failures.get_view(name) is .Some(why) {
+            entry.failed.push(pi.link.FailedMember { member: i, error: wire(why) })
+            sent.failed = true
+        } else {
+            sent.value = pi.field(snap.state, name)
+            match try part(sent.value, r.limits, compress) {
+                .Ok(data) => entry.members.push(pi.link.Member { member: i, value: data })
+                .Err(why) => {
+                    entry.failed.push(pi.link.FailedMember { member: i, error: wire(why) })
+                    sent.failed = true
+                }
+            }
+        }
+        r.replicas.insert(name.clone(), sent)
+    }
+    r.phase = "live"
+    r.binding = snap.binding.clone()
+    r.object = snap.object
+    r.revision = snap.revision
+    r.answered = true
+    r.fresh = Map.new<str, u64>()
+    h.listen(r.reference, snap.binding.events.clone())?
+    entry
+}
+
+// The baseline is what was last sent. A full window keeps no intermediate snapshots or encoded deltas.
+priv fn changes(h: pi.host.Host, id: u64, mut r: Hold, snap: pi.host.Snapshot, compress: bool)
+    -> Option<pi.link.State> fails { pi.core.Error }
+{
+    if snap.revision == r.revision && r.fresh.len() == 0 { return .None }
+    let entry = pi.link.State { hold: id }
+    let c = h.contract(r.name, r.version)?
+    for i in 0..r.binding.state.len() {
+        let name = r.binding.state[i]
+        if !selected(c, r, name) { continue }
+        let sent = r.replicas.remove(name) ?? Sent {}
+        let fresh = r.fresh.remove(name)
+        if fresh is .Some(n) { entry.fresh.push(pi.link.Fresh { member: i, n }) }
+        if snap.failures.get_view(name) is .Some(why) {
+            if !sent.failed || fresh.is_some() { entry.failed.push(pi.link.FailedMember { member: i, error: wire(why) }) }
+            sent.failed = true
+        } else {
+            let value = pi.field(snap.state, name)
+            let ops: Vec<pi.delta.Op> = if fresh.is_some() || sent.failed { [pi.delta.replace(value.clone())] } else { pi.delta.diff(sent.value, value) }
+            if !ops.is_empty() {
+                let encoded = sent.encoder.encode(ops)
+                match try part(encoded, r.limits, compress) {
+                    .Ok(data) => {
+                        entry.members.push(pi.link.Member { member: i, value: data })
+                        sent.value = value
+                        sent.failed = false
+                    }
+                    .Err(why) => {
+                        if !sent.failed { entry.failed.push(pi.link.FailedMember { member: i, error: wire(why) }) }
+                        sent.failed = true
+                    }
+                }
+            }
+        }
+        r.replicas.insert(name.clone(), sent)
+    }
+    r.revision = snap.revision
+    if entry.members.is_empty() && entry.failed.is_empty() { return .None }
+    .Some(entry)
+}
+
+priv fn announce(mut s: Server, origin: u64, id: u64, mut r: Hold, state: pi.host.Status, now: u64) -> bool {
+    if state is .Live { return true }
+    let phase = state.value().encode()
+    if phase == r.phase { return true }
+    match state {
+        .Ended(why) => {
+            send(mut s, origin, .Gone { hold: id, error: wire(why) })
+            return false
+        }
+        .Failed { cause, error: why, retry_at } => {
+            let c: pi.link.Cause = match cause {
+                .Broken => .Broken
+                .Denied => .Denied
+                .Transient => .Transient
+                .Waiting => .Waiting
+            }
+            let f = pi.link.Failure { hold: id, cause: c, error: wire(why) }
+            if cause == .Transient { f.retry_in = .Some(retry_at - pi.min(retry_at, now)) }
+            send(mut s, origin, .Failed(f))
+        }
+        .Loading => { if !r.phase.is_empty() { send(mut s, origin, .Loading(id)) } }
+        .Live => ()
+    }
+    r.phase = phase
+    r.object = 0
+    r.wired = false
+    r.replicas = Map.new<str, Sent>()
+    true
+}

@@ -1,0 +1,87 @@
+namespace pi.remote
+
+priv fn protocol(detail: str) -> pi.core.Error { pi.host.error("protocol_error", detail) }
+
+priv fn reason_ok(code: str, reason: str) -> bool {
+    match code {
+        "invalid" => match reason {
+            "args" | "params" | "member" | "host_address" | "reentrant" | "read_after_bulk" | "cycle" => true
+            _ => false
+        }
+        "contract_mismatch" => reason.is_empty() || reason == "updating"
+        "forbidden" => reason.is_empty() || reason == "revoked"
+        "released" => match reason { "" | "ended" | "closed" | "settled" | "version" | "discarded" => true, _ => false }
+        "too_large" => reason.is_empty() || reason == "part"
+        "unavailable" => match reason {
+            "" | "locked" | "park_timeout" | "busy" | "storage_failed" | "undeclared" | "version" | "reload_cycle" => true
+            _ => false
+        }
+        "gone" | "not_ready" | "aborted" => reason.is_empty()
+        _ => false
+    }
+}
+
+pub fn wire(e: pi.core.Error) -> std.json.Value {
+    let code = e.code.clone()
+    let reason = ""
+    match code {
+        "invalid/args" => { code = "invalid"; reason = "args" }
+        "invalid/member" => { code = "invalid"; reason = "member" }
+        "cycle" => { code = "invalid"; reason = "cycle" }
+        "too_large" => reason = "part"
+        "forbidden" => { if e.message == "revoked" { reason = "revoked" } }
+        _ => ()
+    }
+    if !reason_ok(code, reason) { return pi.link.plugin(e.code, e.message) }
+    let body = pi.obj([("code", .Str(code)), ("message", .Str(e.message.clone()))])
+    if !reason.is_empty() { body = pi.extend(move body, [("reason", .Str(reason))]) }
+    pi.obj([("kind", .Str("chord")), ("error", body)])
+}
+
+pub fn read_error(input: std.json.Value) -> pi.core.Error fails { pi.core.Error } {
+    let plugin = pi.text(input, "kind") == "plugin"
+    let e = if plugin { input.clone() } else { pi.field(input, "error") }
+    if !pi.field(e, "code").is_str() || !pi.field(e, "message").is_str() { fail protocol("Invalid error") }
+    let code = pi.text(e, "code")
+    if !plugin {
+        for k in pi.keys(e) {
+            if k != "code" && k != "message" && k != "reason" && k != "details" { fail protocol("Unknown error field") }
+        }
+        let reason = pi.text(e, "reason")
+        if !reason_ok(code, reason) || (pi.has(e, "reason") && reason.is_empty()) { fail protocol("Invalid error reason") }
+        if code == "invalid" { code = "invalid/$reason" }
+    }
+    pi.host.error(code, pi.text(e, "message"))
+}
+
+priv fn unpack(payload: pi.link.Payload, limits: pi.link.Limits) -> pi.host.Value fails { pi.core.Error } {
+    let json = payload.open(limits)?
+    let segments = Vec.new<Vec<u8>>()
+    if payload.segments is .Some(blobs) {
+        let remaining = limits.decoded
+        for bytes in blobs {
+            if bytes.len() > limits.part || bytes.len() > remaining { fail pi.host.error("too_large", "Byte segments exceed limits") }
+            remaining -= bytes.len()
+        }
+        segments = blobs.clone()
+    }
+    pi.host.Value { json, segments }
+}
+
+priv fn pack(value: pi.host.Value, compress: bool) -> pi.link.Payload {
+    let out = pi.link.Payload {}
+    if !value.json.is_null() { out.part = .Some(pi.link.part(value.json, compress)) }
+    if !value.segments.is_empty() { out.segments = .Some(value.segments.clone()) }
+    out
+}
+
+priv fn states(c: pi.contract.Contract) -> Vec<str> {
+    let names = Vec.new<str>()
+    for field in c.members { if field.kind == .State { names.push(field.name.clone()) } }
+    names
+}
+
+priv fn nth(names: Vec<str>, key: str) -> u64 fails { pi.core.Error } {
+    for i in 0..names.len() { if names[i] == key { return i } }
+    fail pi.host.error("invalid/member", key)
+}

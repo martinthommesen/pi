@@ -1,0 +1,98 @@
+namespace pi.remote
+
+priv fn events(mut c: Client, entries: Vec<pi.link.Event>) fails { pi.core.Error } {
+    let deliveries = Vec.new<(u64, pi.host.Event)>()
+    for entry in entries {
+        let .Some(r) = c.holders.get_view(entry.hold) else { continue }
+        if !(r.status is .Live) { continue }
+        if entry.member >= r.binding.events.len() { fail protocol("Event index outside binding") }
+        let name = r.binding.events[entry.member]
+        let data: Option<std.json.Value> = .None
+        for id in r.refs {
+            let .Some(ref) = c.refs.get_view(id) else { continue }
+            if !ref.listens.contains(name) { continue }
+            if data.is_none() {
+                match try entry.value.open(c.limits) {
+                    .Ok(value) => data = .Some(value)
+                    .Err(e) => { if e.code != "too_large" { fail e }; break }
+                }
+            }
+            if data is .Some(value) { deliveries.push((id, pi.host.Event { name: name.clone(), value: value.clone(), at: entry.at })) }
+        }
+    }
+    for delivery in move deliveries {
+        let .Some(r) = c.refs.remove(delivery.0) else { continue }
+        if r.events.len() < c.event_limit { r.events.push(delivery.1.clone()) } else { c.dropped += 1 }
+        c.refs.insert(delivery.0, r)
+    }
+    tell(mut c, .Ack(1))
+}
+
+priv fn transition(mut c: Client, id: u64, move status: pi.host.Status) {
+    let .Some(r) = c.holders.remove(id) else { return }
+    if !(r.status is .Ended(_)) {
+        match status {
+            .Failed { cause, error: why, .. } => {
+                if cause == .Broken { unshare(mut c, r) }
+                reject_calls(mut c, id, 0, why, true, false)
+            }
+            .Ended(why) => {
+                unshare(mut c, r)
+                reject_calls(mut c, id, 0, why, false, false)
+            }
+            .Loading => reject_calls(mut c, id, 0, lost(), true, false)
+            .Live => ()
+        }
+        r.status = status
+    }
+    c.holders.insert(id, r)
+}
+
+priv fn receive(mut c: Client, body: pi.link.Body, now: u64) fails { pi.core.Error } {
+    match body {
+        .Bound(rows) => adopt(mut c, rows, [])?
+        .State(rows) => adopt(mut c, [], rows)?
+        .Event(batch) => events(mut c, batch)?
+        .Result { call, value } => {
+            if !c.pending.contains(call) { return }
+            match try unpack(value, c.limits) {
+                .Ok(reply) => finish(mut c, call, .Ok(reply))
+                .Err(why) => {
+                    if why.code == "too_large" { finish(mut c, call, .Err(why)) }
+                    else { fail why }
+                }
+            }
+        }
+        .Error { call, error: e } => {
+            if c.pending.contains(call) { finish(mut c, call, .Err(read_error(e)?)) }
+        }
+        .Gone { hold, error: e } => {
+            if c.holders.contains(hold) { transition(mut c, hold, .Ended(read_error(e)?)) }
+        }
+        .Loading(id) => transition(mut c, id, .Loading)
+        .Failed(f) => {
+            if !c.holders.contains(f.hold) { return }
+            let cause: pi.host.Cause = match f.cause {
+                .Denied => .Denied
+                .Waiting => .Waiting
+                .Broken => .Broken
+                .Transient => .Transient
+            }
+            let retry_at = if f.retry_in is .Some(delay) { now + delay } else { 0u64 }
+            transition(mut c, f.hold, .Failed { cause, error: read_error(f.error)?, retry_at })
+        }
+        _ => fail protocol("Expected a reply from provider")
+    }
+}
+
+/// Apply one complete provider message and acknowledge it before sending calls for its new binding.
+pub fn Client.handle(mut c: Client, message: pi.link.Message, now: u64 = 0) fails { pi.core.Error } {
+    if !c.online { fail lost() }
+    if message.origin != 0 { c.disconnected(); fail protocol("Wrong reply origin") }
+    if (try receive(mut c, message.body, now)) is .Err(e) {
+        c.disconnected()
+        fail e
+    }
+    pump(mut c)
+    c.flush()?
+}

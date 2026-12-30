@@ -1,0 +1,155 @@
+// Validate every touched member before adopting any of the message. One bad delta cannot partially advance a view.
+namespace pi.remote
+
+priv fn slot(binding: pi.contract.Binding, index: u64, mut seen: Set<u64>) -> str fails { pi.core.Error } {
+    if index >= binding.state.len() || seen.contains(index) { fail protocol("Repeated or unknown state member $index") }
+    seen.insert(index)
+    binding.state[index].clone()
+}
+
+priv fn follows(r: Holder, name: str) -> bool {
+    if r.contract.find(name) is .Some(i) { return r.contract.members[i].followed }
+    false
+}
+
+priv fn current(r: Holder, name: str, sequence: u64) -> bool {
+    if !follows(r, name) { return true }
+    let .Some(since) = r.follows.lookup(name) else { return false }
+    since <= sequence
+}
+
+priv fn prepare_bound(mut r: Holder, row: pi.link.Bound, limits: pi.link.Limits) fails { pi.core.Error } {
+    let seen = Set.new<u64>()
+    let sequence = if row.follows is .Some(n) { n } else { 0u64 }
+    if sequence > r.sequence { fail protocol("Future follow set") }
+    let .Ok(binding) = try r.contract.binding(row.granted.clone()) else { fail protocol("Impossible grant set") }
+    let values = Map.new<str, Replica>()
+    for entry in row.members {
+        let name = slot(binding, entry.member, mut seen)?
+        if current(r, name, sequence) {
+            let value = entry.value.open(limits)?
+            values.insert(name, Replica { value: .Some(value), fresh: false })
+        }
+    }
+    for entry in row.failed {
+        let name = slot(binding, entry.member, mut seen)?
+        if current(r, name, sequence) {
+            let e = read_error(entry.error)?
+            values.insert(name, Replica { failure: .Some(e), fresh: false })
+        }
+    }
+    for name in binding.state {
+        if follows(r, name) {
+            if r.follows.contains(name) && !values.contains(name) { values.insert(name.clone(), Replica {}) }
+        } else if !values.contains(name) { fail protocol("Missing $name in snapshot") }
+    }
+    r.binding = binding
+    r.replicas = values
+    r.revision += 1
+    r.status = .Live
+}
+
+priv fn accepts_frame(r: Holder, name: str, n: Option<u64>) -> bool fails { pi.core.Error } {
+    if !follows(r, name) {
+        if n.is_some() { fail protocol("Unexpected fresh mark on $name") }
+        return true
+    }
+    let .Some(since) = r.follows.lookup(name) else { return false }
+    if n is .Some(sequence) {
+        if sequence > r.sequence { fail protocol("Future follow sequence") }
+        return sequence >= since
+    }
+    if r.replicas.get_view(name) is .Some(s) { return !s.fresh }
+    false
+}
+
+priv fn apply_delta(mut replica: Replica, encoded: std.json.Value, fresh: bool) fails { pi.core.Error } {
+    let .Ok(ops) = try replica.decoder.decode(encoded) else { fail protocol("Malformed state ops") }
+    if (fresh || replica.failure.is_some() || replica.value.is_none()) && (ops.is_empty() || !(ops[0].edit is .Replace(_))) {
+        fail protocol("New or recovered replica needs a base")
+    }
+    let base = std.mem.replace(mut replica.value, Option.None) ?? std.json.Value.Null
+    let .Ok(next) = try pi.delta.apply_owned(move base, ops) else { fail protocol("State delta does not fit its base") }
+    replica.failure = .None
+    replica.fresh = false
+    replica.value = .Some(next)
+}
+
+priv fn prepare_state(mut r: Holder, row: pi.link.State, limits: pi.link.Limits) fails { pi.core.Error } {
+    let seen = Set.new<u64>()
+    let fresh = Map.new<u64, u64>()
+    let retired = Set.new<u64>()
+    for mark in row.fresh {
+        if fresh.contains(mark.member) { fail protocol("Duplicate fresh marker") }
+        fresh.insert(mark.member, mark.n)
+    }
+    for index in row.retired {
+        if index >= r.binding.state.len() || retired.contains(index) { fail protocol("Invalid retirement") }
+        retired.insert(index)
+    }
+    for entry in row.members {
+        let name = slot(r.binding, entry.member, mut seen)?
+        let n = fresh.remove(entry.member)
+        if !accepts_frame(r, name, n)? { continue }
+        let replica = r.replicas.remove(name) ?? Replica {}
+        apply_delta(mut replica, entry.value.open(limits)?, n.is_some())?
+        if retired.contains(entry.member) { replica.retirement = r.revision + 1 }
+        r.replicas.insert(name, replica)
+    }
+    for entry in row.failed {
+        let name = slot(r.binding, entry.member, mut seen)?
+        let n = fresh.remove(entry.member)
+        if !accepts_frame(r, name, n)? { continue }
+        let replica = r.replicas.remove(name) ?? Replica {}
+        replica.failure = .Some(read_error(entry.error)?)
+        replica.fresh = false
+        r.replicas.insert(name, replica)
+    }
+    if fresh.len() != 0 { fail protocol("Missing fresh state") }
+    for index in row.retired {
+        if !seen.contains(index) && r.replicas.index_of_opt(r.binding.state[index]) is .Some(i) {
+            let revision = r.revision + 1
+            r.replicas.with_value_mut(i) { mut x => x.retirement = revision }
+        }
+    }
+    r.revision += 1
+}
+
+priv fn adopt(mut c: Client, binds: Vec<pi.link.Bound>, updates: Vec<pi.link.State>) fails { pi.core.Error } {
+    let staged = Map.new<u64, Holder>()
+    for row in binds {
+        let .Some(r) = c.holders.lookup(row.hold) else { continue }
+        if r.status is .Ended(_) { continue }
+        if staged.contains(row.hold) { fail protocol("Duplicate hold in binding") }
+        if (try prepare_bound(mut r, row, c.limits)) is .Err(e) {
+            if e.code != "too_large" { fail e }
+            r.status = .Failed { cause: .Broken, error: e, retry_at: 0 }
+        }
+        staged.insert(row.hold, r)
+    }
+    for row in updates {
+        let .Some(r) = c.holders.lookup(row.hold) else { continue }
+        if !(r.status is .Live) { continue }
+        if staged.contains(row.hold) { fail protocol("Duplicate hold in state") }
+        if (try prepare_state(mut r, row, c.limits)) is .Err(e) {
+            if e.code != "too_large" { fail e }
+            let .Some(prior) = c.holders.lookup(row.hold) else { continue }
+            r = prior
+            r.status = .Failed { cause: .Broken, error: e, retry_at: 0 }
+        }
+        staged.insert(row.hold, r)
+    }
+    for id in staged.keys() {
+        let .Some(r) = staged.remove(id) else { continue }
+        if r.status is .Failed { error: why, .. } {
+            reject_calls(mut c, id, 0, why, false, false)
+            tell(mut c, .Release(id))
+            unshare(mut c, r)
+        } else if !binds.is_empty() {
+            // A queued call still carries the old method index. It cannot cross this acknowledgement.
+            reject_calls(mut c, id, 0, lost(), true, false)
+        }
+        c.holders.insert(id, r)
+    }
+    tell(mut c, .Ack(0))
+}

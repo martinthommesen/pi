@@ -1,0 +1,112 @@
+// One bidirectional transport can both serve local objects and bind a remote host.
+namespace pi.remote
+
+pub struct Endpoint {
+    channel: pi.link.Channel,
+    server: Server,
+    client: Client,
+    priv closed: bool = false,
+}
+
+/// Attach a peer whose principal and role were established by the application before opening the link.
+pub fn attach(incarnation: str, now: u64, move address: pi.contract.Address, move peer: Peer, codec: pi.link.Codec = .Binary)
+    -> Endpoint fails { pi.core.Error }
+{
+    let client = Client { limits: peer.limits }
+    let channel = pi.link.start(incarnation, now, pi.link.Options { trusted: peer.trusted, calls: peer.calls, codec })?
+    Endpoint { channel, client, server: serve(move address, move peer) }
+}
+
+pub fn Endpoint.close(mut e: Endpoint, mut h: pi.host.Host, reason: pi.link.Close = .Local) {
+    if e.closed { return }
+    e.closed = true
+    e.channel.close(reason)
+    e.server.close(mut h)
+    e.client.disconnected()
+}
+
+pub fn Endpoint.closed(e: Endpoint) -> bool { e.closed }
+
+pub fn request(body: pi.link.Body) -> bool {
+    match body {
+        .Hold(_) | .Release(_) | .Call(_) | .Abort(_) | .Follow { .. } | .Retry { .. } | .Ack(_) |
+        .Revoke(_) | .Closed | .Principal { .. } => true
+        _ => false
+    }
+}
+
+priv fn process(mut e: Endpoint, mut h: pi.host.Host, move frame: Vec<u8>, now: u64) fails { pi.core.Error } {
+    let greeting = e.channel.status is .Greeting
+    if e.channel.receive(move frame, now)? is .Some(m) {
+        if request(m.body) { e.server.handle(mut h, m)? }
+        else { e.client.handle(m, now)? }
+    }
+    if greeting && e.channel.status is .Open(peer) {
+        e.server.peer.incarnation = peer.incarnation.clone()
+        e.client.connected(peer)?
+    }
+}
+
+/// Process the full frame before receiving the next one. The caller can drain object work between frames.
+pub fn Endpoint.receive(mut e: Endpoint, mut h: pi.host.Host, move frame: Vec<u8>, now: u64) fails { pi.core.Error } {
+    if e.closed { fail gone() }
+    if (try process(mut e, mut h, move frame, now)) is .Err(why) {
+        e.close(mut h, .Protocol)
+        fail why
+    }
+}
+
+pub fn Endpoint.flush(mut e: Endpoint, mut h: pi.host.Host, now: u64, paused: u64 = 0) -> Vec<Vec<u8>> fails { pi.core.Error } {
+    if e.closed { return [] }
+    e.channel.tick(now, paused)?
+    if e.channel.status is .Closed(reason) {
+        e.close(mut h, reason)
+        return []
+    }
+    if (try e.server.flush(mut h, now)) is .Err(why) {
+        e.close(mut h, .Protocol)
+        fail why
+    }
+    for msg in e.server.take() { e.channel.send(msg)? }
+    for msg in e.client.take() { e.channel.send(msg)? }
+    e.channel.take()
+}
+
+// The byte-stream adapter is for pipes and files. A WebSocket already carries one message per frame.
+pub struct Packets {
+    limit: u64 = 67108864,
+    priv data: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv at: u64 = 0,
+}
+
+pub fn Packets.new(limit: u64 = 67108864) -> Packets { Packets { limit } }
+
+pub fn packet(bytes: [u8], limit: u64 = 67108864) -> Vec<u8> fails { pi.core.Error } {
+    if bytes.len == 0 || bytes.len > limit || bytes.len > 4294967295 { fail protocol("Invalid packet size") }
+    let out = std.bytes.Bytes.with_capacity(bytes.len + 4)
+    out.push_u32_be(bytes.len.to_u32())
+    out.push_bytes(bytes)
+    out.into_vec()
+}
+
+pub fn Packets.feed(mut p: Packets, chunk: [u8]) {
+    if p.at > 0 { p.data.consume(p.at); p.at = 0 }
+    p.data.push_bytes(chunk)
+}
+
+pub fn Packets.next(mut p: Packets) -> Option<Vec<u8>> fails { pi.core.Error } {
+    let bytes = p.data.view_of()
+    let start = p.at
+    if bytes.len - start < 4 { return .None }
+    let n = std.bytes.load_u32_be(bytes, start).to_u64()
+    if n == 0 || n > p.limit { fail protocol("Invalid incoming packet size $n") }
+    let end = start + 4 + n
+    if bytes.len < end { return .None }
+    let frame = std.slice.to_vec(bytes[start + 4..end])
+    p.at = end
+    .Some(frame)
+}
+
+pub fn Packets.finish(p: Packets) fails { pi.core.Error } {
+    if p.data.len() != p.at { fail protocol("Truncated packet") }
+}

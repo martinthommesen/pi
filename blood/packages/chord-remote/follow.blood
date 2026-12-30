@@ -1,0 +1,72 @@
+namespace pi.remote
+
+priv fn refollow(mut c: Client, mut item: Holder) {
+    if item.status is .Ended(_) { return }
+    let names = Set.new<str>()
+    for id in item.refs {
+        if c.refs.get_view(id) is .Some(ref) { for name in ref.follows { names.insert(name.clone()) } }
+    }
+    for key in c.readers.keys() {
+        let .Some(w) = c.readers.get_view(key) else { continue }
+        if !item.refs.contains(w.reference) { continue }
+        if item.contract.find(w.name) is .Some(i) && item.contract.members[i].followed { names.insert(w.name.clone()) }
+    }
+    let keys = states(item.contract)
+    let changed = false
+    let members = Vec.new<u64>()
+    for i in 0..keys.len() {
+        let name = keys[i]
+        if names.contains(name) {
+            members.push(i)
+            if item.follows.contains(name) { continue }
+            item.follows.insert(name.clone(), item.sequence + 1)
+            changed = true
+        } else if item.follows.remove(name).is_some() {
+            let _ = item.replicas.remove(name)
+            changed = true
+        }
+    }
+    if !changed { return }
+    item.sequence += 1
+    let set = pi.link.FollowSet { members, n: item.sequence }
+    item.request.follows = .Some(set.clone())
+    tell(mut c, .Follow { hold: item.request.hold, follows: set })
+}
+
+priv fn adjust(mut c: Client, id: u64) {
+    let .Some(r) = c.refs.get_view(id) else { return }
+    let key = r.wire
+    let .Some(item) = c.holders.remove(key) else { return }
+    refollow(mut c, mut item)
+    c.holders.insert(key, item)
+}
+
+pub fn Client.follow(mut c: Client, id: u64, move names: Vec<str>) fails { pi.core.Error } {
+    let r = holder(c, id)?
+    for name in names {
+        let .Some(i) = r.contract.find(name) else { fail pi.host.error("invalid/member", name) }
+        if !r.contract.members[i].followed { fail pi.host.error("invalid/member", name) }
+    }
+    let .Some(ref) = c.refs.remove(id) else { fail gone() }
+    ref.follows = names
+    c.refs.insert(id, ref)
+    adjust(mut c, id)
+}
+
+pub fn Client.listen(mut c: Client, id: u64, move names: Vec<str>) fails { pi.core.Error } {
+    let r = holder(c, id)?
+    for name in names {
+        let .Some(i) = r.contract.find(name) else { fail pi.host.error("invalid/member", name) }
+        if r.contract.members[i].kind != .Event { fail pi.host.error("invalid/member", name) }
+    }
+    let .Some(ref) = c.refs.remove(id) else { fail gone() }
+    ref.listens = names
+    c.refs.insert(id, ref)
+}
+
+pub fn Client.events(mut c: Client, id: u64) -> Vec<pi.host.Event> {
+    let .Some(ref) = c.refs.remove(id) else { return [] }
+    let out = std.mem.replace(mut ref.events, Vec.new<pi.host.Event>())
+    c.refs.insert(id, ref)
+    out
+}

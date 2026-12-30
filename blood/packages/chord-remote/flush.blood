@@ -1,0 +1,137 @@
+namespace pi.remote
+
+priv fn emit_events(mut s: Server, mut h: pi.host.Host, mut o: Origin) {
+    let events = Vec.new<pi.link.Event>()
+    for id in o.holds.keys() {
+        let .Some(item) = o.holds.get_view(id) else { continue }
+        if item.binding.events.is_empty() { continue }
+        let (batch, dropped) = h.events(item.reference)
+        s.dropped += dropped
+        for event in batch {
+            if o.events >= s.peer.event_window || item.phase != "live" { s.dropped += 1; continue }
+            let .Ok(i) = try nth(item.binding.events, event.name) else { continue }
+            let .Ok(data) = try part(event.value, item.limits, s.peer.compress) else { s.dropped += 1; continue }
+            events.push(pi.link.Event { hold: id, member: i, at: event.at, value: data })
+        }
+    }
+    if !events.is_empty() {
+        events.sort_by { a, b => a.at.cmp(b.at) }
+        send(mut s, o.id, .Event(events))
+        o.events += 1
+    }
+}
+
+priv fn replies(mut s: Server, mut h: pi.host.Host, mut o: Origin) -> Vec<pi.link.Body> {
+    let out = Vec.new<pi.link.Body>()
+    let ids = o.calls.keys()
+    ids.sort()
+    for call in ids {
+        let .Some(c) = o.calls.get_view(call) else { continue }
+        let .Some(result) = h.result(c.token) else { continue }
+        match result {
+            .Ok(value) => {
+                let data = pack(value, s.peer.compress)
+                let limits = if o.holds.get_view(c.hold) is .Some(item) { item.limits } else { s.peer.limits }
+                if (try unpack(data, limits)) is .Err(why) { out.push(.Error { call, error: wire(why) }) }
+                else { out.push(.Result { call, value: data }) }
+            }
+            .Err(e) => out.push(.Error { call, error: wire(e) })
+        }
+        let _ = o.calls.remove(call)
+    }
+    out
+}
+
+priv struct Batch {
+    bindings: Vec<u64> = [],
+    states: Vec<u64> = [],
+    answer: bool = false,
+}
+
+priv fn collect(mut s: Server, mut h: pi.host.Host, mut o: Origin, now: u64) -> Batch fails { pi.core.Error } {
+    let batch = Batch {}
+    let ids = o.holds.keys()
+    ids.sort()
+    for id in ids {
+        wire_follow(mut o, mut h, id)?
+        let .Some(r) = o.holds.remove(id) else { continue }
+        let status = h.status(r.reference)
+        let keep = announce(mut s, o.id, id, mut r, status, now)
+        if status is .Live {
+            let (object, revision) = h.stamp(r.reference)?
+            if r.object != object {
+                if !r.answered { batch.answer = true }
+                batch.bindings.push(id)
+            } else if r.revision != revision || r.fresh.len() > 0 { batch.states.push(id) }
+        }
+        o.holds.insert(id, r)
+        if !keep { release(mut h, mut o, id) }
+    }
+    batch
+}
+
+priv fn bind_batch(mut s: Server, mut h: pi.host.Host, mut o: Origin, ids: Vec<u64>) fails { pi.core.Error } {
+    let entries = Vec.new<pi.link.Bound>()
+    let fence = Fence {}
+    for id in ids {
+        let .Some(r) = o.holds.get_view(id) else { continue }
+        let snap = h.snapshot(r.reference)?
+        let .Some(item) = o.holds.remove(id) else { continue }
+        let result = try snapshot(mut h, id, mut item, snap, s.peer.compress)
+        o.holds.insert(id, item)
+        let .Ok(entry) = result else { fail protocol("Invalid snapshot") }
+        entries.push(entry)
+        fence.methods.insert(id, snap.binding.methods.clone())
+    }
+    if entries.is_empty() { return }
+    send(mut s, o.id, .Bound(entries))
+    o.flying.push(fence)
+    o.turn = false
+}
+
+priv fn state_batch(mut s: Server, h: pi.host.Host, mut o: Origin, ids: Vec<u64>) fails { pi.core.Error } {
+    let entries = Vec.new<pi.link.State>()
+    for id in ids {
+        let .Some(r) = o.holds.get_view(id) else { continue }
+        let snap = h.snapshot(r.reference)?
+        let .Some(item) = o.holds.remove(id) else { continue }
+        let result = try changes(h, id, mut item, snap, s.peer.compress)
+        o.holds.insert(id, item)
+        match result {
+            .Err(e) => fail e
+            .Ok(entry) => { if entry is .Some(data) { entries.push(data) } }
+        }
+    }
+    if entries.is_empty() { return }
+    send(mut s, o.id, .State(entries))
+    o.flying.push(Fence {})
+    o.turn = true
+}
+
+priv fn flush_origin(mut s: Server, mut h: pi.host.Host, mut o: Origin, now: u64) fails { pi.core.Error } {
+    let batch = collect(mut s, mut h, mut o, now)?
+    let answers = replies(mut s, mut h, mut o)
+    let urgent = batch.answer || !answers.is_empty()
+    if o.turn && !urgent {
+        if o.flying.len() < 2 { bind_batch(mut s, mut h, mut o, batch.bindings)? }
+        if o.flying.len() < 2 { state_batch(mut s, h, mut o, batch.states)? }
+    } else {
+        if urgent || o.flying.len() < 2 { state_batch(mut s, h, mut o, batch.states)? }
+        if batch.answer || o.flying.len() < 2 { bind_batch(mut s, mut h, mut o, batch.bindings)? }
+    }
+    for answer in move answers { send(mut s, o.id, move answer) }
+    emit_events(mut s, mut h, mut o)
+}
+
+/// Flush once per batch of host work. An answer passes a full window, after the state its call changed.
+pub fn Server.flush(mut s: Server, mut h: pi.host.Host, now: u64) fails { pi.core.Error } {
+    for id in s.origins.keys() {
+        let .Some(o) = s.origins.remove(id) else { continue }
+        if (try flush_origin(mut s, mut h, mut o, now)) is .Err(e) {
+            end(mut h, mut o)
+            s.close(mut h)
+            fail e
+        }
+        save(mut s, move o)
+    }
+}

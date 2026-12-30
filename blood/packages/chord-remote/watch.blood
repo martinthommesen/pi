@@ -1,0 +1,58 @@
+namespace pi.remote
+
+priv fn prepare(c: Client, mut reader: Reader) -> Option<pi.state.Write> {
+    let .Ok(item) = try holder(c, reader.reference) else { return .None }
+    let source = reader.source
+    if reader.name.is_empty() { return .Some(pi.state.set(source, item.status.value())) }
+    if item.status is .Ended(_) { return .None }
+    match try c.read(reader.reference, reader.name) {
+        .Err(why) => .Some(pi.state.failed(source, why))
+        .Ok(value) => {
+            if item.replicas.get_view(reader.name) is .Some(replica) && replica.retirement > reader.retirement {
+                reader.retirement = replica.retirement
+                return .Some(pi.state.retire(source, value))
+            }
+            .Some(pi.state.set(source, value))
+        }
+    }
+}
+
+pub fn Client.watch(mut c: Client, id: u64, name: str = "") -> u64 fails { pi.core.Error } {
+    let r = holder(c, id)?
+    if !name.is_empty() {
+        let .Some(index) = r.contract.find(name) else { fail pi.host.error("invalid/member", name) }
+        if r.contract.members[index].kind != .State { fail pi.host.error("invalid/member", name) }
+        if r.status is .Ended(e) { fail e.clone() }
+    }
+    let source = c.graph.replica()
+    let reader = Reader { reference: id, name: name.clone(), source }
+    if prepare(c, mut reader) is .Some(change) { c.graph.commit([change])? }
+    let key = c.graph.watch(source)?
+    c.readers.insert(key, reader)
+    adjust(mut c, id)
+    key
+}
+
+pub fn Client.flush(mut c: Client) fails { pi.core.Error } {
+    let writes = Vec.new<pi.state.Write>()
+    for key in c.readers.keys() {
+        let .Some(r) = c.readers.remove(key) else { continue }
+        if prepare(c, mut r) is .Some(w) {
+            writes.push(w)
+            c.readers.insert(key, r)
+        } else { c.graph.release(r.source) }
+    }
+    c.graph.commit(move writes)?
+}
+
+pub fn Client.next_call(mut c: Client, key: u64) -> Option<pi.state.Delivery> fails { pi.core.Error } {
+    c.flush()?
+    c.graph.next_call(key)?
+}
+
+pub fn Client.stop(mut c: Client, key: u64) {
+    c.graph.stop(key)
+    let .Some(r) = c.readers.remove(key) else { return }
+    c.graph.release(r.source)
+    adjust(mut c, r.reference)
+}

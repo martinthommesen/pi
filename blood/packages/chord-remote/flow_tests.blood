@@ -1,0 +1,76 @@
+namespace pi.remote
+
+priv fn update(mut h: pi.host.Host, object: u64, name: str) fails { pi.core.Error } {
+    h.publish(object, pi.obj([("name", .Str(name.clone()))]))?
+}
+
+test "a full state window coalesces into the acknowledged stream and a call answer cannot overtake its write" {
+    let h = host()?
+    let s = remote()?
+    recv(mut s, mut h, .Hold(hold(1)?))?
+    let a = open_board(mut h)?
+    s.flush(mut h, 0)?
+    let _ = s.take()
+    recv(mut s, mut h, .Ack(0))?
+    for v in ["AB", "ABC", "ABCD", "ABCDE"] {
+        update(mut h, a, v)?
+        s.flush(mut h, 0)?
+    }
+    let first = s.take()
+    assert first.len() == 2
+    let state = std.json.Value.Str("A")
+    let dec = pi.delta.Decoder.new()
+    for frame in first {
+        let .State(rows) = frame.body else { assert false; return }
+        state = pi.delta.apply(state, dec.decode(rows[0].members[0].value.open()?)?)?
+    }
+    assert state.as_str() == .Some("ABC")
+    recv(mut s, mut h, .Ack(0))?
+    s.flush(mut h, 0)?
+    let .State(rows) = s.take()[0].body else { assert false; return }
+    state = pi.delta.apply(state, dec.decode(rows[0].members[0].value.open()?)?)?
+    assert state.as_str() == .Some("ABCDE")
+    s.handle(mut h, call(17, 0))?
+    let request = invocation(mut h)?
+    update(mut h, a, "answered")?
+    assert h.complete(request.id, .Ok(pi.host.Value { json: .Bool(true) }))
+    s.flush(mut h, 0)?
+    let frames = s.take()
+    assert frames.len() == 2 && frames[0].body is .State(_) && frames[1].body is .Result { call: 17, .. }
+    s.close(mut h)
+    h.close()
+}
+
+test "event tickets are independent, each new follow starts with a fresh root, and failures recover in place" {
+    let h = host()?
+    let s = remote()?
+    recv(mut s, mut h, .Hold(hold(1)?))?
+    let a = open_board(mut h)?
+    s.flush(mut h, 0)?
+    let _ = s.take()
+    recv(mut s, mut h, .Follow { hold: 1, follows: pi.link.FollowSet { members: [0], n: 3 } })?
+    h.emit(a, "edit", .Str("first"), 1)?
+    s.flush(mut h, 0)?
+    let first = s.take()
+    assert first.len() == 2 && first[1].body is .Event(_)
+    let .State(entries) = first[0].body else { assert false; return }
+    assert entries[0].fresh[0].n == 3 && entries[0].members[0].value.open()?.encode() == r#"[["r","original"]]"#
+    h.emit(a, "edit", .Str("second"), 2)?
+    h.fail_member(a, "log", pi.host.error("offline", "busy"))?
+    s.flush(mut h, 0)?
+    assert s.dropped == 1 && s.take().is_empty()
+    recv(mut s, mut h, .Ack(1))?
+    h.emit(a, "edit", .Str("third"), 3)?
+    s.flush(mut h, 0)?
+    let third = s.take()
+    assert third.len() == 1 && third[0].body is .Event(_)
+    recv(mut s, mut h, .Ack(0))?
+    s.flush(mut h, 0)?
+    assert s.take()[0].body is .State(rows) && rows[0].failed.len() == 1
+    recv(mut s, mut h, .Ack(0))?
+    h.publish(a, pi.obj([("log", .Str("healed"))]))?
+    s.flush(mut h, 0)?
+    assert s.take()[0].body is .State(rows) && rows[0].members[0].value.open()?.encode() == r#"[["r","healed"]]"#
+    s.close(mut h)
+    h.close()
+}

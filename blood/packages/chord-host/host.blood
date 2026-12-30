@@ -84,7 +84,7 @@ pub fn Host.status(h: Host, id: u64) -> Status {
     let .Some(r) = h.references.get_view(id) else { return .Ended(released()) }
     if r.identity.is_empty() { return r.pending.clone() }
     let .Some(o) = h.objects.get_view(r.identity) else { return .Ended(released()) }
-    if o.status is .Live && (try projection(h, r, o)) is .Err(e) { return failed(.Waiting, e) }
+    if o.status is .Live && !r.adapter.mappings.is_empty() && (try projection(h, r, o)) is .Err(e) { return failed(.Waiting, e) }
     o.status.clone()
 }
 

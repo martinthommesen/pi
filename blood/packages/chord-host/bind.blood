@@ -123,6 +123,12 @@ priv fn visible(o: Object) -> std.json.Value {
     pi.obj(move fields)
 }
 
+/// Inspect the current attempt and revision without cloning state for idle peers.
+pub fn Host.stamp(h: Host, id: u64) -> (u64, u64) fails { pi.core.Error } {
+    let o = live(h, id)?
+    (o.id, o.revision)
+}
+
 pub fn Host.snapshot(h: Host, id: u64) -> Snapshot fails { pi.core.Error } {
     let o = live(h, id)?
     let r = reference(h, id)?

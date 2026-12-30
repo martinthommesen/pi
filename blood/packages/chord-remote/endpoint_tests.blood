@@ -1,0 +1,38 @@
+namespace pi.remote
+
+priv fn exchange(mut a: Endpoint, mut client: pi.host.Host, mut b: Endpoint, mut server: pi.host.Host) fails { pi.core.Error } {
+    let input = Packets {}
+    for frame in a.flush(mut client, 1)? {
+        let bytes = packet(frame.view_of())?
+        for i in 0..bytes.len() {
+            input.feed(bytes.view_of()[i..i + 1])
+            if input.next()? is .Some(data) { b.receive(mut server, move data, 1)? }
+        }
+        input.finish()?
+    }
+}
+
+test "endpoint frames handle fragmentation, simultaneous greeting and peer timeout" {
+    let h = host()?
+    let c = pi.host.create(pi.host.Options { incarnation: TAB })
+    let s = attach(SERVER, 0, address()?, Peer { role: .Child, principal: user("guest"), incarnation: "" })?
+    let t = attach(TAB, 0, address()?, Peer { role: .Parent, principal: user("server"), incarnation: "" })?
+    let id = t.client.hold(board()?, pi.obj([]), address()?)?
+    exchange(mut t, mut c, mut s, mut h)?
+    exchange(mut s, mut h, mut t, mut c)?
+    exchange(mut t, mut c, mut s, mut h)?
+    let _ = open_board(mut h)?
+    exchange(mut s, mut h, mut t, mut c)?
+    assert t.client.status(id) is .Live
+    exchange(mut t, mut c, mut s, mut h)?
+    assert s.flush(mut h, 31000)?.is_empty() && s.closed()
+    assert pi.count(h.activity(), "references") == 0
+    t.close(mut c)
+    h.close()
+    c.close()
+    let incomplete = Packets { limit: 10 }
+    incomplete.feed([0, 0])
+    assert (try incomplete.finish()).is_err()
+    incomplete.feed([0, 11])
+    assert (try incomplete.next()).is_err()
+}

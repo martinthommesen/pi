@@ -1,0 +1,165 @@
+// A path survives link replacement. Equivalent local references share one wire hold, never a call.
+namespace pi.remote
+
+pub struct Client {
+    limits: pi.link.Limits = pi.link.Limits {},
+    event_limit: u64 = 1024,
+    priv next: u64 = 1,
+    priv window: u64 = 0,
+    priv online: bool = false,
+    priv closed: bool = false,
+    priv outgoing: Vec<pi.link.Message> = [],
+    priv shares: Map<str, u64> = Map.new<str, u64>(),
+    priv holders: Map<u64, Holder> = Map.new<u64, Holder>(),
+    priv refs: Map<u64, Ref> = Map.new<u64, Ref>(),
+    priv pending: Map<u64, Waiting> = Map.new<u64, Waiting>(),
+    priv waiting: Vec<u64> = [],
+    priv sent: u64 = 0,
+    priv results: Map<u64, Result<pi.host.Value, pi.core.Error>> = Map.new<u64, Result<pi.host.Value, pi.core.Error>>(),
+    priv graph: pi.state.Graph = pi.state.Graph.new(),
+    priv readers: Map<u64, Reader> = Map.new<u64, Reader>(),
+    dropped: u64 = 0,
+}
+
+pub struct Caller {
+    principal: std.json.Value = .Null,
+    incarnation: str = "",
+    chain: Option<Vec<str>> = .None,
+    private_hold: bool = false,
+}
+
+priv struct Holder {
+    key: str,
+    request: pi.link.Hold,
+    contract: pi.contract.Contract,
+    refs: Vec<u64> = [],
+    binding: pi.contract.Binding = pi.contract.Binding {},
+    status: pi.host.Status = .Loading,
+    replicas: Map<str, Replica> = Map.new<str, Replica>(),
+    follows: Map<str, u64> = Map.new<str, u64>(),
+    sequence: u64 = 0,
+    revision: u64 = 0,
+}
+
+priv struct Replica {
+    value: Option<std.json.Value> = .None,
+    failure: Option<pi.core.Error> = .None,
+    decoder: pi.delta.Decoder = pi.delta.Decoder.new(),
+    fresh: bool = true,
+    retirement: u64 = 0,
+}
+
+priv struct Ref {
+    wire: u64,
+    follows: Vec<str> = [],
+    listens: Vec<str> = [],
+    events: Vec<pi.host.Event> = [],
+}
+
+priv struct Waiting {
+    reference: u64,
+    hold: u64,
+    frame: Option<pi.link.Call>,
+}
+
+priv struct Reader {
+    reference: u64,
+    name: str,
+    source: u64,
+    retirement: u64 = 0,
+}
+
+priv fn mint(mut c: Client) -> u64 {
+    let id = c.next
+    c.next += 1
+    id
+}
+
+priv fn gone() -> pi.core.Error { pi.host.error("released", "Reference released") }
+priv fn lost() -> pi.core.Error { pi.host.error("unavailable", "Connection unavailable") }
+priv fn loading() -> pi.core.Error { pi.host.error("not_ready", "Waiting for a snapshot") }
+
+priv fn holder(c: Client, ref: u64) -> view Holder from { c } fails { pi.core.Error } {
+    let .Some(r) = c.refs.get_view(ref) else { fail gone() }
+    let .Some(item) = c.holders.get_view(r.wire) else { fail gone() }
+    item
+}
+
+priv fn tell(mut c: Client, move body: pi.link.Body) {
+    if c.online { c.outgoing.push(pi.link.message(move body)) }
+}
+
+pub fn Client.take(mut c: Client) -> Vec<pi.link.Message> {
+    std.mem.replace(mut c.outgoing, Vec.new<pi.link.Message>())
+}
+
+pub fn Client.hold(mut c: Client, contract: pi.contract.Contract, params: std.json.Value, address: pi.contract.Address,
+    move caller: Caller = Caller {}) -> u64 fails { pi.core.Error }
+{
+    if c.closed { fail gone() }
+    if !contract.remote { fail pi.host.error("invalid/args", "Expected a remote object") }
+    let params_key = contract.params.key(params)?
+    let key = if caller.private_hold || caller.chain.is_some() { "" } else {
+        pi.contract.join([
+            contract.name.clone(), "${contract.version}", contract.fingerprint.clone(), params_key,
+            address.key.clone(), pi.host.canonical(caller.principal), caller.incarnation.clone(),
+        ])
+    }
+    let ref = mint(mut c)
+    if !key.is_empty() && c.shares.lookup(key) is .Some(id) && c.holders.index_of_opt(id) is .Some(i) {
+        c.holders.with_value_mut(i) { mut item => item.refs.push(ref) }
+        c.refs.insert(ref, Ref { wire: id })
+        return ref
+    }
+    let id = mint(mut c)
+    let request = pi.link.Hold {
+        hold: id, name: contract.name.clone(), version: contract.version, fingerprint: contract.fingerprint.clone(),
+        params: part(params, c.limits, false)?, address: pi.link.Address { kind: address.kind.clone(), params: address.params.clone() },
+        principal: caller.principal.clone(), incarnation: caller.incarnation.clone(), chain: caller.chain.clone(),
+    }
+    tell(mut c, .Hold(request.clone()))
+    if !key.is_empty() { c.shares.insert(key.clone(), id) }
+    c.holders.insert(id, Holder { key, request, contract: contract.clone(), refs: [ref] })
+    c.refs.insert(ref, Ref { wire: id })
+    ref
+}
+
+pub fn Client.status(c: Client, id: u64) -> pi.host.Status {
+    let .Ok(r) = try holder(c, id) else { return .Ended(gone()) }
+    r.status.clone()
+}
+
+pub fn Client.binding(c: Client, id: u64) -> pi.contract.Binding fails { pi.core.Error } {
+    holder(c, id)?.binding.clone()
+}
+
+/// A reference keeps its last values through a reconnect. Followed members require their own fresh start.
+pub fn Client.read(c: Client, id: u64, name: str) -> std.json.Value fails { pi.core.Error } {
+    let item = holder(c, id)?
+    if item.status is .Ended(why) { fail why.clone() }
+    if item.revision == 0 { fail loading() }
+    if !item.binding.state.contains(name) { fail pi.host.error("forbidden", "not_granted") }
+    let .Some(replica) = item.replicas.get_view(name) else { fail loading() }
+    if replica.failure is .Some(why) { fail why.clone() }
+    if replica.fresh { fail loading() }
+    let .Some(value) = replica.value else { fail loading() }
+    value.clone()
+}
+
+pub fn Client.retry(mut c: Client, id: u64, hops: u64 = 16) fails { pi.core.Error } {
+    if hops == 0 || hops > 16 { fail pi.host.error("invalid/args", "Invalid retry budget") }
+    let hold = holder(c, id)?.request.hold
+    tell(mut c, .Retry { hold, hops })
+}
+
+pub fn Client.connected(mut c: Client, peer: pi.link.Hello) fails { pi.core.Error } {
+    if c.online || c.closed || peer.protocol != pi.link.VERSION { fail protocol("Unexpected peer greeting") }
+    c.online = true
+    c.window = peer.calls
+    let ids = c.holders.keys()
+    ids.sort()
+    for id in ids {
+        let .Some(r) = c.holders.get_view(id) else { continue }
+        if !(r.status is .Ended(_)) { c.outgoing.push(pi.link.message(.Hold(r.request.clone()))) }
+    }
+}
