@@ -65,6 +65,10 @@ pub fn Pool.models(pool: Pool, w: pi.things.World, db: pi.store.Store, ctx: pi.h
         return model.describe()
     }
     let kind = if method == "typed" { pi.text(args, "type") } else { "chat" }
+    model_rows(host, offered, kind, args)
+}
+
+priv fn model_rows(host: pi.harness.Host, offered: Set<str>, kind: str, args: std.json.Value) -> std.json.Value {
     let by_provider = Map.new<str, Vec<std.json.Value>>()
     for i in host.catalog.search(pi.text(args, "query"), offered, kind) {
         let m = host.catalog.models[i]

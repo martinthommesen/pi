@@ -130,6 +130,9 @@ priv fn invoke(mut h: Harness, task: std.json.Value, tool: Tool, agent: Agent, c
         settle_tool(mut h, task, call, result, .Null, now)?
     } else if name == "codemode" {
         launch_script(mut h, task, agent, call, pi.text(args, "code"), settings)?
+    } else if pi.flag(tool.definition, "modelMethod") {
+        let session = h.session.snapshot(pi.durable.builtin("pi.provider", pi.count(task, "conversationId")))?
+        h.models.enqueue(id, name, args, pi.text(session, "sessionId"), h.host.catalog, h.host.credentials)?
     } else if name == "tool_search" {
         let candidates = Vec.new<std.json.Value>()
         for t in agent.tools {

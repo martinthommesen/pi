@@ -6,6 +6,7 @@ priv fn poll_tools(mut h: Harness, now: u64)
 {
     check_calls(mut h, now)?
     poll_remote(mut h, now)?
+    poll_models(mut h, now)?
     poll_scripts(mut h, now)?
     let i = 0u64
     while i < h.runners.len_linear() {

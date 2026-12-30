@@ -23,6 +23,7 @@ pub linear struct Harness {
     priv until: u64 = pi.storage.CURRENT,
     priv requests: Vec<Request> = [],
     priv runners: Vec<Runner> = [],
+    priv models: pi.ai.ModelQueue = pi.ai.ModelQueue.new(),
     priv scripts: Vec<Script> = [],
     priv remote: Vec<Ticket> = [],
     priv hosted: Vec<Call> = [],
@@ -63,7 +64,8 @@ priv fn initialize(mut session: pi.durable.Session, agent: std.json.Value)
 
 /// Release transports and children. A host shutdown leaves unfinished checkpoints recoverable.
 pub fn Harness.close(move h: Harness) needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
-    let Harness { hub, requests, runners, scripts, session, .. } = move h
+    let Harness { hub, requests, runners, scripts, session, models, .. } = move h
+    models.close()
     Vec.drain_with<Request>(move requests) { move r => close_request(move r) }
     Vec.drain_with<Runner>(move runners) { move r => close_runner(move r) }
     Vec.drain_with<Script>(move scripts) { move r => close_script(move r) }
@@ -98,7 +100,7 @@ pub fn Harness.submit(mut h: Harness, conversation: u64, draft: std.json.Value)
 
 /// Return whether a poll could make immediate progress without receiving a new submission.
 pub fn Harness.busy(h: Harness) -> bool {
-    !h.requests.is_empty_linear() || !h.runners.is_empty_linear() || !h.scripts.is_empty_linear() ||
+    h.models.busy() || !h.requests.is_empty_linear() || !h.runners.is_empty_linear() || !h.scripts.is_empty_linear() ||
         !h.hosted.is_empty() || !h.remote.is_empty() || h.servers.connecting || h.checked != h.session.db.store.seq || h.installed != h.host.registry.revision
 }
 

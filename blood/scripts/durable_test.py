@@ -324,7 +324,34 @@ def mcp():
     print("Verified deferred MCP loading and nested protocol results in Durable", flush=True)
 
 
+def decisions():
+    with project() as p:
+        p.models["providers"]["fixture"]["models"].append({"type": "classifier", "id": "judge", "api": "pi-decision"})
+        p.configure()
+        code = """
+            const m = await models.getModelOfType("classifier","fixture","judge")
+            const v = await models.classify(m,{state:{},questions:{q:{
+              type:"bool",instructions:"ok?",criteria:{true:"yes",false:"no"}
+            }}})
+            return v.answers.q.probability
+        """
+        result = {"answers": {"q": {"type": "bool", "probability": 0.625}}, "usage": {"input": 11, "output": 3}}
+        opts = ("--sqlite", p.root / "classifier.sqlite", "--model", "fixture/echo")
+        with client(p, *opts) as c:
+            p.send(calls(("codemode", {"code": code})), json.dumps(result), answer("decision stored"))
+            c.settled(c.submit("classify"))
+            assert "0.625" in str(p.request()["messages"][-1]), p.request()["messages"][-1]
+            assert p.server.requests[-2][0] == "/v1/decision"
+            usage = c.call("snapshot", kind="pi.usage")
+            assert usage["tools"]["models.classify"]["input"] == 11, usage
+        with client(p, *opts) as c:
+            assert c.call("snapshot", kind="pi.usage") == usage
+            assert len(p.server.requests) == 3
+        print("Verified durable model calls and single-entry billing after a restart", flush=True)
+
+
 def main():
+    decisions()
     with project() as p:
         with client(p) as c:
             configuration(c)

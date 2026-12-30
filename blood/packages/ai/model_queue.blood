@@ -1,0 +1,144 @@
+// Shared by the CLI, Durable and Roam. The guest can name a model but cannot set a URL, headers or credentials.
+namespace pi.ai
+
+priv struct Work {
+    id: u64,
+    model: Model,
+    context: std.json.Value,
+    options: Options,
+}
+
+priv linear struct ActiveModel {
+    id: u64,
+    call: ModelCall,
+}
+
+pub struct ModelReply {
+    id: u64,
+    value: std.json.Value = .Null,
+    error: str = "",
+}
+
+pub linear struct ModelQueue {
+    priv waiting: Vec<Work> = [],
+    priv active: Vec<ActiveModel> = [],
+    priv ready: Vec<ModelReply> = [],
+}
+
+pub fn ModelQueue.new() -> ModelQueue { ModelQueue {} }
+
+pub fn ModelQueue.ids(q: ModelQueue) -> Vec<u64> {
+    let result = Vec.new<u64>()
+    for job in q.waiting { result.push(job.id) }
+    for i in 0..q.active.len_linear() { result.push(q.active[i].id) }
+    for job in q.ready { result.push(job.id) }
+    result
+}
+
+pub fn ModelQueue.busy(q: ModelQueue) -> bool { !q.waiting.is_empty() || !q.active.is_empty_linear() || !q.ready.is_empty() }
+
+priv fn script_info(m: Model) -> std.json.Value {
+    // Local endpoints can include deployment parameters. No destination or header participates in a script call.
+    pi.without(m.describe(), ["baseUrl", "headers", "apiKey"])
+}
+
+priv fn lookup(c: Catalog, auth: Credentials, method: str, args: std.json.Value)
+    -> std.json.Value needs { std.sys.Env } fails { pi.core.Error }
+{
+    let kind = pi.text(args, "type")
+    let provider = pi.text(args, "provider")
+    if kind != "image" && kind != "classifier" && kind != "chat" { fail settings_error("Expected a chat, classifier or image model type") }
+    if method == "models.getModelOfType" {
+        let id = pi.text(args, "id")
+        if provider.is_empty() || id.is_empty() { fail settings_error("Pass the provider and model id separately") }
+        if c.find(provider, id, kind) is .Some(model) { return script_info(model) }
+        return .Null
+    }
+    let all = method == "models.getModelsOfType"
+    if !all && method != "models.getAvailableOfType" { fail settings_error("Unknown model operation $method") }
+    let offered = if all { Set.new<str>() } else { c.available(auth) }
+    let list = Vec.new<std.json.Value>()
+    for m in c.models {
+        if m.kind != kind || (!provider.is_empty() && provider != m.provider) { continue }
+        if all || offered.contains(m.provider) { list.push(script_info(m)) }
+    }
+    pi.array(move list)
+}
+
+pub fn ModelQueue.enqueue(mut q: ModelQueue, id: u64, method: str, args: std.json.Value, session: str, c: Catalog, auth: Credentials)
+    needs { std.sys.Env } fails { pi.core.Error }
+{
+    if q.ids().contains(id) { fail settings_error("Duplicate model task $id") }
+    if method != "models.classify" && method != "models.generateImages" {
+        let value = lookup(c, auth, method, args)?
+        q.ready.push(ModelReply { id, value })
+        return
+    }
+    let provider = pi.text(args, "provider")
+    let name = pi.text(args, "model")
+    let kind = if method == "models.classify" { "classifier" } else { "image" }
+    let .Some(model) = c.find(provider, name, kind) else {
+        fail settings_error("Unknown $kind model '$provider/$name'. List models with models.getAvailableOfType(\"$kind\").")
+    }
+    let extra = pi.obj([])
+    if kind == "image" {
+        for key in ["aspectRatio", "size"] {
+            if !pi.has(args, key) { continue }
+            if pi.field(args, key).as_str().is_none() { fail settings_error("Expected a string for $key") }
+            extra = pi.extend(move extra, [(key.clone(), pi.field(args, key))])
+        }
+    }
+    let context = pi.without(args, ["provider", "model", "size", "aspectRatio", "name"])
+    let options = Options { session_id: session.clone(), extra }
+    q.waiting.push(Work { id, model, context, options })
+}
+
+priv fn cancel_call(move job: ActiveModel) needs { std.sys.Net, std.sys.Process } {
+    let ActiveModel { call, .. } = move job
+    call.close()
+}
+
+pub fn ModelQueue.cancel(mut q: ModelQueue, id: u64) needs { std.sys.Net, std.sys.Process } {
+    q.ready.retain(|r: ModelReply| -> bool { r.id != id })
+    q.waiting.retain(|w: Work| -> bool { w.id != id })
+    for i in 0..q.active.len_linear() {
+        if q.active[i].id != id { continue }
+        if move q.active.try_remove(i) is .Some(job) { cancel_call(move job) }
+        break
+    }
+}
+
+pub fn ModelQueue.close(move q: ModelQueue) needs { std.sys.Net, std.sys.Process } {
+    let ModelQueue { active, .. } = move q
+    Vec.drain_with<ActiveModel>(move active) { move job => cancel_call(move job) }
+}
+
+pub fn ModelQueue.poll(mut q: ModelQueue, auth: Credentials) -> Vec<ModelReply>
+    needs { std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs }
+{
+    while q.active.len_linear() < 4 {
+        let .Some(w) = q.waiting.try_remove(0) else { break }
+        let id = w.id
+        let access = match try auth.resolve(w.model) {
+            .Ok(value) => value
+            .Err(e) => {
+                q.ready.push(ModelReply { id, value: model_failure(w.model, pi.now(), e.message) })
+                continue
+            }
+        }
+        match move try start_model(w.model, access, w.context, w.options) {
+            .Ok(call) => q.active.push_linear(ActiveModel { id, call: move call })
+            .Err(e) => {
+                if e.code == "config" { q.ready.push(ModelReply { id, error: e.message.clone() }) }
+                else { q.ready.push(ModelReply { id, value: model_failure(w.model, pi.now(), e.message) }) }
+            }
+        }
+    }
+    let i: u64 = 0
+    while i < q.active.len_linear() {
+        let .Some(value) = q.active[i].call.poll() else { i += 1; continue }
+        q.ready.push(ModelReply { id: q.active[i].id, value })
+        if move q.active.try_remove(i) is .Some(job) { cancel_call(move job) }
+    }
+    std.mem.take(mut q.ready)
+}

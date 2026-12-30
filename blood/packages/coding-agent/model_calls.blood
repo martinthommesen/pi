@@ -1,0 +1,15 @@
+namespace pi.coding
+
+priv fn cancel_models(mut e: Engine) needs { std.sys.Net, std.sys.Process } {
+    for id in e.models.ids() { e.models.cancel(id) }
+    e.pending_models.clear()
+}
+
+priv fn poll_models(mut e: Engine, auth: pi.ai.Credentials)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock }
+{
+    if !e.models.busy() { return }
+    for reply in e.models.poll(auth) {
+        if e.pending_models.remove(reply.id) is .Some(task) { e.scripts[0].resume(task, reply.value, reply.error) }
+    }
+}

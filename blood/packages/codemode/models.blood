@@ -1,0 +1,31 @@
+namespace pi.codemode
+
+priv fn model_method(name: str, desc: str, move params: std.json.Value) -> std.json.Value {
+    let def = pi.tools.definition("models.$name", desc, move params)
+    pi.extend(move def, [("external", .Bool(true)), ("modelMethod", .Bool(true))])
+}
+
+/// These are nested operations. A script can only select an existing model, never an arbitrary transport.
+pub fn model_methods() -> Vec<std.json.Value> {
+    let list = pi.schema.obj([pi.schema.field("type", pi.schema.string()), pi.schema.opt("provider", pi.schema.string())])
+    let single = pi.schema.obj([
+        pi.schema.field("type", pi.schema.string()), pi.schema.field("provider", pi.schema.string()), pi.schema.field("id", pi.schema.string()),
+    ])
+    let classify = pi.schema.obj([
+        pi.schema.field("provider", pi.schema.string()), pi.schema.field("model", pi.schema.string()),
+        pi.schema.field("state", pi.schema.typed("object")), pi.schema.field("questions", pi.schema.typed("object")),
+        pi.schema.opt("images", pi.schema.arr(pi.schema.typed("object"))),
+    ])
+    let images = pi.schema.obj([
+        pi.schema.field("provider", pi.schema.string()), pi.schema.field("model", pi.schema.string()),
+        pi.schema.field("input", pi.schema.arr(pi.schema.typed("object"))),
+        pi.schema.opt("aspectRatio", pi.schema.string()), pi.schema.opt("size", pi.schema.string()),
+    ])
+    [
+        model_method("getModelsOfType", "List catalog entries for a type and optional provider", list.clone()),
+        model_method("getAvailableOfType", "List configured models by type and optional provider", list),
+        model_method("getModelOfType", "Find a model by type, provider and id", single),
+        model_method("classify", "Answer questions about a state and optional images", classify),
+        model_method("generateImages", "Generate images from text and image blocks", images),
+    ]
+}

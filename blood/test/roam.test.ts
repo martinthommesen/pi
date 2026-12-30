@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -22,6 +22,7 @@ import {
 	thingMentionType,
 	WorkspaceMention,
 } from "../../apps/roam/plugins/mentions/contract.ts";
+import { ModelToolsKind } from "../../apps/roam/plugins/model-tools/contract.ts";
 import { MyPreferences } from "../../apps/roam/plugins/preferences/contract.ts";
 import { AgentsFilesList } from "../../apps/roam/plugins/prompt/agents-files-list.ts";
 import { AgentsFilesKind, SkillsKind, TemplatesKind } from "../../apps/roam/plugins/prompt/contract.ts";
@@ -953,6 +954,19 @@ async function scriptedSession(
 		let body = "";
 		req.setEncoding("utf8");
 		for await (const chunk of req) body += chunk;
+		if (req.url === "/v1/decision" || req.url === "/v1/image") {
+			const payload = JSON.parse(body) as { model: string };
+			res.writeHead(200, { "Content-Type": "application/json" });
+			const usage = { input: 5, output: 2 };
+			const answer =
+				payload.model === "judge"
+					? { answers: { q: { type: "bool", probability: 0.875 } } }
+					: {
+							output: ["YQ==", "Yg=="].map((data) => ({ type: "image", mimeType: "image/png", data })),
+						};
+			res.end(JSON.stringify({ ...answer, usage }));
+			return;
+		}
 		const request = JSON.parse(body) as ModelTurn;
 		const reply = respond(request, turns.length);
 		turns.push(request);
@@ -995,7 +1009,11 @@ async function scriptedSession(
 			api: "openai-completions",
 			apiKey: "fixture-only",
 			baseUrl: `http://127.0.0.1:${address.port}/v1`,
-			models: [{ id: "echo" }],
+			models: [
+				{ id: "echo" },
+				{ id: "judge", type: "classifier", api: "pi-decision" },
+				{ id: "draw", type: "image", api: "pi-image", output: ["image"] },
+			],
 		};
 		writeFileSync(join(dir, "agent", "models.json"), JSON.stringify({ providers: { fixture } }));
 		let workspace!: WorkspaceId;
@@ -1509,6 +1527,79 @@ text(await tools.pi__agent_to_agent__messages__list({}));`,
 			assert.doesNotMatch(JSON.stringify(main.view.value), /second-attempt/);
 			main.release();
 			inbox.release();
+		},
+	);
+});
+
+it("uses typed model tools with Roam switches and per-session image files", { timeout: 30000 }, async () => {
+	await scriptedSession(
+		(_request, i) => {
+			if (i === 0)
+				return {
+					tool: "codemode",
+					args: {
+						code: `
+            const listed = await tools.pi__model_tools__tools__models({type:"classifier",query:"judge"})
+            text(listed[0].models[0].model)
+            const verdict = await tools.pi__model_tools__tools__classify({
+              provider:listed[0].provider,model:listed[0].models[0].model,
+              state:{text:"an answer"},questions:{q:{type:"bool",instructions:"ok?",criteria:{true:"yes",false:"no"}}}
+            })
+            text(verdict.answers.q.probability)
+            const saved = await tools.pi__model_tools__tools__generate_images({
+              provider:"fixture",model:"draw",input:[{type:"text",text:"two points"}],name:"points"
+            })
+            text(saved.images)
+            text(typeof models.classify)`,
+					},
+				};
+			if (i === 2)
+				return {
+					tool: "codemode",
+					args: {
+						code: `
+            text(typeof tools.pi__model_tools__tools__generate_images)
+            text(typeof tools.pi__model_tools__tools__classify)
+            text((await tools.pi__model_tools__tools__models({type:"image"})).length)`,
+					},
+				};
+			return i === 1 ? "typed finished" : "limited finished";
+		},
+		async (client, workspace, turns, dir) => {
+			const chat = await mainChat(client, workspace);
+			await chat.submit({ requestId: "typed", parts: ["classify and draw"], whenBusy: "followUp" }, context);
+			await eventually(
+				() => JSON.stringify(chat.view.value).includes("typed finished"),
+				() => chat.view.value,
+			);
+			const result = JSON.stringify(turns[1]!.messages.at(-1));
+			assert.match(result, /judge/);
+			assert.match(result, /0\.875/);
+			assert.match(result, /undefined/);
+			assert.doesNotMatch(result, /fixture-only|YQ==/);
+			const uploads = join(dir, "blood", "uploads", workspace);
+			const images = readdirSync(uploads);
+			assert.equal(images.length, 2);
+			for (const name of images) {
+				assert.match(name, /^[a-f0-9]{8}-points(-2)?\.png$/);
+				assert.match(result, new RegExp(name));
+				assert.equal(readFileSync(join(uploads, name), "utf8"), name.endsWith("-2.png") ? "b" : "a");
+			}
+			const place = withTicks(await client.get(Workspace, { workspace }, context), "make");
+			assert.ok(place);
+			await place.makeThing(
+				{ kind: ModelToolsKind.name, name: "No images", input: { disabled: ["images"] } },
+				context,
+			);
+			await chat.submit({ requestId: "typed-2", parts: ["check switches"], whenBusy: "followUp" }, context);
+			await eventually(
+				() => JSON.stringify(chat.view.value).includes("limited finished"),
+				() => chat.view.value,
+			);
+			const limited = JSON.stringify(turns[3]!.messages.at(-1));
+			assert.match(limited, /undefined.*function.*0/);
+			place.release();
+			chat.release();
 		},
 	);
 });

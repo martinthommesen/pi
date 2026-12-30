@@ -9,6 +9,9 @@ pub struct State {
     id: str,
     store: std.json.Value,
     edited: bool = false,
+    count_models: bool = false,
+    generated: u64 = 0,
+    usage: Vec<std.json.Value> = [],
     calls: Vec<std.json.Value> = [],
     items: Vec<std.json.Value> = [],
     error: str = "",
@@ -115,6 +118,23 @@ priv fn clipped(text: str, budget: u64) -> str needs { std.sys.Env, std.sys.Fs, 
     "${text[0..start]}\n[${end - start} bytes omitted. Full output: $file]\n${text[end..text.len]}"
 }
 
+priv fn script_usage(items: Vec<std.json.Value>) -> std.json.Value {
+    let result = Vec.new<(str, std.json.Value)>()
+    for k in ["input", "output", "cacheRead", "cacheWrite", "totalTokens", "reasoning", "imageOutput"] {
+        let n: u64 = 0
+        for v in items { n += pi.count(v, k) }
+        result.push((k.clone(), pi.number(n)))
+    }
+    let amount = Vec.new<(str, std.json.Value)>()
+    for k in ["input", "output", "cacheRead", "cacheWrite", "total"] {
+        let n = 0.0
+        for v in items { n += pi.real(pi.field(v, "cost"), k) }
+        amount.push((k.clone(), pi.decimal(n)))
+    }
+    result.push(("cost", pi.obj(move amount)))
+    pi.obj(move result)
+}
+
 pub fn State.result(s: State, now: u64) -> std.json.Value
     needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { pi.core.Error }
 {
@@ -142,10 +162,17 @@ pub fn State.result(s: State, now: u64) -> std.json.Value
             text.push("\n$line")
         }
     }
+    if s.generated != 0 {
+        let shown: u64 = 0
+        for item in content { if pi.text(item, "type") == "image" { shown += 1 } }
+        if shown < s.generated { text.push("\nmodels.generateImages returned ${s.generated} image(s). Use image(block) to show each one.") }
+    }
     if !text.is_empty() { content.push(pi.ai.text_block(clipped(text, budget)?)) }
     if !s.error.is_empty() { content.push(pi.ai.text_block("Script error:\n${s.error}")) }
-    pi.obj([
+    let out = pi.obj([
         ("content", pi.array(move content)), ("calls", pi.array(s.calls.clone())),
         ("details", pi.obj([("durationMs", pi.number(ms)), ("calls", pi.array(s.calls.clone()))])),
     ])
+    if !s.usage.is_empty() { out = pi.extend(move out, [("usage", script_usage(s.usage))]) }
+    out
 }

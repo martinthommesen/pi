@@ -1,0 +1,27 @@
+namespace pi.harness
+
+// The child task owns the invocation receipt and its usage. Replay returns the committed result
+// to the script. An unanswered, potentially billed request is never resubmitted automatically.
+priv fn poll_models(mut h: Harness, now: u64)
+    needs { std.sys.Process, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { pi.core.Error }
+{
+    if !h.models.busy() { return }
+    for id in h.models.ids() {
+        if interrupted(h, id)? { h.models.cancel(id); continue }
+        let task = h.session.db.store.lookup("task", id)?
+        let call = call_for(h.session, task)?
+        let agent = h.agent(pi.count(task, "conversationId"))?
+        if lookup_tool(agent.tools, pi.text(call, "name")) is .Some(t) && t.nested && pi.flag(t.definition, "modelMethod") { continue }
+        h.models.cancel(id)
+        fail_tool(mut h, task, call, "Model call no longer enabled", now)?
+    }
+    for reply in h.models.poll(h.host.credentials) {
+        let task = h.session.db.store.lookup("task", reply.id)?
+        let call = call_for(h.session, task)?
+        if !reply.error.is_empty() { fail_tool(mut h, task, call, reply.error, now)?; continue }
+        let text = pi.text(reply.value, "errorMessage", pi.text(call, "name"))
+        let out = pi.obj([("content", pi.array([pi.ai.text_block(text)])), ("structuredContent", reply.value.clone())])
+        if pi.has(reply.value, "usage") { out = pi.extend(move out, [("usage", pi.field(reply.value, "usage"))]) }
+        settle_tool(mut h, task, call, ToolResult { output: out }, .Null, now)?
+    }
+}

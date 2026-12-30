@@ -77,9 +77,14 @@ pub fn defaults() -> Registry fails { pi.core.Error } {
         coding.tools.push(Tool { definition: tool.clone(), safe, sequential: !safe })
     }
     registry.install(move coding)?
-    registry.install(Extension { name: "codemode", tools: [
+    let scripts = Extension { name: "codemode", tools: [
         Tool { definition: pi.codemode.definition(), nested: false, sequential: true },
-    ] })?
+    ] }
+    for method in pi.codemode.model_methods() {
+        let name = pi.text(method, "name")
+        scripts.tools.push(Tool { definition: method.clone(), model: false, safe: name.starts_with("models.get") })
+    }
+    registry.install(move scripts)?
     let params = pi.schema.obj([
         pi.schema.field("query", pi.schema.string("Search query")),
         pi.schema.opt("limit", pi.schema.integer("Maximum number of results")),

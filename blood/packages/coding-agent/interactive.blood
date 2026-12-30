@@ -140,7 +140,7 @@ priv fn interact(a: Args, mut ui: Ui, mut d: pi.tui.Display, mut rt: Runtime, au
             return 130
         }
         if rt.busy() {
-            engine.poll(mut rt, auth)
+            engine.poll(mut rt, auth, 0, catalog)
             receive(mut ui, engine.events(mut rt)?)
         } else {
             let prior = rt.registry.revision

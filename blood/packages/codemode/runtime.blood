@@ -77,7 +77,7 @@ priv fn nested(mut run: Run, call: std.json.Value) -> std.json.Value
         }
         run.tasks.push_linear(Pending { runner: move runner, started, index: i })
     }
-    let preview = args.encode()
+    let preview = if name.starts_with("models.") { "${pi.text(args, "provider")}/${pi.text(args, "model", pi.text(args, "id"))}" } else { args.encode() }
     let summary = if preview.len > 1024 { "${std.text.from_utf8_lossy(preview[0..1024])}…" } else { preview.clone() }
     run.state.calls.push(pi.obj([
         ("id", .Str("${run.state.id}/${i + 1}")), ("name", .Str(name.clone())), ("args", .Str(summary)), ("status", .Str("running")),
@@ -123,6 +123,18 @@ priv fn finish_task(mut run: Run, index: u64, started: u64, move result: std.jso
     needs { std.sys.Clock } fails { pi.core.Error }
 {
     let status = if pi.has(result, "error") { "error" } else { "ok" }
+    if pi.text(run.state.calls[index], "name").starts_with("models.") {
+        let value = pi.field(result, "value")
+        let reason = pi.text(value, "stopReason")
+        let blocks = pi.field(value, "output")
+        for block in pi.items(blocks) { if pi.text(block, "type") == "image" { run.state.generated += 1 } }
+        if reason == "error" { status = "error" } else if reason == "aborted" { status = "cancelled" }
+        if pi.has(value, "usage") {
+            let usage = pi.field(value, "usage")
+            run.state.calls[index] = pi.extend(run.state.calls[index].clone(), [("cost", pi.field(pi.field(usage, "cost"), "total"))])
+            if run.state.count_models { run.state.usage.push(usage) }
+        }
+    }
     let now = pi.now()
     run.state.calls[index] = pi.extend(run.state.calls[index].clone(), [
         ("status", .Str(status)), ("durationMs", pi.number(now - pi.min(started, now))),

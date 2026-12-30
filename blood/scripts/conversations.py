@@ -255,6 +255,54 @@ def attachments(p):
     print("Verified image attachments, large reads and line offsets", flush=True)
 
 
+def model_tools(p):
+    provider = p.models["providers"]["fixture"]
+    provider["models"].extend([
+        {"type": "classifier", "id": "judge", "api": "pi-decision", "input": ["text"],
+         "headers": {"X-Fixture": "host-only"}},
+        {"type": "image", "id": "draw", "api": "pi-image", "input": ["text"], "output": ["image"]},
+    ])
+    p.configure()
+    code = """
+        text((await api("models")).includes("models.generateImages(model: Model"))
+        const available = await models.getAvailableOfType("classifier","fixture")
+        const m = available[0]
+        const painter = await models.getModelOfType("image","fixture","draw")
+        const missing = await models.getModelOfType("image","fixture","missing")
+        text([m.id, painter.id, available.length, typeof m.headers, typeof missing])
+        m.baseUrl = "http://127.0.0.1:1"
+        m.headers = {"X-Fixture":"guest"}
+        const ctx = {state:{answer:"ok"}, questions:{q:{
+          type:"bool", instructions:"ok?", criteria:{true:"yes",false:"no"}
+        }}}
+        const verdict = await models.classify(m,ctx)
+        text(verdict.answers.q.probability)
+        const result = await models.generateImages(painter,{input:[{type:"text",text:"a point"}]},{size:"2K"})
+        text(result.output[0].mimeType)
+        const declined = await models.classify(m,ctx)
+        text([declined.stopReason,declined.errorMessage])
+    """
+    reply = {"answers": {"q": {"type": "bool", "probability": 0.75}}, "usage": {"input": 3, "output": 2}}
+    generated = {"output": [{"type": "image", "mimeType": "image/png", "data": "YQ=="}], "usage": {"input": 4}}
+    p.send(calls(("codemode", {"code": code})), json.dumps(reply), json.dumps(generated),
+           (400, '{"error":{"message":"declined"}}'), answer("complete"))
+    done = results(p.events("--no-session", "--tools", "codemode", "Exercise model methods."))
+    assert len(done) == 1 and not done[0][1], done
+    data = done[0][2]
+    text = data["content"][0]["text"]
+    assert '["judge","draw",1,"undefined","undefined"]' in text, text
+    assert "true" in text and "image(block)" in text, text
+    assert "0.75" in text and "image/png" in text and '["error","declined"]' in text, text
+    assert [req[0] for req in p.server.requests[-4:-1]] == ["/v1/decision", "/v1/image", "/v1/decision"]
+    assert p.server.requests[-4][1]["X-Fixture"] == "host-only"
+    assert p.request(-3)["options"]["size"] == "2K"
+    assert p.request(-4)["options"]["sessionId"] == p.request(-3)["options"]["sessionId"]
+    assert data["usage"]["input"] == 7 and data["usage"]["output"] == 2
+    assert data["calls"][-1]["status"] == "error"
+    assert "host-only" not in json.dumps(done)
+    print("Verified PsychoScript classifier and image tools, usage and host-owned destinations", flush=True)
+
+
 def main():
     with project() as p:
         basic(p)
@@ -262,6 +310,8 @@ def main():
         codemode(p)
         attachments(p)
         settings(p)
+    with project() as p:
+        model_tools(p)
 
 
 if __name__ == "__main__":

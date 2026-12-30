@@ -49,7 +49,7 @@ priv fn print_events(mut engine: Engine, mut rt: Runtime, json: bool)
 }
 
 priv fn one_shot(
-    a: Args, mut rt: Runtime, auth: pi.ai.Credentials, mut engine: Engine, signals: std.sys.SignalWatcher,
+    a: Args, mut rt: Runtime, auth: pi.ai.Credentials, catalog: pi.ai.Catalog, mut engine: Engine, signals: std.sys.SignalWatcher,
 ) -> u8 needs { std.sys.Stdio, std.sys.Signals, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock }
     fails { std.sys.IoError, pi.core.Error }
 {
@@ -64,7 +64,7 @@ priv fn one_shot(
         print_events(mut engine, mut rt, json)?
         while rt.busy() {
             if std.sys.Signals.try_recv(signals)?.is_some() { engine.abort(mut rt) }
-            else { engine.poll(mut rt, auth, 10000000) }
+            else { engine.poll(mut rt, auth, 10000000, catalog) }
             print_events(mut engine, mut rt, json)?
         }
         if rt.agent.aborted { return 130 }

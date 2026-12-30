@@ -6,13 +6,13 @@ import subprocess
 import threading
 import time
 
-from conversations import PI, KEY, answer, project
+from conversations import PI, KEY, answer, calls, project
 
 
 class Client:
-    def __init__(self, p):
+    def __init__(self, p, *extra):
         self.proc = subprocess.Popen([PI, "--mode", "rpc", "--agent-dir", p.agent, "--name", "rpc-test",
-                                      "--offline", "--session-id", "rpc-fixture"], cwd=p.work,
+                                      "--offline", "--session-id", "rpc-fixture", *extra], cwd=p.work,
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.incoming = queue.Queue()
         self.events = []
@@ -143,7 +143,50 @@ def run(c, p):
     assert c.call("get_state")["sessionName"] == "updated"
 
 
+def cancel_models():
+    with project() as p:
+        p.models["providers"]["fixture"]["models"].append({"type": "classifier", "id": "judge", "api": "pi-decision"})
+        p.configure()
+        c = Client(p, "--tools", "codemode")
+        ready = threading.Event()
+        release = threading.Event()
+        count = 0
+        lock = threading.Lock()
+
+        def hold(_handler):
+            nonlocal count
+            with lock:
+                count += 1
+                if count == 4:
+                    ready.set()
+            release.wait(25)
+            return '{"answers":{"q":{"type":"bool","probability":1}}}'
+
+        script = """
+            const model = await models.getModelOfType("classifier","fixture","judge")
+            const ctx = {state:{},questions:{q:{type:"bool",instructions:"ok?",criteria:{true:"yes",false:"no"}}}}
+            return Promise.all([0,1,2,3,4,5].map(i=>models.classify(model,ctx)))
+        """
+        try:
+            p.send(calls(("codemode", {"code": script})), hold, hold, hold, hold)
+            c.call("prompt", message="model queue")
+            assert ready.wait(15), [r[0] for r in p.server.requests]
+            c.call("abort")
+            assert c.wait("agent_settled")["aborted"]
+            assert len(p.server.requests) == 5
+            release.set()
+            p.send(answer("next prompt"))
+            c.call("prompt", message="continue")
+            assert not c.wait("agent_settled")["aborted"]
+            assert [r[0] for r in p.server.requests].count("/v1/decision") == 4
+        finally:
+            release.set()
+            c.close()
+    print("Verified bounded PsychoScript calls and cancellation before queued models start")
+
+
 def main():
+    cancel_models()
     with project() as p:
         p.models["providers"]["fixture"]["models"].append({"id": "reason", "reasoning": True})
         p.configure()

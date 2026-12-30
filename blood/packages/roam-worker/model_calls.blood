@@ -1,0 +1,115 @@
+namespace pi.worker
+
+priv const TYPED_LIST: str = "pi__model_tools__tools__models"
+priv const CLASSIFY: str = "pi__model_tools__tools__classify"
+priv const GENERATE: str = "pi__model_tools__tools__generate_images"
+
+priv fn typed_call(name: str) -> bool { name == TYPED_LIST || name == CLASSIFY || name == GENERATE }
+
+priv fn image_files(w: pi.things.World, session: str, input: std.json.Value, blocks: std.json.Value)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let base = pi.text(input, "name", "image")
+    if base.is_empty() || base.len > 100 || base.starts_with(".") || base.starts_with("-") { fail invalid("Invalid image file name") }
+    for i in 0..base.len {
+        let b = base.byte(i)
+        if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && b != 95 && b != 46 && b != 45 {
+            fail invalid("Invalid image file name")
+        }
+    }
+    if w.scratch.is_empty() { fail unavailable("No uploads folder") }
+    let root = pi.env.join(pi.env.join(pi.env.parent(w.scratch), "uploads"), session)
+    let prefix = pi.uuid()?
+    let files = Vec.new<std.json.Value>()
+    for block in pi.items(blocks) {
+        if pi.text(block, "type") != "image" { continue }
+        let mime = pi.text(block, "mimeType")
+        let suffix = match mime {
+            "image/png" => ".png"
+            "image/jpeg" => ".jpg"
+            "image/webp" => ".webp"
+            "image/gif" => ".gif"
+            _ => ".bin"
+        }
+        let seq = if files.is_empty() { "" } else { "-${files.len() + 1}" }
+        let path = pi.env.join(root, "${prefix[0..8]}-$base$seq$suffix")
+        let .Ok(bytes) = try std.enc.base64_decode_vec(pi.text(block, "data"), .Standard) else { fail invalid("Invalid image data") }
+        if (try pi.env.write_file(path, bytes.view_of(), .CreateNew, true, 0o600)) is .Err(e) { fail pi.env.io_error(e) }
+        files.push(pi.obj([("path", .Str(path)), ("mimeType", .Str(mime))]))
+    }
+    pi.array(move files)
+}
+
+priv fn presented(w: pi.things.World, session: str, call: pi.harness.Call, reply: pi.ai.ModelReply)
+    -> pi.harness.ToolResult needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    if !reply.error.is_empty() { return output(reply.error) }
+    let value = pi.without(reply.value, ["api", "timestamp", "responseId", "usage"])
+    let line = value.clone()
+    if call.name == GENERATE {
+        let blocks = pi.field(value, "output")
+        let files = image_files(w, session, call.args, blocks)?
+        value = pi.extend(move value, [("images", files.clone())])
+        let preview = Vec.new<std.json.Value>()
+        for item in pi.items(blocks) {
+            if pi.text(item, "type") == "image" { preview.push(pi.ai.image_block(pi.text(item, "mimeType"), "…")) }
+            else { preview.push(item.clone()) }
+        }
+        line = pi.extend(move line, [("images", files), ("output", pi.array(move preview))])
+    }
+    let result = output(line.encode(), value)
+    if pi.has(reply.value, "usage") {
+        result.output = pi.extend(result.output.clone(), [("usage", pi.field(reply.value, "usage"))])
+    }
+    result
+}
+
+priv fn start_model_call(mut worker: Worker, call: pi.harness.Call)
+    -> Option<pi.harness.ToolResult> needs { std.sys.Env } fails { pi.core.Error }
+{
+    let enabled = worker.h.host.catalog.available(worker.h.host.credentials)
+    if call.name == TYPED_LIST {
+        let kind = pi.text(call.args, "type")
+        let agent = worker.h.agent(call.conversation)?
+        let target = if kind == "image" { GENERATE } else { CLASSIFY }
+        let permitted = for tool in agent.nested { if pi.text(tool, "name") == target { break true } } else { false }
+        let rows = if permitted { model_rows(worker.h.host, enabled, kind, call.args) } else { pi.array([]) }
+        return .Some(output(rows.encode(), rows))
+    }
+    if !enabled.contains(pi.text(call.args, "provider")) { fail denied() }
+    if call.name == GENERATE && pi.text(worker.h.agent(call.conversation)?.settings, "cwd").is_empty() {
+        fail unavailable("Image generation needs a machine with an uploads folder")
+    }
+    let method = if call.name == GENERATE { "models.generateImages" } else { "models.classify" }
+    worker.models.enqueue(call.id, method, call.args, worker.session, worker.h.host.catalog, worker.h.host.credentials)?
+    .None
+}
+
+priv fn model_calls(mut worker: Worker, w: pi.things.World)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    let jobs = worker.models.ids()
+    let live = Map.new<u64, pi.harness.Call>()
+    for call in worker.h.calls() {
+        if !typed_call(call.name) || !worker.h.permits(call.id)? { continue }
+        if !jobs.contains(call.id) {
+            let immediate: Option<pi.harness.ToolResult> = match try start_model_call(mut worker, call) {
+                .Ok(result) => result
+                .Err(e) => .Some(output(e.message))
+            }
+            if immediate is .Some(result) { let _ = worker.h.complete(call.id, result)?; continue }
+        }
+        live.insert(call.id, call.clone())
+    }
+    for id in jobs { if !live.contains(id) { worker.models.cancel(id) } }
+    if !worker.models.busy() { return }
+    for reply in worker.models.poll(worker.h.host.credentials) {
+        let .Some(call) = live.remove(reply.id) else { continue }
+        if !worker.h.permits(call.id)? { continue }
+        let result = match try presented(w, worker.session, call, reply) {
+            .Ok(value) => value
+            .Err(e) => output(e.message)
+        }
+        let _ = worker.h.complete(call.id, result)?
+    }
+}

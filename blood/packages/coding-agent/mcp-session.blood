@@ -52,8 +52,17 @@ priv fn needs_discovery(mut e: Engine, rt: Runtime) -> bool needs { std.sys.Cloc
     pi.now() < e.awaiting
 }
 
-priv fn dispatch_external(mut e: Engine) needs { std.sys.Clock } {
+priv fn dispatch_external(mut e: Engine, session: str, catalog: pi.ai.Catalog, auth: pi.ai.Credentials)
+    needs { std.sys.Clock, std.sys.Env }
+{
     for task in move e.scripts[0].take_external() {
+        if task.name.starts_with("models.") {
+            match try e.models.enqueue(task.index, task.name, task.args, session, catalog, auth) {
+                .Ok(_) => e.pending_models.insert(task.index, task)
+                .Err(why) => e.scripts[0].resume(task, .Null, why.message)
+            }
+            continue
+        }
         if e.hubs.is_empty_linear() { e.scripts[0].resume(task, .Null, "No connected servers"); continue }
         match try e.hubs[0].invoke(task.name, task.args) {
             .Ok(id) => e.remote.push((id, task))

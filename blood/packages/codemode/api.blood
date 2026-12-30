@@ -3,7 +3,7 @@ namespace pi.codemode
 
 pub fn definition() -> std.json.Value {
     pi.tools.definition("codemode",
-        "Run a JavaScript function body in PsychoScript. Use await tools.name(args), text(value), image(value), store(key,value), load(key), api(...names), searchTools(query), console.log or return. No direct system access. Only the script's output reaches the model.",
+        "Run a JavaScript function body in PsychoScript. Use await tools.name(args), text(value), image(value), store(key,value), load(key), api(...names), searchTools(query), console.log or return. When model methods are enabled, await api('models') for classifier and image signatures. No direct system access. Only the script's output reaches the model.",
         pi.schema.obj([pi.schema.field("code", pi.schema.string("Raw JavaScript source."))]))
 }
 
@@ -71,7 +71,7 @@ priv fn catalog(tools: Vec<std.json.Value>) -> std.json.Value {
     let list = Vec.new<std.json.Value>()
     for tool in tools {
         let name = pi.text(tool, "name")
-        if name != "codemode" { list.push(pi.obj([("name", .Str(identifier(name))), ("description", pi.field(tool, "description"))])) }
+        if name != "codemode" && !pi.flag(tool, "modelMethod") { list.push(pi.obj([("name", .Str(identifier(name))), ("description", pi.field(tool, "description"))])) }
     }
     pi.array(move list)
 }
@@ -98,6 +98,16 @@ priv fn ts(schema: std.json.Value) -> str {
 }
 
 pub fn signature(tool: std.json.Value) -> str {
+    if pi.flag(tool, "modelMethod") {
+        let method = pi.text(tool, "name")
+        return match method {
+            "models.getModelsOfType" | "models.getAvailableOfType" => "$method(type: 'classifier' | 'image' | 'chat', provider?: string): Promise<Model[]>"
+            "models.getModelOfType" => "$method(type: string, provider: string, id: string): Promise<Model | undefined>"
+            "models.classify" => "$method(model: Model, context: {state: object, questions: Record<string, {type: 'bool' | 'choice' | 'score', instructions: string, criteria: Record<string,string> | string[]}>, images?: Image[]}): Promise<{answers: object, stopReason: string, errorMessage?: string}>"
+            "models.generateImages" => "$method(model: Model, context: {input: (Text | Image)[]}, options?: {size?: string, aspectRatio?: string}): Promise<{output: (Text | Image)[], stopReason: string, errorMessage?: string}>"
+            _ => method.clone()
+        }
+    }
     let name = identifier(pi.text(tool, "name"))
     let params = ts(pi.field(tool, "parameters"))
     "tools.$name(args: $params): Promise<unknown>"
@@ -114,6 +124,16 @@ pub fn describe(tools: Vec<std.json.Value>, query: str) -> std.json.Value {
 }
 
 priv fn namespace_info(tools: Vec<std.json.Value>, namespaces: Vec<std.json.Value>, query: str) -> std.json.Value {
+    if folded(query) == "models" {
+        let methods = Vec.new<str>()
+        for tool in tools { if pi.flag(tool, "modelMethod") { methods.push(pi.text(tool, "name")) } }
+        if !methods.is_empty() {
+            return pi.obj([
+                ("name", .Str("models")), ("tools", pi.strings(methods)),
+                ("description", .Str("Use a model from getAvailableOfType. Show generated images with image(block).")),
+            ])
+        }
+    }
     for entry in namespaces {
         let name = pi.text(entry, "name")
         let short = if name.starts_with("mcp__") { name[5..name.len].clone() } else { name.clone() }
@@ -182,11 +202,25 @@ const searchTools = async (query, options={}) => __call({op:"search", query, opt
 const describeTool = async name => __call({op:"describe", name})
 const describeNamespace = async name => __call({op:"namespace", name})
 const tools = Object.create(null)
+// Methods are installed only for operations the parent exposed in this conversation.
+const models = Object.create(null)
+const __modelOps = {
+  getModelsOfType: (type,provider) => __run("models.getModelsOfType",{type,provider}),
+  getAvailableOfType: (type,provider) => __run("models.getAvailableOfType",{type,provider}),
+  getModelOfType: async (type,provider,id) => (await __run("models.getModelOfType",{type,provider,id})) ?? undefined,
+  classify: (m,ctx) => __run("models.classify",{provider:m?.provider,model:m?.id,state:ctx?.state,images:ctx?.images,questions:ctx?.questions}),
+  generateImages: (m,ctx,o) => __run("models.generateImages",{provider:m?.provider,model:m?.id,input:ctx?.input,aspectRatio:o?.aspectRatio,size:o?.size})
+}
 "#
     let out = "const ALL_TOOLS = $names\n$bridge"
     for tool in tools {
         let name = pi.text(tool, "name")
         if name == "codemode" { continue }
+        if pi.flag(tool, "modelMethod") && name.starts_with("models.") {
+            let method = std.json.Value.Str(name[7..name.len].clone()).encode()
+            out.push("models[$method] = __modelOps[$method]\n")
+            continue
+        }
         let key = std.json.Value.Str(name.clone()).encode()
         let alias = identifier(name)
         out.push("tools[$key] = args => __run($key, args)\n")

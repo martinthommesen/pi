@@ -151,7 +151,7 @@ priv fn serve_rpc(
         }
         if rpc.shell.busy() { run_shell(mut rpc, mut rt)? }
         if rt.busy() {
-            engine.poll(mut rt, auth, 5000000)
+            engine.poll(mut rt, auth, 5000000, catalog)
             rpc_events(mut rpc, mut rt, mut engine)?
         } else if rpc.shell.busy() { std.sys.Clock.sleep(std.time.Duration { ns: 3000000 }) }
         else if rpc.eof { return 0 }

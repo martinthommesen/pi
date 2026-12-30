@@ -10,6 +10,8 @@ pub linear struct Engine {
     priv direct_until: u64 = 0,
     priv awaiting: u64 = 0,
     priv pending_mcp: u64 = 0,
+    priv models: pi.ai.ModelQueue = pi.ai.ModelQueue.new(),
+    priv pending_models: Map<u64, pi.codemode.External> = Map.new<u64, pi.codemode.External>(),
     priv server: str = "",
     priv remote: Vec<(u64, pi.codemode.External)> = [],
     priv summaries: Vec<Compaction> = [],
@@ -20,7 +22,8 @@ pub linear struct Engine {
 pub fn Engine.new() -> Engine { Engine { client: pi.agent.Client.new(), runner: pi.tools.Runner.new() } }
 
 pub fn Engine.close(move e: Engine) needs { std.sys.Net, std.sys.Process } {
-    let Engine { client, runner, scripts, hubs, .. } = move e
+    let Engine { client, runner, scripts, hubs, models, .. } = move e
+    models.close()
     Vec.drain_with<pi.mcp.Hub>(move hubs) { move h => h.close() }
     client.close()
     runner.close()
@@ -29,6 +32,7 @@ pub fn Engine.close(move e: Engine) needs { std.sys.Net, std.sys.Process } {
 
 pub fn Engine.abort(mut e: Engine, mut rt: Runtime) needs { std.sys.Net, std.sys.Process, std.sys.Clock } {
     cancel_remote(mut e)
+    cancel_models(mut e)
     if e.summaries.try_remove(0) is .Some(summary) {
         e.client.abort(mut summary.agent)
         end_summary(mut rt, summary, .Null, "Compaction aborted", true)
@@ -62,7 +66,10 @@ priv fn launch(mut e: Engine, mut rt: Runtime, call: pi.agent.Invocation)
     if !call.error.is_empty() { fail invalid(call.error) }
     if call.name() == "codemode" {
         let code = pi.text(call.args, "code")
-        let script = pi.codemode.start(call.id(), code, rt.tools, rt.active_tools, rt.store, rt.registry.namespaces)?
+        let methods = rt.active_tools.clone()
+        methods.append_cloned(pi.codemode.model_methods())
+        let script = pi.codemode.start(call.id(), code, rt.tools, methods, rt.store, rt.registry.namespaces)?
+        script.state.count_models = true
         e.scripts.push_linear(move script)
     } else if call.name() == "tool_search" {
         e.runner.output = discover_tools(mut rt, call.args)?
@@ -89,7 +96,8 @@ priv fn finish_script(mut rt: Runtime, state: pi.codemode.State)
     rt.agent.report(move result, !state.error.is_empty(), now)
 }
 
-pub fn Engine.poll(mut e: Engine, mut rt: Runtime, auth: pi.ai.Credentials, wait_ns: u64 = 0)
+pub fn Engine.poll(mut e: Engine, mut rt: Runtime, auth: pi.ai.Credentials, wait_ns: u64 = 0,
+                   catalog: pi.ai.Catalog = pi.ai.Catalog {})
     needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random }
 {
     background(mut e, mut rt, auth)
@@ -106,13 +114,15 @@ pub fn Engine.poll(mut e: Engine, mut rt: Runtime, auth: pi.ai.Credentials, wait
     if needs_discovery(mut e, rt) { wait_mcp(wait_ns); return }
     e.awaiting = 0
     if !e.scripts.is_empty_linear() {
+        poll_models(mut e, auth)
         if e.scripts[0].poll(wait_ns) {
             if move e.scripts.try_remove(0) is .Some(script) {
                 if !e.remote.is_empty() { cancel_remote(mut e) }
+                cancel_models(mut e)
                 let state = script.close()
                 if (try finish_script(mut rt, state)) is .Err(err) { rt.agent.report(pi.agent.result(err.message), true, pi.now()) }
             }
-        } else { dispatch_external(mut e) }
+        } else { dispatch_external(mut e, rt.session.id(), catalog, auth) }
         return
     }
     if e.runner.busy() {

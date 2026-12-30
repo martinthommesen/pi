@@ -93,7 +93,7 @@ priv fn run(a: Args) -> u8
         else if !a.has("print") && a.get("mode", "text") == "text" && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) {
             interactive(a, mut rt, auth, catalog, mut engine, signals)?
         }
-        else { one_shot(a, mut rt, auth, mut engine, signals)? }
+        else { one_shot(a, mut rt, auth, catalog, mut engine, signals)? }
     } catch {
         pi.core.Error { message, .. } => { std.sys.Stdio.eprintln("pi: ${pi.visible(message, true)}"); 1u8 }
         std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("pi: ${pi.visible(path)}: ${kind.message()}"); 1u8 }
