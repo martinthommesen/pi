@@ -26,8 +26,8 @@ Legend: `[x]` implemented and tested, `[~]` partial, `[ ]` not yet implemented.
 | Original application | Blood equivalent | Status | Verified / remaining |
 | --- | --- | --- | --- |
 | `apps/roam` | `apps/roam`, `packages/roam*` | [~] | Chord stdio and loopback HTTP server, workspaces, roles, groups, invites, requests and plugin features below. Remaining: browser application, sign-in pages, remote machines, supervisor and background lifecycle, plugin management, apply, config, login/logout, restore and migrate commands. |
-| `apps/roam-mac` (native desktop) | none | [ ] | Native macOS application and its tests remain. |
-| `apps/roam-windows` (native desktop) | none | [ ] | Native Windows application and its tests remain. |
+| `apps/roam-mac` (native desktop) | `apps/roam-desktop` | [~] | Native Blood `ui` window with a local server, workspaces, session creation, transcript, composer, steering, queue, stop, draft restoration and retry. FakeShell interaction tests and a loopback model test. Remaining: multi-Pi navigation, remote connections, app and plugin views, settings, host integration, packaging and updates. |
+| `apps/roam-windows` (native desktop) | `apps/roam-desktop` | [~] | Shares the desktop app through Blood's Win32 host. Remaining: native window verification, platform integrations, installer and the shared desktop gaps above. |
 
 ## Roam plugins and features
 
@@ -55,5 +55,5 @@ Legend: `[x]` implemented and tested, `[~]` partial, `[ ]` not yet implemented.
 - [x] Offline provider fixtures; no paid API calls in tests.
 - [x] Native Blood tests (`blood --frozen test --all-reaching`), lint and check on Linux, macOS and Windows via `.github/workflows/blood.yml`.
 - [~] Authenticated transport, remote connectivity and file transfers: sign-in token authority, loopback HTTP host, signed file routes, `/chord` and terminal WebSockets. Remaining: owner/device link pages and remote machines.
-- [ ] Native Roam desktop applications (`apps/roam-mac`, `apps/roam-windows`).
+- [~] Native Roam desktop: one cross-platform Blood app. CI builds the executable and exercises its model, window events and local server headlessly. Interactive verification on each OS remains.
 - [~] Complete installation and user documentation for every ported component.

@@ -4,7 +4,7 @@ This directory builds Pi from Blood source. The original checkout alongside it p
 
 ## Build and verify
 
-Use Blood 0.0.26 with Clang, Python 3 and curl for build downloads. The TLS test creates a disposable local certificate with OpenSSL. On Windows, start in an x64 Visual Studio Developer Shell with LLVM installed. Run `python3 scripts/conpty.py` and `$env:LIB = "$PWD\bin;$env:LIB"` in PowerShell before a standalone daemon build. The [Blood workflow](../.github/workflows/blood.yml) records the exact compiler archives and toolchain setup for the three supported runners.
+Use Blood 0.0.26 with Clang, Python 3 and curl for build downloads. The [desktop host](apps/roam-desktop) needs Clang 19 or newer on Linux and graphics libraries to open a window. The TLS test creates a disposable local certificate with OpenSSL. On Windows, start in an x64 Visual Studio Developer Shell with LLVM installed. Run `python3 scripts/conpty.py` and `$env:LIB = "$PWD\bin;$env:LIB"` in PowerShell before a standalone daemon build. The [Blood workflow](../.github/workflows/blood.yml) records the exact compiler archives and toolchain setup for the three supported runners.
 
 From this directory, run the following commands.
 
@@ -39,6 +39,8 @@ Use a configured provider or a local service described by `models.json`. The def
 ## Roam
 
 `bin/pi-roam paths --pi default --json` shows the server directories. Pass `--dir PATH` for an isolated instance. The Blood server keeps its own Chord database in `blood/store.sqlite` under the data directory.
+
+`bin/pi-roam-desktop --dir PATH` opens a [native window](apps/roam-desktop) for that Pi. Select a workspace, open or create a session, and press Enter to send. During a run, Enter steers and Alt/Option+Enter queues a follow-up. Stop returns queued text to the session's draft. The window runs its own local server. Close it before starting `pi-roam server` on the same directory. Both entry points enforce one writer per store. The window currently supports local text conversations; remote Pis, settings and rich transcript controls remain in progress.
 
 Start `bin/pi-roam server --stdio --dir PATH` from a trusted local client. The client has the local owner's permissions. Each packet contains a four-byte big-endian length and a binary Chord frame. The [interoperability test](test/roam.test.ts) opens Roam's `MyPreferences` object, observes changes, and checks that they survive a restart. [Native preferences](packages/roam-preferences) are scoped to each person and validated against the registered schema and version.
 

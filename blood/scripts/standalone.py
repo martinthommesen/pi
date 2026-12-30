@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 
 import conversations
 
@@ -31,12 +32,32 @@ def check_sources():
 
 def stage(folder):
     folder.mkdir()
-    for name in ("pi", "pi-env", "pi-fetch", "pi-psychoscript", "bgrep", "bfd", "pi-roam"):
+    for name in ("pi", "pi-env", "pi-fetch", "pi-psychoscript", "bgrep", "bfd", "pi-roam", "pi-roam-desktop"):
         shutil.copy2(BIN / (name + EXT), folder)
     shutil.copy2(BIN / "pi-models.json", folder)
     if os.name == "nt":
         for name in ("conpty.dll", "OpenConsole.exe"):
             shutil.copy2(BIN / name, folder)
+
+
+def check_writer(args, cwd, env):
+    # The listener starts after migrations. A second process must be refused until the first closes.
+    with subprocess.Popen([*args, "--http"], cwd=cwd, env=env, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as first:
+        deadline = threading.Timer(60, first.kill)
+        deadline.start()
+        try:
+            ready = first.stderr.readline()
+            assert b"listening http://127.0.0.1:" in ready, ready
+            busy = subprocess.run(args, cwd=cwd, env=env, input=b"", capture_output=True, timeout=20)
+            assert busy.returncode == 1 and b"already open" in busy.stderr, busy
+            _, error = first.communicate(timeout=20)
+            assert first.returncode == 0, error
+        finally:
+            deadline.cancel()
+            if first.poll() is None:
+                first.kill()
+    subprocess.run(args, cwd=cwd, env=env, input=b"", stdout=subprocess.PIPE, check=True, timeout=30)
 
 
 def main():
@@ -67,8 +88,13 @@ def main():
         assert '["undefined","undefined","undefined","undefined"]' in output, output
         assert len(item["calls"]) == 2 and all(c["status"] == "ok" for c in item["calls"]), item
         args = [folder / ("pi-roam" + EXT), "server", "--stdio", "--dir", p.root / "roam"]
-        subprocess.run(args, cwd=p.work, env=env, input=b"", stdout=subprocess.PIPE, check=True, timeout=30)
-    print("Verified the standalone Blood runtime, PsychoScript, bfd, bgrep and Roam")
+        check_writer(args, p.work, env)
+        desktop = folder / ("pi-roam-desktop" + EXT)
+        usage = subprocess.check_output([desktop, "--help"], cwd=p.work, env=env, timeout=10)
+        assert b"Usage: pi-roam-desktop" in usage, usage
+        refused = subprocess.run([desktop, "--pi", "../outside"], cwd=p.work, env=env, capture_output=True, timeout=10)
+        assert refused.returncode == 1 and b"Invalid Pi name" in refused.stderr, refused
+    print("Verified standalone Pi, PsychoScript, bfd, bgrep, Roam and desktop startup options")
 
 
 if __name__ == "__main__":
