@@ -1,0 +1,89 @@
+// Persistent one-shot signals. The first delivery wins, and the wake consumes it once.
+namespace pi.durable
+
+pub struct Signal {
+    name: str,
+    version: u64 = 1,
+    schema: std.json.Value = .Bool(true),
+    migrate: Option<fn(std.json.Value, u64) -> std.json.Value> = .None,
+}
+
+/// Construct the compact key stored on a sleeping task.
+pub fn Signal.key(token: Signal, name: str) -> std.json.Value fails { pi.core.Error } {
+    let value = pi.obj([("signal", .Str(token.name.clone())), ("key", .Str(name.clone()))])
+    let _ = memo_key(value)?
+    value
+}
+
+priv fn memo_key(item: std.json.Value) -> str fails { pi.core.Error } {
+    let name = pi.text(item, "signal")
+    let key = pi.text(item, "key")
+    if name.is_empty() || name.contains("/") || key.is_empty() { fail problem("Invalid signal name or key") }
+    "pi.signal.$name/$key"
+}
+
+/// Deliver a validated signal in this transaction. A delivery at the deadline loses.
+pub fn Tx.signal(mut tx: Tx, s: Session, id: u64, token: Signal, key: str, value: std.json.Value, now: u64)
+    -> str fails { pi.core.Error }
+{
+    let task = tx.get(s, "task", id)?
+    if task.is_null() { return "not_found" }
+    if terminal(task) || status(task) == "completing" || pi.flag(task, "abortRequested") { return "closed" }
+    if key.is_empty() || token.version == 0 || !pi.schema.compile(token.schema)?.check(value) { return "invalid" }
+    let name = memo_key(token.key(key)?)?
+    let memos = pi.field(task, "memos")
+    if memos.get_view(name) is .Some(stored) {
+        if pi.flag(stored, "expired") { return "closed" }
+        return "duplicate"
+    }
+    let state = pi.field(task, "state")
+    let expired = false
+    if status(task) == "sleeping" && pi.has(state, "until") && pi.count(state, "until") <= now {
+        for listed in pi.items(pi.field(state, "signals")) {
+            if memo_key(listed)? == name { expired = true; break }
+        }
+    }
+    let memo = if expired { pi.obj([("expired", .Bool(true))]) } else {
+        pi.obj([("version", pi.number(token.version)), ("value", value.clone())])
+    }
+    let updated = pi.extend(move memos, [(name, memo)])
+    row(mut tx, "task", pi.extend(task, [("memos", updated)]))
+    if expired { "closed" } else { "delivered" }
+}
+
+/// Read even a consumed value, migrating an older schema version on access.
+pub fn Signal.read(token: Signal, task: std.json.Value, key: str) -> std.json.Value fails { pi.core.Error } {
+    let memo = pi.field(pi.field(task, "memos"), memo_key(token.key(key)?)?)
+    if memo.is_null() { return .Null }
+    if pi.flag(memo, "expired") { return pi.obj([("kind", .Str("expired"))]) }
+    let version = pi.count(memo, "version")
+    let value = pi.field(memo, "value")
+    if version > token.version { fail problem("Newer signal version $version") }
+    if version < token.version {
+        let .Some(migrate) = token.migrate else { fail problem("Signal requires migration") }
+        let next = migrate(value, version)
+        value = next.clone()
+        if !pi.schema.compile(token.schema)?.check(value) { fail problem("Signal migration failed validation") }
+    }
+    pi.obj([("kind", .Str("value")), ("value", value)])
+}
+
+priv fn sleep_wake(task: std.json.Value, now: u64, mut memos: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    let state = pi.field(task, "state")
+    let keys = pi.field(state, "signals")
+    for item in pi.items(keys) {
+        let name = memo_key(item)?
+        let memo = pi.field(memos, name)
+        if memo.is_null() || pi.flag(memo, "expired") || pi.flag(memo, "consumed") { continue }
+        let next = pi.extend(move memo, [("consumed", .Bool(true))])
+        memos = pi.extend(memos.clone(), [(name, next)])
+        return pi.extend(item.clone(), [("reason", .Str("signal"))])
+    }
+    if !pi.has(state, "until") || pi.count(state, "until") > now { return .Null }
+    if pi.items(keys).is_empty() { return pi.obj([("reason", .Str("time"))]) }
+    for item in pi.items(keys) {
+        let name = memo_key(item)?
+        if !pi.has(memos, name) { memos = pi.extend(memos.clone(), [(name, pi.obj([("expired", .Bool(true))]))]) }
+    }
+    pi.obj([("reason", .Str("expired"))])
+}

@@ -1,0 +1,201 @@
+// Task ownership crosses conversation boundaries through the owner of a conversation, never its parent.
+namespace pi.durable
+
+priv struct Tree {
+    tasks: Map<u64, std.json.Value> = Map.new<u64, std.json.Value>(),
+    order: Vec<u64> = [],
+    children: Map<u64, Vec<u64>> = Map.new<u64, Vec<u64>>(),
+}
+
+priv fn tree(tx: Tx, s: Session) -> Tree fails { pi.core.Error } {
+    let g = Tree {}
+    for task in s.live_tasks()? {
+        let id = pi.count(task, "id")
+        if tx.records.lookup(id) is .Some(_) { continue }
+        g.order.push(id)
+        g.tasks.insert(id, task.clone())
+    }
+    for w in tx.rows {
+        if pi.text(w, "type") != "task" { continue }
+        let task = pi.field(w, "value")
+        if terminal(task) { continue }
+        let id = pi.count(task, "id")
+        g.order.push(id)
+        g.tasks.insert(id, task)
+    }
+    g.order.sort()
+    for id in g.order {
+        let task = g.tasks.lookup(id) ?? .Null
+        let seen = Set.new<u64>()
+        loop {
+            let current = pi.count(task, "id")
+            if seen.contains(current) { fail problem("Cycle in task ownership") }
+            seen.insert(current)
+            if pi.flag(task, "background") { break }
+            let owner = owner_of(tx, s, task)?
+            if owner == 0 { break }
+            if g.tasks.get_view(owner) is .Some(_) {
+                let index = g.children.ensure(owner, [])
+                g.children.with_value_mut(index) { mut ids => ids.push(id) }
+                break
+            }
+            task = require(tx, s, "task", owner)?
+        }
+    }
+    g
+}
+
+priv fn owner_of(tx: Tx, s: Session, task: std.json.Value) -> u64 fails { pi.core.Error } {
+    if pi.has(task, "owner") { return pi.count(task, "owner") }
+    let c = require(tx, s, "conversation", pi.count(task, "conversationId"))?
+    pi.count(pi.field(c, "owner"), "taskId")
+}
+
+priv fn validate_edges(tx: Tx, s: Session, waiter: u64, on: Vec<u64>) fails { pi.core.Error } {
+    let g = tree(tx, s)?
+    let seen = Set.new<u64>()
+    let pending = on.clone()
+    let pos = 0u64
+    while pos < pending.len() {
+        let id = pending[pos]
+        pos += 1
+        if id == waiter { fail problem("A wait on task $waiter would create a cycle") }
+        if seen.contains(id) { continue }
+        seen.insert(id)
+        let .Some(task) = g.tasks.get_view(id) else { continue }
+        if g.children.get_view(id) is .Some(children) { pending.append_cloned(children) }
+        if status(task) == "waiting" && !pi.flag(task, "abortRequested") {
+            for other in pi.items(pi.field(pi.field(task, "state"), "on")) { pending.push(other.as_u64() ?? 0u64) }
+        }
+    }
+}
+
+/// List tasks in an ordinary conversation subtree. Background work is an optional boundary.
+pub fn Session.subtree(s: Session, conversation: u64, include_background: bool = false) -> Vec<u64> fails { pi.core.Error } {
+    let tx = Tx { seq: s.db.store.seq, owner: s.owner }
+    let ids = Vec.new<u64>()
+    for record in s.live_tasks()? {
+        let task = record.clone()
+        let seen = Set.new<u64>()
+        loop {
+            if pi.flag(task, "background") && !include_background { break }
+            if pi.count(task, "conversationId") == conversation && (include_background || !pi.has(task, "owner")) {
+                ids.push(pi.count(record, "id"))
+                break
+            }
+            let owner = owner_of(tx, s, task)?
+            if owner == 0 { break }
+            if seen.contains(owner) { fail problem("Cycle in task ownership") }
+            seen.insert(owner)
+            task = require(tx, s, "task", owner)?
+        }
+    }
+    ids
+}
+
+/// Set the cancellation barrier and propagate it to ordinary owned work.
+pub fn Tx.abort_task(mut tx: Tx, s: Session, id: u64, now: u64) -> str fails { pi.core.Error } {
+    let task = tx.get(s, "task", id)?
+    if task.is_null() { return "not_found" }
+    if terminal(task) { return "terminal" }
+    mark(mut tx, task, false)
+    reconcile(mut tx, s, now)?
+    "marked"
+}
+
+priv fn mark(mut tx: Tx, task: std.json.Value, restart: bool) {
+    if pi.flag(task, "abortRequested") && (restart || !pi.has(task, "abortReason")) { return }
+    let record = pi.extend(pi.without(task, ["abortReason", "restarts"]), [("abortRequested", .Bool(true))])
+    if restart { record = pi.extend(move record, [("abortReason", .Str("restart"))]) }
+    if status(task) == "running" {
+        let state = pi.extend(pi.field(task, "state"), [("status", .Str("pending"))])
+        record = pi.extend(move record, [("state", state)])
+    }
+    row(mut tx, "task", record)
+}
+
+priv fn outcome_status(task: std.json.Value) -> str {
+    pi.text(pi.field(pi.field(task, "state"), "outcome"), "status")
+}
+
+priv fn reconcile(mut tx: Tx, s: Session, now: u64) fails { pi.core.Error } {
+    let g = tree(tx, s)?
+    // A held failure starts failFast cancellation only once its own children have drained.
+    release_held(mut tx, s, g, now)?
+    let pending = Vec.new<u64>()
+    for id in g.order {
+        let task = require(tx, s, "task", id)?
+        if terminal(task) { continue }
+        let state = pi.field(task, "state")
+        if pi.flag(task, "abortRequested") || (status(task) == "completing" && outcome_status(task) != "completed") {
+            pending.push(id)
+        }
+        if pi.text(state, "policy") != "failFast" { continue }
+        let failed = for target in pi.items(pi.field(state, "on")) {
+            let member = require(tx, s, "task", target.as_u64() ?? 0u64)?
+            if terminal(member) && outcome_status(member) != "completed" { break true }
+        } else { false }
+        if failed {
+            for target in pi.items(pi.field(state, "on")) {
+                let member = require(tx, s, "task", target.as_u64() ?? 0u64)?
+                if !terminal(member) { mark(mut tx, member, false); pending.push(pi.count(member, "id")) }
+            }
+        }
+    }
+    cascade(mut tx, s, g, move pending)?
+}
+
+priv fn release_held(mut tx: Tx, s: Session, g: Tree, now: u64) fails { pi.core.Error } {
+    // Owners predate their descendants. A single reverse pass releases held outcomes bottom up.
+    let order = g.order.clone()
+    order.reverse()
+    for id in order {
+        let task = require(tx, s, "task", id)?
+        if status(task) != "completing" { continue }
+        let held = false
+        if g.children.get_view(id) is .Some(children) {
+            for child in children {
+                if !terminal(require(tx, s, "task", child)?) { held = true; break }
+            }
+        }
+        if held { continue }
+        let state = pi.extend(pi.field(task, "state"), [("status", .Str("terminal"))])
+        row(mut tx, "task", pi.extend(task, [("state", state), ("endedAt", pi.number(now))]))
+        retire_task_documents(mut tx, s, id)?
+    }
+}
+
+priv fn cascade(mut tx: Tx, s: Session, g: Tree, move pending: Vec<u64>) fails { pi.core.Error } {
+    let seen = Set.new<u64>()
+    let i = 0u64
+    while i < pending.len() {
+        let id = pending[i]
+        i += 1
+        if seen.contains(id) { continue }
+        seen.insert(id)
+        let task = require(tx, s, "task", id)?
+        let restart = pi.text(task, "abortReason") == "restart"
+        if g.children.get_view(id) is .Some(children) {
+            for child in children {
+                let target = require(tx, s, "task", child)?
+                if terminal(target) { continue }
+                mark(mut tx, target, restart)
+                pending.push(child)
+            }
+        }
+    }
+}
+
+priv fn validate_owners(tx: Tx, s: Session) fails { pi.core.Error } {
+    for write in tx.rows {
+        let table = pi.text(write, "type")
+        let record = pi.field(write, "value")
+        let owner = if table == "conversation" { pi.count(pi.field(record, "owner"), "taskId") }
+            else if table == "task" { pi.count(record, "owner") } else { 0u64 }
+        if owner == 0 || !s.db.store.lookup(table, pi.count(record, "id"))?.is_null() { continue }
+        let task = require(tx, s, "task", owner)?
+        if terminal(task) || status(task) == "completing" || pi.flag(task, "abortRequested") {
+            fail problem("Owner task $owner cannot accept new work")
+        }
+    }
+}

@@ -1,0 +1,92 @@
+// Reservations are durable before an effect runs. An interrupted invocation resumes at its checkpoint.
+namespace pi.durable
+
+/// Reclaim running invocations once on open. Held outcomes and wait dependencies stay intact.
+pub fn Session.recover(mut s: Session, now: u64) needs { std.sys.Fs } fails { pi.core.Error } {
+    if s.db.store.read_only { return }
+    let tx = s.begin()?
+    for task in s.live_tasks()? {
+        let current = task.clone()
+        if status(task) == "running" {
+            let state = pi.extend(pi.field(task, "state"), [("status", .Str("pending"))])
+            current = pi.extend(move current, [("state", state), ("restarts", pi.number(pi.count(task, "restarts") + 1))])
+            row(mut tx, "task", current)
+        }
+        if pi.flag(task, "abandonOnRestart") && !pi.flag(task, "abortRequested") { mark(mut tx, current, true) }
+    }
+    reconcile(mut tx, s, now)?
+    let _ = s.commit(move tx)?
+}
+
+/// Return task IDs that could be reserved at a given time, without claiming any.
+pub fn Session.ready(s: Session, now: u64) -> Vec<u64> fails { pi.core.Error } {
+    let tx = Tx { seq: s.db.store.seq, owner: s.owner }
+    let g = tree(tx, s)?
+    let ids = Vec.new<u64>()
+    for id in g.order {
+        let task = g.tasks.lookup(id) ?? .Null
+        let next = claimable(tx, s, g, task, now)?
+        if !next.is_null() { ids.push(id) }
+    }
+    ids
+}
+
+/// Find the next foreground deadline. A null result means no timer is needed.
+pub fn Session.deadline(s: Session) -> Option<u64> fails { pi.core.Error } {
+    let at = pi.storage.CURRENT
+    for task in s.live_tasks()? {
+        let state = pi.field(task, "state")
+        if status(task) == "sleeping" && !pi.flag(task, "abortRequested") {
+            at = pi.min(at, pi.count(state, "until", pi.storage.CURRENT))
+        }
+    }
+    if at == pi.storage.CURRENT { return .None }
+    .Some(at)
+}
+
+/// Recheck a task and atomically claim it. A null result means it is no longer ready.
+pub fn Session.reserve(mut s: Session, id: u64, now: u64) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error } {
+    let tx = s.begin(id)?
+    let task = require(tx, s, "task", id)?
+    let g = tree(tx, s)?
+    let next = claimable(tx, s, g, task, now)?
+    if next.is_null() { return .Null }
+    row(mut tx, "task", next)
+    let _ = s.commit(move tx)?
+    next
+}
+
+priv fn claimable(tx: Tx, s: Session, g: Tree, task: std.json.Value, now: u64) -> std.json.Value fails { pi.core.Error } {
+    let kind = status(task)
+    if kind == "terminal" || kind == "running" || kind == "completing" { return .Null }
+    let state = pi.field(task, "state")
+    let memos = pi.field(task, "memos")
+    let wake = pi.field(state, "wake")
+    if pi.flag(task, "abortRequested") {
+        if g.children.get_view(pi.count(task, "id")) is .Some(_) { return .Null }
+    } else if kind == "waiting" {
+        wake = wait_wake(tx, s, state)?
+        if wake.is_null() { return .Null }
+    } else if kind == "sleeping" {
+        wake = sleep_wake(task, now, mut memos)?
+        if wake.is_null() { return .Null }
+    }
+    let next = pi.obj([("status", .Str("running")), ("checkpoint", pi.field(state, "checkpoint"))])
+    if !wake.is_null() { next = pi.extend(move next, [("wake", wake)]) }
+    let record = pi.extend(task.clone(), [("state", next), ("startedAt", pi.number(pi.count(task, "startedAt", now)))])
+    if !memos.is_null() { record = pi.extend(move record, [("memos", memos)]) }
+    record
+}
+
+priv fn wait_wake(tx: Tx, s: Session, state: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    let ended = Vec.new<std.json.Value>()
+    let targets = pi.field(state, "on")
+    let any = pi.text(state, "policy") == "any"
+    for id in pi.items(targets) {
+        let task = require(tx, s, "task", id.as_u64() ?? 0u64)?
+        if terminal(task) { ended.push(id.clone()) }
+        else if !any { return .Null }
+    }
+    if any && ended.is_empty() && !pi.items(targets).is_empty() { return .Null }
+    pi.obj([("reason", .Str("tasks")), ("ended", pi.array(move ended))])
+}

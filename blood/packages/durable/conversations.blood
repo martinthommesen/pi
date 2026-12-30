@@ -1,0 +1,80 @@
+// Conversation ownership, fork cuts and immutable entry writes.
+namespace pi.durable
+
+/// Create the reserved root if this is the session's first writer.
+pub fn Tx.root(mut tx: Tx, s: Session) fails { pi.core.Error } {
+    if tx.get(s, "conversation", pi.storage.ROOT)?.is_null() {
+        row(mut tx, "conversation", pi.obj([("id", pi.number(pi.storage.ROOT))]))
+    }
+}
+
+/// Create an independent conversation or a fork at a visible entry. Ownership is separate from ancestry.
+pub fn Tx.conversation(mut tx: Tx, mut s: Session, owner: u64 = 0, parent: u64 = 0, at: u64 = 0)
+    -> std.json.Value fails { pi.core.Error }
+{
+    let id = s.db.store.mint()?
+    let record = pi.obj([("id", pi.number(id))])
+    if owner != 0 {
+        let task = require(tx, s, "task", owner)?
+        let pair = pi.obj([("conversationId", pi.field(task, "conversationId")), ("taskId", pi.number(owner))])
+        record = pi.extend(move record, [("owner", pair)])
+    }
+    if parent != 0 {
+        let cut = s.db.store.entry(at, parent)?
+        if cut.is_null() { fail problem("Entry $at is not visible from conversation $parent") }
+        let p = pi.obj([("conversationId", pi.number(parent)), ("at", pi.number(at))])
+        record = pi.extend(move record, [("parent", p)])
+        // An inherited entry sees rewindable documents of the conversation that originally wrote it.
+        let original = pi.count(pi.field(cut, "entry"), "conversationId")
+        copies(mut tx, mut s, original, id, "asOf", pi.field(cut, "commitSeq"))?
+        copies(mut tx, mut s, parent, id, "current", .Str("current"))?
+    } else if at != 0 { fail problem("A fork cut requires a parent") }
+    row(mut tx, "conversation", record)
+    record
+}
+
+priv fn copies(mut tx: Tx, mut s: Session, from_id: u64, to: u64, policy: str, at: std.json.Value) fails { pi.core.Error } {
+    let query = pi.obj([("scope", conversation_scope(from_id)), ("at", at.clone())])
+    let cursor: std.json.Value = .Null
+    loop {
+        let page = s.db.store.scan("document", query, 256, cursor)?
+        for src in pi.items(pi.field(page, "items")) {
+            if pi.text(src, "fork") != policy { continue }
+            let id = pi.count(src, "id")
+            let target = pi.extend(pi.without(src, ["createdAt", "retiredAt"]), [
+                ("scope", conversation_scope(to)), ("id", pi.number(s.db.store.mint()?)),
+            ])
+            let key = address_key(target)
+            if tx.latest.lookup(key) is .Some(_) { fail problem("Fork selects multiple source documents for $key") }
+            tx.copies.insert(id)
+            tx.latest.insert(key, tx.documents.len())
+            let source = pi.obj([("id", pi.number(id)), ("at", at.clone())])
+            tx.documents.push(Draft { record: target, source })
+        }
+        cursor = pi.field(page, "next")
+        if cursor.is_null() { break }
+    }
+}
+
+/// Append an entry draft and resolve a self head to the newly allocated ID.
+pub fn Tx.append(mut tx: Tx, mut s: Session, conversation: u64, draft: std.json.Value)
+    -> std.json.Value fails { pi.core.Error }
+{
+    let _ = require(tx, s, "conversation", conversation)?
+    identity(pi.text(draft, "kind"), "Entry kind")?
+    let id = s.db.store.mint()?
+    let entry = pi.extend(pi.without(draft, ["byTaskId"]), [("id", pi.number(id)), ("conversationId", pi.number(conversation))])
+    if pi.text(draft, "head") == "self" { entry = pi.extend(move entry, [("head", pi.number(id))]) }
+    if tx.task_id != 0 { entry = pi.extend(move entry, [("byTaskId", pi.number(tx.task_id))]) }
+    row(mut tx, "entry", entry)
+    entry
+}
+
+/// Build a single-message entry using Pi's transcript wire format.
+pub fn entry(kind: str, move message: std.json.Value) -> std.json.Value {
+    pi.obj([("kind", .Str(kind.clone())), ("model", pi.array([message]))])
+}
+
+priv fn conversation_scope(id: u64) -> std.json.Value {
+    pi.obj([("kind", .Str("conversation")), ("conversationId", pi.number(id))])
+}

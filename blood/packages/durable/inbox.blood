@@ -1,0 +1,109 @@
+// A boundary places writes before inputs. Reset promotes a post-tools boundary to a final one.
+namespace pi.durable
+
+@derive(Copy)
+priv enum Boundary { PostTools, Final }
+
+priv struct Placement {
+    first: u64 = 0,
+    users: Vec<std.json.Value> = [],
+    reset: bool = false,
+}
+
+priv fn has_reset(items: std.json.Value) -> bool {
+    for item in pi.items(items) {
+        if pi.text(item, "mode") == "write" && pi.text(pi.field(item, "entry"), "head") == "self" { return true }
+    }
+    false
+}
+
+priv fn boundary(mut tx: Tx, mut s: Session, c: u64, point: Boundary, now: u64, options: std.json.Value)
+    -> Placement fails { pi.core.Error }
+{
+    let d = builtin("pi.inbox", c)
+    let items = pi.field(tx.doc(mut s, d)?, "items")
+    let result = Placement { reset: has_reset(items) }
+    if pi.items(items).is_empty() { return result }
+    let head = pi.count(s.db.store.head(c)?, "head")
+    for w in tx.rows {
+        if pi.text(w, "type") != "entry" { continue }
+        let record = pi.field(w, "value")
+        if pi.count(record, "conversationId") == c { head = pi.count(record, "head", head) }
+    }
+    for item in pi.items(items) {
+        if pi.text(item, "mode") != "write" { continue }
+        let draft = pi.field(item, "entry")
+        let id = pi.count(item, "id")
+        if pi.count(draft, "head", head) < head {
+            settle(mut tx, s, id, unanswered("stale", ""), now)?
+            continue
+        }
+        let entry = tx.append(mut s, c, draft)?
+        let number = pi.count(entry, "id")
+        head = pi.count(entry, "head", head)
+        if result.first == 0 { result.first = number }
+        place(mut tx, s, id, number, now)?
+    }
+    let keep = Vec.new<std.json.Value>()
+    let steering = true
+    let follow = result.reset || point is .Final
+    for item in pi.items(items) {
+        let mode = pi.text(item, "mode")
+        if mode == "write" { continue }
+        if (mode == "steer" && !steering) || (mode == "followUp" && !follow) { keep.push(item.clone()); continue }
+        if mode == "steer" { steering = pi.text(options, "steeringMode") == "all" }
+        else { follow = pi.text(options, "followUpMode") == "all" }
+        let id = pi.count(item, "id")
+        let user = pi.obj([("role", .Str("user")), ("timestamp", pi.number(now)), ("content", pi.field(item, "content"))])
+        let draft = pi.merge(entry("pi.user", move user), pi.field(item, "entry"))
+        let written = tx.append(mut s, c, draft)?
+        let number = pi.count(written, "id")
+        if result.first == 0 { result.first = number }
+        result.users.push(pi.number(id))
+        place(mut tx, s, id, number, now)?
+    }
+    tx.set_doc(mut s, d, pi.obj([("items", pi.array(move keep))]))?
+    result
+}
+
+priv fn withdraw_inputs(mut tx: Tx, mut s: Session, c: u64, reason: str, now: u64) -> Vec<std.json.Value> fails { pi.core.Error } {
+    let d = builtin("pi.inbox", c)
+    let items = pi.field(tx.doc(mut s, d)?, "items")
+    let withdrawn = Vec.new<std.json.Value>()
+    let kept = Vec.new<std.json.Value>()
+    for item in pi.items(items) {
+        if pi.text(item, "mode") == "write" || (reason == "aborted" && pi.text(item, "onAbort") == "keep") {
+            kept.push(item.clone())
+            continue
+        }
+        settle(mut tx, s, pi.count(item, "id"), unanswered(reason, ""), now)?
+        withdrawn.push(pi.extend(item.clone(), [("conversationId", pi.number(c))]))
+    }
+    if !withdrawn.is_empty() { tx.set_doc(mut s, d, pi.obj([("items", pi.array(move kept))]))? }
+    withdrawn
+}
+
+/// Withdraw queued user input and mark the conversation's live work for cancellation.
+pub fn Session.abort(mut s: Session, conversation: u64, now: u64, background: bool = false)
+    -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let tx = s.begin()?
+    let _ = require(tx, s, "conversation", conversation)?
+    let withdrawn = withdraw_inputs(mut tx, mut s, conversation, "aborted", now)?
+    let seen = Set.new<u64>()
+    seen.insert(conversation)
+    for id in s.subtree(conversation, background)? {
+        let task = require(tx, s, "task", id)?
+        let owner = pi.count(task, "conversationId")
+        if !seen.contains(owner) {
+            seen.insert(owner)
+            let child = withdraw_inputs(mut tx, mut s, owner, "aborted", now)?
+            withdrawn.append_cloned(child)
+        }
+        mark(mut tx, task, false)
+    }
+    reconcile(mut tx, s, now)?
+    let _ = s.commit(move tx)?
+    withdrawn.sort_by { a, b => pi.count(a, "id").cmp(pi.count(b, "id")) }
+    pi.obj([("withdrawn", pi.array(move withdrawn))])
+}

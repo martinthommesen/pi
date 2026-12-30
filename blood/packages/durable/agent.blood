@@ -1,0 +1,92 @@
+// Bootstrap the conversation's built-in state in the same commit as its identity.
+namespace pi.durable
+
+pub struct Conversation {
+    parent: u64 = 0,
+    at: u64 = 0,
+    owner: u64 = 0,
+    agent: std.json.Value = .Null,
+}
+
+/// Create the harness root once and preserve an existing root on reopen.
+pub fn Session.ensure_root(mut s: Session, agent: std.json.Value = .Null)
+    needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    if !s.db.store.lookup("conversation", 1)?.is_null() { return }
+    let tx = s.begin()?
+    tx.root(s)?
+    initialize(mut tx, mut s, pi.obj([("id", pi.number(1))]), agent)?
+    let _ = s.commit(move tx)?
+}
+
+/// Start a conversation with its own provider identity, usage and inbox.
+pub fn Tx.create(mut tx: Tx, mut s: Session, options: Conversation) -> u64 needs { std.sys.Random } fails { pi.core.Error } {
+    let record = tx.conversation(mut s, options.owner, options.parent, options.at)?
+    initialize(mut tx, mut s, record, options.agent)?
+    pi.count(record, "id")
+}
+
+priv fn initialize(mut tx: Tx, mut s: Session, record: std.json.Value, agent: std.json.Value)
+    needs { std.sys.Random } fails { pi.core.Error }
+{
+    let id = pi.count(record, "id")
+    for kind in ["pi.live", "pi.inbox", "pi.usage"] { let _ = tx.doc(mut s, builtin(kind, id))? }
+    tx.set_doc(mut s, builtin("pi.provider", id), pi.obj([("sessionId", .Str(pi.uuid()?))]))?
+    if !pi.has(record, "parent") {
+        let owner = pi.count(pi.field(record, "owner"), "conversationId")
+        let value = if owner == 0 { pi.obj([]) } else { tx.doc(mut s, builtin("pi.agent", owner))? }
+        tx.set_doc(mut s, builtin("pi.agent", id), move value)?
+    }
+    if !agent.is_null() { tx.configure(mut s, id, agent)? }
+}
+
+/// Patch selected agent fields. A null clears a field and an omitted key leaves it unchanged.
+pub fn Tx.configure(mut tx: Tx, mut s: Session, id: u64, change: std.json.Value) fails { pi.core.Error } {
+    let doc = builtin("pi.agent", id)
+    let config = tx.doc(mut s, doc)?
+    for key in ["model", "thinkingLevel", "extensions", "tools", "modelTools", "instructions", "cwd", "maxTurns", "compaction"] {
+        let .Some(value) = change.get_view(key) else { continue }
+        if value.is_null() { config = pi.without(config, [key.clone()]); continue }
+        if key == "maxTurns" && pi.count(change, key) == 0 { fail problem("maxTurns must be a positive integer") }
+        config = pi.extend(move config, [(key.clone(), value.to_owned())])
+    }
+    tx.set_doc(mut s, doc, move config)?
+}
+
+/// Accumulate all usage counters including optional cache, image and reasoning costs.
+pub fn Tx.record_usage(mut tx: Tx, mut s: Session, conversation: u64, bucket: str, key: str, usage: std.json.Value)
+    fails { pi.core.Error }
+{
+    if bucket != "tools" && bucket != "models" { fail problem("Unknown usage bucket") }
+    let d = builtin("pi.usage", conversation)
+    let ledger = tx.doc(mut s, d)?
+    let entries = pi.field(ledger, bucket)
+    let total = pi.field(entries, key)
+    let next = sum_usage(total, usage)
+    let updated = pi.extend(move entries, [(key.clone(), next)])
+    tx.set_doc(mut s, d, pi.extend(move ledger, [(bucket.clone(), updated)]))?
+}
+
+priv fn sum_usage(total: std.json.Value, addition: std.json.Value) -> std.json.Value {
+    if total.is_null() { return addition.clone() }
+    let result = total.clone()
+    for key in pi.keys(addition) {
+        if key == "cost" {
+            let cost = sum_counters(pi.field(total, key), pi.field(addition, key))
+            result = pi.extend(move result, [(key.clone(), cost)])
+        } else {
+            let before = pi.count(total, key)
+            let after = pi.count(addition, key)
+            result = pi.extend(move result, [(key.clone(), pi.number(pi.min(pi.storage.MAX_ID, pi.min(before, pi.storage.MAX_ID) + pi.min(after, pi.storage.MAX_ID))))])
+        }
+    }
+    result
+}
+
+priv fn sum_counters(total: std.json.Value, addition: std.json.Value) -> std.json.Value {
+    let result = total.clone()
+    for key in pi.keys(addition) {
+        result = pi.extend(move result, [(key.clone(), pi.decimal(pi.real(total, key) + pi.real(addition, key)))])
+    }
+    result
+}

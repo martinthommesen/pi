@@ -1,0 +1,126 @@
+// Check admission, request identity, queue boundaries, spending, failure and recovery.
+namespace pi.durable
+
+priv fn input(text: str, mode: str = "followUp") -> std.json.Value {
+    pi.obj([("type", .Str("input")), ("content", .Str(text.clone())), ("whenBusy", .Str(mode.clone()))])
+}
+
+priv fn current_generation(s: Session) -> u64 fails { pi.core.Error } {
+    pi.count(pi.field(s.snapshot(builtin("pi.live", 1))?, "run"), "taskId")
+}
+
+priv fn write_item(move fields: std.json.Value) -> std.json.Value {
+    pi.obj([("type", .Str("write")), ("entry", fields)])
+}
+
+test "admission is idempotent, and a tool boundary selects steers before a final answer" {
+    provide { std.sys.Host } {
+        let s = open("memory")?
+        defer Session.close(move s)
+        s.ensure_root(pi.obj([("instructions", .Str("Original"))]))?
+        s.ensure_root(pi.obj([("instructions", .Str("Ignored"))]))?
+        let first = pi.extend(input("first"), [("requestId", .Str("id"))])
+        let placed = s.submit(1, first, 10)?
+        assert pi.text(placed, "status") == "placed"
+        let seq = s.db.store.seq
+        assert s.submit(1, first, 11)? == placed
+        assert (try s.submit(1, input("busy", "reject"), 12)).is_err()
+        assert (try s.submit(1, pi.obj([("type", .Str("continue"))]), 12)).is_err()
+        assert s.db.store.seq == seq
+        let follow = s.submit(1, input("later"), 12)?
+        let steer = s.submit(1, input("steer", "steer"), 12)?
+        let display = s.submit(1, write_item(pi.obj([("kind", .Str("display"))])), 12)?
+        assert pi.text(display, "status") == "done"
+        assert pi.text(follow, "status") == "queued"
+        let a = current_generation(s)?
+        let _ = s.reserve(a, 15)?
+        let work = s.begin(a)?
+        let assistant = work.append(mut s, 1, pi.obj([("kind", .Str("called"))]))?
+        work.after_tools(mut s, a, pi.count(assistant, "id"), 18)?
+        let _ = s.commit(move work)?
+        assert pi.text(s.db.store.lookup("submission", pi.count(steer, "id"))?, "status") == "placed"
+        assert pi.text(s.db.store.lookup("submission", pi.count(follow, "id"))?, "status") == "queued"
+        let b = current_generation(s)?
+        assert b != a && b != 0
+        let _ = s.reserve(b, 19)?
+        let finish = s.begin(b)?
+        let answer = finish.append(mut s, 1, pi.obj([("kind", .Str("answer"))]))?
+        let n = pi.count(answer, "id")
+        let usage = std.json.Value.parse(r#"{"input":3,"output":4,"cost":{"input":1.25,"output":2}}"#)?
+        for _ in 0..2 { finish.record_usage(mut s, 1, "models", "p/m", usage)? }
+        finish.end_run(mut s, b, .Answer(n), 20)?
+        let _ = s.commit(move finish)?
+        let total = pi.field(pi.field(s.snapshot(builtin("pi.usage", 1))?, "models"), "p/m")
+        assert pi.count(total, "input") == 6 && pi.real(pi.field(total, "cost"), "input") == 2.5
+        assert pi.count(s.submit(1, first, 21)?, "answer") == n
+        assert pi.count(s.db.store.lookup("submission", pi.count(steer, "id"))?, "answer") == n
+        assert pi.text(s.db.store.lookup("submission", pi.count(follow, "id"))?, "status") == "placed"
+        assert current_generation(s)? > b
+        let fork = s.begin()?
+        let child = fork.create(mut s, Conversation { parent: 1, at: n })?
+        let _ = s.commit(move fork)?
+        assert pi.text(s.snapshot(builtin("pi.agent", child))?, "instructions") == "Original"
+        assert s.snapshot(builtin("pi.provider", child))? != s.snapshot(builtin("pi.provider", 1))?
+        assert pi.keys(pi.field(s.snapshot(builtin("pi.usage", child))?, "models")).is_empty()
+    }
+}
+
+test "queued resets supersede stale heads and precede the follow-up they release" {
+    provide { std.sys.Host } {
+        let s = open("memory")?
+        defer Session.close(move s)
+        s.ensure_root()?
+        let initial = s.submit(1, input("one"), 1)?
+        let _ = s.submit(1, input("next"), 2)?
+        let reset = s.submit(1, write_item(pi.obj([("kind", .Str("pi.reset")), ("head", .Str("self"))])), 3)?
+        let stale = s.submit(1, write_item(pi.obj([("kind", .Str("summary")), ("head", pi.field(initial, "entry"))])), 4)?
+        let later = s.submit(1, write_item(pi.obj([("kind", .Str("display"))])), 5)?
+        assert pi.text(later, "status") == "queued"
+        let a = current_generation(s)?
+        let _ = s.reserve(a, 6)?
+        let t = s.begin(a)?
+        t.after_tools(mut s, a, 10, 7)?
+        let _ = s.commit(move t)?
+        assert pi.text(s.db.store.lookup("submission", pi.count(initial, "id"))?, "reason") == "reset"
+        assert pi.text(s.db.store.lookup("submission", pi.count(stale, "id"))?, "reason") == "stale"
+        let context = s.context(1)?
+        let head = pi.count(s.db.store.lookup("submission", pi.count(reset, "id"))?, "entry")
+        assert pi.count(pi.field(context, "head"), "head") == head
+        assert pi.items(pi.field(context, "entries")).len() == 3
+        assert pi.text(pi.field(context, "messages").at(0) ?? .Null, "content") == "next"
+    }
+}
+
+test "a failed run keeps the inbox, explicit withdrawal removes kept input, continue reuses the context" {
+    provide { std.sys.Host } {
+        let s = open("memory")?
+        defer Session.close(move s)
+        s.ensure_root()?
+        let first = s.submit(1, input("first"), 1)?
+        let request = pi.extend(input("keep"), [("onAbort", .Str("keep"))])
+        let keep = s.submit(1, request, 2)?
+        let drop = s.submit(1, input("drop"), 3)?
+        assert s.withdraw(pi.count(first, "id"), 4)? == "already_placed"
+        let result = s.abort(1, 5)?
+        assert pi.items(pi.field(result, "withdrawn")).len() == 1
+        assert s.withdraw(pi.count(drop, "id"), 6)? == "settled"
+        assert s.withdraw(pi.count(keep, "id"), 6)? == "aborted"
+        let a = current_generation(s)?
+        let end = s.begin(a)?
+        end.end_run(mut s, a, .Failure { reason: "aborted", detail: "" }, 7)?
+        let _ = s.commit(move end)?
+        assert current_generation(s)? == 0
+        let cont = s.submit(1, pi.obj([("type", .Str("continue"))]), 8)?
+        assert !pi.has(cont, "entry") && pi.text(cont, "status") == "placed"
+        let b = current_generation(s)?
+        let queued = s.submit(1, input("after"), 9)?
+        let failed = s.begin(b)?
+        failed.end_run(mut s, b, .Failure { reason: "model_error", detail: "failed" }, 10)?
+        let _ = s.commit(move failed)?
+        assert current_generation(s)? == 0
+        assert pi.text(s.db.store.lookup("submission", pi.count(queued, "id"))?, "status") == "queued"
+        let resumed = s.submit(1, input("later"), 11)?
+        assert pi.text(resumed, "status") == "queued"
+        assert pi.text(s.db.store.lookup("submission", pi.count(queued, "id"))?, "status") == "placed"
+    }
+}

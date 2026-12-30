@@ -1,0 +1,145 @@
+// Regression cases for structured concurrency, restart, signal delivery and cancellation.
+namespace pi.durable
+
+priv fn phase(name: str) -> std.json.Value { pi.obj([("phase", .Str(name.clone()))]) }
+
+priv fn worker(owner: u64 = 0) -> Task { Task { name: "worker", owner, checkpoint: phase("start") } }
+
+test "a durable claim is exclusive, restarts replay a checkpoint and memos are first writer wins" {
+    provide { std.sys.Host } {
+        let s = open("memory")?
+        defer Session.close(move s)
+        let tx = s.begin()?
+        tx.root(s)?
+        let id = tx.spawn(mut s, 1, worker())?
+        let _ = s.commit(move tx)?
+        assert s.ready(10)? == [id]
+        let record = s.reserve(id, 10)?
+        assert pi.count(record, "startedAt") == 10
+        assert s.reserve(id, 11)?.is_null()
+        let update = s.begin(id)?
+        assert update.memo(s, id, "k", pi.number(4))? == pi.number(4)
+        assert update.memo(s, id, "k", pi.number(9))? == pi.number(4)
+        update.checkpoint(s, id, phase("work"))?
+        let d = Doc { kind: "work", scope: .Task(id) }
+        let _ = update.doc(mut s, d)?
+        let _ = s.commit(move update)?
+        s.recover(22)?
+        let resumed = s.reserve(id, 23)?
+        assert pi.count(resumed, "restarts") == 1
+        assert pi.count(resumed, "startedAt") == 10
+        assert pi.count(pi.field(resumed, "memos"), "k") == 4
+        assert pi.text(pi.field(pi.field(resumed, "state"), "checkpoint"), "phase") == "work"
+        let end = s.begin(id)?
+        end.finish(s, id, .Completed(pi.number(42)), 24)?
+        let _ = s.commit(move end)?
+        let settled = s.db.store.lookup("task", id)?
+        assert terminal(settled) && pi.count(settled, "endedAt") == 24
+        assert !pi.has(settled, "memos") && !pi.has(settled, "restarts")
+        assert s.snapshot(d)?.is_null()
+        assert s.ready(25)?.is_empty()
+    }
+}
+
+test "failFast cancels the remaining owned tasks and a join resumes only when they drain" {
+    provide { std.sys.Host } {
+        let s = open("memory")?
+        defer Session.close(move s)
+        let tx = s.begin()?
+        tx.root(s)?
+        let parent = tx.spawn(mut s, 1, worker())?
+        let a = tx.spawn(mut s, 1, worker(parent))?
+        let b = tx.spawn(mut s, 1, worker(parent))?
+        let _ = s.commit(move tx)?
+        let _ = s.reserve(parent, 10)?
+        let _ = s.reserve(a, 10)?
+        let sleep = s.begin(parent)?
+        assert (try sleep.wait(s, a, phase("cycle"), [parent], .AllSettled)).is_err()
+        sleep.wait(s, parent, phase("join"), [a, b], .FailFast)?
+        let _ = s.commit(move sleep)?
+        let done = s.begin(a)?
+        done.finish(s, a, .Failed { message: "failed", detail: .Null }, 11)?
+        let _ = s.commit(move done)?
+        assert s.ready(12)? == [b]
+        assert pi.flag(s.reserve(b, 12)?, "abortRequested")
+        let abort = s.begin(b)?
+        assert (try abort.checkpoint(s, b, phase("late"))).is_err()
+        abort.finish(s, b, .Aborted("cancelled"), 13)?
+        let _ = s.commit(move abort)?
+        let joined = s.reserve(parent, 14)?
+        let wake = pi.field(pi.field(joined, "state"), "wake")
+        assert pi.field(wake, "ended") == pi.array([pi.number(a), pi.number(b)])
+    }
+}
+
+test "an outcome holds across owned conversations and never waits on background work" {
+    provide { std.sys.Host } {
+        let s = open("memory")?
+        defer Session.close(move s)
+        let tx = s.begin()?
+        tx.root(s)?
+        let parent = tx.spawn(mut s, 1, worker())?
+        let c = pi.count(tx.conversation(mut s, parent)?, "id")
+        let child = tx.spawn(mut s, c, worker())?
+        let task = worker()
+        task.background = true
+        let background = tx.spawn(mut s, c, move task)?
+        let _ = s.commit(move tx)?
+        assert s.subtree(1)? == [parent, child]
+        assert s.subtree(1, true)? == [parent, child, background]
+        let graph = s.task_graph()?
+        let node = pi.field(pi.field(graph, "tasks"), "$parent")
+        assert pi.field(node, "conversations") == pi.array([pi.number(c)])
+        let hold = s.begin(parent)?
+        hold.finish(s, parent, .Completed(.Str("done")), 1)?
+        let _ = s.commit(move hold)?
+        assert status(s.db.store.lookup("task", parent)?) == "completing"
+        let cancel = s.begin()?
+        assert cancel.abort_task(s, parent, 2)? == "marked"
+        let _ = s.commit(move cancel)?
+        assert pi.flag(s.db.store.lookup("task", child)?, "abortRequested")
+        assert !pi.flag(s.db.store.lookup("task", background)?, "abortRequested")
+        let drained = s.begin(child)?
+        drained.finish(s, child, .Aborted("stop"), 4)?
+        let _ = s.commit(move drained)?
+        let finished = s.db.store.lookup("task", parent)?
+        assert terminal(finished) && outcome_status(finished) == "completed"
+        assert s.subtree(1)?.is_empty()
+    }
+}
+
+test "signals validate, consume once and expire at the deadline" {
+    provide { std.sys.Host } {
+        let s = open("memory")?
+        defer Session.close(move s)
+        let tx = s.begin()?
+        tx.root(s)?
+        let id = tx.spawn(mut s, 1, worker())?
+        let _ = s.commit(move tx)?
+        let _ = s.reserve(id, 1)?
+        let token = Signal { name: "done", schema: pi.obj([("type", .Str("number"))]) }
+        let sleep = s.begin(id)?
+        let key = token.key("example")?
+        sleep.sleep_until(s, id, phase("after"), 100, pi.array([key.clone()]))?
+        let _ = s.commit(move sleep)?
+        assert s.ready(99)?.is_empty()
+        assert s.deadline()? == .Some(100)
+        let deliver = s.begin()?
+        assert deliver.signal(s, id, token, "example", .Str("bad"), 5)? == "invalid"
+        assert deliver.signal(s, id, token, "example", pi.number(42), 6)? == "delivered"
+        assert deliver.signal(s, id, token, "example", pi.number(43), 7)? == "duplicate"
+        let _ = s.commit(move deliver)?
+        let record = s.reserve(id, 101)?
+        assert pi.count(token.read(record, "example")?, "value") == 42
+        let wait = s.begin(id)?
+        assert (try wait.sleep_until(s, id, phase("again"), 250, pi.array([key]))).is_err()
+        wait.sleep_until(s, id, phase("new"), 125, pi.array([token.key("second")?]))?
+        let _ = s.commit(move wait)?
+        let late = s.begin()?
+        assert late.signal(s, id, token, "second", pi.number(8), 125)? == "closed"
+        let _ = s.commit(move late)?
+        let last = s.reserve(id, 126)?
+        assert pi.text(token.read(last, "second")?, "kind") == "expired"
+        assert pi.text(pi.field(pi.field(last, "state"), "wake"), "reason") == "expired"
+    }
+}

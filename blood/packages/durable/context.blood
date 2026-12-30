@@ -1,0 +1,133 @@
+// Reduce immutable history to the active transcript and provider message order.
+namespace pi.durable
+
+/// Derive Pi's context at a fork-aware entry cutoff. A zero cutoff selects the tail.
+pub fn Session.context(s: Session, conversation: u64, at: u64 = 0) -> std.json.Value fails { pi.core.Error } {
+    if at != 0 && s.db.store.entry(at, conversation)?.is_null() {
+        fail problem("Entry $at is not visible from conversation $conversation")
+    }
+    let cutoff = if at == 0 { pi.storage.MAX_ID } else { at }
+    let head = s.db.store.head(conversation, cutoff)?
+    let query = pi.obj([
+        ("conversationId", pi.number(conversation)), ("order", .Str("ascending")),
+        ("minEntryId", pi.number(pi.count(head, "head"))), ("maxEntryId", pi.number(cutoff)),
+    ])
+    let entries = Vec.new<std.json.Value>()
+    let edits = Map.new<u64, std.json.Value>()
+    if !head.is_null() { entries.push(head.clone()) }
+    let cursor: std.json.Value = .Null
+    loop {
+        let page = s.db.store.scan("entry", query, 256, cursor)?
+        for record in pi.items(pi.field(page, "items")) {
+            for edit in pi.items(pi.field(record, "edits")) { edits.insert(pi.count(edit, "target"), edit.clone()) }
+            if !pi.has(record, "head") { entries.push(record.clone()) }
+        }
+        cursor = pi.field(page, "next")
+        if cursor.is_null() { break }
+    }
+    derive_context(move entries, edits, head)
+}
+
+priv fn derive_context(move entries: Vec<std.json.Value>, edits: Map<u64, std.json.Value>, head: std.json.Value) -> std.json.Value {
+    let contributions = Vec.new<std.json.Value>()
+    let messages = Vec.new<std.json.Value>()
+    let baseline = baseline_id(entries, head)
+    let first_system = 0u64
+    for e in entries {
+        let id = pi.count(e, "id")
+        let edit = edits.lookup(id) ?? .Null
+        let model = match pi.text(edit, "action") {
+            "omit" => std.json.Value.Null
+            "replace" => pi.field(edit, "messages")
+            _ => pi.field(e, "model")
+        }
+        let contribution = Vec.new<std.json.Value>()
+        for message in pi.items(model) {
+            let role = pi.text(message, "role")
+            if role == "assistant" && excluded(message) { continue }
+            if role == "system" && first_system == 0 { first_system = id }
+            contribution.push(message.clone())
+            messages.push(message.clone())
+        }
+        contributions.push(pi.array(move contribution))
+    }
+    let ordered = order_results(messages)
+    let lead = first_system != 0 && first_system == baseline && edits.lookup(baseline) is .None
+    let only_users = true
+    for i in 0..ordered.len() {
+        let role = pi.text(ordered[i], "role")
+        if role == "system" {
+            if i != 0 && (only_users || lead) {
+                let system = ordered[i].clone()
+                let j = i
+                while j > 0 { ordered[j] = ordered[j - 1].clone(); j -= 1 }
+                ordered[0] = system
+            }
+            break
+        }
+        if role != "user" { only_users = false }
+    }
+    let view_data = pi.obj([
+        ("entries", pi.array(move entries)), ("contributions", pi.array(move contributions)), ("messages", pi.array(move ordered)),
+    ])
+    if head.is_null() { return view_data }
+    pi.extend(move view_data, [("head", head.clone())])
+}
+
+priv fn excluded(message: std.json.Value) -> bool {
+    match pi.text(message, "stopReason") { "aborted" | "error" | "deferred" => true
+        _ => false }
+}
+
+priv fn baseline_id(records: Vec<std.json.Value>, head: std.json.Value) -> u64 {
+    for e in records {
+        let id = pi.count(e, "id")
+        if id <= pi.count(head, "id") { continue }
+        if pi.text(e, "kind") == "pi.system" { return id }
+        if !head.is_null() { continue }
+        if has_system(pi.field(e, "model")) { return 0 }
+        for edit in pi.items(pi.field(e, "edits")) {
+            if pi.text(edit, "action") == "replace" && has_system(pi.field(edit, "messages")) { return 0 }
+        }
+    }
+    0
+}
+
+priv fn has_system(messages: std.json.Value) -> bool {
+    for message in pi.items(messages) { if pi.text(message, "role") == "system" { return true } }
+    false
+}
+
+/// Repair a cut tool round in memory. Persisted history keeps its original order.
+pub fn order_results(messages: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let ordered = Vec.new<std.json.Value>()
+    for i in 0..messages.len() {
+        let message = messages[i]
+        let role = pi.text(message, "role")
+        if role == "toolResult" { continue }
+        ordered.push(message.clone())
+        if role != "assistant" { continue }
+        let results = Map.new<str, u64>()
+        for j in i + 1..messages.len() {
+            let next = messages[j]
+            let kind = pi.text(next, "role")
+            if kind == "assistant" { break }
+            if kind == "toolResult" { let _ = results.ensure(pi.text(next, "toolCallId"), j) }
+        }
+        for call in pi.items(pi.field(message, "content")) {
+            if pi.text(call, "type") != "toolCall" { continue }
+            if results.lookup(pi.text(call, "id")) is .Some(index) { ordered.push(messages[index].clone()) }
+            else { ordered.push(missing_result(call, pi.field(message, "timestamp"))) }
+        }
+    }
+    ordered
+}
+
+priv fn missing_result(call: std.json.Value, move timestamp: std.json.Value) -> std.json.Value {
+    let text = pi.obj([("type", .Str("text")), ("text", .Str("Tool result unavailable: history ends before this call completed."))])
+    pi.obj([
+        ("role", .Str("toolResult")), ("toolCallId", pi.field(call, "id")), ("toolName", pi.field(call, "name")),
+        ("content", pi.array([text])), ("isError", .Bool(true)), ("details", pi.obj([("reason", .Str("missing_result"))])),
+        ("timestamp", timestamp),
+    ])
+}

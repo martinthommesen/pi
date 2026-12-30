@@ -1,0 +1,229 @@
+// Definition-driven JSON documents. An address may have several successive incarnations.
+namespace pi.durable
+
+@derive(Copy)
+pub enum Scope {
+    Session,
+    Conversation { id: u64 },
+    Task { id: u64 },
+}
+
+pub struct Doc {
+    kind: str,
+    scope: Scope,
+    version: u64 = 1,
+    key: Option<str> = .None,
+    initial: std.json.Value = .Null,
+    history: str = "latest",
+    fork: str = "initial",
+    migrate: fn(std.json.Value, u64) -> std.json.Value = no_migration(),
+    checkpoint: fn(std.json.Value, Vec<pi.delta.Op>, u64) -> bool = default_checkpoint(),
+}
+
+priv struct Draft {
+    record: std.json.Value,
+    source: std.json.Value = .Null,
+    version: u64 = 0,
+    stored: u64 = 0,
+    deltas: u64 = 0,
+    old: std.json.Value = .Null,
+    next: std.json.Value = .Null,
+    retired: bool = false,
+    checkpoint: fn(std.json.Value, Vec<pi.delta.Op>, u64) -> bool = default_checkpoint(),
+}
+
+priv fn no_migration() -> fn(std.json.Value, u64) -> std.json.Value { unsupported }
+
+priv fn default_checkpoint() -> fn(std.json.Value, Vec<pi.delta.Op>, u64) -> bool { periodic }
+
+priv fn unsupported(_value: std.json.Value, _version: u64) -> std.json.Value { .Null }
+
+priv fn periodic(_value: std.json.Value, _ops: Vec<pi.delta.Op>, deltas: u64) -> bool { deltas >= 31 }
+
+/// Build the persisted identity, including the family member when set.
+pub fn Doc.address(d: Doc) -> std.json.Value fails { pi.core.Error } {
+    identity(d.kind, "Document kind")?
+    if d.version == 0 || d.version > pi.storage.MAX_ID { fail problem("Invalid document version") }
+    let scope = match d.scope {
+        .Session => pi.obj([("kind", .Str("session"))])
+        .Task(id) => pi.obj([("kind", .Str("task")), ("taskId", pi.number(id))])
+        .Conversation(id) => {
+            if (d.history != "rewindable" && d.history != "latest") ||
+                (d.fork != "current" && d.fork != "initial" && !(d.fork == "asOf" && d.history == "rewindable")) {
+                fail problem("Invalid document history or fork policy")
+            }
+            conversation_scope(id)
+        }
+    }
+    let address = pi.obj([("kind", .Str(d.kind.clone())), ("scope", scope)])
+    if d.key is .Some(key) {
+        identity(key, "Document key")?
+        address = pi.extend(move address, [("key", .Str(key.clone()))])
+    }
+    address
+}
+
+priv fn address_key(target: std.json.Value) -> str {
+    let scope = pi.field(target, "scope")
+    let owner = pi.count(scope, "taskId", pi.count(scope, "conversationId"))
+    let kind = pi.text(target, "kind")
+    "${pi.text(scope, "kind")}/$owner/${kind.len}:$kind/${pi.text(target, "key")}"
+}
+
+priv fn check_definition(d: Doc, record: std.json.Value) fails { pi.core.Error } {
+    if d.scope is .Conversation(_) && (pi.text(record, "history") != d.history || pi.text(record, "fork") != d.fork) {
+        fail problem("Document ${d.kind} has different history or fork semantics")
+    }
+}
+
+priv fn materialize(d: Doc, value: std.json.Value, version: u64) -> std.json.Value fails { pi.core.Error } {
+    if version > d.version { fail problem("Document ${d.kind} has a newer version $version") }
+    if version == d.version { return value.clone() }
+    let migrated = (d.migrate)(value, version)
+    if !migrated.is_object() { fail problem("Document ${d.kind} requires migration from version $version") }
+    migrated.clone()
+}
+
+/// Read a detached document, migrating in memory without writing a new base.
+pub fn Session.snapshot(s: Session, d: Doc, at: u64 = pi.storage.CURRENT) -> std.json.Value fails { pi.core.Error } {
+    if at != pi.storage.CURRENT && (d.history != "rewindable" || !(d.scope is .Conversation(_))) {
+        fail problem("Only rewindable conversation documents retain history")
+    }
+    let record = s.db.store.find(d.address()?, at)?
+    if record.is_null() { return .Null }
+    check_definition(d, record)?
+    let stored = s.db.store.document(pi.count(record, "id"), at)?
+    materialize(d, pi.field(stored, "value"), pi.count(stored, "version"))?
+}
+
+/// Resolve a historical document at the final state of the entry's commit.
+pub fn Session.snapshot_as_of(s: Session, d: Doc, entry_id: u64) -> std.json.Value fails { pi.core.Error } {
+    let .Conversation(owner) = d.scope else { fail problem("Expected a conversation document") }
+    let cut = s.db.store.entry(entry_id, owner)?
+    if cut.is_null() { fail problem("Entry $entry_id is not visible from conversation $owner") }
+    let original = d.clone()
+    original.scope = .Conversation(pi.count(pi.field(cut, "entry"), "conversationId"))
+    s.snapshot(original, pi.count(cut, "commitSeq"))?
+}
+
+/// Access a document for mutation. Return an isolated value to use with set_doc.
+pub fn Tx.doc(mut tx: Tx, mut s: Session, d: Doc) -> std.json.Value fails { pi.core.Error } {
+    let index = load_document(mut tx, mut s, d)?
+    tx.documents[index].next.clone()
+}
+
+/// Replace a draft. Multiple edits of one address are prepared as a single change.
+pub fn Tx.set_doc(mut tx: Tx, mut s: Session, d: Doc, move value: std.json.Value) fails { pi.core.Error } {
+    if !value.is_object() { fail problem("Document root must be an object") }
+    let index = load_document(mut tx, mut s, d)?
+    tx.documents[index].next = value
+}
+
+/// Apply Chord operations atomically to an open draft.
+pub fn Tx.patch(mut tx: Tx, mut s: Session, d: Doc, ops: Vec<pi.delta.Op>) fails { pi.core.Error } {
+    let index = load_document(mut tx, mut s, d)?
+    let value = pi.delta.apply(tx.documents[index].next, ops)?
+    if !value.is_object() { fail problem("Document root must be an object") }
+    tx.documents[index].next = value
+}
+
+priv fn load_document(mut tx: Tx, mut s: Session, d: Doc) -> u64 fails { pi.core.Error } {
+    let address = d.address()?
+    let key = address_key(address)
+    let retired = false
+    if tx.latest.lookup(key) is .Some(index) {
+        let draft = tx.documents[index]
+        retired = draft.retired
+        if !retired {
+            check_definition(d, draft.record)?
+            if !draft.source.is_null() {
+                let at = pi.count(draft.source, "at", pi.storage.CURRENT)
+                let source = s.db.store.document(pi.count(draft.source, "id"), at)?
+                let value = materialize(d, pi.field(source, "value"), pi.count(source, "version"))?
+                tx.documents[index] = Draft { record: draft.record.clone(), version: d.version, next: value, checkpoint: d.checkpoint }
+            } else if draft.version != d.version { fail problem("Conflicting versions for document ${d.kind}") }
+            return index
+        }
+    }
+    let record = if retired { std.json.Value.Null } else { s.db.store.find(address)? }
+    let draft = if record.is_null() { fresh(tx, mut s, d, move address)? } else {
+        check_definition(d, record)?
+        let stored = s.db.store.document(pi.count(record, "id"))?
+        let old = pi.field(stored, "value")
+        let version = pi.count(stored, "version")
+        let next = materialize(d, old, version)?
+        Draft {
+            record, old, next, version: d.version, stored: version,
+            deltas: pi.count(stored, "deltasSinceBase"), checkpoint: d.checkpoint,
+        }
+    }
+    let index = tx.documents.len()
+    tx.latest.insert(key, index)
+    tx.documents.push(draft)
+    index
+}
+
+priv fn fresh(tx: Tx, mut s: Session, d: Doc, move address: std.json.Value) -> Draft fails { pi.core.Error } {
+    let record = pi.extend(move address, [("id", pi.number(s.db.store.mint()?))])
+    match d.scope {
+        .Session => ()
+        .Task(id) => {
+            let owner = require(tx, s, "task", id)?
+            if terminal(owner) { fail problem("Task $id is terminal") }
+        }
+        .Conversation(id) => {
+            let _ = require(tx, s, "conversation", id)?
+            record = pi.extend(move record, [("history", .Str(d.history.clone())), ("fork", .Str(d.fork.clone()))])
+        }
+    }
+    if d.key is .Some(_) && !d.initial.is_object() { fail problem("A new family member requires an initial value") }
+    let next = if d.initial.is_null() { pi.obj([]) } else { d.initial.clone() }
+    if !next.is_object() { fail problem("Document initializer must return an object") }
+    Draft { record, version: d.version, next, checkpoint: d.checkpoint }
+}
+
+/// Retire an incarnation without creating one if its address is absent.
+pub fn Tx.retire(mut tx: Tx, s: Session, d: Doc) fails { pi.core.Error } {
+    let address = d.address()?
+    let key = address_key(address)
+    if tx.latest.lookup(key) is .Some(index) {
+        check_definition(d, tx.documents[index].record)?
+        tx.documents[index].retired = true
+        return
+    }
+    let record = s.db.store.find(address)?
+    if record.is_null() { return }
+    check_definition(d, record)?
+    let stored = s.db.store.document(pi.count(record, "id"))?
+    let version = pi.count(stored, "version")
+    if version > d.version { fail problem("Cannot retire a newer document version") }
+    tx.latest.insert(key, tx.documents.len())
+    tx.documents.push(Draft { record, retired: true, stored: version, version })
+}
+
+priv fn changed(d: Draft) -> bool {
+    d.retired || d.stored != d.version || !pi.schema.equal(d.old, d.next)
+}
+
+priv fn prepare_document(d: Draft, mut writes: Vec<std.json.Value>) {
+    let id = pi.field(d.record, "id")
+    if !d.source.is_null() {
+        writes.push(pi.obj([("type", .Str("document.copy")), ("record", d.record.clone()), ("source", d.source.clone())]))
+    } else if d.stored == 0 {
+        writes.push(pi.obj([("type", .Str("document.create")), ("record", d.record.clone()), ("content", base(d))]))
+    } else if !d.next.is_null() {
+        let forced = d.stored != d.version
+        let ops = if forced { Vec.new<pi.delta.Op>() } else { pi.delta.diff(d.old, d.next) }
+        if forced || !ops.is_empty() {
+            let content = if forced || (d.checkpoint)(d.next, ops, d.deltas) { base(d) } else {
+                pi.obj([("kind", .Str("delta")), ("version", pi.number(d.version)), ("ops", pi.delta.tuples(ops))])
+            }
+            writes.push(pi.obj([("type", .Str("document.change")), ("id", id.clone()), ("content", content)]))
+        }
+    }
+    if d.retired { writes.push(pi.obj([("type", .Str("document.retire")), ("id", id)])) }
+}
+
+priv fn base(d: Draft) -> std.json.Value {
+    pi.obj([("kind", .Str("base")), ("version", pi.number(d.version)), ("value", d.next.clone())])
+}

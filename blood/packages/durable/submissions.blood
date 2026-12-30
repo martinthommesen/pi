@@ -1,0 +1,135 @@
+// Idempotent input, write and continue admission. Queued items are placed at turn boundaries.
+namespace pi.durable
+
+/// Submit one draft and return its durable record, including the existing record for a retry.
+pub fn Session.submit(mut s: Session, conversation: u64, draft: std.json.Value, now: u64, settings: std.json.Value = .Null)
+    -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let tx = s.begin()?
+    let id = tx.admit(mut s, conversation, draft, now, settings)?
+    let _ = s.commit(move tx)?
+    s.db.store.lookup("submission", id)?
+}
+
+/// Admit before other table writes. The caller may add more writes to the same commit.
+pub fn Tx.admit(mut tx: Tx, mut s: Session, c: u64, draft: std.json.Value, now: u64, settings: std.json.Value = .Null)
+    -> u64 fails { pi.core.Error }
+{
+    if tx.owner != s.owner { fail problem("Transaction belongs to a different session") }
+    if !tx.rows.is_empty() { fail problem("Admission must precede table writes", "ReadAfterWrite") }
+    let _ = require(tx, s, "conversation", c)?
+    let kind = pi.text(draft, "type")
+    let e = pi.field(draft, "entry")
+    if kind == "write" || (kind == "input" && pi.has(draft, "entry")) { identity(pi.text(e, "kind"), "Entry kind")? }
+    if kind != "input" && kind != "write" && kind != "continue" { fail problem("Unknown submission type $kind") }
+    if pi.has(draft, "requestId") {
+        let request = pi.text(draft, "requestId")
+        identity(request, "Request ID")?
+        let old = s.db.store.by_request(c, request)?
+        if !old.is_null() {
+            if pi.text(old, "type") != kind { fail problem("Request $request already identifies a different submission type") }
+            return pi.count(old, "id")
+        }
+    }
+    let live = tx.doc(mut s, builtin("pi.live", c))?
+    let busy = pi.has(live, "run")
+    if busy && (kind == "continue" || (kind == "input" && pi.text(draft, "whenBusy") == "reject")) {
+        fail problem("Conversation $c is busy", "ConversationBusy")
+    }
+    if !busy && kind == "input" && pi.text(draft, "whenIdle") == "reject" {
+        fail problem("Conversation $c is idle", "ConversationIdle")
+    }
+    let inbox = builtin("pi.inbox", c)
+    let items = pi.field(tx.doc(mut s, inbox)?, "items")
+    let display = kind == "write" && !pi.has(e, "model") && !pi.has(e, "edits") && !pi.has(e, "head") && !has_reset(items)
+    let id = s.db.store.mint()?
+    let record = pi.obj([
+        ("id", pi.number(id)), ("conversationId", pi.number(c)), ("type", .Str(kind.clone())),
+        ("status", .Str(if kind == "continue" { "placed" } else { "queued" })),
+    ])
+    for key in ["requestId", "notify", "trace"] {
+        if pi.has(draft, key) { record = pi.extend(move record, [(key.clone(), pi.field(draft, key))]) }
+    }
+    row(mut tx, "submission", record)
+    if display {
+        let written = tx.append(mut s, c, e)?
+        place(mut tx, s, id, pi.count(written, "id"), now)?
+        return id
+    }
+    if kind != "continue" {
+        let queued = pi.items(items).to_vec()
+        queued.push(inbox_item(draft, id))
+        tx.set_doc(mut s, inbox, pi.obj([("items", pi.array(move queued))]))?
+    }
+    if !busy {
+        let placed = boundary(mut tx, mut s, c, .Final, now, settings)?
+        if kind == "continue" {
+            placed.users.push(pi.number(id))
+            placed.first = pi.count(pi.field(live, "runFailure"), "first", placed.first)
+        }
+        if !placed.users.is_empty() { start_run(mut tx, mut s, c, pi.without(live, ["runFailure"]), move placed)? }
+    }
+    id
+}
+
+priv fn inbox_item(draft: std.json.Value, id: u64) -> std.json.Value {
+    if pi.text(draft, "type") == "write" {
+        return pi.obj([("id", pi.number(id)), ("mode", .Str("write")), ("entry", pi.field(draft, "entry"))])
+    }
+    let mode = if pi.text(draft, "whenBusy") == "steer" { "steer" } else { "followUp" }
+    let item = pi.obj([("id", pi.number(id)), ("mode", .Str(mode)), ("content", pi.field(draft, "content"))])
+    if draft.get_view("entry") is .Some(e) {
+        let picked = pi.obj([("kind", pi.field(e, "kind"))])
+        if pi.has(e, "data") { picked = pi.extend(move picked, [("data", pi.field(e, "data"))]) }
+        item = pi.extend(move item, [("entry", picked)])
+    }
+    if pi.text(draft, "onAbort") == "keep" { item = pi.extend(move item, [("onAbort", .Str("keep"))]) }
+    item
+}
+
+/// Withdraw one queued submission, including a write or an explicitly kept input.
+pub fn Session.withdraw(mut s: Session, id: u64, now: u64) -> str needs { std.sys.Fs } fails { pi.core.Error } {
+    let tx = s.begin()?
+    let record = require(tx, s, "submission", id)?
+    match pi.text(record, "status") {
+        "placed" => return "already_placed"
+        "queued" => ()
+        _ => return "settled"
+    }
+    let d = builtin("pi.inbox", pi.count(record, "conversationId"))
+    let items = pi.field(tx.doc(mut s, d)?, "items")
+    let keep = Vec.new<std.json.Value>()
+    for item in pi.items(items) { if pi.count(item, "id") != id { keep.push(item.clone()) } }
+    tx.set_doc(mut s, d, pi.obj([("items", pi.array(move keep))]))?
+    settle(mut tx, s, id, unanswered("aborted", ""), now)?
+    let _ = s.commit(move tx)?
+    "aborted"
+}
+
+priv fn place(mut tx: Tx, s: Session, id: u64, entry_id: u64, now: u64) fails { pi.core.Error } {
+    let record = require(tx, s, "submission", id)?
+    if pi.text(record, "status") != "queued" { fail problem("Submission $id is not queued") }
+    let status = if pi.text(record, "type") == "write" { "done" } else { "placed" }
+    let change = pi.obj([("status", .Str(status)), ("entry", pi.number(entry_id))])
+    settle(mut tx, s, id, move change, now)?
+}
+
+priv fn unanswered(reason: str, detail: str) -> std.json.Value {
+    let change = pi.obj([("status", .Str("unanswered")), ("reason", .Str(reason.clone()))])
+    if detail.is_empty() { return change }
+    pi.extend(move change, [("detail", .Str(detail.clone()))])
+}
+
+priv fn settle(mut tx: Tx, s: Session, id: u64, move change: std.json.Value, now: u64) fails { pi.core.Error } {
+    let current = require(tx, s, "submission", id)?
+    let state = pi.text(current, "status")
+    if state == "done" || state == "unanswered" { return }
+    if pi.has(change, "answer") && state != "placed" { fail problem("Cannot answer a queued input") }
+    let record = pi.merge(move current, change)
+    row(mut tx, "submission", record)
+    if pi.text(record, "status") == "placed" { return }
+    let notify = pi.field(record, "notify")
+    if notify.is_null() { return }
+    let token = Signal { name: "pi.submission-settled" }
+    let _ = tx.signal(s, pi.count(notify, "taskId"), token, pi.text(notify, "key"), record, now)?
+}

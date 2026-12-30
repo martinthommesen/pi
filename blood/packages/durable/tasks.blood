@@ -1,0 +1,169 @@
+// Durable task records, their checkpoints and terminal receipts.
+namespace pi.durable
+
+pub struct Task {
+    name: str,
+    version: u64 = 1,
+    input: std.json.Value = .Null,
+    checkpoint: std.json.Value,
+    owner: u64 = 0,
+    background: bool = false,
+    abandon_on_restart: bool = false,
+    trace: std.json.Value = .Null,
+    links: std.json.Value = .Null,
+}
+
+pub enum Outcome {
+    Completed { result: std.json.Value },
+    Failed { message: str, detail: std.json.Value },
+    Aborted { reason: str },
+    Orphaned { reason: str },
+    Faulted { message: str },
+}
+
+@derive(Copy)
+pub enum Join { AllSettled, Any, FailFast }
+
+/// Create a pending task at a durable initial checkpoint.
+pub fn Tx.spawn(mut tx: Tx, mut s: Session, conversation: u64, move task: Task) -> u64 fails { pi.core.Error } {
+    identity(task.name, "Task kind")?
+    if task.version == 0 || task.version > pi.storage.MAX_ID { fail problem("Invalid task version") }
+    identity(pi.text(task.checkpoint, "phase"), "Task phase")?
+    let _ = require(tx, s, "conversation", conversation)?
+    let id = s.db.store.mint()?
+    let fields = Vec.new<(str, std.json.Value)>()
+    if task.owner != 0 {
+        let owner = require(tx, s, "task", task.owner)?
+        if terminal(owner) || status(owner) == "completing" { fail problem("Owner has already settled") }
+        if pi.count(owner, "conversationId") != conversation { fail problem("A child must live in its owner's conversation") }
+        if task.background { fail problem("A child task cannot be background") }
+        fields.push(("owner", pi.number(task.owner)))
+    }
+    if task.abandon_on_restart { fields.push(("abandonOnRestart", .Bool(true))) }
+    if !task.trace.is_null() { fields.push(("trace", task.trace.clone())) }
+    if !task.links.is_null() { fields.push(("links", task.links.clone())) }
+    let state = pi.obj([("status", .Str("pending")), ("checkpoint", task.checkpoint)])
+    let record = pi.extend(pi.obj(move fields), [
+        ("id", pi.number(id)), ("kind", .Str(task.name)), ("conversationId", pi.number(conversation)),
+        ("version", pi.number(task.version)), ("input", task.input), ("state", state),
+        ("background", .Bool(task.background)), ("abortRequested", .Bool(false)),
+    ])
+    row(mut tx, "task", record)
+    id
+}
+
+/// Install the next invocation checkpoint. Release the reservation when yielding.
+pub fn Tx.checkpoint(mut tx: Tx, s: Session, id: u64, move checkpoint: std.json.Value, release: bool = false)
+    fails { pi.core.Error }
+{
+    let task = running(tx, s, id)?
+    identity(pi.text(checkpoint, "phase"), "Task phase")?
+    let name = if release { "pending" } else { "running" }
+    transition(mut tx, task, pi.obj([("status", .Str(name)), ("checkpoint", checkpoint)]))
+}
+
+/// Keep one immutable result for an effect key while its task can run.
+pub fn Tx.memo(mut tx: Tx, s: Session, id: u64, key: str, move value: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    if key.starts_with("pi.signal.") { fail problem("Reserved signal memo key") }
+    let task = running(tx, s, id)?
+    let memos = pi.field(task, "memos")
+    if memos.get_view(key) is .Some(saved) { return saved.to_owned() }
+    let updated = pi.extend(move memos, [(key.clone(), value.clone())])
+    row(mut tx, "task", pi.extend(task, [("memos", updated)]))
+    value
+}
+
+/// Sleep without an invocation until a deadline or any listed signal is ready.
+pub fn Tx.sleep_until(mut tx: Tx, s: Session, id: u64, move checkpoint: std.json.Value, until: u64, signals: std.json.Value = .Null)
+    fails { pi.core.Error }
+{
+    let task = running(tx, s, id)?
+    identity(pi.text(checkpoint, "phase"), "Task phase")?
+    let state = pi.obj([("status", .Str("sleeping")), ("checkpoint", checkpoint)])
+    if until != 0 { state = pi.extend(move state, [("until", pi.number(until))]) }
+    if !pi.items(signals).is_empty() {
+        for item in pi.items(signals) {
+            let key = memo_key(item)?
+            let memo = pi.field(pi.field(task, "memos"), key)
+            if pi.flag(memo, "consumed") || pi.flag(memo, "expired") { fail problem("Signal key already used: $key") }
+        }
+        state = pi.extend(move state, [("signals", signals.clone())])
+    } else if until == 0 { fail problem("Sleep requires a deadline or signals") }
+    transition(mut tx, task, move state)
+}
+
+/// Park until a set of tasks satisfies the requested join policy.
+pub fn Tx.wait(mut tx: Tx, s: Session, id: u64, move checkpoint: std.json.Value, on: Vec<u64>, policy: Join)
+    fails { pi.core.Error }
+{
+    let task = running(tx, s, id)?
+    identity(pi.text(checkpoint, "phase"), "Task phase")?
+    let targets = Vec.new<std.json.Value>()
+    for member in on {
+        let target = require(tx, s, "task", member)?
+        if policy is .FailFast && pi.count(target, "owner") != id { fail problem("Only owned tasks may be joined failFast") }
+        targets.push(pi.number(member))
+    }
+    validate_edges(tx, s, id, on)?
+    let mode = match policy {
+        .AllSettled => "allSettled"
+        .Any => "any"
+        .FailFast => "failFast"
+    }
+    transition(mut tx, task, pi.obj([
+        ("status", .Str("waiting")), ("checkpoint", checkpoint), ("policy", .Str(mode)), ("on", pi.array(move targets)),
+    ]))
+}
+
+/// Decide an outcome. Ordinary owned work holds it until it drains.
+pub fn Tx.finish(mut tx: Tx, s: Session, id: u64, move outcome: Outcome, now: u64) fails { pi.core.Error } {
+    let task = require(tx, s, "task", id)?
+    if terminal(task) || status(task) == "completing" { fail problem("Task $id already has an outcome") }
+    if pi.flag(task, "abortRequested") && outcome is .Completed(_) { fail problem("Task $id has been aborted", "Aborted") }
+    let result = outcome_value(move outcome)
+    let state = pi.obj([("status", .Str("completing")), ("outcome", result)])
+    let held = pi.extend(pi.without(task, ["memos", "restarts"]), [("state", state)])
+    row(mut tx, "task", held)
+    reconcile(mut tx, s, now)?
+}
+
+priv fn status(task: std.json.Value) -> str { pi.text(pi.field(task, "state"), "status") }
+
+priv fn running(tx: Tx, s: Session, id: u64) -> std.json.Value fails { pi.core.Error } {
+    let task = require(tx, s, "task", id)?
+    if pi.flag(task, "abortRequested") { fail problem("Task $id has been aborted", "Aborted") }
+    if status(task) != "running" { fail problem("Task $id has no active invocation") }
+    task
+}
+
+priv fn transition(mut tx: Tx, task: std.json.Value, move state: std.json.Value) {
+    row(mut tx, "task", pi.extend(pi.without(task, ["restarts"]), [("state", state)]))
+}
+
+priv fn outcome_value(move outcome: Outcome) -> std.json.Value {
+    match move outcome {
+        .Completed(result) => pi.obj([("status", .Str("completed")), ("result", result)])
+        .Aborted(reason) => pi.obj([("status", .Str("aborted")), ("reason", .Str(reason))])
+        .Orphaned(reason) => pi.obj([("status", .Str("orphaned")), ("reason", .Str(reason))])
+        .Faulted(message) => pi.obj([("status", .Str("faulted")), ("error", pi.obj([("message", .Str(message))]))])
+        .Failed { message, detail } => {
+            let error = pi.obj([("message", .Str(message))])
+            if !detail.is_null() { error = pi.extend(move error, [("detail", detail)]) }
+            pi.obj([("status", .Str("failed")), ("error", error)])
+        }
+    }
+}
+
+priv fn retire_task_documents(mut tx: Tx, s: Session, id: u64) fails { pi.core.Error } {
+    let scope = pi.obj([("kind", .Str("task")), ("taskId", pi.number(id))])
+    let page = s.db.store.scan("document", pi.obj([("scope", scope)]), pi.storage.MAX_ID)?
+    for record in pi.items(pi.field(page, "items")) {
+        let key = address_key(record)
+        if tx.latest.lookup(key) is .Some(_) { continue }
+        tx.latest.insert(key, tx.documents.len())
+        tx.documents.push(Draft { record: record.clone(), retired: true, stored: 1, version: 1 })
+    }
+    for index in 0..tx.documents.len() {
+        if pi.count(pi.field(tx.documents[index].record, "scope"), "taskId") == id { tx.documents[index].retired = true }
+    }
+}

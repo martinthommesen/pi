@@ -1,0 +1,60 @@
+// Built-in definitions and their wire-version migrations.
+namespace pi.durable
+
+/// Resolve one of the shared conversation document definitions.
+pub fn builtin(kind: str, id: u64) -> Doc {
+    let doc = Doc { kind: kind.clone(), scope: .Conversation(id), checkpoint: always }
+    match kind {
+        "pi.agent" => { doc.history = "rewindable"; doc.fork = "asOf" }
+        "pi.inbox" => { doc.initial = pi.obj([("items", pi.array([]))]); doc.checkpoint = drained }
+        "pi.usage" => doc.initial = pi.obj([("models", pi.obj([])), ("tools", pi.obj([]))])
+        "pi.live" => { doc.version = 4; doc.migrate = migrate_live; doc.checkpoint = quiet }
+        _ => ()
+    }
+    doc
+}
+
+priv fn always(_value: std.json.Value, _ops: Vec<pi.delta.Op>, _count: u64) -> bool { true }
+
+priv fn drained(value: std.json.Value, _ops: Vec<pi.delta.Op>, _count: u64) -> bool {
+    pi.items(pi.field(value, "items")).is_empty()
+}
+
+priv fn quiet(value: std.json.Value, _ops: Vec<pi.delta.Op>, _count: u64) -> bool {
+    if pi.has(value, "generation") { return false }
+    for name in ["tools", "nestedTools"] {
+        for slot in pi.items(pi.field(value, name)) {
+            if pi.text(slot, "status") == "running" { return false }
+        }
+    }
+    true
+}
+
+priv fn migrate_live(value: std.json.Value, _version: u64) -> std.json.Value {
+    let result = value.clone()
+    if value.get_view("run") is .Some(run) {
+        let migrated = pi.extend(run.to_owned(), [("turns", pi.number(pi.count(run, "turns")))])
+        result = pi.extend(move result, [("run", migrated)])
+    }
+    for key in ["generation", "compactionFailure"] {
+        if value.get_view(key) is .Some(status) { result = pi.extend(move result, [(key.clone(), migrate_status(status))]) }
+    }
+    if value.get_view("compactions") is .Some(statuses) {
+        let items = Vec.new<std.json.Value>()
+        for status in pi.items(statuses) { items.push(migrate_status(status)) }
+        result = pi.extend(move result, [("compactions", pi.array(move items))])
+    }
+    result
+}
+
+priv fn migrate_status(status: std.json.Value) -> std.json.Value {
+    let updated = status.clone()
+    if status.get_view("reason") is .Some(reason) {
+        updated = pi.extend(pi.without(status, ["reason"]), [("trigger", reason.to_owned())])
+    }
+    if status.get_view("retry") is .Some(retry) && !pi.has(retry, "from") {
+        let r = pi.extend(retry.to_owned(), [("from", pi.field(retry, "at"))])
+        updated = pi.extend(move updated, [("retry", r)])
+    }
+    updated
+}

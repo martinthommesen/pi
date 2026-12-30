@@ -1,0 +1,107 @@
+// A single owner admits storage batches and publishes only acknowledged commits.
+namespace pi.durable
+
+pub linear struct Session {
+    db: pi.backend.Database,
+    priv owner: u64,
+    priv observers: Vec<Observation> = [],
+    priv next_watch: u64 = 1,
+    priv failed: str = "",
+}
+
+pub struct Tx {
+    priv seq: u64,
+    priv owner: u64,
+    priv rows: Vec<std.json.Value> = [],
+    priv records: Map<u64, u64> = Map.new<u64, u64>(),
+    priv documents: Vec<Draft> = [],
+    priv latest: Map<str, u64> = Map.new<str, u64>(),
+    priv copies: Set<u64> = Set.new<u64>(),
+    priv notes: Vec<std.json.Value> = [],
+    priv task_id: u64 = 0,
+}
+
+/// Own one open storage connection. The harness bootstraps the root on first use.
+pub fn open(kind: str, path: str = "", options: std.json.Value = .Null) -> Session
+    needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    Session { owner: std.sync.next_unique_id(), db: pi.backend.open(kind, path, options)? }
+}
+
+/// Close all the watches and storage resources belonging to a session.
+pub fn Session.close(move s: Session) needs { std.sys.Fs } {
+    let Session { db, .. } = move s
+    db.close()
+}
+
+/// Start a transaction on the current published state. Dropping its value aborts it.
+pub fn Session.begin(s: Session, task_id: u64 = 0) -> Tx fails { pi.core.Error } {
+    if !s.failed.is_empty() || s.db.store.poisoned { fail problem(s.failed, "SessionFailed") }
+    if s.db.store.read_only { fail problem("This session is read-only", "ReadOnlySession") }
+    Tx { owner: s.owner, seq: s.db.store.seq, task_id }
+}
+
+/// Add local metadata to the commit publication without persisting it.
+pub fn Tx.note(mut tx: Tx, move value: std.json.Value) { tx.notes.push(value) }
+
+/// Consume a prepared transaction. A competing writer must re-read before retrying.
+pub fn Session.commit(mut s: Session, move tx: Tx) -> u64 needs { std.sys.Fs } fails { pi.core.Error } {
+    if !s.failed.is_empty() { fail problem(s.failed, "SessionFailed") }
+    if tx.owner != s.owner || tx.seq != s.db.store.seq { fail problem("A newer transaction has committed", "StaleTransaction") }
+    validate_owners(tx, s)?
+    let batch = tx.rows
+    for draft in tx.documents {
+        if tx.copies.contains(pi.count(draft.record, "id")) && changed(draft) {
+            fail problem("Cannot modify a fork source in the same transaction")
+        }
+        prepare_document(draft, mut batch)
+    }
+    if batch.is_empty() { return s.db.store.seq }
+    let result = try s.db.commit(pi.array([pi.array(move batch)]))
+    let .Ok(receipt) = result else {
+        if result is .Err(error) { s.failed = error.message.clone() }
+        fail problem(s.failed, "SessionFailed")
+    }
+    if !receipt.refused.is_empty() { fail problem(receipt.refused, "StorageRequestError") }
+    for commit in receipt.commits { publish(mut s, commit, tx.notes) }
+    s.db.store.seq
+}
+
+/// Read a known entity in the transaction, including a candidate created by it.
+pub fn Tx.get(tx: Tx, s: Session, table: str, id: u64) -> std.json.Value fails { pi.core.Error } {
+    if tx.records.lookup(id) is .Some(pos) {
+        if pi.text(tx.rows[pos], "type") == table { return pi.field(tx.rows[pos], "value") }
+        return .Null
+    }
+    s.db.store.lookup(table, id)?
+}
+
+/// Read the published tables before any table write in a transaction.
+pub fn Tx.read(tx: Tx, s: Session, method: str, args: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    if !tx.rows.is_empty() { fail problem("Table reads must precede table writes", "ReadAfterWrite") }
+    s.db.store.read(method, args)?
+}
+
+priv fn row(mut tx: Tx, table: str, value: std.json.Value) {
+    let id = pi.count(value, "id")
+    let write = pi.obj([("type", .Str(table.clone())), ("value", value.clone())])
+    if tx.records.lookup(id) is .Some(pos) { tx.rows[pos] = write }
+    else {
+        tx.records.insert(id, tx.rows.len())
+        tx.rows.push(write)
+    }
+}
+
+priv fn require(tx: Tx, s: Session, table: str, id: u64) -> std.json.Value fails { pi.core.Error } {
+    let value = tx.get(s, table, id)?
+    if value.is_null() { fail problem("Unknown $table $id") }
+    value
+}
+
+priv fn problem(message: str, code: str = "InvalidOperation") -> pi.core.Error {
+    pi.core.Error { message: message.clone(), code: code.clone() }
+}
+
+priv fn identity(value: str, label: str) fails { pi.core.Error } {
+    if value.is_empty() || value.contains("\x00") { fail problem("$label must be non-empty and NUL-free") }
+}

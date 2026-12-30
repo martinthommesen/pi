@@ -1,0 +1,43 @@
+// Head cuts, positional system state, context edits and interrupted tool calls.
+namespace pi.durable
+
+test "context repairs tool results and filters excluded assistant messages without changing contributions" {
+    provide { std.sys.Host } {
+        let s = open("memory")?
+        defer Session.close(move s)
+        let tx = s.begin()?
+        tx.root(s)?
+        let initial = tx.append(mut s, 1, entry("pi.user", std.json.Value.parse(r#"{"role":"user","content":"old"}"#)?))?
+        let _ = tx.append(mut s, 1, entry("pi.system", std.json.Value.parse(r#"{"role":"system","content":"system"}"#)?))?
+        let call = std.json.Value.parse(r#"{"role":"assistant","timestamp":21,"content":[{"type":"toolCall","id":"a","name":"read"},{"type":"toolCall","id":"b","name":"ls"}]}"#)?
+        let assistant = tx.append(mut s, 1, entry("pi.assistant", move call))?
+        let user = tx.append(mut s, 1, entry("pi.user", std.json.Value.parse(r#"{"role":"user","content":"steer"}"#)?))?
+        let _ = tx.append(mut s, 1, entry("pi.tool-result", std.json.Value.parse(r#"{"role":"toolResult","toolCallId":"b"}"#)?))?
+        let _ = tx.append(mut s, 1, entry("pi.assistant", std.json.Value.parse(r#"{"role":"assistant","stopReason":"error"}"#)?))?
+        let _ = s.commit(move tx)?
+        let ctx = s.context(1)?
+        let m = pi.field(ctx, "messages")
+        assert pi.items(m).len == 6
+        assert pi.text(m.at(0) ?? .Null, "role") == "system"
+        assert pi.text(m.at(1) ?? .Null, "role") == "user"
+        assert pi.text(m.at(3) ?? .Null, "toolCallId") == "a"
+        assert pi.flag(m.at(3) ?? .Null, "isError")
+        assert pi.text(m.at(4) ?? .Null, "toolCallId") == "b"
+        assert pi.text(m.at(5) ?? .Null, "content") == "steer"
+        assert pi.items(pi.field(ctx, "contributions").at(5) ?? .Null).is_empty()
+        let cutoff = s.context(1, pi.count(assistant, "id"))?
+        assert pi.flag(pi.field(cutoff, "messages").at(4) ?? .Null, "isError")
+        let edit = s.begin()?
+        let omit = pi.obj([("action", .Str("omit")), ("target", pi.field(initial, "id"))])
+        let _ = edit.append(mut s, 1, pi.obj([("kind", .Str("edit")), ("edits", pi.array([omit]))]))?
+        let _ = s.commit(move edit)?
+        assert pi.items(pi.field(s.context(1)?, "messages")).len == 5
+        let trim = s.begin()?
+        let marker = pi.extend(entry("pi.compaction", std.json.Value.parse(r#"{"role":"user","content":"summary"}"#)?), [("head", pi.field(user, "id"))])
+        let _ = trim.append(mut s, 1, marker)?
+        let _ = s.commit(move trim)?
+        let final = pi.field(s.context(1)?, "messages")
+        assert pi.items(final).len == 2 && pi.text(final.at(0) ?? .Null, "content") == "summary"
+        assert pi.text(final.at(1) ?? .Null, "content") == "steer"
+    }
+}

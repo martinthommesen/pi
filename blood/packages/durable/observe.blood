@@ -1,0 +1,79 @@
+// Pull-based observers retain one delivered baseline. Commit observers keep each receipt in order.
+namespace pi.durable
+
+pub enum Subject {
+    Commits,
+    Document { definition: Doc },
+    Conversation { id: u64, window: Window },
+    TaskGraph,
+}
+
+priv struct Observation {
+    id: u64,
+    subject: Subject,
+    dirty: bool = false,
+    last: std.json.Value = .Null,
+    queue: Vec<std.json.Value> = [],
+}
+
+/// Capture the baseline and register a subscriber on the same mutation line.
+pub fn Session.watch(mut s: Session, move subject: Subject) -> u64 fails { pi.core.Error } {
+    let watch = Observation { id: s.next_watch, subject }
+    if !(watch.subject is .Commits) {
+        watch.last = capture(s, watch)?
+        watch.queue.push(pi.obj([("seq", pi.number(s.db.store.seq)), ("value", watch.last.clone())]))
+    }
+    s.next_watch += 1
+    s.observers.push(watch)
+    s.next_watch - 1
+}
+
+/// Pull a baseline or a coalesced update with Chord operations from the previous revision.
+pub fn Session.poll_watch(mut s: Session, id: u64) -> std.json.Value fails { pi.core.Error } {
+    if !s.failed.is_empty() { fail problem(s.failed, "SessionFailed") }
+    for i in 0..s.observers.len() {
+        if s.observers[i].id != id { continue }
+        if s.observers[i].queue.try_remove(0) is .Some(next) { return next }
+        if !s.observers[i].dirty { return .Null }
+        let value = capture(s, s.observers[i])?
+        let ops = pi.delta.diff(s.observers[i].last, value)
+        s.observers[i].dirty = false
+        if ops.is_empty() { return .Null }
+        s.observers[i].last = value.clone()
+        return pi.obj([("seq", pi.number(s.db.store.seq)), ("value", value), ("ops", pi.delta.tuples(ops))])
+    }
+    fail problem("Unknown watch $id")
+}
+
+/// Release subscription state immediately.
+pub fn Session.unwatch(mut s: Session, id: u64) {
+    for i in 0..s.observers.len() {
+        if s.observers[i].id == id { let _ = s.observers.try_remove(i); return }
+    }
+}
+
+priv fn capture(s: Session, watch: Observation) -> std.json.Value fails { pi.core.Error } {
+    match watch.subject {
+        .Commits => .Null
+        .Document(d) => s.snapshot(d)?
+        .TaskGraph => s.task_graph()?
+        .Conversation { id, window } => {
+            let next = window
+            if !watch.last.is_null() {
+                let first = pi.field(watch.last, "entries").at(0) ?? .Null
+                next.start = pi.count(first, "id", pi.count(watch.last, "before") + 1)
+            }
+            s.view_conversation(id, next)?
+        }
+    }
+}
+
+priv fn publish(mut s: Session, commit: pi.storage.Commit, notes: Vec<std.json.Value>) {
+    for i in 0..s.observers.len() {
+        if s.observers[i].subject is .Commits {
+            s.observers[i].queue.push(pi.obj([
+                ("seq", pi.number(commit.seq)), ("writes", pi.array(commit.writes.clone())), ("notes", pi.array(notes.clone())),
+            ]))
+        } else { s.observers[i].dirty = true }
+    }
+}

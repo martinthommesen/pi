@@ -1,0 +1,80 @@
+// Windowed transcript views and checkpoint-free task graphs.
+namespace pi.durable
+
+@derive(Copy)
+pub struct Window {
+    min: u64 = 50,
+    max: u64 = 0,
+    start: u64 = 0,
+}
+
+/// Read a transcript window and its mounted documents at one committed sequence.
+pub fn Session.view_conversation(s: Session, id: u64, window: Window = Window {}) -> std.json.Value fails { pi.core.Error } {
+    let max = if window.max == 0 { 2 * pi.min(window.min, pi.storage.MAX_ID) } else { window.max }
+    if window.min == 0 || max < window.min || max > pi.storage.MAX_ID { fail problem("Invalid conversation window") }
+    let conversation = s.db.store.lookup("conversation", id)?
+    if conversation.is_null() { fail problem("Unknown conversation $id") }
+    let page = s.db.store.scan("entry", pi.obj([("conversationId", pi.number(id))]), max + 1)?
+    let entries = Vec.new<std.json.Value>()
+    let before = 0u64
+    let initial = if window.start == 0 { window.min } else { max }
+    for e in pi.items(pi.field(page, "items")) {
+        let current = pi.count(e, "id")
+        if current < window.start || entries.len() == initial {
+            before = current
+            if current >= window.start && entries.len() > window.min {
+                before = pi.count(entries[window.min], "id")
+                entries.truncate(window.min)
+            }
+            break
+        }
+        entries.push(e.clone())
+    }
+    entries.reverse()
+    let docs = Vec.new<(str, std.json.Value)>()
+    for name in ["pi.agent", "pi.live", "pi.inbox", "pi.provider", "pi.usage"] {
+        let value = s.snapshot(builtin(name, id))?
+        if !value.is_null() { docs.push((name.clone(), value)) }
+    }
+    let result = pi.obj([("conversation", conversation), ("entries", pi.array(move entries)), ("docs", pi.obj(move docs))])
+    if before == 0 { return result }
+    pi.extend(move result, [("before", pi.number(before))])
+}
+
+/// Read all live task records in stable ID order.
+pub fn Session.live_tasks(s: Session) -> Vec<std.json.Value> fails { pi.core.Error } {
+    let out = Vec.new<std.json.Value>()
+    for status in ["pending", "running", "waiting", "sleeping", "completing"] {
+        let query = pi.obj([("status", .Str(status.clone()))])
+        let page = s.db.store.scan("task", query, pi.storage.MAX_ID)?
+        for task in pi.items(pi.field(page, "items")) { out.push(task.clone()) }
+    }
+    out.sort_by { a, b => pi.count(a, "id").cmp(pi.count(b, "id")) }
+    out
+}
+
+/// Return graph nodes for all active tasks, omitting input, checkpoint and outcome payloads.
+pub fn Session.task_graph(s: Session) -> std.json.Value fails { pi.core.Error } {
+    let nodes = Vec.new<(str, std.json.Value)>()
+    for task in s.live_tasks()? {
+        let id = pi.count(task, "id")
+        let state = pi.field(task, "state")
+        let reduced = pi.without(state, ["checkpoint", "outcome", "wake"])
+        if pi.text(state, "status") == "completing" {
+            reduced = pi.extend(move reduced, [("outcome", pi.field(pi.field(state, "outcome"), "status"))])
+        } else { reduced = pi.extend(move reduced, [("phase", pi.field(pi.field(state, "checkpoint"), "phase"))]) }
+        let conversations = Vec.new<std.json.Value>()
+        let page = s.db.store.scan("conversation", pi.obj([("ownerTaskId", pi.number(id))]), pi.storage.MAX_ID)?
+        for c in pi.items(pi.field(page, "items")) { conversations.push(pi.field(c, "id")) }
+        let fields = Vec.new<(str, std.json.Value)>()
+        for key in ["id", "kind", "conversationId", "owner", "background", "abortRequested"] {
+            if pi.has(task, key) { fields.push((key.clone(), pi.field(task, key))) }
+        }
+        fields.push(("state", reduced))
+        fields.push(("conversations", pi.array(move conversations)))
+        nodes.push(("$id", pi.obj(move fields)))
+    }
+    pi.obj([("tasks", pi.obj(move nodes))])
+}
+
+priv fn terminal(task: std.json.Value) -> bool { pi.text(pi.field(task, "state"), "status") == "terminal" }
