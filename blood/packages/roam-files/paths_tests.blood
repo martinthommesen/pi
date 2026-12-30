@@ -1,0 +1,78 @@
+namespace pi.files
+
+priv fn cleanup(path: str) needs { std.sys.Fs } { if (try std.sys.Fs.remove_tree(path)).is_err() { assert false } }
+
+test "a viewer loses the previous folder at the next read and cannot create a folder or read through an outside link" {
+    provide { std.sys.Host } {
+        let dir = pi.env.join(std.sys.Fs.resolve(".")?, ".files-${pi.uuid()?}")
+        std.sys.Fs.create_dir(dir)?
+        defer cleanup(dir)
+        let a = pi.env.join(dir, "test")
+        let b = pi.env.join(dir, "test2")
+        let first = pi.env.join(a, "one")
+        let second = pi.env.join(b, "two")
+        pi.env.write_file(first, "one")?
+        pi.env.write_file(second, "two")?
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = pi.things.open(mut db, 100)?
+        let machine = w.fixed(db, w.root, pi.things.DEVICE)?
+        let who = pi.things.person(w.owner)
+        let make = pi.obj([("kind", .Str(pi.things.SESSION)), ("name", .Str("Test")), ("input", pi.obj([]))])
+        let room = pi.text(w.make(mut db, who, w.root, make, true)?, "workspace")
+        let root = pi.host.Context { name: pi.things.WORKSPACE, identity: "", params: one("workspace", room), principal: who.clone() }
+        let invite = w.invoke(mut db, root, "invite", pi.obj([("role", .Str("viewer")), ("note", .Str("reader"))]))?
+        let link = pi.text(invite, "url").split("#")[1].clone()
+        let made = w.redeem(mut db, link, "", .Some("Kim"))?
+        let guest = pi.things.person(pi.text(made, "person"))
+        let ctx = pi.host.Context {
+            name: FILES, identity: "", principal: guest, params: pi.obj([("workspace", .Str(room.clone())), ("machine", .Str(machine.clone()))]),
+        }
+        let agent = pi.host.Context {
+            name: pi.things.AGENT, identity: "", principal: who,
+            params: pi.extend(one("workspace", room), [("thing", .Str(w.fixed(db, room, pi.things.AGENT)?))]),
+        }
+        let location = pi.extend(one("machine", machine), [("folder", .Str(a.clone()))])
+        let _ = w.invoke(mut db, agent, "moveLocation", pi.obj([("location", location)]))?
+        assert access(w, db, ctx)? == "read"
+        assert pi.text(invoke(w, db, ctx, "read", one("path", first))?, "text") == "one"
+        assert (try invoke(w, db, ctx, "makeFolder", one("path", pi.env.join(a, "new")))).is_err()
+        for path in [second.clone(), pi.env.join(b, "absent")] {
+            let .Err(e) = try invoke(w, db, ctx, "info", one("path", path)) else { assert false; return }
+            assert e.code == "forbidden"
+        }
+        let .Err(missing) = try invoke(w, db, ctx, "read", one("path", pi.env.join(a, "absent"))) else { assert false; return }
+        assert missing.code == "not_found"
+        if !(std.os.target() is .Windows) {
+            for name in ["two", "absent"] {
+                let path = pi.env.join(a, name)
+                std.sys.Fs.symlink(pi.env.join(b, name), path)?
+                let .Err(e) = try invoke(w, db, ctx, "read", one("path", path)) else { assert false; return }
+                assert e.code == "forbidden"
+            }
+        }
+        let next = pi.extend(one("machine", machine), [("folder", .Str(b.clone()))])
+        let _ = w.invoke(mut db, agent, "moveLocation", pi.obj([("location", next)]))?
+        assert pi.text(invoke(w, db, ctx, "read", one("path", second))?, "text") == "two"
+        assert (try invoke(w, db, ctx, "read", one("path", first))).is_err()
+    }
+}
+
+test "file content uses strict UTF-8 and reports binary files by size" {
+    provide { std.sys.Host } {
+        let dir = pi.env.join(std.sys.Fs.resolve(".")?, ".files-${pi.uuid()?}")
+        std.sys.Fs.create_dir(dir)?
+        defer cleanup(dir)
+        let r = Reach { folders: [dir.clone()] }
+        let path = pi.env.join(dir, "readme")
+        pi.env.write_file(path, "\u{feff}read me")?
+        assert pi.text(contents(r, path)?, "text") == "read me"
+        pi.env.write_file(path, "a\x00b")?
+        assert pi.text(contents(r, path)?, "kind") == "download"
+        let bytes: Vec<u8> = [255, 127]
+        pi.env.write_file(path, bytes.view_of())?
+        assert pi.text(contents(r, path)?, "kind") == "download"
+        assert hidden(".git") && !hidden(".github") && !hidden(".env.test") && hidden("Thumbs.db")
+        assert !under(dir, "$dir-example") && under(dir, path)
+    }
+}

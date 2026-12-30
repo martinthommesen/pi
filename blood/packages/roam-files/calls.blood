@@ -1,0 +1,34 @@
+namespace pi.files
+
+pub fn invoke(w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context, method: str, args: std.json.Value)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { pi.core.Error }
+{
+    let r = reach(w, db, ctx)?
+    let c = contract(ctx.name)?
+    let .Some(i) = c.find(method) else { fail invalid("Unknown file command") }
+    if !c.members[i].accepts(args) { fail invalid("Invalid $method arguments") }
+    if method == "refresh" || (ctx.name == FOLDER && method == "more") { return .Null }
+    if ctx.name != FILES { fail denied() }
+    let path = pi.text(args, "path", pi.text(args, "folder"))
+    match method {
+        "makeFolder" => {
+            if !r.full { fail denied() }
+            if (try pi.env.mkdirs(absolute(path)?)).is_err() { fail invalid("Cannot create folder") }
+            .Str(folder(r.resolve(path)?)?)
+        }
+        "nearestFolder" => {
+            if !r.full { fail denied() }
+            let found = nearest(path)?
+            let _ = folder(r.resolve(found.0)?)?
+            pi.obj([("missing", pi.strings(found.1))])
+        }
+        "folder" => .Str(folder(r.resolve(path)?)?)
+        "entry" => find_entry(folder(r.resolve(path)?)?, pi.text(args, "name"))?
+        "info" => info(r, path)?
+        "read" => contents(r, r.resolve(path)?)?
+        "search" => search(folder(r.resolve(path)?)?, args)?
+        "complete" => complete(r, folder(r.resolve(path)?)?, pi.text(args, "prefix"))?
+        "upload" | "attach" | "download" | "page" => fail pi.host.error("forbidden", "File transfers need a person's sign-in")
+        _ => fail invalid("Unknown file command")
+    }
+}

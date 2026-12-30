@@ -1,0 +1,108 @@
+// Authorize the physical path and, for a content read, the same file that was opened.
+namespace pi.files
+
+priv fn absolute(path: str) -> str fails { pi.core.Error } {
+    if !std.path.is_abs_in(std.path.host_flavor(), path) || path.contains("\x00") { fail invalid("Expected an absolute path") }
+    if std.os.target() is .Windows && (path.starts_with("\\\\?\\") || path.starts_with("\\\\.\\") || (path.len > 2 && path[2..path.len].contains(":"))) {
+        fail invalid("Expected a file path")
+    }
+    path.clone()
+}
+
+priv fn under(root: str, path: str) -> bool {
+    if root.is_empty() { return false }
+    if root == path { return true }
+    if !path.starts_with(root) { return false }
+    if root.ends_with("/") || path.byte(root.len) == 47 { return true }
+    (std.os.target() is .Windows) && (root.ends_with("\\") || path.byte(root.len) == 92)
+}
+
+priv fn inside(r: Reach, path: str) -> bool {
+    if r.full { return true }
+    if under(r.uploads, path) { return true }
+    for folder in r.folders { if under(folder, path) { return true } }
+    false
+}
+
+priv fn stat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { pi.core.Error } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(s) => s
+        .Err(e) => { if e.kind == .NotFound { fail absent() }; fail invalid("Cannot inspect path") }
+    }
+}
+
+priv fn nearest(path: str) -> (str, Vec<str>, std.sys.FileKind) needs { std.sys.Fs } fails { pi.core.Error } {
+    let cursor = std.path.normalize_in(std.path.host_flavor(), absolute(path)?)
+    let parts = Vec.new<str>()
+    loop {
+        match try std.sys.Fs.lstat(cursor) {
+            .Ok(s) => { parts.reverse(); return (cursor, parts, s.kind) }
+            .Err(e) => { if e.kind != .NotFound { fail invalid("Cannot inspect parent folder") } }
+        }
+        let parent = pi.env.parent(cursor)
+        if parent == cursor || parent == "." || parent.is_empty() { fail absent() }
+        parts.push(pi.env.name(cursor))
+        cursor = parent
+    }
+}
+
+pub fn Reach.resolve(r: Reach, path: str) -> str needs { std.sys.Fs } fails { pi.core.Error } {
+    let full = absolute(path)?
+    if (try std.sys.Fs.resolve(full)) is .Ok(real) && (try std.sys.Fs.lstat(real)) is .Ok(s) && s.kind != .Symlink {
+        if !inside(r, real) { fail denied() }
+        return real
+    }
+    if r.full { fail absent() }
+    if (try nearest(full)) is .Ok(parent) && parent.2 != .Symlink &&
+        (try std.sys.Fs.resolve(parent.0)) is .Ok(real) && inside(r, real) { fail absent() }
+    fail denied()
+}
+
+priv fn folder(real: str) -> str needs { std.sys.Fs } fails { pi.core.Error } {
+    if stat(real)?.kind != .Dir { fail invalid("Expected a folder") }
+    real.clone()
+}
+
+priv fn entry(path: str, s: std.sys.Stat) -> std.json.Value {
+    let stamp = if s.modified.ns > 0 { (s.modified.ns / 1000000).to_u64() } else { 0u64 }
+    pi.obj([
+        ("name", .Str(pi.env.name(path))), ("path", .Str(path.clone())), ("kind", .Str(pi.env.kind_name(s.kind))),
+        ("modified", pi.number(stamp)), ("size", pi.number(s.len)),
+    ])
+}
+
+priv fn find_entry(folder: str, name: str) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error } {
+    if name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\\") || name.contains("\x00") ||
+        (std.os.target() is .Windows && name.contains(":")) { fail invalid("Expected one file name") }
+    let path = pi.env.join(folder, name)
+    match try std.sys.Fs.lstat(path) {
+        .Ok(s) => pi.extend(one("kind", "present"), [("entry", entry(path, s))])
+        .Err(e) => { if e.kind == .NotFound { return one("kind", "absent") }; fail invalid("Cannot inspect entry") }
+    }
+}
+
+priv fn contents(r: Reach, path: str) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error } {
+    let fd = match try std.sys.Fs.open(path, .ReadNonBlockNoFollow) {
+        .Ok(file) => move file
+        .Err(_) => fail invalid("Cannot open file")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(info) = try std.sys.Fs.stat_fd(fd) else { fail invalid("Cannot inspect file") }
+    if info.kind != .File { fail invalid("Expected a regular file") }
+    let physical = r.resolve(path)?
+    let same = stat(physical)?
+    if physical != path || same.dev != info.dev || same.inode != info.inode { fail denied() }
+    let data = pi.obj([("size", pi.number(info.len))])
+    if info.len <= 1048576 {
+        let bytes = std.bytes.Bytes.with_capacity(info.len)
+        while bytes.len() < info.len {
+            let .Ok(n) = try std.sys.Fs.read_at(fd, bytes.len(), info.len - bytes.len(), mut bytes) else { fail invalid("Cannot read file") }
+            if n == 0 { fail invalid("File changed during read") }
+        }
+        if (try std.text.from_utf8_slice(bytes.view_of())) is .Ok(text) && !text.contains("\x00") {
+            let body = if text.starts_with("\u{feff}") { text[3..text.len].clone() } else { text.clone() }
+            return pi.extend(move data, [("kind", .Str("text")), ("text", .Str(body))])
+        }
+    }
+    pi.extend(move data, [("kind", .Str("download"))])
+}

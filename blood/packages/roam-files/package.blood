@@ -1,0 +1,13 @@
+Package {
+    name: "pi.files"
+    deps: [
+        Dep { name: "fuzzy", source: .Blood }
+        Dep { name: "pi.core" }
+        Dep { name: "pi.contract" }
+        Dep { name: "pi.host" }
+        Dep { name: "pi.things", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "pi.env", allow_ffi: true, caps: [.Env, .Fs] }
+        Dep { name: "pi.store", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "pi.agents", caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

@@ -1,0 +1,8 @@
+namespace pi.files
+
+test "file contracts versions match Roam v1" {
+    assert contract("pi.environments.machines")?.fingerprint == "2d7069598f60544a"
+    assert contract("pi.files.files")?.fingerprint == "d86170a193e7d450"
+    assert contract("pi.files.file")?.fingerprint == "b2c3699404c1f2eb"
+    assert contract("pi.files.folder")?.fingerprint == "73716436d09f4d4d"
+}

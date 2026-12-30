@@ -19,6 +19,8 @@ import {
 	type TabId,
 } from "../../apps/roam/plugins/canvas/contract.ts";
 import { Project } from "../../apps/roam/plugins/coding/contract.ts";
+import { Machines } from "../../apps/roam/plugins/environments/contract.ts";
+import { FileShown, Files, FolderListing } from "../../apps/roam/plugins/files/contract.ts";
 import { CodemodeKind } from "../../apps/roam/plugins/harness/codemode-kind.ts";
 import { ShownThings } from "../../apps/roam/plugins/harness/contract.ts";
 import { type FrameId, WidgetFrame, type WidgetId, WidgetKind } from "../../apps/roam/plugins/html-widgets/contract.ts";
@@ -1874,4 +1876,80 @@ it("keeps a widget version history and relays frame requests only to the open vi
 			view.release();
 		},
 	);
+});
+
+it("browses Files through the device catalog, pages a directory and searches paths", { timeout: 45000 }, async () => {
+	const dir = mkdtempSync(join(tmpdir(), "roam-files-"));
+	try {
+		const path = join(dir, "picker");
+		const chapter = join(path, "chapter");
+		const source = join(chapter, "conclusion.md");
+		mkdirSync(chapter, { recursive: true });
+		writeFileSync(source, "\ufeffChapter one");
+		writeFileSync(join(path, "binary"), Buffer.of(0, 1, 2));
+		writeFileSync(join(path, "big"), Buffer.alloc(1048577, 66));
+		writeFileSync(join(path, ".editorconfig"), "root = true");
+		writeFileSync(join(path, ".ignored"), "hidden");
+		for (let i = 0; i < 207; i++) writeFileSync(join(path, `note-${i}.txt`), "");
+		await run(dir, async (client) => {
+			const root = await client.get(Workspace, { workspace: PI_WORKSPACE }, context);
+			const workspace = root.info.value.workspace;
+			const devices = await client.get(Machines, { workspace }, context, { follow: "all" });
+			const device = devices.machines.value.rows.find((row) => row.status === "ready" && row.access === "use");
+			assert.ok(device);
+			const at = { workspace, machine: device.machine };
+			const files = await client.get(Files, at, context, { follow: "all" });
+			assert.equal(files.home.value.kind, "found");
+			assert.equal(files.access.value.kind, "use");
+			const folder = await files.folder({ path }, context);
+			const list = await client.get(
+				FolderListing,
+				{ ...at, path: folder, folders: false, hidden: false, screen: "test" },
+				context,
+				{ follow: "all" },
+			);
+			assert.equal(list.status.value.kind, "read");
+			assert.equal(list.entries.value.rows.length, 200);
+			assert.ok(list.entries.value.moreAfter);
+			assert.equal(list.entries.value.rows[0]?.name, "chapter");
+			assert.ok(list.entries.value.rows.some((row) => row.name === ".editorconfig"));
+			assert.ok(!list.entries.value.rows.some((row) => row.name === ".ignored"));
+			await list.more({}, context);
+			assert.equal(list.entries.value.rows.length, 211);
+			assert.equal(list.entries.value.moreAfter, false);
+			const found = await files.search({ folder, query: "conclusion" }, context);
+			assert.deepEqual(
+				found.files.map((item) => item.path),
+				["chapter/conclusion.md"],
+			);
+			const names = await files.complete({ folder, prefix: "chp" }, context);
+			assert.deepEqual(
+				names.entries.map((item) => item.name),
+				["chapter"],
+			);
+			const ref = await client.get(FileShown, { ...at, path: source }, context, { follow: "all" });
+			const info = await files.info({ path: source }, context);
+			assert.equal(info.name, "conclusion.md");
+			assert.equal(ref.entry.value.kind, "found");
+			assert.deepEqual(await files.read({ path: source }, context), { kind: "text", size: 14, text: "Chapter one" });
+			assert.deepEqual(await files.read({ path: join(path, "binary") }, context), { kind: "download", size: 3 });
+			assert.deepEqual(await files.read({ path: join(path, "big") }, context), { kind: "download", size: 1048577 });
+			const target = join(path, "one", "two");
+			assert.deepEqual(await files.nearestFolder({ path: target }, context), { missing: ["one", "two"] });
+			assert.equal((await files.entry({ folder, name: "one" }, context)).kind, "absent");
+			const made = await files.makeFolder({ path: target }, context);
+			assert.equal(made, join(folder, "one", "two"));
+			assert.equal((await files.entry({ folder, name: "one" }, context)).kind, "present");
+			await list.refresh({}, context);
+			assert.equal(list.entries.value.rows.length, 212);
+			await assert.rejects(files.download({ path: source }, context), { code: "forbidden" });
+			ref.release();
+			list.release();
+			files.release();
+			devices.release();
+			root.release();
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

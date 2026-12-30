@@ -1,0 +1,90 @@
+// Admission comes from the machine, bounds come from the current session. Never cache a historic set of folders.
+namespace pi.files
+
+pub const MACHINES: str = "pi.environments.machines"
+pub const FILES: str = "pi.files.files"
+pub const SHOWN: str = "pi.files.file"
+pub const FOLDER: str = "pi.files.folder"
+pub const PAGE: u64 = 200
+
+priv fn invalid(message: str) -> pi.core.Error { pi.host.error("invalid/args", "files: $message") }
+priv fn denied() -> pi.core.Error { pi.host.error("forbidden", "This path is outside the place's folders") }
+priv fn absent() -> pi.core.Error { pi.host.error("not_found", "Path not found") }
+priv fn one(k: str, v: str) -> std.json.Value { pi.obj([(k.clone(), .Str(v.clone()))]) }
+priv fn waiting(_ctx: pi.host.Context) -> pi.host.Decision { .Wait(denied()) }
+
+pub fn serves(name: str) -> bool { name == MACHINES || name == FILES || name == FOLDER || name == SHOWN }
+
+pub fn register(mut providers: Vec<pi.host.Provider>) fails { pi.core.Error } {
+    for name in [MACHINES, FILES, SHOWN, FOLDER] {
+        let plugin = if name == MACHINES { "pi.environments" } else { "pi.files" }
+        providers.push(pi.host.Provider {
+            plugin, revision: "1", history: pi.contract.history(contract(name)?), admit: .Some(waiting),
+        })
+    }
+}
+
+priv fn access(w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context) -> str fails { pi.core.Error } {
+    let machine = pi.text(ctx.params, "machine")
+    if machine.is_empty() || machine != w.fixed(db, w.root, pi.things.DEVICE)? { fail denied() }
+    let a = w.answer(db, ctx.principal, pi.text(ctx.params, "workspace"), machine)?
+    if pi.text(ctx.principal, "kind") != "person" { fail denied() }
+    if a.ticks.contains("use") { return "use" }
+    if a.ticks.contains("read") { return "read" }
+    fail denied()
+}
+
+pub fn decide(w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context) -> pi.host.Decision fails { pi.core.Error } {
+    if ctx.name == MACHINES {
+        if w.role(db, ctx.principal, pi.text(ctx.params, "workspace"))? == 0 { return .Deny("denied") }
+        return .Allow { ticks: [], data: pi.obj([]) }
+    }
+    let .Ok(mode) = try access(w, db, ctx) else { return .Deny("denied") }
+    .Allow { ticks: [], data: one("access", mode) }
+}
+
+priv fn machines(w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context) -> std.json.Value fails { pi.core.Error } {
+    let workspace = pi.text(ctx.params, "workspace")
+    let rows = Vec.new<std.json.Value>()
+    let machine = w.fixed(db, w.root, pi.things.DEVICE)?
+    let a = w.answer(db, ctx.principal, workspace, machine)?
+    if !a.ticks.is_empty() {
+        let agent = pi.text(ctx.principal, "kind") == "agent"
+        let mode = if (agent && a.ticks.contains("work")) || (!agent && a.ticks.contains("use")) { "use" }
+            else if !agent && a.ticks.contains("read") { "read" } else { "none" }
+        let name = pi.text(w.thing(db, machine)?, "name")
+        let place = pi.text(w.place(db, workspace)?, "workspace")
+        let agents = w.answer(db, pi.things.agent(place), place, machine)?
+        rows.push(pi.obj([
+            ("machine", .Str(machine.clone())), ("sortName", .Str(std.text.ascii_lower_str(name))), ("name", .Str(name)),
+            ("status", .Str("ready")), ("agentsWork", .Bool(agents.ticks.contains("work"))), ("access", .Str(mode)),
+        ]))
+    }
+    let page = pi.obj([("rows", pi.array(move rows)), ("moreAfter", .Bool(false))])
+    pi.obj([("machines", page)])
+}
+
+pub struct Reach {
+    priv full: bool = false,
+    priv folders: Vec<str> = [],
+    priv uploads: str = "",
+}
+
+pub fn reach(w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context) -> Reach fails { pi.core.Error } {
+    let full = access(w, db, ctx)? == "use"
+    let workspace = pi.text(w.place(db, pi.text(ctx.params, "workspace"))?, "workspace")
+    let machine = pi.text(ctx.params, "machine")
+    let folders = if full { Vec.new<str>() } else { w.agents.place_folders(db, workspace, machine)? }
+    let uploads = if w.scratch.is_empty() || workspace.is_empty() { "" }
+        else { pi.env.join(pi.env.join(pi.env.parent(w.scratch), "uploads"), workspace) }
+    Reach { full, folders, uploads }
+}
+
+priv fn home(w: pi.things.World, r: Reach) -> std.json.Value needs { std.sys.Fs } {
+    let user = std.sys.Fs.resolve(w.user_home) ?? w.user_home.clone()
+    let scratch = std.sys.Fs.resolve(w.scratch) ?? w.scratch.clone()
+    let home = if user.is_empty() || scratch.is_empty() { failure("Device is not configured") }
+        else { pi.obj([("kind", .Str("found")), ("home", .Str(user)), ("scratch", .Str(scratch))]) }
+    let mode = if r.full { one("kind", "use") } else { pi.extend(one("kind", "read"), [("folders", pi.strings(r.folders))]) }
+    pi.obj([("home", home), ("access", mode)])
+}

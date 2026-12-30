@@ -1,0 +1,78 @@
+// Recursive search uses the daemon's Blood walk and matcher. Completion ranks the entries of one directory.
+namespace pi.files
+
+priv fn search(path: str, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { pi.core.Error } {
+    let options = pi.obj([
+        ("maxEntries", pi.number(20000)), ("timeoutMs", pi.number(2000)),
+        ("hidden", .Bool(true)), ("exclude", pi.strings(["node_modules"])),
+    ])
+    let .Ok(listing) = try pi.env.list_files(path, options) else { fail invalid("Cannot search folder") }
+    let entries = listing.entries.clone()
+    if pi.text(args, "only") == "folders" { entries.retain(|e: pi.env.Entry| -> bool { e.kind == .Dir }) }
+    let query = pi.text(args, "query")
+    let rows = Vec.new<std.json.Value>()
+    for hit in pi.env.search_entries(entries, query, 20) {
+        let item = entries[hit.index]
+        let score = if hit.score > 0 { hit.score.to_u64() } else { 1u64 }
+        rows.push(pi.obj([
+            ("path", .Str(item.path.clone())), ("kind", .Str(if item.kind == .Dir { "directory" } else { "file" })),
+            ("score", pi.number(score)),
+        ]))
+    }
+    pi.obj([("files", pi.array(move rows)), ("partial", .Bool(listing.truncated))])
+}
+
+priv struct Choice {
+    name: str,
+    folder: bool,
+    last: bool,
+    score: i64,
+    placed: str,
+}
+
+priv fn complete(r: Reach, path: str, prefix: str) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } fails { pi.core.Error } {
+    let rows = directory(path)?
+    let matcher = fuzzy.Matcher.new(.Insensitive)
+    let choices = Vec.new<Choice>()
+    let partial = rows.len() > 5000
+    let links = 0u64
+    let start = std.sys.Clock.now()
+    for i in 0..pi.min(rows.len(), 5000) {
+        if std.sys.Clock.now() - start >= 2000000000 { partial = true; break }
+        let name = rows[i].name
+        let kind = rows[i].kind
+        if kind == .Other { continue }
+        let score = 1i64
+        if !prefix.is_empty() {
+            let .Some(n) = matcher.score_only(prefix, name) else { continue }
+            score = n
+            if std.text.eq_ignore_ascii_case(prefix, name) { score += 1000000 }
+        }
+        let placed = ""
+        if kind == .Symlink {
+            if links >= 100 { partial = true; continue }
+            links += 1
+            let .Ok(real) = try r.resolve(pi.env.join(path, name)) else { continue }
+            let .Ok(s) = try stat(real) else { continue }
+            if s.kind != .File && s.kind != .Dir { continue }
+            placed = real.clone()
+            kind = s.kind
+        }
+        let last = !prefix.starts_with(".") && name.starts_with(".")
+        choices.push(Choice { name: name.clone(), folder: kind == .Dir, last, score, placed })
+    }
+    choices.sort_by { a, b =>
+        if a.last != b.last { return if a.last { .Greater } else { .Less } }
+        if a.score != b.score { return b.score.cmp(a.score) }
+        if a.folder != b.folder { return if a.folder { .Less } else { .Greater } }
+        a.name.cmp(b.name)
+    }
+    let entries = Vec.new<std.json.Value>()
+    for i in 0..pi.min(choices.len(), 20) {
+        let c = choices[i]
+        let row = pi.obj([("name", .Str(c.name.clone())), ("kind", .Str(if c.folder { "directory" } else { "file" }))])
+        if !c.placed.is_empty() { row = pi.extend(move row, [("placed", .Str(c.placed.clone()))]) }
+        entries.push(move row)
+    }
+    pi.obj([("folder", .Str(path.clone())), ("entries", pi.array(move entries)), ("partial", .Bool(partial))])
+}

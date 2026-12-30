@@ -1,0 +1,80 @@
+namespace pi.files
+
+priv fn failure(message: str) -> std.json.Value { pi.extend(one("kind", "failed"), [("details", .Str(message.clone()))]) }
+
+priv fn hidden(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    if lower == "thumbs.db" || lower == "desktop.ini" { return true }
+    if !name.starts_with(".") { return false }
+    for prefix in [".env.", ".prettierrc", ".eslintrc", ".stylelintrc"] { if name.starts_with(prefix) { return false } }
+    match name {
+        ".gitignore" | ".gitattributes" | ".gitmodules" | ".mailmap" | ".github" | ".gitlab" | ".gitlab-ci.yml" |
+        ".pi" | ".editorconfig" | ".prettierignore" | ".eslintignore" | ".stylelintignore" | ".markdownlint.json" |
+        ".browserslistrc" | ".babelrc" | ".npmrc" | ".nvmrc" | ".node-version" | ".python-version" | ".ruby-version" |
+        ".tool-versions" | ".dockerignore" | ".devcontainer" | ".husky" | ".pre-commit-config.yaml" | ".env" => false
+        _ => true
+    }
+}
+
+priv fn directory(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { pi.core.Error } {
+    let .Ok(rows) = try std.sys.Fs.list(path) else { fail invalid("Cannot list folder") }
+    rows
+}
+
+priv fn listing(r: Reach, params: std.json.Value, limit: u64) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error } {
+    let path = folder(r.resolve(pi.text(params, "path"))?)?
+    let all = pi.flag(params, "hidden")
+    let only = pi.flag(params, "folders")
+    let rows = Vec.new<std.sys.DirEntry>()
+    for item in directory(path)? {
+        if !all && hidden(item.name) { continue }
+        if only && item.kind != .Dir { continue }
+        if item.kind != .Other { rows.push(item.clone()) }
+    }
+    rows.sort_by { a, b =>
+        if (a.kind == .Dir) != (b.kind == .Dir) { return if a.kind == .Dir { .Less } else { .Greater } }
+        a.name.cmp(b.name)
+    }
+    let status = pi.extend(one("kind", "read"), [("count", pi.number(rows.len()))])
+    let taken = Vec.new<std.json.Value>()
+    for i in 0..pi.min(rows.len(), limit) {
+        let child = pi.env.join(path, rows[i].name)
+        let .Ok(s) = try std.sys.Fs.lstat(child) else { continue }
+        if s.kind == .Other { continue }
+        taken.push(pi.extend(entry(child, s), [("bucket", pi.number(if s.kind == .Dir { 0u64 } else { 1u64 }))]))
+    }
+    let entries = pi.obj([("rows", pi.array(move taken)), ("moreAfter", .Bool(rows.len() > limit))])
+    pi.obj([("status", status), ("entries", entries)])
+}
+
+priv fn info(r: Reach, path: str) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error } {
+    let real = r.resolve(path)?
+    let s = stat(real)?
+    if s.kind == .Other { fail invalid("Unsupported file type") }
+    entry(real, s)
+}
+
+pub fn view_of(w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context, limit: u64 = PAGE)
+    -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
+{
+    if ctx.name == MACHINES {
+        if !(decide(w, db, ctx)? is .Allow { .. }) { fail denied() }
+        return machines(w, db, ctx)?
+    }
+    let r = reach(w, db, ctx)?
+    if ctx.name == FILES { return home(w, r) }
+    if ctx.name == SHOWN {
+        let value = match try info(r, pi.text(ctx.params, "path")) {
+            .Ok(row) => pi.extend(one("kind", "found"), [("entry", row)])
+            .Err(why) => failure(why.message)
+        }
+        return pi.obj([("entry", value)])
+    }
+    match try listing(r, ctx.params, limit) {
+        .Ok(data) => data
+        .Err(why) => {
+            let entries = pi.obj([("rows", pi.array([])), ("moreAfter", .Bool(false))])
+            pi.obj([("status", failure(why.message)), ("entries", entries)])
+        }
+    }
+}
