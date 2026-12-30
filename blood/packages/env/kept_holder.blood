@@ -726,7 +726,7 @@ priv fn repair_holder(mut h: Holder, mut poller: std.sys.Poller)
 
 priv const WIN_BAD_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
 
-priv fn win_replace_listener(mut h: Holder, disconnect: bool) needs { KeptSys, std.os.Libc, std.sys.Env } {
+priv fn win_replace_listener(mut h: Holder, disconnect: bool) needs { KeptSys, std.os.Libc } {
     let old = h.win_listener
     let fresh = kept_win_new_instance(h.folder, h.id, false)
     if old != 0 && old != WIN_BAD_HANDLE {
@@ -737,7 +737,7 @@ priv fn win_replace_listener(mut h: Holder, disconnect: bool) needs { KeptSys, s
     h.win_pending = false
 }
 
-priv fn win_start_connect(mut h: Holder) -> bool needs { KeptSys, std.os.Libc, std.sys.Env } {
+priv fn win_start_connect(mut h: Holder) -> bool needs { KeptSys, std.os.Libc } {
     if h.win_listener == 0 || h.win_listener == WIN_BAD_HANDLE { return false }
     if h.win_event == 0 {
         h.win_event = KeptSys.create_event(.None, 1i32, 0i32, .None)
@@ -759,7 +759,7 @@ priv fn win_start_connect(mut h: Holder) -> bool needs { KeptSys, std.os.Libc, s
     false
 }
 
-priv fn win_complete_accept(mut h: Holder) needs { KeptSys, std.os.Libc, std.sys.Env } {
+priv fn win_complete_accept(mut h: Holder) needs { KeptSys, std.os.Libc } {
     let pipe = h.win_listener
     if pipe == 0 || pipe == WIN_BAD_HANDLE { return }
     let client_pid: u32 = 0
@@ -780,7 +780,7 @@ priv fn win_complete_accept(mut h: Holder) needs { KeptSys, std.os.Libc, std.sys
     h.win_pending = false
 }
 
-pub fn kept_win_accept(mut h: Holder) needs { KeptSys, std.os.Libc, std.sys.Env } {
+pub fn kept_win_accept(mut h: Holder) needs { KeptSys, std.os.Libc } {
     if h.win_listener == 0 || h.win_listener == WIN_BAD_HANDLE {
         h.win_listener = kept_win_new_instance(h.folder, h.id, false)
         h.win_pending = false

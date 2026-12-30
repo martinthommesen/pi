@@ -61,7 +61,13 @@ priv fn signal_member(member: i32, sid: i32) needs { std.os.Libc, KeptSys } {
             .Ok(fd) => {
                 if fd >= 0 {
                     if KeptSys.getsid(member) == sid {
-                        let _ = try KeptSys.pidfd_send_signal(fd, 9, .None, 0u32)
+                        // A member can exit between getsid and the signal. Never retry on an unpinned pid.
+                        loop {
+                            match try KeptSys.pidfd_send_signal(fd, 9, .None, 0u32) {
+                                .Ok(_) => break
+                                .Err(e) => if e.code != std.os.EINTR { break }
+                            }
+                        }
                     }
                     std.os.close_quiet(std.os.from_raw(fd))
                     return

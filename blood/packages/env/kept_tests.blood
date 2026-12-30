@@ -38,8 +38,8 @@ test "kept terminal ids are 12 characters of lowercase base32" {
 test "the scope folder uses the first 12 hex digits of the scope SHA-256" {
     provide { std.sys.Host, std.os.Libc, KeptSys } {
         let path = scope_path("a")
-        assert path.ends_with("ca978112ca1b")
-        assert path.ends_with("pi-env-${user_tag()}/ca978112ca1b")
+        assert name(path) == "ca978112ca1b"
+        assert name(parent(path)) == "pi-env-${user_tag()}"
     }
 }
 

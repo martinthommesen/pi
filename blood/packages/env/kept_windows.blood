@@ -76,16 +76,16 @@ pub fn user_sid_text() -> Option<str> needs { KeptSys } {
 }
 
 /// A holder process started outside the daemon's groups on Windows.
-pub struct KeptWinHolder { process: u64 }
+pub linear struct KeptWinHolder { process: u64 }
 
 pub fn win_holder_done(h: KeptWinHolder) -> bool needs { KeptSys } {
     if !(std.os.target() is .Windows) { return true }
     KeptSys.wait_object(h.process, 0u32) == 0u32
 }
 
-pub fn win_holder_close(h: KeptWinHolder) needs { KeptSys } {
-    if !(std.os.target() is .Windows) { return }
-    kept_win_close(h.process)
+pub fn win_holder_close(move h: KeptWinHolder) needs { KeptSys } {
+    let KeptWinHolder { process } = move h
+    if std.os.target() is .Windows { kept_win_close(process) }
 }
 
 priv fn win_write_all(handle: u64, bytes: [u8]) -> bool needs { KeptSys } {

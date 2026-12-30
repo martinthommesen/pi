@@ -168,7 +168,7 @@ pub fn kept_start(id: u32, json: std.json.Value, mut spawns: Vec<std.sys.IoChild
     }
     if std.os.target() is .Windows {
         match spawn_holder_windows(folder, kept_id, json) {
-            .Ok(c) => win_spawns.push(c)
+            .Ok(c) => win_spawns.push_linear(move c)
             .Err(e) => return .Err(e),
         }
     } else {
@@ -559,13 +559,12 @@ pub fn kept_reap(mut spawns: Vec<std.sys.IoChild>, mut win_spawns: Vec<KeptWinHo
             }
         }
     }
-    let wi = win_spawns.len()
+    let wi = win_spawns.len_linear()
     while wi > 0 {
         wi -= 1
-        if wi >= win_spawns.len() { continue }
         if win_holder_done(win_spawns[wi]) {
-            if win_spawns.try_remove(wi) is .Some(h) {
-                win_holder_close(h)
+            if move win_spawns.try_remove(wi) is .Some(h) {
+                win_holder_close(move h)
             }
         }
     }
@@ -574,9 +573,7 @@ pub fn kept_reap(mut spawns: Vec<std.sys.IoChild>, mut win_spawns: Vec<KeptWinHo
 /// Let every holder outlive the daemon connection that started it.
 pub fn kept_release(move spawns: Vec<std.sys.IoChild>, move win_spawns: Vec<KeptWinHolder>) needs { std.sys.Process, KeptSys } {
     Vec.drain_with<std.sys.IoChild>(move spawns) { move child => disown(move child) }
-    for i in 0..win_spawns.len() {
-        win_holder_close(win_spawns[i])
-    }
+    Vec.drain_with<KeptWinHolder>(move win_spawns) { move h => win_holder_close(move h) }
 }
 
 /// `pty` with keep, `ptyAttach` and `ptyList` answered for one daemon request.

@@ -112,7 +112,7 @@ pub fn Conn.from_raw(raw: i32) -> Conn { Conn { raw } }
 
 pub fn Conn.from_handle(handle: u64, event: u64) -> Conn { Conn { handle, event } }
 
-pub fn Conn.connect(path: str) -> Result<Conn, pi.core.Error> needs { std.sys.Unix, std.os.Libc, std.sys.Env, KeptSys } {
+pub fn Conn.connect(path: str) -> Result<Conn, pi.core.Error> needs { std.sys.Unix, std.os.Libc, KeptSys } {
     if std.os.target() is .Windows {
         return kept_win_connect(path)
     }
@@ -303,12 +303,12 @@ priv fn win_security_attrs() -> (std.bytes.Bytes, u64) needs { KeptSys } {
     (attrs, owner)
 }
 
-pub fn kept_win_pipe_name(folder: str, id: str) -> str needs { std.sys.Env, std.os.Libc, KeptSys } {
+pub fn kept_win_pipe_name(folder: str, id: str) -> str needs { std.os.Libc, KeptSys } {
     let scope_folder = name(folder)
     "\\\\.\\pipe\\pi-env-${user_tag()}-${scope_folder}-$id"
 }
 
-pub fn kept_win_new_instance(folder: str, id: str, first: bool) -> u64 needs { std.sys.Env, std.os.Libc, KeptSys } {
+pub fn kept_win_new_instance(folder: str, id: str, first: bool) -> u64 needs { std.os.Libc, KeptSys } {
     let wide = std.sys.utf8_to_utf16_nul(kept_win_pipe_name(folder, id))
     let (attrs, descriptor) = win_security_attrs()
     let flags = if first { 0x4008_0003u32 } else { 0x4000_0003u32 }
@@ -337,7 +337,7 @@ priv fn win_peek_available(handle: u64) -> (i32, u32) needs { KeptSys } {
     (ok, kept_win_u32_value(available))
 }
 
-priv fn kept_win_connect(path: str) -> Result<Conn, pi.core.Error> needs { std.sys.Env, std.os.Libc, KeptSys } {
+priv fn kept_win_connect(path: str) -> Result<Conn, pi.core.Error> needs { std.os.Libc, KeptSys } {
     let folder = parent(path)
     let leaf = name(path)
     let id = if leaf.ends_with(".sock") { leaf[0..leaf.len() - 5].clone() } else { leaf.clone() }
