@@ -112,8 +112,7 @@ priv fn share(w: World, db: pi.store.Store, p: std.json.Value, id: str, method: 
     }
     if method == "makeGroup" {
         let created = pi.uuid()?
-        let manager = one("kind", "people")
-        if id != w.root { manager = pi.extend(one("kind", "workspace"), [("workspace", .Str(id.clone()))]) }
+        let manager = pi.extend(one("kind", "workspace"), [("workspace", .Str(id.clone()))])
         writes.push(put("groups", pi.obj([
             ("group", .Str(created.clone())), ("name", .Str(check_name(args)?)),
             ("managedByKey", .Str(key(manager))), ("managedBy", manager),

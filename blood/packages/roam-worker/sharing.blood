@@ -1,0 +1,140 @@
+namespace pi.worker
+
+priv fn role_list(w: pi.things.World, db: pi.store.Store, p: std.json.Value, id: str, thing: str)
+    -> std.json.Value fails { pi.core.Error }
+{
+    let params = pi.obj([("workspace", .Str(id.clone())), ("thing", .Str(thing.clone()))])
+    let list = read_view(w, db, p, "share-list", params)?
+    let result = Vec.new<std.json.Value>()
+    for row in rows(list) {
+        result.push(pi.extend(select(row, ["party", "name", "role", "extras", "from", "owner"]), [("here", pi.field(row, "rowHere"))]))
+    }
+    let answer = pi.obj([("rows", pi.array(move result))])
+    if w.role(db, p, id)? != pi.things.ADMIN { return answer }
+    if !thing.is_empty() && w.answer(db, p, id, thing)?.rank != pi.things.ADMIN { return answer }
+    // Pi's bundled kinds currently declare no extra roles.
+    pi.extend(move answer, [("offered", pi.obj([("people", pi.array([])), ("agents", pi.array([]))]))])
+}
+
+priv fn manage_roles(w: pi.things.World, mut db: pi.store.Store, p: std.json.Value, id: str, verb: str, args: std.json.Value)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    if verb == "roles" { return role_list(w, db, p, id, pi.text(args, "thing"))? }
+    if verb == "preview_private" {
+        let preview = read_view(w, db, p, "private-preview", one("workspace", id))?
+        let result = Vec.new<std.json.Value>()
+        for row in rows(preview, "leaving") { result.push(select(row, ["party", "name", "role"])) }
+        return pi.obj([("rows", pi.array(move result))])
+    }
+    let method = match verb {
+        "set_role" => "setRole"
+        "unset_role" => "unsetRole"
+        "set_role_extra" => "setRoleExtra"
+        "set_private" => "setPrivate"
+        _ => fail invalid("Unknown role tool")
+    }
+    let _ = w.invoke(mut db, at_place(p, id), method, pi.without(args, ["workspace"]))?
+    pi.obj([])
+}
+
+priv fn manage_groups(w: pi.things.World, mut db: pi.store.Store, p: std.json.Value, id: str, verb: str, args: std.json.Value)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    let target = select(args, ["group"])
+    let ctx = tool_context("pi.things.group", p, target)
+    match verb {
+        "groups" => {
+            let purpose = if pi.text(args, "for") == "invites" { "inviteGroup" } else { "people" }
+            let params = pi.obj([("workspace", .Str(id.clone())), ("purpose", .Str(purpose))])
+            let result = Vec.new<std.json.Value>()
+            for row in rows(read_view(w, db, p, "picker-list", params)?) {
+                let party = pi.field(row, "party")
+                if pi.text(party, "kind") != "group" { continue }
+                result.push(pi.extend(select(row, ["name", "members"]), [("group", pi.field(party, "group"))]))
+            }
+            pi.obj([("rows", pi.array(move result))])
+        }
+        "make_group" => {
+            let made = w.invoke(mut db, at_place(p, id), "makeGroup", select(args, ["name"]))?
+            pi.obj([("group", made)])
+        }
+        "remove_group" => {
+            let manager = pi.field(pi.field(w.view_of(db, ctx)?, "info"), "managedBy")
+            if pi.text(manager, "kind") != "workspace" { fail denied() }
+            let _ = w.invoke(mut db, at_place(p, pi.text(manager, "workspace")), "removeGroup", target)?
+            pi.obj([])
+        }
+        "group" => {
+            let group = w.view_of(db, ctx)?
+            let members = Vec.new<std.json.Value>()
+            for m in rows(group, "members") { members.push(select(m, ["person", "name", "removable"])) }
+            pi.extend(pi.field(group, "info"), [("members", pi.array(move members))])
+        }
+        _ => {
+            let method = match verb {
+                "rename_group" => "renameGroup"
+                "add_member" => "addMember"
+                "remove_member" => "removeMember"
+                _ => fail invalid("Unknown group tool")
+            }
+            let _ = w.invoke(mut db, ctx, method, pi.without(args, ["group"]))?
+            pi.obj([])
+        }
+    }
+}
+
+priv fn link_result(value: std.json.Value) -> std.json.Value {
+    if pi.text(value, "url").starts_with("/") { pi.extend(value.clone(), [("local", .Bool(true))]) } else { value.clone() }
+}
+
+priv fn manage_links(w: pi.things.World, mut db: pi.store.Store, p: std.json.Value, id: str, verb: str, args: std.json.Value)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    let place = one("workspace", id)
+    let writer = at_place(p, id)
+    match verb {
+        "invite" => {
+            let send = select(args, ["role", "uses", "expires", "note", "group"])
+            if pi.has(args, "thing") { send = pi.extend(move send, [("target", select(args, ["thing"]))]) }
+            link_result(w.invoke(mut db, writer, "invite", send)?)
+        }
+        "preview_invite" => {
+            let params = pi.extend(place, [("agentsOn", .Str("pi.environments.machine"))])
+            let list = read_view(w, db, p, "invite-agents", params)?
+            let machines = Vec.new<str>()
+            for r in rows(list, "agents") { machines.push(pi.text(r, "thing")) }
+            pi.obj([("machines", pi.strings(machines))])
+        }
+        "invites" => {
+            let result = Vec.new<std.json.Value>()
+            for r in rows(read_view(w, db, p, "invite-links", place)?) {
+                let row = select(r, ["invite", "note", "role", "uses", "used", "expiresAt"])
+                if !pi.field(r, "target").is_null() { row = pi.extend(move row, [("thing", pi.field(r, "target"))]) }
+                if !pi.field(r, "group").is_null() { row = pi.extend(move row, [("group", pi.field(r, "group"))]) }
+                result.push(row)
+            }
+            pi.obj([("rows", pi.array(move result))])
+        }
+        "invite_link" => {
+            let key = select(args, ["invite"])
+            let list = read_view(w, db, p, "invite-link", pi.merge(place, key))?
+            let people = Vec.new<std.json.Value>()
+            for row in rows(list, "people") { people.push(select(row, ["person", "name", "goes"])) }
+            let answer = pi.obj([("people", pi.array(move people)), ("url", .Null)])
+            match try w.invoke(mut db, writer, "inviteLink", key) {
+                .Ok(value) => {
+                    if value.is_null() { answer } else { link_result(pi.merge(answer, value)) }
+                }
+                .Err(why) => {
+                    if why.code != "forbidden" { fail why }
+                    pi.extend(answer, [("withheld", .Bool(true))])
+                }
+            }
+        }
+        "revoke_invite" => {
+            let _ = w.invoke(mut db, writer, "revokeInvite", select(args, ["invite", "removePeople"]))?
+            pi.obj([])
+        }
+        _ => fail invalid("Unknown invite tool")
+    }
+}

@@ -72,32 +72,40 @@ priv struct Walk {
     best: u64 = 0,
     admin: bool = false,
     denied_on_thing: bool = false,
+    own_at: str = "",
+    best_at: str = "",
+    admin_at: str = "",
+    without: str = "",
 }
 
-priv fn level(w: World, db: pi.store.Store, id: str, k: str, ordinary: bool = false) -> Option<u64> fails { pi.core.Error } {
+priv fn level(w: World, db: pi.store.Store, id: str, k: str, ordinary: bool = false, omit: bool = false) -> Option<u64> fails { pi.core.Error } {
     let key = assignment(id, k)
     let e = at(w, db, "elevations", key)?
     if live(e) && (pi.count(e, "until") == 0 || pi.count(e, "until") > w.now) { return .Some(ADMIN) }
+    if omit { return .None }
     let row = at(w, db, "roles", key)?
     if ordinary && pi.text(row, "sourceKey") == "system/owner" { return .None }
     if live(row) { .Some(rank(pi.text(row, "role"))) } else { .None }
 }
 
 priv fn step(w: World, db: pi.store.Store, mut path: Walk, id: str, thing: bool) fails { pi.core.Error } {
-    let own = level(w, db, id, path.who, path.ordinary)?
-    if own == .Some(ADMIN) { path.admin = true; return }
-    if !path.blocked && path.own.is_none() { path.own = own }
+    let own = level(w, db, id, path.who, path.ordinary, path.without == id)?
+    if own == .Some(ADMIN) { path.admin = true; path.admin_at = id.clone(); return }
+    if !path.blocked && path.own.is_none() && own.is_some() { path.own = own; path.own_at = id.clone() }
     let highest = 0u64
     let none = false
     for k in path.groups {
         let .Some(r) = level(w, db, id, k, path.ordinary)? else { continue }
-        if r == ADMIN { path.admin = true; return }
+        if r == ADMIN { path.admin = true; path.admin_at = id.clone(); return }
         if path.ended.contains(k) { continue }
         if r == 0 { path.ended.insert(k.clone()); none = true }
         highest = pi.max(highest, r)
     }
     if thing { path.denied_on_thing = own == .Some(0) || (own.is_none() && highest == 0 && none) }
-    if !path.blocked && path.best == 0 && path.own.is_none() { path.best = highest }
+    if !path.blocked && path.best == 0 && path.own.is_none() && highest > 0 {
+        path.best = highest
+        path.best_at = id.clone()
+    }
 }
 
 priv fn path_ids(line: std.json.Value) -> Vec<str> {
@@ -106,25 +114,43 @@ priv fn path_ids(line: std.json.Value) -> Vec<str> {
     ids
 }
 
-priv fn walk(w: World, db: pi.store.Store, p: std.json.Value, line: std.json.Value, thing: str = "", ordinary: bool = false)
-    -> (u64, bool) fails { pi.core.Error }
+priv struct Standing {
+    rank: u64 = 0,
+    source: str = "",
+    excluded: bool = false,
+}
+
+// Previews apply a hypothetical change to this walk. They never edit persisted grants or session state.
+priv fn trace(w: World, db: pi.store.Store, p: std.json.Value, line: std.json.Value, thing: str = "",
+    ordinary: bool = false, without: str = "", private_at: str = "") -> Standing fails { pi.core.Error }
 {
-    if !live(line) || !known(w, db, p)? { return (0, true) }
-    let path = Walk { who: key(p), ordinary, groups: memberships(w, db, p)? }
+    if !live(line) { return Standing { excluded: true } }
+    if pi.text(p, "kind") == "group" {
+        if at(w, db, "groups", one("group", pi.text(p, "group")))?.is_null() { return Standing { excluded: true } }
+    } else if !known(w, db, p)? { return Standing { excluded: true } }
+    let path = Walk { who: key(p), ordinary, groups: memberships(w, db, p)?, without: without.clone() }
     if !thing.is_empty() { step(w, db, mut path, thing, true)? }
     let ids = path_ids(line)
     let i = ids.len()
-    while i > 0 {
-        if path.admin { return (ADMIN, false) }
+    while i > 0 && !path.admin {
         i -= 1
         let row = w.place(db, ids[i])?
-        if !live(row) { return (0, true) }
+        if !live(row) { return Standing { excluded: true } }
         step(w, db, mut path, ids[i], false)?
-        if pi.flag(row, "private") { path.blocked = true }
+        if pi.flag(row, "private") || ids[i] == private_at { path.blocked = true }
     }
-    if path.admin { return (ADMIN, false) }
-    if path.denied_on_thing || path.own == .Some(0) { return (0, path.denied_on_thing) }
-    (pi.max(path.best, path.own ?? 0), false)
+    if path.admin { return Standing { rank: ADMIN, source: path.admin_at.clone() } }
+    if path.own == .Some(0) { return Standing { excluded: path.denied_on_thing } }
+    if path.best > (path.own ?? 0) { return Standing { rank: path.best, source: path.best_at.clone() } }
+    if path.own.is_some() { return Standing { rank: path.own ?? 0, source: path.own_at.clone() } }
+    Standing { excluded: path.denied_on_thing }
+}
+
+priv fn walk(w: World, db: pi.store.Store, p: std.json.Value, line: std.json.Value, thing: str = "", ordinary: bool = false)
+    -> (u64, bool) fails { pi.core.Error }
+{
+    let result = trace(w, db, p, line, thing, ordinary)?
+    (result.rank, result.excluded)
 }
 
 pub fn World.role(w: World, db: pi.store.Store, p: std.json.Value, id: str) -> u64 fails { pi.core.Error } {

@@ -117,7 +117,7 @@ priv fn workspace_ticks(w: World, db: pi.store.Store, p: std.json.Value, line: s
 }
 
 priv fn group_admin(w: World, db: pi.store.Store, p: std.json.Value, g: std.json.Value) -> bool fails { pi.core.Error } {
-    if g.is_null() || pi.text(p, "kind") != "person" { return false }
+    if g.is_null() { return false }
     let manager = pi.field(g, "managedBy")
     match pi.text(manager, "kind") {
         "workspace" => w.role(db, p, pi.text(manager, "workspace"))? == ADMIN
@@ -178,7 +178,7 @@ pub fn World.decide(w: World, db: pi.store.Store, ctx: pi.host.Context) -> pi.ho
             let id = pi.text(args, "group")
             let g = at(w, db, "groups", one("group", id))?
             if group_admin(w, db, p, g)? { return allowed(["change"]) }
-            if !g.is_null() && memberships(w, db, p)?.contains("group/$id") { return allowed() }
+            if group_visible(w, db, p, g)? { return allowed() }
         }
         "pi.things.archived-place" => {
             if !line.is_null() && !live(line) && w.role(db, p, pi.text(line, "parent"))? >= EDITOR { return allowed() }
@@ -191,7 +191,10 @@ pub fn World.decide(w: World, db: pi.store.Store, ctx: pi.host.Context) -> pi.ho
         "pi.things.place-needs" | "pi.things.things-list" | "pi.things.managed-things-list" => {
             if role > 0 { return allowed() }
         }
-        "pi.things.invite-link" | "pi.things.invite-links" | "pi.things.picker-list" => { if role == ADMIN { return allowed() } }
+        "pi.things.invite-link" | "pi.things.invite-links" | "pi.things.picker-list" |
+            "pi.things.party-inherited" | "pi.things.private-preview" | "pi.things.invite-agents" => {
+            if role == ADMIN { return allowed() }
+        }
         "pi.things.share-list" => {
             if role > 0 && (target.is_empty() || w.answer(db, p, id, target)?.rank > 0) { return allowed() }
         }

@@ -1,0 +1,80 @@
+// The sharing sheet asks these questions before a change. Each answer follows the same path as a live role.
+namespace pi.things
+
+priv fn as_party(id: str) -> std.json.Value {
+    let parts = id.split("/")
+    if parts.len() != 2 || parts[1].is_empty() { return .Null }
+    match parts[0] {
+        "person" => person(parts[1])
+        "agent" => agent(parts[1])
+        "group" => group(parts[1])
+        _ => .Null
+    }
+}
+
+priv fn shared_at(w: World, db: pi.store.Store, party: std.json.Value, place: str, thing: str, without: str = "", private_at: str = "")
+    -> Standing fails { pi.core.Error }
+{
+    let through = trace(w, db, party, w.place(db, place)?, "", false, without, private_at)?
+    if thing.is_empty() { return through }
+    let home = w.home(db, thing)?
+    if home.is_empty() { return Standing {} }
+    let direct = trace(w, db, party, w.place(db, home)?, thing, false, without, private_at)?
+    if home == place || direct.excluded { return direct }
+    if through.rank == 0 { return Standing {} }
+    let limited = pi.min(through.rank, PARTICIPANT)
+    if limited > direct.rank { return Standing { rank: limited, source: through.source.clone() } }
+    direct
+}
+
+priv fn inherited(w: World, db: pi.store.Store, p: std.json.Value, place: str, thing: str, who: str)
+    -> std.json.Value fails { pi.core.Error }
+{
+    let party = as_party(who)
+    if party.is_null() { return .Null }
+    if !thing.is_empty() {
+        let a = w.answer(db, p, place, thing)?
+        if a.hidden || a.rank == 0 { return .Null }
+    }
+    let target = if thing.is_empty() { place.clone() } else { thing.clone() }
+    let value = shared_at(w, db, party, place, thing, target)?
+    if value.rank == 0 || value.source.is_empty() { return .Null }
+    let source: std.json.Value = if value.source == thing { .Null } else { .Str(value.source.clone()) }
+    pi.obj([("role", .Str(rung(value.rank))), ("from", source)])
+}
+
+priv fn leaving(w: World, db: pi.store.Store, p: std.json.Value, id: str) -> std.json.Value fails { pi.core.Error } {
+    let rows = Vec.new<std.json.Value>()
+    let seen = Set.new<str>()
+    for ancestor in path_ids(w.place(db, id)?) {
+        for entry in by(w, db, "roles", "at", ancestor)? {
+            let k = pi.text(entry, "partyKey")
+            if seen.contains(k) || !live(entry) { continue }
+            seen.insert(k.clone())
+            let who = pi.field(entry, "party")
+            let before = shared_at(w, db, who, id, "")?
+            if before.rank == 0 || shared_at(w, db, who, id, "", "", id)?.rank != 0 { continue }
+            let label = party_name(w, db, p, who)?
+            rows.push(pi.obj([
+                ("partyKey", .Str(k)), ("party", who), ("role", .Str(rung(before.rank))),
+                ("unnamed", .Bool(label.is_empty())), ("name", .Str(label)),
+            ]))
+        }
+    }
+    rows.sort_by { a, b => pi.text(a, "partyKey").cmp(pi.text(b, "partyKey")) }
+    pi.obj([("leaving", list(move rows))])
+}
+
+priv fn works_on(w: World, db: pi.store.Store, p: std.json.Value, id: str, interface: str) -> std.json.Value fails { pi.core.Error } {
+    let rows = Vec.new<std.json.Value>()
+    let bot = agent(id)
+    if known(w, db, bot)? && live(at(w, db, "roles", assignment(id, key(bot)))?) {
+        for item in w.items(db, p, id, interface)? {
+            if pi.text(item, "implements") != interface { continue }
+            let thing = pi.text(item, "thing")
+            if !w.answer(db, bot, id, thing)?.ticks.is_empty() { rows.push(one("thing", thing)) }
+        }
+    }
+    rows.sort_by { a, b => pi.text(a, "thing").cmp(pi.text(b, "thing")) }
+    pi.obj([("agents", list(move rows))])
+}

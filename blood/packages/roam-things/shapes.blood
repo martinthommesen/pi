@@ -271,6 +271,32 @@ pub fn contract(name: str) -> pi.contract.Contract fails { pi.core.Error } {
             },
             "followed":["workspaces","things"]
         }"#
+        "pi.things.party-inherited" => r#"{
+            "version":1,
+            "params":{"workspace":{"type":"string"},"thing":{"type":"string"},"party":{"type":"string"}},
+            "admission":{"additionalProperties":false,"properties":{},"type":"object"},
+            "state":{
+                "inherited":{"anyOf":[{"additionalProperties":false,"properties":{"from":{"anyOf":[{"type":"string"},{"type":"null"}]},"role":{"anyOf":[{"const":"viewer","type":"string"},{"const":"participant","type":"string"},{"const":"editor","type":"string"},{"const":"admin","type":"string"}]}},"required":["from","role"],"type":"object"},{"type":"null"}]}
+            }
+        }"#
+        "pi.things.private-preview" => r#"{
+            "version":1,
+            "params":{"workspace":{"type":"string"}},
+            "admission":{"additionalProperties":false,"properties":{},"type":"object"},
+            "state":{
+                "leaving":{"additionalProperties":false,"properties":{"moreAfter":{"type":"boolean"},"rows":{"items":{"additionalProperties":false,"properties":{"name":{"type":"string"},"party":{"anyOf":[{"additionalProperties":false,"properties":{"kind":{"const":"person","type":"string"},"person":{"type":"string"}},"required":["kind","person"],"type":"object"},{"additionalProperties":false,"properties":{"group":{"type":"string"},"kind":{"const":"group","type":"string"}},"required":["group","kind"],"type":"object"},{"additionalProperties":false,"properties":{"kind":{"const":"agent","type":"string"},"session":{"type":"string"}},"required":["kind","session"],"type":"object"}]},"partyKey":{"type":"string"},"role":{"anyOf":[{"const":"viewer","type":"string"},{"const":"participant","type":"string"},{"const":"editor","type":"string"},{"const":"admin","type":"string"}]},"unnamed":{"type":"boolean"}},"required":["name","party","partyKey","role","unnamed"],"type":"object"},"type":"array"}},"required":["moreAfter","rows"],"type":"object"}
+            },
+            "followed":["leaving"]
+        }"#
+        "pi.things.invite-agents" => r#"{
+            "version":1,
+            "params":{"workspace":{"type":"string"},"agentsOn":{"type":"string"}},
+            "admission":{"additionalProperties":false,"properties":{},"type":"object"},
+            "state":{
+                "agents":{"additionalProperties":false,"properties":{"moreAfter":{"type":"boolean"},"rows":{"items":{"additionalProperties":false,"properties":{"thing":{"type":"string"}},"required":["thing"],"type":"object"},"type":"array"}},"required":["moreAfter","rows"],"type":"object"}
+            },
+            "followed":["agents"]
+        }"#
         _ => fail pi.core.Error { code: "unavailable", message: "No contract for $name" }
     }
     let .Ok(shape) = try std.json.Value.parse(text) else { fail pi.core.Error { message: "Invalid contract $name" } }

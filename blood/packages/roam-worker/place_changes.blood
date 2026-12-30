@@ -80,6 +80,12 @@ priv fn place_tool(w: pi.things.World, mut db: pi.store.Store, session: str, ver
             }
             page(items, pi.count(args, "after"))
         }
+        "roles" | "set_role" | "unset_role" | "set_role_extra" | "set_private" | "preview_private" =>
+            manage_roles(w, mut db, p, id, verb, args)?
+        "make_group" | "group" | "groups" | "remove_group" | "rename_group" | "add_member" | "remove_member" =>
+            manage_groups(w, mut db, p, id, verb, args)?
+        "invite" | "preview_invite" | "invites" | "invite_link" | "revoke_invite" =>
+            manage_links(w, mut db, p, id, verb, args)?
         _ => fail invalid("No such workspace tool")
     }
 }

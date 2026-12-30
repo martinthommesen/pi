@@ -48,6 +48,9 @@ pub fn World.view_of(w: World, db: pi.store.Store, ctx: pi.host.Context) -> std.
         "pi.things.picker-list" => picker(w, db, id, pi.text(args, "purpose") == "inviteGroup")?
         "pi.things.invite-link" => invite_people(w, db, p, id, pi.text(args, "invite"))?
         "pi.things.invite-links" => invite_list(w, db, p, id)?
+        "pi.things.invite-agents" => works_on(w, db, p, id, pi.text(args, "agentsOn"))?
+        "pi.things.private-preview" => leaving(w, db, p, id)?
+        "pi.things.party-inherited" => pi.obj([("inherited", inherited(w, db, p, id, target, pi.text(args, "party"))?)])
         "pi.things.share-list" => sharing(w, db, p, id, target)?
         _ => {
             let row = w.thing(db, target)?

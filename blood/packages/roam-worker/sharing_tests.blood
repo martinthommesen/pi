@@ -1,0 +1,56 @@
+namespace pi.worker
+
+test "sharing tools use the current agent's grants for groups, roles, invitations and previews" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = pi.things.open(mut db, 500)?
+        let project = make_project(w, mut db, "Demo")?
+        let session = make_session(w, mut db, project)?
+        let user = pi.things.person("guest")
+        let p = pi.things.agent(session)
+        w.enroll(mut db, "guest", "Rin")?
+        let make = one("name", "Design")
+        assert (try place_tool(w, mut db, session, "make_group", make)).is_err()
+        assert (try place_tool(w, mut db, session, "invite", one("role", "viewer"))).is_err()
+        give(w, mut db, session, p, "admin")?
+        let group = place_tool(w, mut db, session, "make_group", make)?
+        assert_output("make_group", group)?
+        assert_output("groups", place_tool(w, mut db, session, "groups", pi.obj([]))?)?
+        let member = pi.extend(group.clone(), [("person", .Str("guest"))])
+        let _ = place_tool(w, mut db, session, "add_member", member)?
+        let _ = place_tool(w, mut db, session, "rename_group", pi.extend(group.clone(), [("name", .Str("UX"))]))?
+        let detail = place_tool(w, mut db, session, "group", group)?
+        assert_output("group", detail)?
+        assert pi.items(pi.field(detail, "members")).len == 1 && pi.text(detail, "name") == "UX"
+        let party = pi.extend(group.clone(), [("kind", .Str("group"))])
+        let who = pi.obj([("party", party)])
+        let role = pi.extend(who.clone(), [("role", .Str("participant"))])
+        let _ = place_tool(w, mut db, session, "set_role", role)?
+        assert w.role(db, user, session)? == pi.things.PARTICIPANT
+        assert_output("roles", place_tool(w, mut db, session, "roles", pi.obj([]))?)?
+        assert_output("preview_private", place_tool(w, mut db, session, "preview_private", pi.obj([]))?)?
+        let _ = place_tool(w, mut db, session, "unset_role", who)?
+        assert w.role(db, user, session)? == 0
+        let preview = place_tool(w, mut db, session, "preview_invite", pi.obj([]))?
+        assert_output("preview_invite", preview)?
+        assert pi.string_list(pi.field(preview, "machines")).len() == 1
+        let link = place_tool(w, mut db, session, "invite", pi.extend(group.clone(), [("role", .Str("viewer"))]))?
+        assert_output("invite", link)?
+        let invite = select(link, ["invite"])
+        let links = place_tool(w, mut db, session, "invites", pi.obj([]))?
+        assert_output("invites", links)?
+        assert !links.encode().contains(pi.text(link, "url"))
+        let copy = place_tool(w, mut db, session, "invite_link", invite)?
+        assert_output("invite_link", copy)?
+        assert pi.text(copy, "url") == pi.text(link, "url")
+        let revoke = pi.extend(invite.clone(), [("removePeople", .Bool(false))])
+        let _ = place_tool(w, mut db, session, "revoke_invite", revoke)?
+        assert pi.field(place_tool(w, mut db, session, "invite_link", invite)?, "url").is_null()
+        let _ = place_tool(w, mut db, session, "remove_member", member)?
+        let _ = place_tool(w, mut db, session, "remove_group", group)?
+        assert (try place_tool(w, mut db, session, "group", group)).is_err()
+        give(w, mut db, session, p, "editor")?
+        assert (try place_tool(w, mut db, session, "invites", pi.obj([]))).is_err()
+    }
+}

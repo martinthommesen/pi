@@ -1,0 +1,30 @@
+namespace pi.things
+
+test "sharing previews distinguish inherited, local, group and private access without committing changes" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = open(mut db, 120)?
+        let home = project(w, mut db)?
+        let job = session(w, mut db, home)?
+        let owner = person(w.owner)
+        let user = person("guest")
+        w.enroll(mut db, "guest", "Guest")?
+        let _ = w.invoke(mut db, ctx(w.owner, home), "setRole", assign(user, "participant"))?
+        let seq = db.meta.seq
+        let preview = pi.items(pi.field(pi.field(leaving(w, db, owner, job)?, "leaving"), "rows"))
+        assert preview.len == 1 && pi.text(preview[0], "partyKey") == key(user)
+        let agents = works_on(w, db, owner, job, "pi.environments.machine")?
+        assert pi.items(pi.field(pi.field(agents, "agents"), "rows")).len == 1
+        assert db.meta.seq == seq && w.role(db, user, job)? == PARTICIPANT
+        let _ = w.invoke(mut db, ctx(w.owner, job), "setRole", assign(user, "editor"))?
+        assert w.role(db, user, job)? == EDITOR
+        let hypothetical = inherited(w, db, owner, job, "", key(user))?
+        assert pi.text(hypothetical, "role") == "participant" && pi.text(hypothetical, "from") == home
+        assert pi.items(pi.field(pi.field(leaving(w, db, owner, job)?, "leaving"), "rows")).is_empty()
+        let _ = w.invoke(mut db, ctx(w.owner, job), "setPrivate", pi.obj([("private", .Bool(true))]))?
+        assert inherited(w, db, owner, job, "", key(user))?.is_null()
+        let _ = w.invoke(mut db, ctx(w.owner, job), "unsetRole", pi.obj([("party", user.clone())]))?
+        assert w.role(db, user, job)? == 0 && w.role(db, owner, job)? == ADMIN
+    }
+}
