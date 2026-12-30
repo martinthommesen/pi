@@ -1,0 +1,169 @@
+// A host's dependency graph. Each node only reads older nodes, so allocation order is topological.
+namespace pi.state
+
+pub struct Graph {
+    priv sources: Map<u64, Source> = Map.new<u64, Source>(),
+    priv readers: Map<u64, Reader> = Map.new<u64, Reader>(),
+    priv reports: Vec<Failure> = [],
+    priv demand: Map<u64, bool> = Map.new<u64, bool>(),
+    priv next: u64 = 1,
+    batch: u64 = 0,
+    counts: Counts = Counts {},
+}
+
+@derive(Copy)
+pub struct Counts {
+    computes: u64 = 0,
+    diffs: u64 = 0,
+    changes: u64 = 0,
+    failures: u64 = 0,
+}
+
+pub struct Failure {
+    source: u64,
+    error: pi.core.Error,
+}
+
+@derive(Copy)
+priv enum Kind {
+    Constant,
+    Writable,
+    Replica,
+    Derived { compute: fn(Vec<std.json.Value>) -> Result<std.json.Value, pi.core.Error> },
+}
+
+priv struct Source {
+    kind: Kind,
+    good: Option<std.json.Value>,
+    error: Option<pi.core.Error> = .None,
+    dependencies: Vec<u64> = [],
+    dependents: Vec<u64> = [],
+    watchers: Vec<u64> = [],
+    demand: u64 = 0,
+    dirty: bool = false,
+    retired: bool = false,
+    followed: bool = false,
+    revision: u64 = 0,
+}
+
+pub struct Write {
+    source: u64,
+    value: Result<std.json.Value, pi.core.Error>,
+    retired: bool = false,
+}
+
+/// Write an ordinary value. The batch delivers its final value to readers.
+pub fn set(source: u64, move value: std.json.Value) -> Write { Write { source, value: .Ok(value) } }
+
+/// A retirement starts a fresh base for every dependent even when the new value compares equal.
+pub fn retire(source: u64, move value: std.json.Value) -> Write { Write { source, value: .Ok(value), retired: true } }
+
+/// Fail a live source without ending it or discarding the last readable snapshot.
+pub fn failed(source: u64, move error: pi.core.Error) -> Write { Write { source, value: .Err(error) } }
+
+/// Create a source whose value never changes.
+pub fn Graph.constant(mut g: Graph, move value: std.json.Value) -> u64 {
+    g.add(Source { kind: .Constant, good: .Some(value) })
+}
+
+/// Create a writable local value. Setting an equal JSON value is a no-op.
+pub fn Graph.writable(mut g: Graph, move value: std.json.Value) -> u64 {
+    g.add(Source { kind: .Writable, good: .Some(value) })
+}
+
+/// A remote value starts empty. Watches established in this state wait for its first value.
+pub fn Graph.replica(mut g: Graph, followed: bool = false) -> u64 {
+    g.add(Source { kind: .Replica, good: .None, followed })
+}
+
+/// Declare a pure computation. Its first read or watch acquires its inputs.
+pub fn Graph.derive(mut g: Graph, dependencies: Vec<u64>, compute: fn(Vec<std.json.Value>) -> Result<std.json.Value, pi.core.Error>)
+    -> u64 fails { pi.core.Error }
+{
+    for id in dependencies { if !g.sources.contains(id) { fail released(id) } }
+    let id = g.add(Source { kind: .Derived(compute), dependencies: dependencies.clone(), good: .None, dirty: true })
+    for parent in dependencies {
+        if g.sources.index_of_opt(parent) is .Some(index) {
+            g.sources.with_value_mut(index) { mut s => if !s.dependents.contains(id) { s.dependents.push(id) } }
+        }
+    }
+    id
+}
+
+priv fn Graph.add(mut g: Graph, move source: Source) -> u64 {
+    let id = g.next
+    g.next += 1
+    g.sources.insert(id, source)
+    id
+}
+
+/// Read without subscribing. A failed source throws its current failure until a later revision heals it.
+pub fn Graph.read(mut g: Graph, id: u64) -> std.json.Value fails { pi.core.Error } {
+    refresh(mut g, id)?
+    let .Some(source) = g.sources.get_view(id) else { fail released(id) }
+    if source.error is .Some(e) { fail e.clone() }
+    if source.good is .Some(value) { return value.clone() }
+    fail missing(id)
+}
+
+/// Number of adopted versions of one node. Unknown sources are released.
+pub fn Graph.revision(g: Graph, id: u64) -> u64 fails { pi.core.Error } {
+    let .Some(s) = g.sources.get_view(id) else { fail released(id) }
+    s.revision
+}
+
+/// A commit checks every destination before changing any of them. Watches see one value for the batch.
+pub fn Graph.commit(mut g: Graph, move writes: Vec<Write>) fails { pi.core.Error } {
+    let plan = Map.new<u64, Write>()
+    for change in move writes {
+        let id = change.source
+        let .Some(s) = g.sources.get_view(id) else { fail released(id) }
+        if !(s.kind is .Writable || s.kind is .Replica) { fail pi.core.Error { code: "invalid", message: "Source $id is read-only" } }
+        if plan.get_view(id) is .Some(previous) && previous.retired { change.retired = true }
+        plan.insert(id, change)
+    }
+    if plan.len() == 0 { return }
+    g.batch += 1
+    let ids = plan.keys()
+    ids.sort()
+    let queue = Vec.new<(u64, bool)>()
+    for id in ids {
+        let .Some(change) = plan.remove(id) else { continue }
+        adopt(mut g, move change, mut queue)
+    }
+    // Only upstream changes invalidate a derive. A cold branch stays dirty until it has an observer.
+    flush(mut g, move queue)
+}
+
+/// Release an owner and detach every derive that can no longer compute. Readers observe a final end.
+pub fn Graph.release(mut g: Graph, id: u64) {
+    let queue: Vec<u64> = [id]
+    let i = 0u64
+    while i < queue.len() {
+        let key = queue[i]
+        i += 1
+        let .Some(s) = g.sources.remove(key) else { continue }
+        queue.append_cloned(s.dependents)
+        for parent in s.dependencies {
+            if g.sources.index_of_opt(parent) is .Some(index) {
+                g.sources.with_value_mut(index) { mut x => x.dependents.retain(|n: u64| -> bool { n != key }) }
+            }
+            if s.demand > 0 { adjust(mut g, parent, false) }
+        }
+        if s.followed && s.demand > 0 { transition(mut g, key, false) }
+        for watch in s.watchers {
+            if g.readers.index_of_opt(watch) is .Some(j) {
+                g.readers.with_value_mut(j) { mut r => r = Reader { source: key, ended: true } }
+            }
+        }
+    }
+}
+
+/// Return the errors reported once per failed calculation episode.
+pub fn Graph.failures(mut g: Graph) -> Vec<Failure> { std.mem.replace(mut g.reports, Vec.new<Failure>()) }
+
+/// Count the live sources and handles, including ended handles the consumer has yet to drain.
+pub fn Graph.size(g: Graph) -> (u64, u64) { (g.sources.len(), g.readers.len()) }
+
+priv fn released(id: u64) -> pi.core.Error { pi.core.Error { code: "released", message: "Source $id has ended" } }
+priv fn missing(id: u64) -> pi.core.Error { pi.core.Error { code: "loading", message: "Source $id has no value yet" } }

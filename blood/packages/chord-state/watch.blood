@@ -1,0 +1,123 @@
+// A watch has a fixed starting point, an optional failure and one folded delivery behind a busy consumer.
+namespace pi.state
+
+pub enum Delivery {
+    Initial { value: std.json.Value },
+    Value { value: std.json.Value, ops: Vec<pi.delta.Op>, retired: bool },
+    Failed { error: pi.core.Error },
+    End,
+}
+
+priv struct Reader {
+    source: u64,
+    initial: Option<std.json.Value> = .None,
+    started: bool = false,
+    failed: Option<pi.core.Error> = .None,
+    pending: pi.delta.Pending = pi.delta.Pending.new(),
+    retired: bool = false,
+    ready: bool = false,
+    ended: bool = false,
+}
+
+/// Acquire the last good value and subscribe before returning. A source without a base waits through failures.
+pub fn Graph.watch(mut g: Graph, id: u64) -> u64 fails { pi.core.Error } {
+    refresh(mut g, id)?
+    let key = g.next
+    g.next += 1
+    let .Some(s) = g.sources.remove(id) else { fail released(id) }
+    let reader = Reader { source: id }
+    if s.good.is_some() {
+        reader.initial = s.good.clone()
+        reader.started = true
+        reader.failed = s.error.clone()
+    }
+    s.watchers.push(key)
+    g.sources.insert(id, s)
+    g.readers.insert(key, reader)
+    adjust(mut g, id, true)
+    key
+}
+
+priv fn fail_reader(mut w: Reader, error: pi.core.Error) {
+    if !w.started { return }
+    if w.failed.is_none() { w.failed = .Some(error.clone()) }
+    w.ready = false
+    w.pending = pi.delta.Pending.new()
+}
+
+priv fn advance(mut w: Reader, value: std.json.Value, ops: Vec<pi.delta.Op>, retired: bool) {
+    if !w.started {
+        w.initial = .Some(value.clone())
+        w.started = true
+        return
+    }
+    w.retired = w.retired || retired
+    w.pending.push(ops)
+    w.ready = true
+}
+
+/// Drain the next call in order. A failed call keeps the handle open. The next value starts a fresh base.
+pub fn Graph.next_call(mut g: Graph, key: u64) -> Option<Delivery> fails { pi.core.Error } {
+    let .Some(w) = g.readers.remove(key) else { fail released(key) }
+    if w.ended { return .Some(.End) }
+    let out: Option<Delivery> = if w.initial.is_some() {
+        let .Some(x) = std.mem.replace(mut w.initial, Option.None) else { fail released(key) }
+        .Some(.Initial(x))
+    } else if w.failed.is_some() {
+        let .Some(e) = std.mem.replace(mut w.failed, Option.None) else { fail released(key) }
+        .Some(.Failed(e))
+    } else if w.ready {
+        let .Some(s) = g.sources.get_view(w.source) else { fail released(w.source) }
+        let .Some(x) = s.good else { fail missing(w.source) }
+        let ops: Vec<pi.delta.Op> = match w.pending.take() {
+            .Replace => [pi.delta.replace(x.clone())]
+            .Batch(edits) => edits
+        }
+        let retired = w.retired
+        w.ready = false
+        w.retired = false
+        .Some(.Value { value: x.clone(), ops, retired })
+    } else { .None }
+    g.readers.insert(key, w)
+    out
+}
+
+/// Detach a watch, dropping its pending changes and releasing the demand on its dependencies.
+pub fn Graph.stop(mut g: Graph, key: u64) {
+    let .Some(w) = g.readers.remove(key) else { return }
+    if g.sources.index_of_opt(w.source) is .Some(index) {
+        g.sources.with_value_mut(index) { mut s => s.watchers.retain(|n: u64| -> bool { n != key }) }
+        adjust(mut g, w.source, false)
+    }
+}
+
+priv fn transition(mut g: Graph, id: u64, added: bool) {
+    if g.demand.remove(id) is .Some(prior) && prior != added { return }
+    g.demand.insert(id, added)
+}
+
+priv fn adjust(mut g: Graph, id: u64, added: bool) {
+    let queue: Vec<u64> = [id]
+    let i = 0u64
+    while i < queue.len() {
+        let key = queue[i]
+        i += 1
+        let .Some(s) = g.sources.remove(key) else { continue }
+        let prior = s.demand
+        if added { s.demand += 1 }
+        else if s.demand > 0 { s.demand -= 1 }
+        if (prior == 0) != (s.demand == 0) {
+            queue.append_cloned(s.dependencies)
+            if s.followed { transition(mut g, key, added) }
+        }
+        g.sources.insert(key, s)
+    }
+}
+
+/// Return the net demand transitions on followed replicas since the previous flush.
+pub fn Graph.take_demand(mut g: Graph) -> Vec<(u64, bool)> {
+    let out = g.demand.entries()
+    g.demand = Map.new<u64, bool>()
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}

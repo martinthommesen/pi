@@ -1,0 +1,119 @@
+// Invalidation walks the changed portion of a DAG once. Mark the entire batch before computing any frame.
+namespace pi.state
+
+priv fn adopt(mut g: Graph, move change: Write, mut queue: Vec<(u64, bool)>) {
+    let Write { source: id, value, retired } = move change
+    let .Some(s) = g.sources.remove(id) else { return }
+    s.retired = s.retired || retired
+    let retirement = s.retired
+    if update(mut g, id, mut s, move value) || retirement {
+        for key in s.dependents { queue.push((key, retirement)) }
+    }
+    g.sources.insert(id, s)
+}
+
+priv fn flush(mut g: Graph, move queue: Vec<(u64, bool)>) {
+    let eager = Vec.new<u64>()
+    let i = 0u64
+    while i < queue.len() {
+        let (id, retired) = queue[i]
+        i += 1
+        let .Some(s) = g.sources.remove(id) else { continue }
+        if !s.dirty || (retired && !s.retired) {
+            if !s.dirty && s.demand > 0 { eager.push(id) }
+            s.dirty = true
+            if retired { s.retired = true }
+            for child in s.dependents { queue.push((child, retired)) }
+        }
+        g.sources.insert(id, s)
+    }
+    eager.sort()
+    for id in eager { recompute(mut g, id) }
+}
+
+priv fn refresh(mut g: Graph, id: u64) fails { pi.core.Error } {
+    let .Some(node) = g.sources.get_view(id) else { fail released(id) }
+    if !node.dirty { return }
+    let queue: Vec<u64> = [id]
+    let seen = Set.new<u64>()
+    seen.insert(id)
+    let i = 0u64
+    while i < queue.len() {
+        let key = queue[i]
+        i += 1
+        let .Some(s) = g.sources.get_view(key) else { fail released(key) }
+        for parent in s.dependencies {
+            if seen.contains(parent) { continue }
+            seen.insert(parent)
+            if g.sources.get_view(parent) is .Some(p) && p.dirty { queue.push(parent) }
+        }
+    }
+    queue.sort()
+    for key in queue { recompute(mut g, key) }
+}
+
+priv fn recompute(mut g: Graph, id: u64) {
+    let .Some(s) = g.sources.remove(id) else { return }
+    if s.dirty {
+        s.dirty = false
+        let result = compute(mut g, s)
+        let _ = update(mut g, id, mut s, move result)
+    }
+    g.sources.insert(id, s)
+}
+
+priv fn compute(mut g: Graph, s: Source) -> Result<std.json.Value, pi.core.Error> {
+    let .Derived(f) = s.kind else { return .Err(released(0)) }
+    let inputs = Vec.new<std.json.Value>()
+    for parent in s.dependencies {
+        let .Some(source) = g.sources.get_view(parent) else { return .Err(released(parent)) }
+        if source.error is .Some(e) { return .Err(e.clone()) }
+        let .Some(x) = source.good else { return .Err(missing(parent)) }
+        inputs.push(x.clone())
+    }
+    g.counts.computes += 1
+    f(inputs).clone()
+}
+
+priv fn update(mut g: Graph, id: u64, mut s: Source, move value: Result<std.json.Value, pi.core.Error>) -> bool {
+    match move value {
+        .Err(e) => {
+            let first = s.error.is_none()
+            if first {
+                g.counts.failures += 1
+                if s.kind is .Derived(_) && e.code != "loading" { g.reports.push(Failure { source: id, error: e.clone() }) }
+                for key in s.watchers {
+                    if g.readers.remove(key) is .Some(reader) {
+                        fail_reader(mut reader, e)
+                        g.readers.insert(key, reader)
+                    }
+                }
+            }
+            s.error = .Some(e)
+            first
+        }
+        .Ok(next) => {
+            let healed = s.error.is_some()
+            let changed = healed || s.good.is_none() || (s.good is .Some(prior) && !pi.schema.equal(prior, next))
+            if !changed && !s.retired { return false }
+            if !s.watchers.is_empty() {
+                let ops: Vec<pi.delta.Op> = if !healed && s.good is .Some(prior) {
+                    g.counts.diffs += 1
+                    pi.delta.diff(prior, next)
+                } else { [pi.delta.replace(next.clone())] }
+                for key in s.watchers {
+                    if g.readers.remove(key) is .Some(reader) {
+                        advance(mut reader, next, ops, s.retired)
+                        g.readers.insert(key, reader)
+                    }
+                }
+            }
+            s.revision += 1
+            g.counts.changes += 1
+            s.retired = false
+            s.error = .None
+            s.good = .Some(next)
+            true
+        }
+    }
+}

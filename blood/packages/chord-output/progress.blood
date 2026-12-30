@@ -1,0 +1,42 @@
+namespace pi.output
+
+/// Changes are coalesced behind an in-flight write. The caller passes monotonic milliseconds.
+@derive(Copy)
+pub struct Progress {
+    min_interval: u64,
+    rate: u64 = 102400,
+    priv dirty: u64 = 0,
+    priv active: u64 = 0,
+    priv started: u64 = 0,
+    priv stopped: bool = false,
+    next_at: u64 = 0,
+    settled: u64 = 0,
+}
+
+pub fn Progress.mark(mut p: Progress) -> u64 {
+    p.dirty += 1
+    p.dirty
+}
+
+/// A positive ticket identifies the last change included in this write.
+pub fn Progress.ready(mut p: Progress, now: u64) -> Option<u64> {
+    if p.stopped || p.active != 0 || p.dirty == p.settled || now < p.next_at { return .None }
+    p.started = now
+    p.active = p.dirty
+    .Some(p.active)
+}
+
+/// Pass zero bytes after a failed write. Settle this ticket's waiters with the writer's result.
+pub fn Progress.complete(mut p: Progress, ticket: u64, bytes: u64) fails { pi.core.Error } {
+    if ticket != p.active || ticket == 0 { fail pi.core.Error { code: "invalid", message: "No such progress write" } }
+    let rate = pi.max(1, p.rate)
+    p.next_at = p.started + pi.max(p.min_interval, (bytes * 1000 + rate - 1) / rate)
+    p.active = 0
+    p.settled = ticket
+}
+
+/// Stop scheduling. When idle, return the last ticket the final commit must cover.
+pub fn Progress.stop(mut p: Progress) -> Option<u64> {
+    p.stopped = true
+    if p.active == 0 { .Some(p.dirty) } else { .None }
+}

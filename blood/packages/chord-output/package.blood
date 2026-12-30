@@ -1,0 +1,7 @@
+Package {
+    name: "pi.output"
+    deps: [
+        Dep { name: "pi.core" }
+        Dep { name: "ansi", source: .Blood }
+    ]
+}

@@ -21,15 +21,7 @@ pub fn Scan.wire(s: Scan) -> std.json.Value {
 }
 
 /// Retain a trailing partial code point between input reads.
-pub fn complete_prefix(chunk: [u8]) -> u64 {
-    let n = chunk.len
-    if n == 0 || chunk[n - 1] < 128 { return n }
-    let i = n - 1
-    while i > 0 && n - i < 4 && (chunk[i] & 0xc0) == 0x80 { i -= 1 }
-    let c = chunk[i]
-    if c >= 194 && c <= 244 && std.text.scalar_len(c) > n - i { return i }
-    n
-}
+pub fn complete_prefix(chunk: [u8]) -> u64 { pi.complete_prefix(chunk) }
 
 priv fn scan_chunk(mut scan: Scan, bytes: [u8], base: u64, first: u64, last: u64) {
     let i: u64 = 0

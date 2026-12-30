@@ -1,0 +1,107 @@
+namespace pi.output
+
+@derive(Copy)
+pub struct Limits {
+    max_bytes: u64,
+    max_lines: u64,
+    tail: bool = true,
+}
+
+pub struct Slice {
+    text: str,
+    bytes: u64,
+    dropped_bytes: u64,
+    dropped_lines: u64,
+}
+
+pub fn Slice.wire(s: Slice, include_size: bool = false) -> std.json.Value {
+    let v = pi.obj([("text", .Str(s.text.clone())), ("droppedBytes", pi.number(s.dropped_bytes)), ("droppedLines", pi.number(s.dropped_lines))])
+    if include_size { return pi.extend(move v, [("bytes", pi.number(s.bytes))]) }
+    v
+}
+
+priv fn newlines(s: [u8]) -> u64 {
+    let total = 0u64
+    for b in s { if b == 10 { total += 1 } }
+    total
+}
+
+priv fn lines(s: [u8]) -> u64 {
+    newlines(s) + if s.len > 0 && s[s.len - 1] != 10 { 1u64 } else { 0u64 }
+}
+
+pub fn character_end(s: [u8], index: u64) -> u64 {
+    let i = pi.min(s.len, index)
+    while i > 0 && i < s.len && (s[i] & 0xc0) == 0x80 { i -= 1 }
+    i
+}
+
+priv fn head_end(s: [u8], l: Limits) -> u64 {
+    let n = pi.min(s.len, l.max_bytes)
+    let last = 0u64
+    let count = 0u64
+    for i in 0..n {
+        if s[i] == 10 {
+            last = i + 1
+            count += 1
+            if count == l.max_lines { return last }
+        }
+    }
+    if n == s.len { return n }
+    if last != 0 { return last }
+    character_end(s, n)
+}
+
+priv fn tail_start(s: [u8], l: Limits) -> u64 {
+    let from = s.len - pi.min(s.len, l.max_bytes)
+    let start = s.len
+    let count = 1u64
+    let i = s.len
+    while i > from {
+        i -= 1
+        if i + 1 == s.len || s[i] != 10 { continue }
+        start = i + 1
+        if count == l.max_lines { return start }
+        count += 1
+    }
+    if from == 0 || s[from - 1] == 10 { return from }
+    if start != s.len { return start }
+    while i < s.len && (s[i] & 0xc0) == 0x80 { i += 1 }
+    i
+}
+
+/// Prefer whole lines, retaining part of one long line only on a scalar boundary.
+pub fn bound(text: str, limits: Limits) -> Slice {
+    let from = 0u64
+    let to = text.len
+    if limits.max_bytes == 0 || limits.max_lines == 0 { to = 0 }
+    else if limits.tail { from = tail_start(text, limits) }
+    else { to = head_end(text, limits) }
+    let kept = text[from..to].clone()
+    Slice {
+        text: kept.clone(), bytes: to - from, dropped_bytes: text.len - (to - from),
+        dropped_lines: lines(text) - lines(kept),
+    }
+}
+
+/// Strip control strings with Blood's VT scanner before displaying process output.
+pub fn sanitize(text: str) -> str {
+    let s: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(s.len)
+    let i = 0u64
+    while i < s.len {
+        let c = s[i]
+        if c == 27 {
+            if i + 1 >= s.len || s[i + 1] < 32 || s[i + 1] > 126 { i += 1; continue }
+            i = pi.max(i + 1, ansi.sequence_end(s, i))
+            continue
+        }
+        if c == 239 && i + 2 < s.len && s[i + 1] == 191 && s[i + 2] >= 185 && s[i + 2] <= 187 {
+            i += 3
+            continue
+        }
+        if c >= 32 || c == 9 || c == 10 { out.push_byte(c) }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

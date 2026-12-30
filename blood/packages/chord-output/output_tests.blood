@@ -1,0 +1,71 @@
+namespace pi.output
+
+test "bound by whole lines or a single character-safe fragment and sanitize only the kept text" {
+    let l = Limits { max_lines: 2, max_bytes: 5 }
+    let slice = bound("old\n🙂tail", l)
+    assert slice.text == "tail" && slice.dropped_lines == 1 && slice.bytes == 4 && slice.dropped_bytes == 8
+    assert pi.count(slice.wire(true), "bytes") == 4 && !pi.has(slice.wire(), "bytes")
+    assert bound("a\nb\nc\n", l).text == "b\nc\n"
+    assert bound("a\nb\nc", l).text == "b\nc"
+    assert bound("🙂🙂", l).text == "🙂"
+    l.tail = false
+    assert bound("a\nb\nc\n", l).text == "a\nb\n"
+    assert bound("🙂🙂", l).text == "🙂"
+    assert bound("x\n🙂y", l).text == "x\n"
+    assert sanitize("\x1b[1;38;5;208mx\x1b[?25l\x1b[2K\x1b(By\x1b7z") == "xyz"
+    assert sanitize("\x1b]8;;https://pi.dev\x07link\x1b]8;;\x1b\\ \x1b]0;title\x07ok") == "link ok"
+    assert sanitize("a\x00b\tc\nd\re\x07f\u{fff9}g\u{fffb}h😀") == "ab\tc\ndefgh😀"
+}
+
+test "multiple snapshots agree with bounding a complete stream across both limits and retention choices" {
+    for tail in [false, true] {
+        for bytes in [0u64, 3, 5, 25, 40, 100] {
+            let l = Limits { max_bytes: bytes, max_lines: 3, tail }
+            let stream = Stream { limits: l }
+            let full = ""
+            for i in 0u64..300 {
+                let chunk = if i % 7 == 0 { "é😀中\n\n" } else { "line $i\n" }
+                full.push(chunk)
+                assert stream.push(chunk)
+                if i % 5 != 4 { continue }
+                let expected = bound(full, l)
+                let actual = stream.snapshot()
+                assert expected.wire() == actual.wire()
+                assert stream.stored() <= bytes + 4
+            }
+        }
+    }
+}
+
+test "decoder removes only the initial byte order mark, combines split characters and counts omitted bytes" {
+    let s = Stream { limits: Limits { max_lines: 2, max_bytes: 100 } }
+    let source: [u8] = "\u{feff}a\nb\n😀\n"
+    for i in 0..source.len { let _ = s.push_bytes(source[i..i + 1]) }
+    let first = s.snapshot()
+    assert first.text == "b\n😀\n" && first.dropped_bytes == 2 && first.dropped_lines == 1
+    assert s.push("\x1b[3") && s.push("1mERROR\x1b[0") && s.push("m\n")
+    assert s.snapshot().text == "😀\nERROR\n"
+    let t = Stream { limits: Limits { max_lines: 2, max_bytes: 100 } }
+    assert !t.push_bytes([0xe2u8])
+    assert t.push("x") && !t.push_bytes([0xe2u8, 0x82]) && t.finish()
+    assert t.snapshot().text == "�x�"
+    assert t.push_bytes("\u{feff}w") && t.snapshot().text == "�x�\u{feff}w"
+    let u = Stream { limits: Limits { max_lines: 1, max_bytes: 100 } }
+    assert u.push("o")
+    u.skip(Skip { bytes: 20, newlines: 2, ends_with_newline: false })?
+    assert u.push("a\nb\x1b\n")
+    let last = u.snapshot()
+    assert last.text == "b\n" && last.dropped_bytes == 23 && last.dropped_lines == 3
+}
+
+test "rate limited writes track the last included change, respect early timers and drain on stop" {
+    let p = Progress { min_interval: 100 }
+    assert p.mark() == 1 && p.ready(3) == .Some(1)
+    assert p.mark() == 2 && p.ready(1000).is_none()
+    p.complete(1, 51200)?
+    assert p.ready(502).is_none()
+    assert p.mark() == 3 && p.ready(503) == .Some(3)
+    assert p.mark() == 4 && p.stop().is_none()
+    p.complete(3, 0)?
+    assert p.settled == 3 && p.stop() == .Some(4) && p.ready(1000).is_none()
+}

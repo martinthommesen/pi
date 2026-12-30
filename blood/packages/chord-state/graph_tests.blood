@@ -1,0 +1,82 @@
+namespace pi.state
+
+priv fn sum(values: Vec<std.json.Value>) -> Result<std.json.Value, pi.core.Error> {
+    let n = 0u64
+    for v in values {
+        let .Some(x) = v.as_u64() else { return .Err(pi.core.Error { code: "bad", message: "Expected a number" }) }
+        n += x
+    }
+    .Ok(pi.number(n))
+}
+
+test "a diamond recomputes once per demanded node, cold branches wait, invalid commits stay atomic" {
+    let g = Graph {}
+    let a = g.writable(pi.number(1))
+    let b = g.writable(pi.number(2))
+    let c = g.constant(pi.number(3))
+    let left = g.derive([a, b], sum)?
+    let right = g.derive([a, c], sum)?
+    let top = g.derive([right, left], sum)?
+    let other = g.derive([b, c], sum)?
+    assert g.counts.computes == 0
+    assert g.read(other)? == pi.number(5) && g.counts.computes == 1
+    let watch = g.watch(top)?
+    assert g.counts.computes == 4
+    assert (try g.commit([set(a, pi.number(0)), set(c, pi.number(4))])).is_err()
+    assert g.batch == 0 && g.revision(a)? == 0
+    g.commit([set(a, pi.number(0)), set(a, pi.number(3)), set(b, pi.number(3))])?
+    assert g.batch == 1 && g.counts.computes == 7
+    let .Some(.Initial(initial)) = g.next_call(watch)? else { assert false; return }
+    assert initial == pi.number(7)
+    let .Some(.Value { value, ops, retired }) = g.next_call(watch)? else { assert false; return }
+    assert !retired && pi.delta.apply(initial, ops)? == value && value == pi.number(12)
+    assert g.next_call(watch)?.is_none()
+    assert g.read(top)? == value && g.counts.computes == 7
+    g.commit([set(a, pi.number(3))])?
+    assert g.counts.computes == 7 && g.revision(a)? == 1
+    assert g.read(other)? == pi.number(6) && g.counts.computes == 8
+    g.stop(watch)
+    g.commit([set(a, pi.number(5))])?
+    assert g.counts.computes == 8 && g.size() == (7u64, 0u64)
+    g.release(b)
+    assert g.size() == (3u64, 0u64)
+    assert (try g.read(top)).is_err()
+}
+
+test "a failed derive reports one episode, retirement survives failure and healing starts a new base" {
+    let g = Graph {}
+    let a = g.writable(pi.number(5))
+    let total = g.derive([a], sum)?
+    let w = g.watch(total)?
+    assert g.next_call(w)? is .Some(.Initial(_))
+    g.commit([set(a, .Str("bad"))])?
+    assert (try g.read(total)).is_err() && g.failures().len() == 1
+    let late = g.watch(total)?
+    assert g.next_call(late)? is .Some(.Initial(x)) && x == pi.number(5)
+    assert g.next_call(late)? is .Some(.Failed(_))
+    g.commit([retire(a, .Null)])?
+    assert g.failures().is_empty() && g.next_call(late)?.is_none()
+    g.commit([set(a, pi.number(5))])?
+    assert g.next_call(w)? is .Some(.Failed(_))
+    for key in [w, late] {
+        let .Some(.Value { value, ops, retired }) = g.next_call(key)? else { assert false; return }
+        assert retired && ops.len() == 1 && ops[0].edit is .Replace(_) && value == pi.number(5)
+    }
+    g.release(a)
+    assert g.next_call(w)? is .Some(.End)
+    g.stop(late)
+    assert g.size() == (0u64, 0u64)
+}
+
+test "repeated subscribe and detach releases all nodes and readers" {
+    let g = Graph {}
+    let source = g.replica(true)
+    for _ in 0..500 {
+        let key = g.derive([source], sum)?
+        let w = g.watch(key)?
+        g.stop(w)
+        g.release(key)
+    }
+    assert g.size() == (1u64, 0u64) && g.take_demand().is_empty()
+    assert g.failures().is_empty()
+}

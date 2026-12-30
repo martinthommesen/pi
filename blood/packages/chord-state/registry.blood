@@ -1,0 +1,136 @@
+// Native contributions are typed by the plugin defining the registry. The owner flushes once per setup batch.
+namespace pi.state
+
+pub struct Entry<T: std.Storable + std.Discard> {
+    plugin: str,
+    object_type: str = "",
+    version: u64 = 1,
+    revision: u64 = 1,
+    value: T,
+}
+
+pub struct Report {
+    code: str,
+    message: str,
+    plugins: Vec<str>,
+}
+
+pub struct Composition<V: std.Storable + std.Discard> {
+    value: V,
+    conflicts: Vec<Report> = [],
+}
+
+pub struct Registry<T: std.Storable + std.Discard, V: std.Storable + std.Discard> {
+    name: str,
+    version: u64,
+    priv compose: fn(move Vec<Entry<T>>) -> Result<Composition<V>, pi.core.Error>,
+    priv inputs: Map<str, Entry<T>> = Map.new<str, Entry<T>>(),
+    priv accepts: Map<u64, fn(move T) -> Result<T, pi.core.Error>> = Map.new<u64, fn(move T) -> Result<T, pi.core.Error>>(),
+    priv table: Vec<str> = [],
+    priv refused: Set<str> = Set.new<str>(),
+    priv conflicts: Set<str> = Set.new<str>(),
+    priv pending: Vec<Report> = [],
+    priv retired: bool = false,
+    priv dirty: bool = true,
+    result: Native<V>,
+}
+
+pub fn serve<T: std.Storable, V: std.Storable>(
+    name: str, version: u64, compose: fn(move Vec<Entry<T>>) -> Result<Composition<V>, pi.core.Error>,
+) -> Registry<T, V> fails { pi.core.Error } {
+    if !pi.contract.valid_name(name) || version == 0 {
+        fail pi.core.Error { code: "invalid", message: "Invalid registry $name/$version" }
+    }
+    Registry<T, V> { name: name.clone(), version, compose, result: Native<V> {} }
+}
+
+/// Map earlier contribution variants directly to the active version.
+pub fn Registry.accept<T: std.Storable, V: std.Storable>(
+    mut r: Registry<T, V>, version: u64, adapt: fn(move T) -> Result<T, pi.core.Error>,
+) fails { pi.core.Error } {
+    if version == 0 || version >= r.version || r.accepts.contains(version) {
+        fail pi.core.Error { code: "invalid", message: "Invalid adapter for ${r.name} version $version" }
+    }
+    r.accepts.insert(version, adapt)
+}
+
+priv fn contributor(plugin: str, object_type: str) -> str { "$plugin\x00$object_type" }
+
+/// Retire contributions before closing the native resources they refer to.
+pub fn Registry.remove<T: std.Storable, V: std.Storable>(mut r: Registry<T, V>, plugin: str, object_type: str = "") {
+    let key = contributor(plugin, object_type)
+    let _ = r.refused.remove(key)
+    if r.inputs.remove(key).is_some() {
+        r.dirty = true
+        if r.table.contains(key) { r.retired = true }
+    }
+}
+
+/// A replacement must advance its revision. An incompatible contributor leaves the composition entirely.
+pub fn Registry.put<T: std.Storable + std.Clone, V: std.Storable>(mut r: Registry<T, V>, move entry: Entry<T>)
+    fails { pi.core.Error }
+{
+    if !pi.contract.valid_name(entry.plugin) || (!entry.object_type.is_empty() && !pi.contract.valid_name(entry.object_type)) {
+        fail pi.core.Error { code: "invalid", message: "Invalid contributor ${entry.plugin}/${entry.object_type}" }
+    }
+    let key = contributor(entry.plugin, entry.object_type)
+    if r.inputs.get_view(key) is .Some(old) && old.version == entry.version && old.revision == entry.revision { return }
+    if entry.version != r.version {
+        let adapted: Result<T, pi.core.Error> = if r.accepts.lookup(entry.version) is .Some(f) {
+            f(entry.value.clone())
+        } else {
+            .Err(pi.core.Error { code: "contribution_refused", message: "Unsupported version ${entry.version} for ${r.name}" })
+        }
+        match move adapted {
+            .Ok(value) => { entry.value = value }
+            .Err(e) => {
+                if r.inputs.contains(key) { r.remove(entry.plugin, entry.object_type) }
+                if !r.refused.contains(key) {
+                    let code = if e.code == "contribution_refused" { "contribution_refused" } else { "contribution_failed" }
+                    r.pending.push(Report { code, message: e.message.clone(), plugins: [entry.plugin.clone()] })
+                    r.refused.insert(key)
+                }
+                return
+            }
+        }
+    }
+    let _ = r.refused.remove(key)
+    r.inputs.insert(key, entry)
+    r.dirty = true
+}
+
+/// Compose the latest table in plugin and object order. Conflicts are reported once until resolved.
+pub fn Registry.flush<T: std.Storable + std.Clone, V: std.Storable + std.Clone>(mut r: Registry<T, V>) {
+    if !r.dirty { return }
+    r.dirty = false
+    let keys = r.inputs.keys()
+    keys.sort()
+    let entries = Vec.new<Entry<T>>()
+    for key in keys { if r.inputs.lookup(key) is .Some(x) { entries.push(x) } }
+    let compose = r.compose
+    let result = compose(move entries)
+    match move result {
+        .Ok(built) => {
+            let seen = Set.new<str>()
+            for conflict in built.conflicts {
+                let id = "${pi.strings(conflict.plugins).encode()}${conflict.message}"
+                if !r.conflicts.contains(id) && !seen.contains(id) { r.pending.push(conflict.clone()) }
+                seen.insert(id)
+            }
+            r.conflicts = move seen
+            r.table = move keys
+            r.result.publish(built.value.clone(), r.retired)
+        }
+        .Err(e) => {
+            if r.result.reject(e.clone(), r.retired) {
+                r.pending.push(Report { code: "registry_failed", message: e.message.clone(), plugins: [r.name.clone()] })
+            }
+            if r.retired { r.table.clear() }
+        }
+    }
+    r.retired = false
+}
+
+pub fn Registry.reports<T: std.Storable, V: std.Storable>(mut r: Registry<T, V>) -> Vec<Report> {
+    std.mem.replace(mut r.pending, Vec.new<Report>())
+}

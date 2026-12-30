@@ -1,0 +1,46 @@
+namespace pi.state
+
+pub struct Item<T: std.Storable> {
+    key: str,
+    value: T,
+    order: i64 = 0,
+    plugin: str = "",
+    object_type: str = "",
+}
+
+/// Enumerate all items with their contributor. Equal order values keep the table's stable ordering.
+pub fn ordered<T: std.Storable + std.Clone>(table: Vec<Entry<Vec<Item<T>>>>) -> Vec<Item<T>> {
+    let items = Vec.new<Item<T>>()
+    for entry in table {
+        for item in entry.value {
+            items.push(Item<T> {
+                key: item.key.clone(), value: item.value.clone(), order: item.order,
+                plugin: entry.plugin.clone(), object_type: entry.object_type.clone(),
+            })
+        }
+    }
+    items.sort_by_key(|x: Item<T>| -> i64 { x.order })
+    items
+}
+
+/// First contributor by plugin and object name wins. A collision leaves both plugin names in a diagnostic.
+pub fn keyed<T: std.Storable + std.Clone>(table: Vec<Entry<Vec<Item<T>>>>) -> Composition<Map<str, Item<T>>> {
+    let result = Map.new<str, Item<T>>()
+    let conflicts = Vec.new<Report>()
+    for entry in table {
+        for item in entry.value {
+            if result.get_view(item.key) is .Some(first) {
+                conflicts.push(Report {
+                    code: "registry_conflict", message: "Duplicate key ${item.key}",
+                    plugins: [first.plugin.clone(), entry.plugin.clone()],
+                })
+                continue
+            }
+            result.insert(item.key.clone(), Item<T> {
+                key: item.key.clone(), value: item.value.clone(), order: item.order,
+                plugin: entry.plugin.clone(), object_type: entry.object_type.clone(),
+            })
+        }
+    }
+    Composition<Map<str, Item<T>>> { value: result, conflicts }
+}

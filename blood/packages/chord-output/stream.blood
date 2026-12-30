@@ -1,0 +1,118 @@
+namespace pi.output
+
+@derive(Copy)
+pub struct Skip {
+    bytes: u64,
+    newlines: u64,
+    ends_with_newline: bool,
+}
+
+pub struct Stream {
+    limits: Limits,
+    priv pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv data: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv size: u64 = 0,
+    priv breaks: u64 = 0,
+    priv stored_breaks: u64 = 0,
+    priv terminated: bool = true,
+    priv full: bool = false,
+    priv started: bool = false,
+}
+
+/// A snapshot may need the byte preceding its first line even when the line itself fits.
+priv fn trim_tail(mut stream: Stream) {
+    let s = stream.data.view_of()
+    let l = stream.limits
+    let offset = if s.len > l.max_bytes { character_end(s, s.len - l.max_bytes - 1) } else { 0u64 }
+    if stream.stored_breaks > l.max_lines {
+        let count = 0u64
+        let i = s.len
+        while i > offset {
+            i -= 1
+            if s[i] != 10 { continue }
+            count += 1
+            if count > l.max_lines { offset = i; break }
+        }
+    }
+    if offset > 0 {
+        let rest = newlines(s[offset..s.len])
+        stream.data.consume(offset)
+        stream.stored_breaks = rest
+    }
+}
+
+priv fn accept(mut stream: Stream, text: str) -> bool {
+    if text.is_empty() { return false }
+    let count = newlines(text)
+    stream.started = true
+    stream.size += text.len
+    stream.breaks += count
+    stream.terminated = text.ends_with("\n")
+    if stream.full { return true }
+    let l = stream.limits
+    stream.stored_breaks += count
+    if !l.tail {
+        // Include the first overflowing scalar as evidence that a partial line did not fit.
+        let room = l.max_bytes - stream.data.len()
+        let keep = if room < text.len { room + 1 } else { text.len }
+        while keep < text.len && (text.byte(keep) & 0xc0) == 0x80 { keep += 1 }
+        stream.data.push_bytes(text[0..keep])
+        stream.full = stream.size > l.max_bytes || stream.breaks >= l.max_lines
+        return true
+    }
+    stream.data.push_bytes(text)
+    let current = stream.data.len()
+    if current / 2 > l.max_bytes || stream.stored_breaks / 2 > l.max_lines { trim_tail(mut stream) }
+    true
+}
+
+/// Feed bytes from a pipe. A split UTF-8 scalar or initial byte order mark may span calls.
+pub fn Stream.push_bytes(mut stream: Stream, chunk: [u8]) -> bool {
+    stream.pending.push_bytes(chunk)
+    let end = pi.complete_prefix(stream.pending.view_of())
+    if end == 0 { return false }
+    let skip = if !stream.started && std.bytes.starts_with(stream.pending.view_of(), "\u{feff}") { 3u64 } else { 0u64 }
+    stream.started = true
+    let text = std.text.from_utf8_lossy(stream.pending.view_range(skip, end))
+    stream.pending.consume(end)
+    accept(mut stream, text)
+}
+
+/// Flush a truncated trailing scalar as a single replacement.
+pub fn Stream.finish(mut stream: Stream) -> bool {
+    if stream.pending.len() == 0 { return false }
+    stream.pending.clear()
+    accept(mut stream, "\u{fffd}")
+}
+
+pub fn Stream.push(mut stream: Stream, text: str) -> bool {
+    let flushed = stream.finish()
+    accept(mut stream, text) || flushed
+}
+
+/// The producer must supply at least one window of data after a nonempty skip.
+pub fn Stream.skip(mut stream: Stream, skipped: Skip) fails { pi.core.Error } {
+    if !stream.limits.tail || skipped.newlines > skipped.bytes {
+        fail pi.core.Error { code: "invalid", message: "Invalid skipped tail" }
+    }
+    let _ = stream.finish()
+    stream.started = true
+    if skipped.bytes == 0 { return }
+    stream.size += skipped.bytes
+    stream.breaks += skipped.newlines
+    stream.terminated = skipped.ends_with_newline
+    stream.data.clear()
+    stream.stored_breaks = 0
+}
+
+pub fn Stream.stored(stream: Stream) -> u64 { stream.data.len() }
+
+pub fn Stream.snapshot(mut stream: Stream) -> Slice {
+    if stream.limits.tail { trim_tail(mut stream) }
+    let kept = bound(std.text.from_utf8_lossy(stream.data.view_of()), stream.limits)
+    let total = stream.breaks + if stream.terminated { 0u64 } else { 1u64 }
+    Slice {
+        text: sanitize(kept.text), bytes: kept.bytes,
+        dropped_bytes: stream.size - kept.bytes, dropped_lines: total - lines(kept.text),
+    }
+}

@@ -1,0 +1,85 @@
+// Local objects can carry native values and callbacks. Readers keep a cursor, never a queue of past snapshots.
+namespace pi.state
+
+pub struct Native<T: std.Storable> {
+    priv current: Option<T> = .None,
+    priv problem: Option<pi.core.Error> = .None,
+    revision: u64 = 0,
+    retirement: u64 = 0,
+}
+
+@derive(Copy)
+pub struct Cursor {
+    revision: u64 = 0,
+    retirement: u64 = 0,
+}
+
+/// Adopt a native value, optionally invalidating resources retained by the old value.
+pub fn Native.publish<T: std.Storable>(mut n: Native<T>, move value: T, retired: bool = false) {
+    n.revision += 1
+    if retired { n.retirement = n.revision }
+    n.current = .Some(value)
+    n.problem = .None
+}
+
+/// Keep the last good value after a failed calculation unless one of its inputs retired.
+pub fn Native.reject<T: std.Storable>(mut n: Native<T>, move error: pi.core.Error, retired: bool = false) -> bool {
+    let first = n.problem.is_none()
+    if first || retired { n.revision += 1 }
+    if retired {
+        n.current = .None
+        n.retirement = n.revision
+    }
+    n.problem = .Some(error)
+    first
+}
+
+/// Borrow the last usable value for the duration of a single operation.
+pub fn Native.get<T: std.Storable>(n: Native<T>) -> view T from { n } fails { pi.core.Error } {
+    if n.current is .Some(x) { return x }
+    if n.problem is .Some(e) { fail e.clone() }
+    fail missing(0)
+}
+
+/// Advance to the latest value, delivering failures separately from last-good reads.
+pub fn Native.poll<T: std.Storable + std.Clone>(n: Native<T>, mut cursor: Cursor) -> Option<T> fails { pi.core.Error } {
+    if n.revision == cursor.revision { return .None }
+    cursor.revision = n.revision
+    cursor.retirement = n.retirement
+    if n.problem is .Some(e) { fail e.clone() }
+    n.current.clone()
+}
+
+/// A pure map keeps results for the objects present in the most recent array. Use stable application keys.
+pub struct Shared {
+    priv cache: Map<str, (std.json.Value, std.json.Value)> = Map.new<str, (std.json.Value, std.json.Value)>(),
+    computes: u64 = 0,
+}
+
+pub fn Shared.map_items(
+    mut m: Shared, elements: std.json.Value, key: str, f: fn(std.json.Value) -> std.json.Value,
+) -> std.json.Value {
+    let live = Map.new<str, (std.json.Value, std.json.Value)>()
+    let items = Vec.new<std.json.Value>()
+    for x in pi.items(elements) {
+        let k = pi.field(x, key)
+        if !k.is_null() {
+            let id = k.encode()
+            if live.get_view(id) is .Some(pair) && pi.schema.equal(pair.0, x) {
+                items.push(pair.1.clone())
+                continue
+            }
+            if m.cache.get_view(id) is .Some(pair) && pi.schema.equal(pair.0, x) {
+                items.push(pair.1.clone())
+                live.insert(id, (x.clone(), pair.1.clone()))
+                continue
+            }
+            let result = f(x).clone()
+            live.insert(id, (x.clone(), result.clone()))
+            items.push(result)
+        } else { items.push(f(x).clone()) }
+        m.computes += 1
+    }
+    m.cache = move live
+    pi.array(move items)
+}

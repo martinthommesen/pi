@@ -1,0 +1,46 @@
+namespace pi.state
+
+test "a remote value waits through failures and sends follow edges only for first and last demand" {
+    let g = Graph {}
+    let member = g.replica(true)
+    let a = g.watch(member)?
+    let b = g.watch(member)?
+    let first = g.take_demand()
+    assert first.len() == 1 && first[0] == (member, true)
+    g.commit([failed(member, pi.core.Error { code: "waiting", message: "not ready" })])?
+    assert g.next_call(a)?.is_none()
+    g.commit([set(member, .Str("visible"))])?
+    assert g.next_call(a)? is .Some(.Initial(value)) && value == .Str("visible")
+    g.stop(a)
+    assert g.take_demand().is_empty()
+    g.release(member)
+    assert g.next_call(b)? is .Some(.End)
+    let last = g.take_demand()
+    assert last.len() == 1 && last[0] == (member, false)
+    assert g.size() == (0u64, 0u64)
+}
+
+test "a busy reader receives one folded change since its own last value" {
+    let g = Graph {}
+    let start = std.json.Value.parse(r#"{"index":0,"line":"begin"}"#)?
+    let id = g.writable(start.clone())
+    let fast = g.watch(id)?
+    let slow = g.watch(id)?
+    let line = "begin"
+    let latest = start.clone()
+    assert g.next_call(fast)? is .Some(.Initial(_))
+    for i in 1..200 {
+        line.push("x")
+        g.commit([set(id, pi.obj([("index", pi.number(i)), ("line", .Str(line.clone()))]))])?
+        let .Some(.Value { ops, value, .. }) = g.next_call(fast)? else { assert false; return }
+        latest = pi.delta.apply(latest, ops)?
+        assert pi.schema.equal(latest, value)
+    }
+    assert g.next_call(slow)? is .Some(.Initial(x)) && x == start
+    let .Some(.Value { value, ops, .. }) = g.next_call(slow)? else { assert false; return }
+    assert ops.len() <= 2 && pi.schema.equal(value, latest) && pi.schema.equal(pi.delta.apply(start, ops)?, latest)
+    assert g.next_call(slow)?.is_none()
+    g.stop(fast)
+    g.stop(slow)
+    assert g.size() == (1u64, 0u64)
+}

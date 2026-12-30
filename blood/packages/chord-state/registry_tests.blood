@@ -1,0 +1,69 @@
+namespace pi.state
+
+priv fn old(move items: Vec<Item<str>>) -> Result<Vec<Item<str>>, pi.core.Error> {
+    if items.is_empty() { return .Err(pi.core.Error { code: "invalid", message: "Expected items" }) }
+    .Ok([Item<str> { key: "open", value: items[0].value.clone(), order: 100 }])
+}
+
+priv fn actions(move table: Vec<Entry<Vec<Item<str>>>>) -> Result<Composition<Map<str, Item<str>>>, pi.core.Error> {
+    let items = ordered(table)
+    if !items.is_empty() && items[0].key == "bad" {
+        return .Err(pi.core.Error { code: "failed", message: "Unusable extension" })
+    }
+    .Ok(keyed(table))
+}
+
+test "registry collisions and failures report once, retaining usable inputs until a provider leaves" {
+    let registry = serve<Vec<Item<str>>, Map<str, Item<str>>>("pi.actions", 2, actions)?
+    registry.accept(1, old)?
+    let c = Cursor {}
+    registry.put(Entry<Vec<Item<str>>> { plugin: "z", value: [Item<str> { key: "play", value: "original" }] })?
+    registry.put(Entry<Vec<Item<str>>> { plugin: "a", version: 2, value: [Item<str> { key: "open", value: "winner" }] })?
+    registry.flush()
+    let .Some(map) = registry.result.poll(mut c)? else { assert false; return }
+    assert map.lookup("open") is .Some(x) && x.value == "winner"
+    let conflicts = registry.reports()
+    assert conflicts.len() == 1 && conflicts[0].plugins == ["a", "z"]
+    registry.put(Entry<Vec<Item<str>>> { plugin: "b", version: 2, value: [] })?
+    registry.flush()
+    assert registry.reports().is_empty()
+    assert registry.result.poll(mut c)?.is_some() && registry.result.poll(mut c)?.is_none()
+    for i in 1u64..4 {
+        registry.put(Entry<Vec<Item<str>>> { plugin: "b", version: 2, revision: i + 1, value: [
+            Item<str> { key: "bad", value: "", order: -1 },
+        ] })?
+        registry.flush()
+    }
+    assert registry.reports().len() == 1 && (try registry.result.poll(mut c)).is_err()
+    assert registry.result.get()?.contains("open")
+    registry.remove("a")
+    registry.flush()
+    assert (try registry.result.get()).is_err()
+    registry.remove("b")
+    registry.flush()
+    assert registry.result.get()?.lookup("open") is .Some(y) && y.value == "original"
+    assert registry.result.poll(mut c)?.is_some() && c.retirement > 0
+    for i in 3u64..6 {
+        registry.put(Entry<Vec<Item<str>>> { plugin: "z", version: i, value: [] })?
+    }
+    registry.flush()
+    assert registry.result.get()?.len() == 0 && registry.reports().len() == 1
+    registry.put(Entry<Vec<Item<str>>> { plugin: "z", value: [Item<str> { key: "play", value: "back" }] })?
+    registry.flush()
+    registry.put(Entry<Vec<Item<str>>> { plugin: "z", revision: 2, value: [] })?
+    assert registry.reports().len() == 1
+}
+
+priv fn label(v: std.json.Value) -> std.json.Value { pi.field(v, "label") }
+
+test "shared mapper keeps unchanged rows across moves and forgets items after removal" {
+    let m = Shared {}
+    let a = std.json.Value.parse(r#"{"id":"a","label":"first"}"#)?
+    let b = std.json.Value.parse(r#"{"id":"b","label":"next"}"#)?
+    assert m.map_items(pi.array([a.clone(), b.clone()]), "id", label) == pi.strings(["first", "next"])
+    assert m.map_items(pi.array([b.clone(), a.clone()]), "id", label) == pi.strings(["next", "first"])
+    assert m.computes == 2
+    let _ = m.map_items(pi.array([b.clone(), .Null]), "id", label)
+    let _ = m.map_items(pi.array([a.clone(), b.clone(), .Null]), "id", label)
+    assert m.computes == 5
+}
