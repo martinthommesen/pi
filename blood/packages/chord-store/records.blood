@@ -1,6 +1,7 @@
 // Stored records and revision chains are shared by keyed documents, job runs and session adapters.
 namespace pi.store
 
+@derive(Eq)
 pub struct Address {
     owner: str,
     kind: str,
@@ -22,7 +23,7 @@ priv fn address(v: std.json.Value) -> Address fails { pi.core.Error } {
         key: if pi.has(v, "key") { string(v, "key")? } else { "" },
         host: if pi.has(v, "host") { string(v, "host")? } else { "" },
     }
-    if !pi.contract.valid_name(a.owner) || !pi.contract.valid_name(a.kind) || a.scope.is_empty() || (pi.has(v, "key") && a.key.is_empty()) {
+    if !pi.contract.valid_name(a.owner) || !pi.contract.valid_name(a.kind) || a.scope.is_empty() {
         fail invalid("Invalid document address")
     }
     a
@@ -67,6 +68,17 @@ pub fn Store.keys(mut s: Store, owner: str, scope: str, kind: str) -> Vec<str> n
         [.Str(owner.clone()), .Str(scope.clone()), .Str(kind.clone())])?
     for row in rows { keys.push(string(row, "key")?) }
     keys
+}
+
+/// Enumerate all live records of an owner in allocation order, including singleton and keyed documents.
+pub fn Store.records(mut s: Store, owner: str, scope: str, after: u64 = 0, limit: u64 = MAX)
+    -> Vec<std.json.Value> needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let sql = "SELECT * FROM chord_documents WHERE owner=? AND namespace=? AND id>? AND retired_at IS NULL ORDER BY id LIMIT ?"
+    let rows = s.db.rows(sql, [.Str(owner.clone()), .Str(scope.clone()), pi.number(after), pi.number(limit)])?
+    let records = Vec.new<std.json.Value>()
+    for r in rows { records.push(record(r)) }
+    records
 }
 
 priv fn at_id(mut db: pi.sqlite.Connection, id: u64) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error } {

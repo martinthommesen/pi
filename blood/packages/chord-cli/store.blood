@@ -43,6 +43,12 @@ priv fn execute(mut s: pi.store.Store, r: std.json.Value) -> std.json.Value need
             if !writes.is_array() { fail pi.core.Error { message: "Expected writes" } }
             s.commit(pi.items(writes).to_vec(), pi.count(r, "expected", pi.store.MAX))?.wire()
         }
+        "replay" => {
+            let commits = pi.field(r, "commits")
+            if !commits.is_array() { fail pi.core.Error { message: "Expected a page of outbox commits" } }
+            s.replay(pi.items(commits).to_vec())?
+            pi.number(s.meta.seq)
+        }
         "document" => s.content(pi.count(r, "id"), pi.count(r, "at", pi.store.MAX))?
         "page" => s.page(q, pi.count(r, "limit", 100), pi.text(r, "after"))?
         "count" => pi.number(s.count(q)?)

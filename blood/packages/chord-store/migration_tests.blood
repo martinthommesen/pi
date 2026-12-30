@@ -1,0 +1,47 @@
+namespace pi.store
+
+priv fn upgraded() -> Table fails { pi.core.Error } {
+    define("pi.notes", "edits", json(r#"{
+        "version":2, "key":["id"],
+        "columns":{
+            "id":{"type":"str"}, "file":{"type":"str"}, "at":{"type":"int"},
+            "done":{"type":"bool","default":false}, "kind":{"type":"str","default":"plain"}
+        },
+        "indexes":{"by_file":["file","at"]}
+    }"#)?)?
+}
+
+priv fn mark(move row: std.json.Value, version: u64) -> Result<std.json.Value, pi.core.Error> {
+    if version != 1 { return .Err(invalid("Row migrated twice")) }
+    .Ok(pi.obj([("kind", .Str("${pi.text(row, "id")}/v$version"))]))
+}
+
+priv fn reject_second(move row: std.json.Value, version: u64) -> Result<std.json.Value, pi.core.Error> {
+    if pi.text(row, "id") == "b" { return .Err(invalid("Failed data step")) }
+    mark(move row, version)
+}
+
+test "eager rename, addition, removal and index replacement roll back on error, then replay on a second store" {
+    provide { std.sys.Host } {
+        let s = open(":memory:", .Some(true))?
+        defer Store.close(move s)
+        let name = "pi.notes:edits"
+        let _ = s.prepare(sample()?)?
+        let _ = s.commit([put(name, edit("a", 8)), put(name, edit("b", 7))])?
+        let mapping = pi.obj([("path", .Str("file"))])
+        let fail_step = Migration { renames: mapping.clone(), rows: .Some(reject_second) }
+        let before = s.archive()?
+        assert (try s.evolve(upgraded()?, fail_step)).is_err()
+        assert s.archive()? == before
+        assert s.evolve(upgraded()?, Migration { renames: mapping, rows: .Some(mark) })? == 3
+        let key = pi.obj([("id", .Str("b"))])
+        let .Some(b) = s.get(name, key)? else { assert false; return }
+        assert pi.text(b, "file") == "src/b" && pi.text(b, "kind") == "b/v1"
+        assert (try s.prepare(sample()?)).is_err()
+        let replica = open()?
+        defer Store.close(move replica)
+        replica.replay(s.outbox(0, 3)?)?
+        assert replica.table(name)?.version == 2
+        assert replica.archive()? == s.archive()?
+    }
+}

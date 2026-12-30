@@ -1,0 +1,33 @@
+namespace pi.store
+
+test "live queries advance only for committed writes and a recreated document starts a fresh base" {
+    provide { std.sys.Host } {
+        let s = open()?
+        defer Store.close(move s)
+        let _ = s.prepare(sample()?)?
+        let q = Query { table: "pi.notes:edits", order: ["at"], desc: true }
+        let page = s.watch(.Page { query: q.clone(), limit: 1 })?
+        let count = s.watch(.Count(q.clone()))?
+        let d = notes()?
+        let new = d.initial_draft("pi.notes", "k")?
+        let doc = s.watch(.Document { address: new.address.clone(), absent: .Null })?
+        assert s.next_call(page)? is .Some(.Initial(x)) && x == pi.array([])
+        assert s.next_call(count)? is .Some(.Initial(x)) && x == pi.number(0)
+        assert s.next_call(doc)? is .Some(.Initial(.Null))
+        let _ = s.commit([put(q.table, edit("first", 1)), put(q.table, edit("second", 2))])?
+        assert s.next_call(page)? is .Some(.Value { value, .. }) && pi.text(pi.items(value)[0], "id") == "second"
+        assert s.next_call(count)? is .Some(.Value { value, .. }) && value == pi.number(2)
+        assert s.next_call(doc)?.is_none() && s.read_counts.skipped == 1
+        let _ = s.commit([new.save(d)?])?
+        assert s.next_call(doc)? is .Some(.Value { value, .. }) && value == d.initial
+        let active = s.draft(d, "pi.notes", "k")?
+        let _ = s.commit([active.retire(), new.save(d)?])?
+        let .Some(.Value { retired, ops, .. }) = s.next_call(doc)? else { assert false; return }
+        assert retired && ops.len() == 1 && ops[0].edit is .Replace(_)
+        assert s.read_counts.skipped == 5
+        assert (try s.commit([put(q.table, edit("third", 3)), active.retire()])).is_err()
+        assert s.next_call(count)?.is_none() && s.next_call(page)?.is_none()
+        for key in [page, count, doc] { s.stop(key) }
+        assert s.graph.size() == (0u64, 0u64)
+    }
+}

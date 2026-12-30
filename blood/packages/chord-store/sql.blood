@@ -17,21 +17,24 @@ priv fn literal(v: std.json.Value) -> str {
 
 priv fn version_col(name: str) -> str { "$name$$v" }
 
+priv fn column_sql(k: str, col: std.json.Value) -> Vec<str> {
+    let defs = Vec.new<str>()
+    let kind = pi.text(col, "type")
+    let id = quote(k)
+    let spelling = match kind { "int" | "bool" => "INTEGER", "num" => "REAL", _ => "TEXT" }
+    let nullable = if pi.flag(col, "optional") { "" } else { " NOT NULL" }
+    let part = "$id $spelling$nullable"
+    if pi.has(col, "default") { part.push(" DEFAULT ${literal(pi.field(col, "default"))}") }
+    if kind == "int" { part.push(" CHECK ($id BETWEEN -9007199254740991 AND 9007199254740991)") }
+    if kind == "bool" { part.push(" CHECK ($id IN (0,1))") }
+    defs.push(part)
+    if kind == "json" { defs.push("${quote(version_col(k))} INTEGER$nullable") }
+    defs
+}
+
 priv fn create_sql(t: Table) -> str {
     let defs = Vec.new<str>()
-    for k in pi.keys(t.columns) {
-        let col = pi.field(t.columns, k)
-        let kind = pi.text(col, "type")
-        let id = quote(k)
-        let spelling = match kind { "int" | "bool" => "INTEGER", "num" => "REAL", _ => "TEXT" }
-        let nullable = if pi.flag(col, "optional") { "" } else { " NOT NULL" }
-        let part = "$id $spelling$nullable"
-        if pi.has(col, "default") { part.push(" DEFAULT ${literal(pi.field(col, "default"))}") }
-        if kind == "int" { part.push(" CHECK ($id BETWEEN -9007199254740991 AND 9007199254740991)") }
-        if kind == "bool" { part.push(" CHECK ($id IN (0,1))") }
-        defs.push(part)
-        if kind == "json" { defs.push("${quote(version_col(k))} INTEGER$nullable") }
-    }
+    for k in pi.keys(t.columns) { defs.append_cloned(column_sql(k, pi.field(t.columns, k))) }
     defs.push("\"$$v\" INTEGER NOT NULL")
     defs.push("PRIMARY KEY (${identifiers(t.key)})")
     let rowid = t.key.len() == 1 && pi.text(pi.field(t.columns, t.key[0]), "type") == "int"
@@ -57,6 +60,10 @@ priv fn index_write(t: Table, index: str) -> std.json.Value {
 priv fn install(mut db: pi.sqlite.Connection, t: Table) needs { std.sys.Fs } fails { pi.core.Error } {
     db.script(create_sql(t))?
     for index in pi.keys(t.indexes) { db.script(index_sql(t, index))? }
+    persist_table(mut db, t)?
+}
+
+priv fn persist_table(mut db: pi.sqlite.Connection, t: Table) needs { std.sys.Fs } fails { pi.core.Error } {
     let _ = db.run("INSERT OR REPLACE INTO chord_tables(name,definition) VALUES (?,?)", [.Str(t.name.clone()), .Str(t.record().encode())])?
 }
 

@@ -1,0 +1,33 @@
+namespace pi.store
+
+test "caches track equality, path prefixes, stable ordering and entry removal on a filtered update" {
+    provide { std.sys.Host } {
+        let s = open()?
+        defer Store.close(move s)
+        let name = "pi.notes:edits"
+        let _ = s.prepare(sample()?)?
+        let a = pi.extend(edit("a", 4), [("path", .Str("pkg/pi/docs"))])
+        let b = pi.extend(edit("b", 1), [("path", .Str("pkg/pi/docs"))])
+        let _ = s.commit([put(name, a), put(name, b), put(name, edit("c", 2))])?
+        let cache = s.cache(name, [
+            Index { name: "files", prefix: "path" },
+            Index { name: "times", equals: ["path"], order: ["at"] },
+            Index { name: "done", equals: ["done"] },
+        ], pi.obj([("done", .Bool(false))]))?
+        assert s.cached(cache)?.size() == 3
+        assert s.cached(cache)?.select("files", [.Str("pkg/pi/")])?.len() == 2
+        assert s.cached(cache)?.select("files", [.Str("pkg/pi")])?.is_empty()
+        assert s.cached(cache)?.select("done", [.Bool(false)])?.len() == 3
+        let files = s.cached(cache)?.select("times", [.Str("pkg/pi/docs")])?
+        assert files.len() == 2 && pi.text(files[0], "id") == "b" && pi.text(files[1], "id") == "a"
+        let key = pi.obj([("id", .Str("a"))])
+        let rev = s.cached(cache)?.revision
+        assert (try s.commit([remove(name, key.clone()), put(name, .Null)])).is_err()
+        assert s.cached(cache)?.revision == rev && s.cached(cache)?.get(key).is_some()
+        let _ = s.commit([update(name, key.clone(), pi.obj([("done", .Bool(true))])), remove(name, pi.obj([("id", .Str("b"))]))])?
+        assert s.cached(cache)?.get(key).is_none() && s.cached(cache)?.select()?.len() == 1
+        assert s.cached(cache)?.select("files", [.Str("pkg/")])?.is_empty()
+        s.uncache(cache)
+        assert (try s.cached(cache)).is_err()
+    }
+}

@@ -1,0 +1,132 @@
+namespace pi.store
+
+priv fn replay_document(mut db: pi.sqlite.Connection, c: Commit, w: std.json.Value)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let op = pi.text(w, "kind")
+    if op == "document.create" {
+        closed(w, ["kind","record","base"])?
+        let r = pi.field(w, "record")
+        let base = pi.field(w, "base")
+        closed(base, ["version","fingerprint","value"])?
+        let id = integer(r, "id")?
+        if (id >= c.next_id && id != MAX) || pi.count(r, "createdAt") != c.seq || pi.count(r, "revision") != 1 || pi.has(r, "retiredAt") ||
+            pi.count(r, "version") != pi.count(base, "version") || pi.text(r, "fingerprint") != string(base, "fingerprint")? {
+            fail invalid("Invalid creation at sequence ${c.seq}")
+        }
+        insert_record(mut db, r)?
+        insert_revision(mut db, id, c.seq, pi.extend(move base, [("kind", .Str("base"))]))?
+        return
+    }
+    let id = integer(w, "id")?
+    let r = at_id(mut db, id)?
+    if r.is_null() || pi.has(r, "retiredAt") || integer(w, "revision")? != pi.count(r, "revision") {
+        fail conflict("Document $id diverged")
+    }
+    if op == "document.retire" {
+        closed(w, ["kind","id","revision"])?
+        retire_record(mut db, r, c.seq)?
+        return
+    }
+    closed(w, ["kind","id","revision","content"])?
+    let content = pi.field(w, "content")
+    if pi.text(content, "kind") == "delta" {
+        closed(content, ["kind","version","ops"])?
+        let last = load(mut db, r, MAX)?
+        let _ = pi.delta.apply(pi.field(last, "value"), pi.delta.parse(pi.field(content, "ops"))?)?
+    } else { closed(content, ["kind","version","fingerprint","value"])? }
+    change_record(mut db, r, c.seq, content)?
+}
+
+priv fn replay_row(mut db: pi.sqlite.Connection, t: Table, c: Commit, w: std.json.Value)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let kind = pi.text(w, "kind")
+    if kind == "put" {
+        closed(w, ["kind","table","version","row","columns"])?
+        let _ = put_row(mut db, t, pi.field(w, "row"), pi.field(w, "columns"), integer(w, "version")?)?
+        return
+    }
+    let expected = integer(w, "count", 0)?
+    let result = if kind == "delete" {
+        closed(w, ["kind","table","key","count"])?
+        pi.count(remove_row(mut db, t, pi.field(w, "key"))?, "count")
+    } else {
+        if kind == "deleteWhere" { closed(w, ["kind","table","where","count"])? }
+        else {
+            let selector = if kind == "update" { "key" } else { "where" }
+            closed(w, ["kind","table",selector,"set","columns","version","count"])?
+            if pi.has(w, "version") && integer(w, "version")? != t.version { fail invalid("Incorrect row stamp") }
+            let patch = pi.field(w, "set")
+            let stamps = Vec.new<(str, std.json.Value)>()
+            for k in pi.keys(patch) {
+                let col = pi.field(t.columns, k)
+                if pi.text(col, "type") == "json" && !pi.field(patch, k).is_null() { stamps.push((k.clone(), pi.field(col, "version"))) }
+            }
+            if !pi.schema.equal(pi.obj(move stamps), pi.field(w, "columns")) { fail invalid("Incorrect column stamps") }
+        }
+        if kind != "update" && !pi.has(w, "where") { fail invalid("Missing bulk condition") }
+        let applied = Commit { seq: c.seq, next_id: c.next_id }
+        affected(mut db, t, w, mut applied)?
+    }
+    if expected != result { fail conflict("${t.name} diverged: $result rows instead of $expected") }
+}
+
+priv fn replay_commit(
+    mut db: pi.sqlite.Connection, mut catalog: Map<str, Table>, c: Commit, outbox: bool,
+) needs { std.sys.Fs } fails { pi.core.Error } {
+    let modified = Vec.new<str>()
+    for w in c.writes {
+        match string(w, "kind")? {
+            "document.create" | "document.retire" | "document.change" => replay_document(mut db, c, w)?
+            "table" | "index" | "dropIndex" | "alter" => {
+                let table = string(w, "table")?
+                schema_write(mut db, mut catalog, table, w)?
+                if !modified.contains(table) { modified.push(table) }
+            }
+            "put" | "delete" | "update" | "updateWhere" | "deleteWhere" => {
+                let name = string(w, "table")?
+                let .Some(t) = catalog.get_view(name) else { fail invalid("Unknown table $name") }
+                replay_row(mut db, t, c, w)?
+            }
+            _ => fail invalid("Unrecognized outbox operation")
+        }
+    }
+    for name in modified {
+        let .Some(t) = catalog.get_view(name) else { fail invalid("Missing table $name") }
+        let _ = recorded(name, t.record())?
+        persist_table(mut db, t)?
+    }
+    save(mut db, c, outbox)?
+}
+
+priv fn replay_batch(
+    mut db: pi.sqlite.Connection, mut catalog: Map<str, Table>, meta: Meta, entries: Vec<std.json.Value>,
+) -> Meta needs { std.sys.Fs } fails { pi.core.Error } {
+    let next = meta
+    for entry in entries {
+        closed(entry, ["seq","nextId","writes"])?
+        let seq = integer(entry, "seq")?
+        let next_id = integer(entry, "nextId", 2)?
+        let writes = pi.field(entry, "writes")
+        if seq != next.seq + 1 || next_id < next.next_id || !writes.is_array() { fail conflict("Noncontiguous commit at $seq") }
+        let c = Commit { seq, next_id, writes: pi.items(writes).to_vec() }
+        replay_commit(mut db, mut catalog, c, meta.outbox)?
+        next.seq = seq
+        next.next_id = next_id
+    }
+    db.script("COMMIT")?
+    next
+}
+
+/// Apply a contiguous outbox page to an offline replica. Reject the entire page on any divergence.
+pub fn Store.replay(mut s: Store, entries: Vec<std.json.Value>) needs { std.sys.Fs } fails { pi.core.Error } {
+    if s.claims.len() != 0 || s.reads.len() != 0 || s.caches.len() != 0 || s.read_only { fail conflict("Replay requires an idle writable replica") }
+    if entries.is_empty() { return }
+    let catalog = s.catalog.clone()
+    s.db.script("BEGIN IMMEDIATE")?
+    match try replay_batch(mut s.db, mut catalog, s.meta, entries) {
+        .Ok(meta) => { s.catalog = move catalog; s.meta = meta }
+        .Err(e) => fail rollback(mut s.db, e)
+    }
+}

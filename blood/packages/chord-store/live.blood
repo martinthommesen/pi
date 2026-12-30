@@ -1,0 +1,127 @@
+// A commit evaluates affected reads while the new rows are visible inside its transaction.
+// Only the values of a successful commit enter the graph.
+namespace pi.store
+
+pub enum Read {
+    Page { query: Query, limit: u64 },
+    Count { query: Query },
+    Document { address: Address, absent: std.json.Value },
+}
+
+priv struct Binding {
+    read: Read,
+    dependencies: Vec<str>,
+    id: u64 = 0,
+}
+
+priv struct Refresh {
+    writes: Vec<pi.state.Write> = [],
+    ids: Vec<(u64, u64)> = [],
+    runs: u64 = 0,
+    skipped: u64 = 0,
+}
+
+@derive(Copy)
+pub struct ReadCounts {
+    runs: u64 = 0,
+    skipped: u64 = 0,
+}
+
+priv fn dependencies(node: std.json.Value, mut tables: Vec<str>) {
+    if pi.has(node, "exists") {
+        let args = pi.field(node, "exists")
+        let parts = pi.items(args)
+        if parts.len == 3 {
+            tables.push(parts[0].as_str() ?? "")
+            dependencies(parts[2], mut tables)
+        }
+    } else if pi.has(node, "not") { dependencies(pi.field(node, "not"), mut tables) }
+    else {
+        for op in ["and", "or"] { for item in pi.items(pi.field(node, op)) { dependencies(item, mut tables) } }
+    }
+}
+
+priv fn evaluate(mut db: pi.sqlite.Connection, catalog: Map<str, Table>, read: Read)
+    -> (std.json.Value, u64) needs { std.sys.Fs } fails { pi.core.Error }
+{
+    match read {
+        .Count(q) => (pi.number(count(mut db, catalog, q)?), 0)
+        .Page { query, limit } => (pi.field(page(mut db, catalog, query, limit, "")?, "items"), 0)
+        .Document { address, absent } => {
+            let current = find(mut db, address, MAX)?
+            if current.is_null() { return (absent.clone(), 0) }
+            (pi.field(load(mut db, current, MAX)?, "value"), pi.count(current, "id"))
+        }
+    }
+}
+
+/// Register a watch of a page, count or document. Its initial value and subscription have no gap.
+pub fn Store.watch(mut s: Store, move read: Read) -> u64 needs { std.sys.Fs } fails { pi.core.Error } {
+    let (value, id) = evaluate(mut s.db, s.catalog, read)?
+    let tables = Vec.new<str>()
+    match read {
+        .Page { query, .. } => { tables.push(query.table.clone()); dependencies(query.filter, mut tables) }
+        .Count(q) => { tables.push(q.table.clone()); dependencies(q.filter, mut tables) }
+        .Document { .. } => ()
+    }
+    let source = s.graph.writable(move value)
+    let key = s.graph.watch(source)?
+    s.handles.insert(key, source)
+    s.reads.insert(source, Binding { read, dependencies: tables, id })
+    s.read_counts.runs += 1
+    key
+}
+
+pub fn Store.next_call(mut s: Store, key: u64) -> Option<pi.state.Delivery> fails { pi.core.Error } {
+    s.graph.next_call(key)?
+}
+
+pub fn Store.stop(mut s: Store, key: u64) {
+    if s.handles.remove(key) is .Some(source) {
+        s.graph.stop(key)
+        s.graph.release(source)
+        let _ = s.reads.remove(source)
+    }
+}
+
+priv fn stage_reads(mut s: Store, c: Commit) -> Refresh needs { std.sys.Fs } fails { pi.core.Error } {
+    let changes = Refresh {}
+    if s.reads.len() == 0 { return changes }
+    let touched = Set.new<str>()
+    let ids = Set.new<u64>()
+    let created = Vec.new<Address>()
+    for w in c.writes {
+        if pi.has(w, "table") { touched.insert(pi.text(w, "table")) }
+        if pi.text(w, "kind") == "document.create" { created.push(address(pi.field(w, "record"))?) }
+        else if pi.has(w, "id") { ids.insert(pi.count(w, "id")) }
+    }
+    for source in s.reads.keys() {
+        let .Some(binding) = s.reads.get_view(source) else { continue }
+        let affects = if binding.read is .Document { address: a, .. } {
+            ids.contains(binding.id) || created.contains(a)
+        } else {
+            for name in binding.dependencies { if touched.contains(name) { break true } } else { false }
+        }
+        if !affects { changes.skipped += 1; continue }
+        let (value, id) = evaluate(mut s.db, s.catalog, binding.read)?
+        changes.runs += 1
+        let retired = binding.id != 0 && binding.id != id
+        if id != binding.id { changes.ids.push((source, id)) }
+        if retired { changes.writes.push(pi.state.retire(source, move value)) }
+        else { changes.writes.push(pi.state.set(source, move value)) }
+    }
+    changes
+}
+
+priv fn adopt_reads(mut s: Store, move changes: Refresh) fails { pi.core.Error } {
+    s.read_counts.runs += changes.runs
+    s.read_counts.skipped += changes.skipped
+    let Refresh { ids, writes, .. } = move changes
+    for pair in ids {
+        if s.reads.remove(pair.0) is .Some(binding) {
+            binding.id = pair.1
+            s.reads.insert(pair.0, binding)
+        }
+    }
+    s.graph.commit(move writes)?
+}

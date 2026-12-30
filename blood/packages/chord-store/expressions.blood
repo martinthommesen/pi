@@ -1,0 +1,117 @@
+// Expressions are evaluated against the entire old row, never a partially applied patch.
+namespace pi.store
+
+pub fn update_where(table: str, move filter: std.json.Value, move patch: std.json.Value) -> std.json.Value {
+    pi.obj([("kind", .Str("updateWhere")), ("table", .Str(table.clone())), ("where", filter), ("set", patch)])
+}
+
+pub fn delete_where(table: str, move filter: std.json.Value) -> std.json.Value {
+    pi.obj([("kind", .Str("deleteWhere")), ("table", .Str(table.clone())), ("where", filter)])
+}
+
+priv fn expression(
+    t: Table, node: std.json.Value, kind: str, mut params: Vec<std.json.Value>, mut budget: u64, depth: u64 = 0,
+) -> str fails { pi.core.Error } {
+    if depth > 32 || budget == 0 { fail invalid("Expression too complex") }
+    budget -= 1
+    if node.is_null() { return "NULL" }
+    if kind == "json" {
+        let value = if pi.has(node, "json") && pi.keys(node).len == 1 { pi.field(node, "json") } else { node.clone() }
+        params.push(.Str(value.encode()))
+        return "?"
+    }
+    if !node.is_object() {
+        scalar(kind, node, "expression")?
+        params.push(node.clone())
+        return "?"
+    }
+    if pi.keys(node).len != 1 { fail invalid("Expected one expression operation") }
+    let op = pi.keys(node)[0].clone()
+    let arg = pi.field(node, op)
+    if op == "col" {
+        let name = arg.as_str() ?? ""
+        if column(t, name)? != kind { fail invalid("Wrong column type for $name") }
+        return "r0.${quote(name)}"
+    }
+    let args = pi.items(arg)
+    let arity = if op == "when" || op == "replacePrefix" { 3u64 } else { 2u64 }
+    if args.len != arity { fail invalid("Invalid arguments to $op") }
+    if op == "when" {
+        let predicate = condition(Map.new<str, Table>(), t, args[0], mut params)?
+        let yes = expression(t, args[1], kind, mut params, mut budget, depth + 1)?
+        let no = expression(t, args[2], kind, mut params, mut budget, depth + 1)?
+        return "(CASE WHEN $predicate THEN $yes ELSE $no END)"
+    }
+    let a = expression(t, args[0], kind, mut params, mut budget, depth + 1)?
+    if op == "replacePrefix" {
+        if kind != "str" { fail invalid("replacePrefix requires string arguments") }
+        scalar("str", args[1], "prefix")?
+        scalar("str", args[2], "replacement")?
+        params.push(args[1].clone())
+        params.push(args[1].clone())
+        params.push(args[2].clone())
+        let b = expression(t, args[0], kind, mut params, mut budget, depth + 1)?
+        params.push(args[1].clone())
+        let c = expression(t, args[0], kind, mut params, mut budget, depth + 1)?
+        return "(CASE WHEN substr($a,1,length(?))=? THEN ? || substr($b,length(?)+1) ELSE $c END)"
+    }
+    let b = expression(t, args[1], kind, mut params, mut budget, depth + 1)?
+    match op {
+        "concat" => {
+            if kind != "str" { fail invalid("concat requires string arguments") }
+            "($a || $b)"
+        }
+        "add" | "sub" => {
+            if kind != "int" && kind != "num" { fail invalid("Expected numeric column") }
+            if op == "add" { "($a + $b)" } else { "($a - $b)" }
+        }
+        "min" | "max" | "coalesce" => "$op($a,$b)"
+        _ => fail invalid("Unknown expression operator $op")
+    }
+}
+
+priv fn row_key(t: Table, raw: std.json.Value) -> std.json.Value {
+    let key = Vec.new<(str, std.json.Value)>()
+    for k in t.key { key.push((k.clone(), pi.field(raw, k))) }
+    pi.obj(move key)
+}
+
+priv fn affected(
+    mut db: pi.sqlite.Connection, t: Table, w: std.json.Value, mut c: Commit,
+) -> u64 needs { std.sys.Fs } fails { pi.core.Error } {
+    let op = pi.text(w, "kind")
+    let deleting = op == "deleteWhere"
+    let patch = pi.field(w, "set")
+    let params = Vec.new<std.json.Value>()
+    let sql = "SELECT r0.*"
+    if !deleting {
+        closed(patch, pi.keys(t.columns).to_vec())?
+        let budget = 512u64
+        for k in pi.keys(patch) {
+            if t.key.contains(k) { fail invalid("Cannot change key column $k") }
+            let kind = pi.text(pi.field(t.columns, k), "type")
+            let expr = expression(t, pi.field(patch, k), kind, mut params, mut budget)?
+            sql.push(", $expr AS ${quote("$$set$k")}")
+        }
+    }
+    sql.push(" FROM ${quote(t.name)} AS r0")
+    if op == "update" { sql.push(" WHERE ${equal_terms(t, pi.field(w, "key"), mut params)?}") }
+    else if !pi.field(w, "where").is_null() {
+        sql.push(" WHERE ${condition(Map.new<str, Table>(), t, pi.field(w, "where"), mut params)?}")
+    }
+    let rows = db.rows(sql, params)?
+    for raw in rows {
+        if deleting { c.writes.push(remove_row(mut db, t, row_key(t, raw))?); continue }
+        let cells = Vec.new<(str, std.json.Value)>()
+        for k in pi.keys(patch) {
+            let next = pi.field(raw, "$$set$k")
+            if pi.text(pi.field(t.columns, k), "type") == "json" && !next.is_null() {
+                cells.push((version_col(k), pi.field(pi.field(t.columns, k), "version")))
+            }
+            cells.push((k.clone(), next))
+        }
+        let v = decode(t, pi.extend(raw.clone(), move cells))?
+        c.writes.push(put_row(mut db, t, v)?)
+    }
+    rows.len()
+}

@@ -1,0 +1,109 @@
+namespace pi.store
+
+pub struct Migration {
+    renames: std.json.Value = .Null,
+    // Receives the old row and its eager version. Returns the new fields to merge before dropped columns disappear.
+    rows: Option<fn(move std.json.Value, u64) -> Result<std.json.Value, pi.core.Error>> = .None,
+}
+
+priv fn change_schema(t: Table, move edit: std.json.Value) -> std.json.Value {
+    pi.obj([("kind", .Str("alter")), ("table", .Str(t.name.clone())), ("version", pi.number(t.version)), ("edit", edit)])
+}
+
+priv fn plan_schema(old: Table, t: Table, m: Migration) -> Vec<std.json.Value> fails { pi.core.Error } {
+    if old.migrating {
+        if t.version != old.version || t.fingerprint != old.fingerprint || m.rows.is_none() { fail conflict("Inconsistent migration target") }
+    } else if t.version != old.version + 1 { fail conflict("Table versions must be contiguous") }
+    let writes = Vec.new<std.json.Value>()
+    for index in pi.keys(old.indexes) {
+        writes.push(pi.obj([("kind", .Str("dropIndex")), ("table", .Str(t.name.clone())), ("name", .Str(index.clone()))]))
+    }
+    if !m.renames.is_null() { closed(m.renames, pi.keys(old.columns).to_vec())? }
+    let retained = Set.new<str>()
+    let drops = Vec.new<std.json.Value>()
+    for k in pi.keys(old.columns) {
+        let next = if pi.has(m.renames, k) { string(m.renames, k)? } else { k.clone() }
+        if k != next {
+            if !pi.has(t.columns, next) || pi.has(old.columns, next) || retained.contains(next) { fail invalid("Invalid rename $k to $next") }
+            writes.push(change_schema(t, pi.obj([("kind", .Str("rename")), ("from", .Str(k.clone())), ("to", .Str(next.clone()))])))
+        }
+        if !pi.has(t.columns, next) {
+            drops.push(change_schema(t, pi.obj([("kind", .Str("drop")), ("name", .Str(next))])))
+            continue
+        }
+        let before = pi.field(old.columns, k)
+        let after = pi.field(t.columns, next)
+        if !pi.schema.equal(before, after) {
+            if pi.text(before, "type") != "json" || pi.text(after, "type") != "json" { fail invalid("Cannot change column $k in place") }
+            writes.push(change_schema(t, pi.obj([("kind", .Str("json")), ("name", .Str(next.clone())), ("column", after)])))
+        }
+        retained.insert(next)
+    }
+    for k in pi.keys(t.columns) {
+        if !retained.contains(k) {
+            let col = pi.field(t.columns, k)
+            if !pi.flag(col, "optional") && !pi.has(col, "default") { fail invalid("New column $k requires a default or optional") }
+            writes.push(change_schema(t, pi.obj([("kind", .Str("add")), ("name", .Str(k.clone())), ("column", col)])))
+        }
+    }
+    writes.append_cloned(drops)
+    writes.push(definition(t))
+    for name in pi.keys(t.indexes) { writes.push(index_write(t, name)) }
+    writes
+}
+
+priv fn migrate_row(t: Table, old: std.json.Value, patch: std.json.Value, renames: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    closed(patch, pi.keys(t.columns).to_vec())?
+    let cells = Vec.new<(str, std.json.Value)>()
+    for k in pi.keys(old) {
+        let field = pi.text(renames, k, k)
+        if pi.has(t.columns, field) && !pi.has(patch, field) { cells.push((field, pi.field(old, k))) }
+    }
+    for k in pi.keys(patch) {
+        if t.key.contains(k) { fail invalid("Migration cannot change primary keys") }
+        let v = pi.field(patch, k)
+        if !v.is_null() { cells.push((k.clone(), v)) }
+    }
+    pi.obj(move cells)
+}
+
+priv fn apply_migration(
+    mut s: Store, old: Table, t: Table, m: Migration, mut c: Commit,
+) needs { std.sys.Fs } fails { pi.core.Error } {
+    let data = if m.rows.is_some() {
+        s.db.rows("SELECT * FROM ${quote(t.name)} WHERE \"$$v\"<? ORDER BY ${identifiers(old.key)}", [pi.number(t.version)])?
+    } else { Vec.new<std.json.Value>() }
+    let temp = Map.new<str, Table>()
+    temp.insert(t.name.clone(), old.clone())
+    for w in c.writes { schema_write(mut s.db, mut temp, t.name, w)? }
+    if m.rows is .Some(f) {
+        for raw in data {
+            let value = decode(old, raw, true)?
+            let patch = match f(value.clone(), integer(raw, "$$v")?) { .Ok(changes) => changes, .Err(e) => fail e }
+            let row = migrate_row(t, value, patch, m.renames)?
+            c.writes.push(put_row(mut s.db, t, row)?)
+        }
+    }
+    persist_table(mut s.db, t)?
+    finish(mut s, c)?
+}
+
+/// Eagerly migrate an idle table in one transaction, or resume the unstamped rows of an imported migration.
+pub fn Store.evolve(mut s: Store, move t: Table, m: Migration = Migration {})
+    -> u64 needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let name = t.name.clone()
+    let .Some(old) = s.catalog.lookup(name) else { fail invalid("Unknown table $name") }
+    for id in s.reads.keys() {
+        if s.reads.get_view(id) is .Some(read) && read.dependencies.contains(name) { fail conflict("Stop readers before migrating $name") }
+    }
+    for id in s.caches.keys() {
+        if s.caches.get_view(id) is .Some(cache) && cache.table == name { fail conflict("Release cache before migrating $name") }
+    }
+    let plan = plan_schema(old, t, m)?
+    let c = begin(mut s)?
+    c.writes = move plan
+    if (try apply_migration(mut s, old, t, m, mut c)) is .Err(e) { fail rollback(mut s.db, e) }
+    s.catalog.insert(name, t)
+    c.seq
+}

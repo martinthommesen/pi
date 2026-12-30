@@ -102,7 +102,7 @@ priv fn import_parts(
 }
 
 pub fn Store.restore(mut s: Store, parts: Vec<std.json.Value>) needs { std.sys.Fs } fails { pi.core.Error } {
-    if s.meta.seq != 0 || s.meta.next_id != 2 || s.catalog.len() != 0 { fail conflict("Restore requires an empty store") }
+    if s.read_only || s.claims.len() > 0 || s.reads.len() > 0 || s.meta.seq != 0 || s.meta.next_id != 2 || s.catalog.len() != 0 { fail conflict("Restore requires an empty store") }
     let catalog = Map.new<str, Table>()
     s.db.script("BEGIN IMMEDIATE")?
     match try import_parts(mut s.db, parts, mut catalog, s.meta.outbox) {

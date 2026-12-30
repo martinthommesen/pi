@@ -12,6 +12,14 @@ pub linear struct Store {
     priv db: pi.sqlite.Connection,
     meta: Meta,
     read_only: bool = false,
+    read_counts: ReadCounts = ReadCounts {},
+    priv graph: pi.state.Graph = pi.state.Graph.new(),
+    priv reads: Map<u64, Binding> = Map.new<u64, Binding>(),
+    priv handles: Map<u64, u64> = Map.new<u64, u64>(),
+    priv caches: Map<u64, Cache> = Map.new<u64, Cache>(),
+    priv next_cache: u64 = 1,
+    priv claims: Map<str, (u64, str)> = Map.new<str, (u64, str)>(),
+    priv next_claim: u64 = 1,
     priv catalog: Map<str, Table> = Map.new<str, Table>(),
 }
 

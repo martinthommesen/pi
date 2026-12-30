@@ -1,0 +1,166 @@
+namespace pi.store
+
+/// Synchronous secondary indexes. A path is filed at each slash boundary and at its entire value.
+pub struct Index {
+    name: str,
+    equals: Vec<str> = [],
+    prefix: str = "",
+    order: Vec<str> = [],
+    desc: bool = false,
+    filter: std.json.Value = .Null,
+}
+
+priv struct Buckets {
+    spec: Index,
+    bins: Map<str, Vec<str>> = Map.new<str, Vec<str>>(),
+}
+
+pub struct Cache {
+    table: str,
+    priv primary: Vec<str>,
+    priv filter: std.json.Value,
+    priv rows: Map<str, std.json.Value> = Map.new<str, std.json.Value>(),
+    priv indexes: Map<str, Buckets> = Map.new<str, Buckets>(),
+    revision: u64 = 0,
+}
+
+priv fn admits(row: std.json.Value, where: std.json.Value) -> bool {
+    for k in pi.keys(where) {
+        if !pi.has(row, k) || !pi.schema.equal(pi.field(row, k), pi.field(where, k)) { return false }
+    }
+    true
+}
+
+priv fn route(keys: Vec<str>, row: std.json.Value, suffix: Option<str> = .None) -> str {
+    let values = Vec.new<std.json.Value>()
+    for k in keys { values.push(pi.field(row, k)) }
+    if suffix is .Some(s) { values.push(.Str(s.clone())) }
+    pi.array(move values).encode()
+}
+
+priv fn routes(spec: Index, row: std.json.Value) -> Vec<str> {
+    if !admits(row, spec.filter) { return [] }
+    if spec.prefix.is_empty() { return [route(spec.equals, row)] }
+    let path = pi.text(row, spec.prefix)
+    let keys = Vec.new<str>()
+    for i in 0..path.len {
+        if path.byte(i) == 47 { keys.push(route(spec.equals, row, .Some(path[0..i + 1].clone()))) }
+    }
+    if !path.ends_with("/") { keys.push(route(spec.equals, row, .Some(path))) }
+    keys
+}
+
+priv fn file(mut cache: Cache, key: str, row: std.json.Value, added: bool) {
+    for name in cache.indexes.keys() {
+        let .Some(index) = cache.indexes.remove(name) else { continue }
+        for k in routes(index.spec, row) {
+            let items = index.bins.remove(k) ?? []
+            if added { items.push(key.clone()) }
+            else { items.retain(|id: str| -> bool { id != key }) }
+            if !items.is_empty() { index.bins.insert(k.clone(), items) }
+        }
+        cache.indexes.insert(name.clone(), index)
+    }
+}
+
+priv fn revise(mut cache: Cache, row: std.json.Value, put: bool) {
+    let key = route(cache.primary, row)
+    if cache.rows.remove(key) is .Some(old) { file(mut cache, key, old, false) }
+    if put && admits(row, cache.filter) {
+        file(mut cache, key, row, true)
+        cache.rows.insert(key, row.clone())
+    }
+}
+
+pub fn Cache.size(cache: Cache) -> u64 { cache.rows.len() }
+
+pub fn Cache.get(cache: Cache, key: std.json.Value) -> Option<std.json.Value> {
+    cache.rows.lookup(route(cache.primary, key))
+}
+
+priv fn compare_rows(left: std.json.Value, right: std.json.Value, order: Vec<str>) -> std.Ordering {
+    for k in order {
+        let a = pi.field(left, k)
+        let b = pi.field(right, k)
+        let sign = if a.as_str() is .Some(s) { s.cmp(b.as_str() ?? "") } else { (a.as_i64() ?? 0).cmp(b.as_i64() ?? 0) }
+        if sign != .Equal { return sign }
+    }
+    .Equal
+}
+
+pub fn Cache.select(cache: Cache, name: str = "", values: Vec<std.json.Value> = [])
+    -> Vec<std.json.Value> fails { pi.core.Error }
+{
+    let order = Vec.new<str>()
+    let desc = false
+    let keys = if name.is_empty() { cache.rows.keys() } else {
+        let .Some(index) = cache.indexes.get_view(name) else { fail invalid("Unknown index $name") }
+        let arity = index.spec.equals.len() + if index.spec.prefix.is_empty() { 0u64 } else { 1u64 }
+        if arity != values.len() { fail invalid("Invalid index parameters") }
+        order = index.spec.order.clone()
+        desc = index.spec.desc
+        index.bins.lookup(pi.array(values.clone()).encode()) ?? []
+    }
+    order.append_cloned(cache.primary)
+    let result = Vec.new<std.json.Value>()
+    for k in keys { if cache.rows.lookup(k) is .Some(row) { result.push(row) } }
+    result.sort_by { a, b => if desc { compare_rows(b, a, order) } else { compare_rows(a, b, order) } }
+    result
+}
+
+priv fn check_filter(t: Table, filter: std.json.Value) fails { pi.core.Error } {
+    if !filter.is_null() && !filter.is_object() { fail invalid("Expected equality conditions") }
+    for k in pi.keys(filter) { scalar(column(t, k)?, pi.field(filter, k), k)? }
+}
+
+/// Fill an indexed local cache. Subsequent successful commits keep each bucket current.
+pub fn Store.cache(mut s: Store, name: str, specs: Vec<Index>, filter: std.json.Value = .Null)
+    -> u64 needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let .Some(t) = s.catalog.get_view(name) else { fail invalid("Unknown table $name") }
+    check_filter(t, filter)?
+    let cache = Cache { table: name.clone(), primary: t.key.clone(), filter: filter.clone(), revision: s.meta.seq }
+    for spec in specs {
+        if spec.name.is_empty() || cache.indexes.contains(spec.name) { fail invalid("Missing or duplicate cache index") }
+        check_filter(t, spec.filter)?
+        if !spec.equals.is_empty() { let _ = fields(t.columns, pi.strings(spec.equals), true)? }
+        if !spec.prefix.is_empty() && column(t, spec.prefix)? != "str" { fail invalid("Prefix column must be a string") }
+        if !spec.order.is_empty() {
+            let _ = fields(t.columns, pi.strings(spec.order), false)?
+            let ordered_keys = spec.equals.clone()
+            ordered_keys.append_cloned(spec.order)
+            if !indexed(t, ordered_keys) { fail invalid("Ordered cache requires a matching table index") }
+        }
+        cache.indexes.insert(spec.name.clone(), Buckets { spec: spec.clone() })
+    }
+    for raw in s.db.rows("SELECT * FROM ${quote(name)} ORDER BY ${identifiers(t.key)}")? {
+        revise(mut cache, decode(t, raw)?, true)
+    }
+    let key = s.next_cache
+    s.next_cache += 1
+    s.caches.insert(key, cache)
+    key
+}
+
+pub fn Store.cached(s: Store, key: u64) -> view Cache from { s } fails { pi.core.Error } {
+    let .Some(c) = s.caches.get_view(key) else { fail invalid("Unknown cache") }
+    c
+}
+
+pub fn Store.uncache(mut s: Store, key: u64) { let _ = s.caches.remove(key) }
+
+priv fn adopt_caches(mut s: Store, commit: Commit) {
+    for id in s.caches.keys() {
+        let .Some(cache) = s.caches.remove(id) else { continue }
+        for w in commit.writes {
+            if pi.text(w, "table") != cache.table { continue }
+            match pi.text(w, "kind") {
+                "put" => revise(mut cache, pi.field(w, "row"), true)
+                "delete" => revise(mut cache, pi.field(w, "key"), false)
+                _ => continue
+            }
+            cache.revision = commit.seq
+        }
+        s.caches.insert(id, cache)
+    }
+}

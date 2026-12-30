@@ -1,0 +1,26 @@
+namespace pi.store
+
+test "bulk expressions apply to old rows, use bound strings and restore caches on failure" {
+    provide { std.sys.Host } {
+        let s = open()?
+        defer Store.close(move s)
+        let name = "pi.notes:edits"
+        let _ = s.prepare(sample()?)?
+        let _ = s.commit([put(name, edit("a", 2)), put(name, edit("b", 5)), put(name, edit("c", 3))])?
+        let idx = s.cache(name, [Index { name: "status", equals: ["done"] }])?
+        let patch = json(r#"{
+            "at":{"add":[{"col":"at"},3]},
+            "path":{"replacePrefix":[{"col":"path"},"src/","test's/"]},
+            "done":{"when":[{"lt":["at",3]},true,false]},
+            "meta":{"json":{"size":7}}
+        }"#)?
+        let c = s.commit([update_where(name, json(r#"{"lt":["at",5]}"#)?, patch)])?
+        assert c.writes.len() == 2
+        let items = s.cached(idx)?.select("status", [.Bool(true)])?
+        assert items.len() == 1 && pi.text(items[0], "path") == "test's/a" && pi.count(items[0], "at") == 5
+        assert pi.count(pi.field(items[0], "meta"), "size") == 7
+        assert (try s.commit([update_where(name, .Null, json(r#"{"id":"no"}"#)?)])).is_err()
+        let deletes = s.commit([delete_where(name, json(r#"{"prefix":["path","test's"]}"#)?)])?
+        assert deletes.writes.len() == 2 && s.cached(idx)?.size() == 1
+    }
+}

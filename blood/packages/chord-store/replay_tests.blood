@@ -1,0 +1,30 @@
+namespace pi.store
+
+test "replay accepts a complete outbox from an empty database and rolls back a divergent last operation" {
+    provide { std.sys.Host } {
+        let s = open(":memory:", .Some(true))?
+        defer Store.close(move s)
+        let backup = open(":memory:", .Some(true))?
+        defer Store.close(move backup)
+        let _ = s.prepare(sample()?)?
+        let name = "pi.notes:edits"
+        let d = notes()?
+        let first = d.initial_draft("pi.notes", "a")?
+        let _ = s.commit([put(name, edit("a", 3)), first.save(d)?])?
+        let next = s.draft(d, "pi.notes", "a")?
+        next.value = pi.obj([("body", .Str("changed"))])
+        let _ = s.commit([put(name, edit("b", 4)), next.save(d)?])?
+        let finish = s.draft(d, "pi.notes", "a")?
+        let _ = s.commit([finish.retire(), remove(name, pi.obj([("id", .Str("a"))]))])?
+        let page = s.outbox(0, 20)?
+        let bad = page.clone()
+        let last = pi.extend(remove(name, pi.obj([("id", .Str("missing"))])), [("count", pi.number(1))])
+        bad[3] = pi.extend(page[3].clone(), [("writes", pi.array([last]))])
+        assert (try backup.replay(bad)).is_err()
+        assert backup.meta.seq == 0 && backup.names().is_empty() && backup.outbox(0, 5)?.is_empty()
+        backup.replay(page)?
+        assert (try backup.replay(page)).is_err()
+        assert backup.outbox(0, 20)? == page
+        assert pi.schema.equal(pi.array(backup.archive()?), pi.array(s.archive()?))
+    }
+}

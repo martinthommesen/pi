@@ -42,6 +42,7 @@ test "history and retirement fence stale drafts, checkpoints and table changes s
         assert pi.count(s.find(new.address, 4)?, "id") == 2 && pi.count(s.find(new.address)?, "id") == 3
         assert pi.field(s.content(2, 2)?, "value") == new.value
         assert s.keys("pi.notes", "chord", "notes")? == ["k"]
+        assert s.records("pi.notes", "chord")?.len() == 1 && s.records("pi.notes", "chord", 3)?.is_empty()
         let d2 = notes("rewindable", 2)?
         assert (try s.draft(d2, "pi.notes", "k")).is_err()
         d2.migrate = .Some(upgrade)

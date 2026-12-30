@@ -54,6 +54,20 @@ it("opens Pi's SQLite store and restores all archive parts including an interrup
 	}
 }, 120_000);
 
+it("replays Pi’s outbox with schema changes, row stamps, document updates and a retirement", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "pi-chord-replay-"));
+	const source = await archiveStore({ outbox: true });
+	try {
+		const path = join(dir, "replica.db");
+		const commits = await source.outbox!.read(0, 500, context);
+		expect(JSON.parse(run("store", path, JSON.stringify([{ method: "replay", commits }])))).toEqual([source.lastSeq]);
+		expect(read(path)).toEqual(await exported(source));
+	} finally {
+		await source.close(context);
+		await rm(dir, { recursive: true, force: true });
+	}
+}, 120_000);
+
 it("Pi accepts native fingerprints, versioned cells, page cursors and a fresh archive", async () => {
 	const dir = await mkdtemp(join(tmpdir(), "pi-chord-writer-"));
 	try {

@@ -1,0 +1,114 @@
+// Schema writes carry data, never SQL. Rebuild the catalog in the transaction before publishing it.
+namespace pi.store
+
+priv fn rename_columns(names: Vec<str>, from: str, to: str) -> Vec<str> {
+    let result = Vec.new<str>()
+    for n in names { result.push(if n == from { to.clone() } else { n.clone() }) }
+    result
+}
+
+priv fn rename(mut db: pi.sqlite.Connection, mut t: Table, from: str, to: str) needs { std.sys.Fs } fails { pi.core.Error } {
+    if !valid_id(to) || !pi.has(t.columns, from) || pi.has(t.columns, to) { fail invalid("Invalid column rename") }
+    let fields = Vec.new<(str, std.json.Value)>()
+    for k in pi.keys(t.columns) { fields.push((if k == from { to.clone() } else { k.clone() }, pi.field(t.columns, k))) }
+    let indexes = Vec.new<(str, std.json.Value)>()
+    for k in pi.keys(t.indexes) {
+        let next = rename_columns(pi.string_list(pi.field(t.indexes, k)), from, to)
+        indexes.push((k.clone(), pi.strings(next)))
+    }
+    let sql = "ALTER TABLE ${quote(t.name)} RENAME COLUMN"
+    db.script("$sql ${quote(from)} TO ${quote(to)}")?
+    if pi.text(pi.field(t.columns, from), "type") == "json" {
+        db.script("$sql ${quote(version_col(from))} TO ${quote(version_col(to))}")?
+    }
+    t.key = rename_columns(t.key, from, to)
+    t.columns = pi.obj(move fields)
+    t.indexes = pi.obj(move indexes)
+}
+
+priv fn alter(mut db: pi.sqlite.Connection, mut t: Table, edit: std.json.Value) needs { std.sys.Fs } fails { pi.core.Error } {
+    let op = string(edit, "kind")?
+    if op == "rename" {
+        closed(edit, ["kind", "from", "to"])?
+        rename(mut db, mut t, string(edit, "from")?, string(edit, "to")?)?
+        return
+    }
+    let k = string(edit, "name")?
+    if !valid_id(k) { fail invalid("Invalid column name $k") }
+    let old = pi.field(t.columns, k)
+    let sql = "ALTER TABLE ${quote(t.name)}"
+    if op == "drop" {
+        closed(edit, ["kind","name"])?
+        if old.is_null() || t.key.contains(k) { fail invalid("Cannot drop $k") }
+        for index in pi.keys(t.indexes) {
+            if pi.string_list(pi.field(t.indexes, index)).contains(k) { fail invalid("Column $k is still indexed") }
+        }
+        db.script("$sql DROP COLUMN ${quote(k)}")?
+        if pi.text(old, "type") == "json" { db.script("$sql DROP COLUMN ${quote(version_col(k))}")? }
+        t.columns = pi.without(t.columns, [k.clone()])
+        return
+    }
+    closed(edit, ["kind","name","column"])?
+    let col = pi.field(edit, "column")
+    if op == "json" {
+        if pi.text(old, "type") != "json" || pi.text(col, "type") != "json" || pi.flag(old, "optional") != pi.flag(col, "optional") ||
+            pi.count(col, "version") <= pi.count(old, "version") { fail invalid("Invalid JSON upgrade for $k") }
+    } else if op != "add" || !old.is_null() { fail invalid("Invalid add for $k") }
+    let cols = pi.extend(t.columns.clone(), [(k.clone(), col.clone())])
+    let valid = build(t.name, pi.extend(t.record(), [("columns", cols)]), true)?
+    if op == "add" {
+        for part in column_sql(k, col) { db.script("$sql ADD COLUMN $part")? }
+    }
+    t.columns = valid.columns.clone()
+}
+
+priv fn table_write(
+    mut db: pi.sqlite.Connection, mut catalog: Map<str, Table>, name: str, w: std.json.Value,
+) needs { std.sys.Fs } fails { pi.core.Error } {
+    closed(w, ["kind","table","version","state","key","columns","fingerprint"])?
+    let old = catalog.remove(name)
+    let indexes = if old is .Some(t) { t.indexes.clone() } else { pi.obj([]) }
+    let data = pi.extend(pi.without(w, ["kind"]), [("indexes", indexes.clone())])
+    let t = build(name, data, true)?
+    t.indexes = move indexes
+    t.migrating = pi.text(w, "state") == "migrating"
+    if !t.migrating && pi.text(w, "state") != "ready" { fail invalid("Invalid table state") }
+    t.fingerprint = string(w, "fingerprint")?
+    if old is .Some(prior) {
+        if t.version < prior.version || t.version > prior.version + 1 || !pi.schema.equal(prior.columns, t.columns) || t.key != prior.key {
+            fail conflict("Inconsistent table history for $name")
+        }
+    } else { db.script(create_sql(t))? }
+    catalog.insert(name.clone(), t)
+}
+
+priv fn schema_write(
+    mut db: pi.sqlite.Connection, mut catalog: Map<str, Table>, name: str, w: std.json.Value,
+) needs { std.sys.Fs } fails { pi.core.Error } {
+    let op = pi.text(w, "kind")
+    if op == "table" { table_write(mut db, mut catalog, name, w)?; return }
+    let .Some(t) = catalog.remove(name) else { fail invalid("Unknown table $name") }
+    if op == "alter" {
+        closed(w, ["kind","table","version","edit"])?
+        let v = integer(w, "version")?
+        if v != t.version + 1 && !(t.migrating && v == t.version) { fail invalid("Inconsistent version for $name") }
+        alter(mut db, mut t, pi.field(w, "edit"))?
+    } else {
+        let index = string(w, "name")?
+        if !valid_id(index, true) { fail invalid("Invalid index $index") }
+        if op == "index" {
+            closed(w, ["kind","table","name","columns"])?
+            let cols = pi.field(w, "columns")
+            let _ = fields(t.columns, cols, true)?
+            if pi.has(t.indexes, index) { fail invalid("Duplicate index $index") }
+            t.indexes = pi.extend(t.indexes.clone(), [(index.clone(), cols)])
+            db.script(index_sql(t, index))?
+        } else if op == "dropIndex" {
+            closed(w, ["kind","table","name"])?
+            if !pi.has(t.indexes, index) { fail invalid("Missing index $index") }
+            db.script("DROP INDEX ${quote("$name:$index")}")?
+            t.indexes = pi.without(t.indexes, [index.clone()])
+        } else { fail invalid("Unknown schema operation $op") }
+    }
+    catalog.insert(name.clone(), t)
+}

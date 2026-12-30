@@ -30,10 +30,13 @@ priv fn save(mut db: pi.sqlite.Connection, c: Commit, outbox: bool) needs { std.
 }
 
 priv fn finish(mut s: Store, c: Commit) needs { std.sys.Fs } fails { pi.core.Error } {
+    let changes = stage_reads(mut s, c)?
     save(mut s.db, c, s.meta.outbox)?
     s.db.script("COMMIT")?
     s.meta.seq = c.seq
     s.meta.next_id = c.next_id
+    adopt_caches(mut s, c)
+    adopt_reads(mut s, move changes)?
 }
 
 priv fn rollback(mut db: pi.sqlite.Connection, e: pi.core.Error) -> pi.core.Error needs { std.sys.Fs } {
@@ -85,17 +88,6 @@ priv fn remove_row(mut db: pi.sqlite.Connection, t: Table, key: std.json.Value)
     pi.extend(remove(t.name, key.clone()), [("count", std.json.Value.from_i64(count))])
 }
 
-priv fn edit_row(t: Table, move row: std.json.Value, patch: std.json.Value) -> std.json.Value fails { pi.core.Error } {
-    closed(patch, pi.keys(t.columns).to_vec())?
-    for k in pi.keys(patch) {
-        if t.key.contains(k) { fail invalid("Cannot change key column $k") }
-        let value = pi.field(patch, k)
-        if value.is_null() { row = pi.without(row, [k.clone()]) }
-        else { row = pi.extend(move row, [(k.clone(), value)]) }
-    }
-    row
-}
-
 priv fn write_row(
     mut db: pi.sqlite.Connection, catalog: Map<str, Table>, w: std.json.Value, mut c: Commit,
 ) needs { std.sys.Fs } fails { pi.core.Error } {
@@ -110,12 +102,7 @@ priv fn write_row(
         }
         "put" => c.writes.push(put_row(mut db, t, pi.field(w, "row"))?)
         "delete" => c.writes.push(remove_row(mut db, t, key)?)
-        "update" => {
-            if get_row(mut db, t, key)? is .Some(row) {
-                let next = edit_row(t, move row, pi.field(w, "set"))?
-                c.writes.push(put_row(mut db, t, next)?)
-            }
-        }
+        "update" | "updateWhere" | "deleteWhere" => { let _ = affected(mut db, t, w, mut c)? }
         _ => fail invalid("Unknown table operation")
     }
 }

@@ -1,0 +1,107 @@
+namespace pi.store
+
+pub enum Claim {
+    Table { name: str },
+    Documents { owner: str, scope: str },
+}
+
+/// Acquire a set of namespaces together. Neither a failed attempt nor a duplicate entry leaks a claim.
+pub fn Store.claim(mut s: Store, label: str, keys: Vec<Claim>) -> u64 fails { pi.core.Error } {
+    let resources = Vec.new<str>()
+    for key in keys {
+        let k = match key {
+            .Table(name) => pi.strings(["table", name.clone()]).encode()
+            .Documents { owner, scope } => pi.strings(["documents", owner.clone(), scope.clone()]).encode()
+        }
+        if s.claims.get_view(k) is .Some(pair) { fail conflict("$k is claimed by ${pair.1}") }
+        resources.push(k)
+    }
+    let holder = s.next_claim
+    s.next_claim += 1
+    for k in resources { s.claims.insert(k.clone(), (holder, label.clone())) }
+    holder
+}
+
+pub fn Store.release(mut s: Store, holder: u64) {
+    for k in s.claims.keys() {
+        if s.claims.get_view(k) is .Some(entry) && entry.0 == holder { let _ = s.claims.remove(k) }
+    }
+}
+
+pub struct Series {
+    commits: Vec<Commit> = [],
+    refused: Option<pi.core.Error> = .None,
+}
+
+/// Each accepted step gets its own sequence. A precondition can end a series after an accepted prefix.
+/// Invalid operations and storage failures roll back the entire database transaction.
+pub fn Store.series(mut s: Store, groups: Vec<Vec<std.json.Value>>, expected: u64 = MAX)
+    -> Series needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let changes = begin(mut s, expected)?
+    match try submit_series(mut s, groups, mut changes) {
+        .Ok(series) => series
+        .Err(e) => fail rollback(mut s.db, e)
+    }
+}
+
+priv fn submit_series(mut s: Store, groups: Vec<Vec<std.json.Value>>, mut changes: Commit)
+    -> Series needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let result = Series {}
+    let seq = s.meta.seq
+    for group in groups {
+        if seq == MAX { fail invalid("Sequence range exhausted") }
+        let c = Commit { seq: seq + 1, next_id: changes.next_id }
+        for w in group {
+            if pi.text(w, "kind") == "check" && (try write_row(mut s.db, s.catalog, w, mut c)) is .Err(e) {
+                if e.code != "conflict" { fail e }
+                result.refused = .Some(e)
+                break
+            }
+        }
+        if result.refused.is_some() { break }
+        apply_writes(mut s, group, mut c)?
+        if c.writes.is_empty() { continue }
+        save(mut s.db, c, s.meta.outbox)?
+        changes.writes.append_cloned(c.writes)
+        seq = c.seq
+        changes.next_id = c.next_id
+        result.commits.push(c)
+    }
+    changes.seq = seq
+    let refresh = stage_reads(mut s, changes)?
+    s.db.script("COMMIT")?
+    s.meta.seq = seq
+    s.meta.next_id = changes.next_id
+    adopt_caches(mut s, changes)
+    adopt_reads(mut s, move refresh)?
+    result
+}
+
+test "checked prefix of a commit series is durable, cross-step id allocation and exclusivity stay consistent" {
+    provide { std.sys.Host } {
+        let s = open(":memory:", .Some(true))?
+        defer Store.close(move s)
+        let _ = s.prepare(sample()?)?
+        let table = "pi.notes:edits"
+        let holder = s.claim("notes", [.Table(table.clone()), .Documents { owner: "pi.notes", scope: "chord" }])?
+        assert (try s.claim("other", [.Table(table.clone())])).is_err()
+        assert (try s.replay([])).is_err()
+        s.release(holder)
+        s.replay([])?
+        let d = notes()?
+        let key = pi.obj([("id", .Str("a"))])
+        let series = s.series([
+            [put(table, edit("a", 1)), d.initial_draft("pi.notes", "a")?.save(d)?],
+            [put(table, edit("b", 2)), d.initial_draft("pi.notes", "b")?.save(d)?],
+            [expect(table, key.clone(), .Null), remove(table, key.clone())],
+            [put(table, edit("c", 3))],
+        ])?
+        assert series.commits.len() == 2 && series.refused.is_some()
+        assert s.meta.seq == 3 && s.meta.next_id == 4 && s.outbox(1, 4)?.len() == 2
+        assert s.count(Query { table: table.clone() })? == 2
+        assert (try s.series([[remove(table, key.clone())], [put(table, .Null)]])).is_err()
+        assert s.meta.seq == 3 && s.get(table, key)?.is_some()
+    }
+}

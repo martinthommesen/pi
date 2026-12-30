@@ -61,6 +61,9 @@ pub fn retire(source: u64, move value: std.json.Value) -> Write { Write { source
 /// Fail a live source without ending it or discarding the last readable snapshot.
 pub fn failed(source: u64, move error: pi.core.Error) -> Write { Write { source, value: .Err(error) } }
 
+/// Create a graph whose nodes share one commit boundary.
+pub fn Graph.new() -> Graph { Graph {} }
+
 /// Create a source whose value never changes.
 pub fn Graph.constant(mut g: Graph, move value: std.json.Value) -> u64 {
     g.add(Source { kind: .Constant, good: .Some(value) })

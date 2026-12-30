@@ -97,7 +97,7 @@ priv fn update(mut g: Graph, id: u64, mut s: Source, move value: Result<std.json
             let changed = healed || s.good.is_none() || (s.good is .Some(prior) && !pi.schema.equal(prior, next))
             if !changed && !s.retired { return false }
             if !s.watchers.is_empty() {
-                let ops: Vec<pi.delta.Op> = if !healed && s.good is .Some(prior) {
+                let ops: Vec<pi.delta.Op> = if !healed && !s.retired && s.good is .Some(prior) {
                     g.counts.diffs += 1
                     pi.delta.diff(prior, next)
                 } else { [pi.delta.replace(next.clone())] }
