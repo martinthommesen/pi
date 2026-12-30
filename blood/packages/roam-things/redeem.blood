@@ -1,0 +1,100 @@
+namespace pi.things
+
+priv fn valid_link(w: World, db: pi.store.Store, link: str) -> std.json.Value fails { pi.core.Error } {
+    let parts = link.split(".")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() { return .Null }
+    let row = at(w, db, "invites", one("invite", parts[0]))?
+    let hash = std.enc.hex_32(std.crypto.sha256(parts[1]))
+    if !std.crypto.ct_eq(hash, pi.text(row, "hash")) { return .Null }
+    row
+}
+
+priv fn refused(reason: str) -> std.json.Value {
+    pi.extend(one("kind", "refused"), [("reason", .Str(reason.clone()))])
+}
+
+priv fn joined(row: std.json.Value, line: std.json.Value, id: str, name: Option<str>) -> std.json.Value {
+    let value = pi.obj([
+        ("workspace", pi.field(line, "workspace")), ("thing", pi.field(row, "target")), ("path", pi.strings(path_ids(line))),
+    ])
+    if name is .Some(label) {
+        return pi.extend(move value, [
+            ("kind", .Str("made")), ("person", .Str(id.clone())), ("name", .Str(label.clone())), ("several", .Bool(pi.count(row, "uses") != 1)),
+        ])
+    }
+    pi.extend(move value, [("kind", .Str("joined"))])
+}
+
+priv fn bring(w: World, db: pi.store.Store, row: std.json.Value, who: str, source: std.json.Value, mut writes: Vec<std.json.Value>)
+    fails { pi.core.Error }
+{
+    let thing = pi.text(row, "target")
+    let id = if thing.is_empty() { pi.text(row, "workspace") } else { thing.clone() }
+    let p = person(who)
+    let held = at(w, db, "roles", assignment(id, key(p)))?
+    let role = pi.text(row, "role")
+    let maker = pi.field(row, "by")
+    if rank(pi.text(held, "role")) < rank(role) { writes.push(grant(id, p, role, source, maker)) }
+    let group = pi.text(row, "group")
+    if !group.is_empty() { writes.push(membership(group, who, source, maker)) }
+}
+
+/// Redeem a bare link on behalf of an authenticated person, or ask for and register a new person's name.
+/// Only a trusted sign-in host may supply the authenticated identity. A one-use registration needs spend().
+pub fn World.redeem(w: World, mut db: pi.store.Store, link: str, signed_in: str = "", name: Option<str> = .None)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let row = valid_link(w, db, link)?
+    let marked = pi.text(row, "redeemedBy")
+    let used = pi.count(row, "used")
+    if row.is_null() || (marked.is_empty() && pi.text(row, "uses") != "unlimited" && used >= pi.count(row, "uses")) {
+        return refused("invalid")
+    }
+    let place = pi.text(row, "workspace")
+    let target = pi.text(row, "target")
+    let invite = pi.text(row, "invite")
+    if !live(w.place(db, place)?) {
+        let _ = db.commit([drop("invites", one("invite", invite))])?
+        return refused("gone")
+    }
+    if pi.count(row, "expiresAt") <= w.now { return refused("expired") }
+    let check = invite_check(w, db, pi.field(row, "by"), place, target, pi.text(row, "group"))?
+    if !check.is_empty() { return refused(check) }
+    let home = if target.is_empty() { place.clone() } else { w.home(db, target)? }
+    let line = w.place(db, home)?
+    if !marked.is_empty() {
+        let who = w.person(db, marked)?
+        if !signed_in.is_empty() || who.is_null() { return refused("invalid") }
+        return joined(row, line, marked, .Some(pi.text(who, "name")))
+    }
+    let id = signed_in.clone()
+    let writes = Vec.new<std.json.Value>()
+    let source = invite_source(invite)
+    let data = pi.obj([("used", pi.number(used + 1))])
+    let single = pi.count(row, "uses") == 1
+    let chosen: Option<str> = .None
+    if !signed_in.is_empty() {
+        if w.person(db, signed_in)?.is_null() { return refused("invalid") }
+    } else {
+        let .Some(label) = name else {
+            return pi.extend(one("kind", "asks"), [("note", .Str(if single { pi.text(row, "note") } else { "" }))])
+        }
+        let checked = check_name(one("name", label))?
+        id = pi.uuid()?
+        writes.push(made(id, checked, source, false))
+        chosen = .Some(checked)
+        if single { data = pi.extend(move data, [("redeemedBy", .Str(id.clone()))]) }
+    }
+    bring(w, db, row, id, source, mut writes)?
+    writes.push(patch("invites", one("invite", invite), data))
+    let _ = db.commit(writes)?
+    joined(row, line, id, chosen)
+}
+
+/// Complete a one-use registration exactly once. The issuer must discard a sign-in if this returns false.
+pub fn World.spend(w: World, mut db: pi.store.Store, link: str, id: str) -> bool needs { std.sys.Fs } fails { pi.core.Error } {
+    let row = valid_link(w, db, link)?
+    if id.is_empty() || pi.text(row, "redeemedBy") != id { return false }
+    let _ = db.commit([patch("invites", one("invite", pi.text(row, "invite")), one("redeemedBy", ""))])?
+    true
+}

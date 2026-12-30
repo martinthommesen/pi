@@ -27,6 +27,8 @@ import {
 } from "../../apps/roam/plugins/sessions/contract.ts";
 import { RecentFolders } from "../../apps/roam/plugins/sessions/own.ts";
 import {
+	InviteLink,
+	InviteLinks,
 	Me,
 	NO_KIND,
 	PI_WORKSPACE,
@@ -568,3 +570,48 @@ it(
 		}
 	},
 );
+
+it("keeps invitation secrets out of shared snapshots and revokes a persisted link", { timeout: 30000 }, async () => {
+	const dir = mkdtempSync(join(tmpdir(), "roam-invite-"));
+	const place = { workspace: PI_WORKSPACE };
+	try {
+		let url = "";
+		await run(dir, async (client) => {
+			const home = withTicks(await client.get(Workspace, place, context), "share");
+			assert.ok(home);
+			const all = await client.get(InviteLinks, place, context, { follow: "all" });
+			assert.equal(all.list.value.rows.length, 0);
+			const group = await home.makeGroup({ name: "Readers" }, context);
+			const issued = await home.invite(
+				{ group, note: "Participant", role: "participant", uses: "unlimited" },
+				context,
+			);
+			url = issued.url;
+			assert.ok(url.startsWith(`/_pi-roam/invite/#${issued.invite}.`));
+			const link = all.list.value.rows[0]!;
+			assert.equal(link.invite, issued.invite);
+			assert.equal(link.group?.name, "Readers");
+			assert.deepEqual(link.by, { kind: "person", person: "local", name: "Owner" });
+			assert.equal(JSON.stringify(link).includes(url.split(".").at(-1)!), false);
+			const people = await client.get(InviteLink, { ...place, invite: issued.invite }, context, { follow: "all" });
+			assert.deepEqual(people.people.value.rows, []);
+			people.release();
+			all.release();
+			home.release();
+		});
+		await run(dir, async (client) => {
+			const home = withTicks(await client.get(Workspace, place, context), "share");
+			assert.ok(home);
+			const all = await client.get(InviteLinks, place, context, { follow: "all" });
+			const { invite } = all.list.value.rows[0]!;
+			assert.deepEqual(await home.inviteLink({ invite }, context), { url });
+			await home.revokeInvite({ invite, removePeople: true }, context);
+			assert.deepEqual(all.list.value.rows, []);
+			assert.equal(await home.inviteLink({ invite }, context), null);
+			all.release();
+			home.release();
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

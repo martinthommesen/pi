@@ -6,6 +6,7 @@ pub linear struct Server {
     world: pi.things.World,
     priv pool: pi.worker.Pool,
     priv published: u64 = 0,
+    priv expires: u64 = 0,
     priv membership_changed: bool = false,
     priv views: Map<u64, std.json.Value> = Map.new<u64, std.json.Value>(),
     db: pi.store.Store,

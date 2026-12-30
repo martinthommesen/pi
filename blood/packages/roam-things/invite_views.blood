@@ -1,0 +1,102 @@
+namespace pi.things
+
+priv fn brought(w: World, db: pi.store.Store, source: str) -> Set<str> fails { pi.core.Error } {
+    let people = Set.new<str>()
+    for r in by(w, db, "roles", "sourceKey", source)? {
+        let id = pi.text(pi.field(r, "party"), "person")
+        if !id.is_empty() { people.insert(id) }
+    }
+    for r in by(w, db, "group-members", "sourceKey", source)? { people.insert(pi.text(r, "person")) }
+    for r in by(w, db, "persons", "madeByKey", source)? { people.insert(pi.text(r, "person")) }
+    people
+}
+
+priv fn keeps(row: std.json.Value, source: str, id: str) -> bool {
+    let other = pi.text(row, "sourceKey")
+    live(row) && other != source && other != "person/$id" && !other.starts_with("system/")
+}
+
+priv fn goes(w: World, db: pi.store.Store, row: std.json.Value, source: str) -> bool fails { pi.core.Error } {
+    if pi.count(row, "owner") == 1 || pi.text(row, "madeByKey") != source { return false }
+    let id = pi.text(row, "person")
+    for item in by(w, db, "group-members", "person", id)? {
+        if keeps(item, source, id) { return false }
+    }
+    for item in by(w, db, "roles", "partyKey", "person/$id")? {
+        if keeps(item, source, id) { return false }
+    }
+    true
+}
+
+priv fn visible_link(w: World, db: pi.store.Store, p: std.json.Value, place: str, link: std.json.Value) -> bool fails { pi.core.Error } {
+    if link.is_null() || pi.text(link, "workspace") != place { return false }
+    let target = pi.text(link, "target")
+    target.is_empty() || w.answer(db, p, place, target)?.rank > 0
+}
+
+priv fn invite_people(w: World, db: pi.store.Store, p: std.json.Value, place: str, invite: str) -> std.json.Value fails { pi.core.Error } {
+    let link = at(w, db, "invites", one("invite", invite))?
+    let rows = Vec.new<std.json.Value>()
+    if visible_link(w, db, p, place, link)? {
+        let source = "invite/$invite"
+        let people = brought(w, db, source)?
+        for id in people.items_view() {
+            let row = w.person(db, id)?
+            if row.is_null() { continue }
+            let opens = owner(w, db, p)? || pi.text(p, "person") == id
+            rows.push(pi.extend(pick(row, ["person", "name"]), [("goes", .Bool(goes(w, db, row, source)?)), ("opens", .Bool(opens))]))
+        }
+    }
+    name_order(mut rows)
+    pi.obj([("people", list(move rows))])
+}
+
+priv fn invite_list(w: World, db: pi.store.Store, p: std.json.Value, place: str) -> std.json.Value fails { pi.core.Error } {
+    let rows = Vec.new<std.json.Value>()
+    for link in by(w, db, "invites", "workspace", place)? {
+        if !visible_link(w, db, p, place, link)? { continue }
+        let id = pi.text(link, "invite")
+        if !open_link(w, link) && brought(w, db, "invite/$id")?.is_empty() { continue }
+        let g = at(w, db, "groups", one("group", pi.text(link, "group")))?
+        let t = w.thing(db, pi.text(link, "target"))?
+        let row = pick(link, ["invite", "note", "role", "uses", "used", "expiresAt"])
+        rows.push(pi.extend(move row, [
+            ("target", if t.is_null() { .Null } else { pick(t, ["thing", "name"]) }),
+            ("group", if g.is_null() { .Null } else { pick(g, ["group", "name"]) }),
+            ("by", author(w, db, p, pi.field(link, "by"))?),
+        ]))
+    }
+    listing(move rows)
+}
+
+priv fn revoke(w: World, db: pi.store.Store, p: std.json.Value, place: str, args: std.json.Value,
+    mut writes: Vec<std.json.Value>) fails { pi.core.Error }
+{
+    let id = pi.text(args, "invite")
+    let link = at(w, db, "invites", one("invite", id))?
+    if pi.text(link, "workspace") != place { fail invalid("No such link here") }
+    writes.push(drop("invites", one("invite", id)))
+    if !pi.flag(args, "removePeople") { return }
+    if pi.text(p, "kind") == "agent" && (!pi.text(link, "redeemedBy").is_empty() || !visible_link(w, db, p, place, link)?) {
+        fail denied()
+    }
+    let source = "invite/$id"
+    writes.push(clear("roles", "sourceKey", source))
+    writes.push(clear("group-members", "sourceKey", source))
+    for row in by(w, db, "persons", "madeByKey", source)? {
+        if goes(w, db, row, source)? { remove_person(mut writes, pi.text(row, "person")) }
+    }
+}
+
+/// Earliest instant a new projection will be needed without a database write.
+pub fn World.next_expiry(w: World, db: pi.store.Store) -> u64 fails { pi.core.Error } {
+    let next = pi.store.MAX
+    for link in by(w, db, "invites")? {
+        if open_link(w, link) { next = pi.min(next, pi.count(link, "expiresAt")) }
+    }
+    for grant in by(w, db, "elevations")? {
+        let until = pi.count(grant, "until")
+        if live(grant) && until > w.now { next = pi.min(next, until) }
+    }
+    next
+}

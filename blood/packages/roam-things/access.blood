@@ -169,7 +169,7 @@ pub fn World.decide(w: World, db: pi.store.Store, ctx: pi.host.Context) -> pi.ho
         "pi.things.place-needs" | "pi.things.things-list" | "pi.things.managed-things-list" => {
             if role > 0 { return allowed() }
         }
-        "pi.things.picker-list" => { if role == ADMIN { return allowed() } }
+        "pi.things.invite-link" | "pi.things.invite-links" | "pi.things.picker-list" => { if role == ADMIN { return allowed() } }
         "pi.things.share-list" => {
             if role > 0 && (target.is_empty() || w.answer(db, p, id, target)?.rank > 0) { return allowed() }
         }

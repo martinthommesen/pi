@@ -123,8 +123,15 @@ pub fn World.invoke(w: World, mut db: pi.store.Store, ctx: pi.host.Context, meth
             let named = pi.text(params, "workspace")
             let id = if named.is_empty() { w.root.clone() } else { named.clone() }
             if method == "makeThing" || method == "makeWorkspace" { return w.make(mut db, p, id, args, method == "makeWorkspace")? }
-            result = workspace_change(w, db, p, id, method, args, mut writes)?
-            writes.push(touch(id, w.now))
+            match method {
+                "invite" => result = invite(w, db, p, id, args, mut writes)?
+                "inviteLink" => return copy_link(w, db, p, id, pi.text(args, "invite"))?
+                "revokeInvite" => revoke(w, db, p, id, args, mut writes)?
+                _ => {
+                    result = workspace_change(w, db, p, id, method, args, mut writes)?
+                    writes.push(touch(id, w.now))
+                }
+            }
         }
         "pi.things.person" => writes.push(patch("persons", params.clone(), one("name", check_name(args)?)))
         "pi.things.all-people" => manage_person(w, db, p, method, args, mut writes)?

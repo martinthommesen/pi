@@ -37,10 +37,11 @@ priv fn fields(short: str) -> Vec<str> {
         "workspaces" => ["parent", "kind"]
         "places" => ["workspace", "kind"]
         "things" => ["kind"]
-        "roles" | "elevations" => ["at", "partyKey"]
-        "persons" => ["owner"]
+        "roles" => ["at", "partyKey", "sourceKey"]
+        "elevations" => ["at", "partyKey"]
+        "persons" => ["owner", "madeByKey"]
         "groups" => ["managedByKey"]
-        "group-members" => ["person", "group"]
+        "group-members" => ["person", "group", "sourceKey"]
         "marks" => ["person", "row"]
         "switches" => ["workspace", "itemKey"]
         "invites" => ["workspace", "hash"]
@@ -155,6 +156,8 @@ pub fn World.providers(w: World) -> Vec<pi.host.Provider> fails { pi.core.Error 
         "pi.things.group",
         "pi.things.picker-list",
         "pi.things.share-list",
+        "pi.things.invite-link",
+        "pi.things.invite-links",
     ] { result.push(provider(contract(name)?)) }
     for key in pi.keys(w.kinds) {
         if !pi.flag(pi.field(w.kinds, key), "workspace") { result.push(provider(thing_contract(key)?)) }

@@ -1,0 +1,74 @@
+namespace pi.things
+
+priv const WEEK: u64 = 604800000
+
+priv fn invite_source(id: str) -> std.json.Value { pi.extend(one("kind", "invite"), [("invite", .Str(id.clone()))]) }
+
+priv fn open_link(w: World, row: std.json.Value) -> bool {
+    pi.count(row, "expiresAt") > w.now && (pi.text(row, "uses") == "unlimited" || pi.count(row, "used") < pi.count(row, "uses"))
+}
+
+priv fn link_url(id: str, secret: str) -> str { "/_pi-roam/invite/#$id.$secret" }
+
+priv fn invite_check(w: World, db: pi.store.Store, p: std.json.Value, place: str, thing: str, group: str)
+    -> str fails { pi.core.Error }
+{
+    let row = w.place(db, place)?
+    if !live(row) { return "gone" }
+    if w.role(db, p, place)? != ADMIN { return "inviter" }
+    if !thing.is_empty() {
+        let answer = w.answer(db, p, place, thing)?
+        if answer.from.is_empty() || answer.hidden { return "gone" }
+        if answer.rank != ADMIN { return "inviter" }
+    }
+    if !group.is_empty() {
+        if !group_on_path(w, db, group, pi.text(row, "pathText"))? { return "groupGone" }
+        let g = at(w, db, "groups", one("group", group))?
+        if !group_admin(w, db, p, g)? { return "inviter" }
+    }
+    ""
+}
+
+priv fn sweep(w: World, db: pi.store.Store, mut writes: Vec<std.json.Value>) fails { pi.core.Error } {
+    let expired = Vec.new<std.json.Value>()
+    for link in by(w, db, "invites")? {
+        if pi.count(link, "used") == 0 && pi.count(link, "expiresAt") <= w.now { expired.push(link.clone()) }
+    }
+    expired.sort_by { a, b => pi.count(a, "expiresAt").cmp(pi.count(b, "expiresAt")) }
+    for i in 0..pi.min(100, expired.len()) { writes.push(drop("invites", one("invite", pi.text(expired[i], "invite")))) }
+}
+
+priv fn invite(w: World, db: pi.store.Store, p: std.json.Value, place: str, args: std.json.Value,
+    mut writes: Vec<std.json.Value>) -> std.json.Value needs { std.sys.Random } fails { pi.core.Error }
+{
+    let target = pi.text(pi.field(args, "target"), "thing")
+    let group = pi.text(args, "group")
+    if pi.has(args, "target") && target.is_empty() { fail invalid("Missing target") }
+    if pi.has(args, "group") && group.is_empty() { fail invalid("Missing group") }
+    if !invite_check(w, db, p, place, target, group)?.is_empty() { fail denied() }
+    let id = pi.uuid()?
+    let .Ok(bytes) = try std.sys.Random.bytes(32) else { fail invalid("Cannot make invite") }
+    let secret = std.enc.base64_str(bytes.view_of(), .UrlNoPad)
+    let digest = std.enc.hex_32(std.crypto.sha256(secret))
+    let uses = if pi.has(args, "uses") { pi.field(args, "uses") } else { pi.number(1) }
+    let expires = if pi.has(args, "expires") { pi.count(args, "expires") } else { WEEK }
+    if w.now > pi.store.MAX - expires { fail invalid("Invite expiry out of range") }
+    let maker = party(p)
+    sweep(w, db, mut writes)?
+    writes.push(put("invites", pi.obj([
+        ("invite", .Str(id.clone())), ("secret", .Str(secret.clone())), ("hash", .Str(digest)),
+        ("workspace", .Str(place.clone())), ("target", .Str(target)), ("group", .Str(group)),
+        ("role", pi.field(args, "role")), ("note", .Str(pi.text(args, "note"))), ("uses", uses),
+        ("used", pi.number(0)), ("expiresAt", pi.number(w.now + expires)), ("redeemedBy", .Str("")),
+        ("byKey", .Str(key(maker))), ("by", maker),
+    ])))
+    pi.obj([("url", .Str(link_url(id, secret))), ("invite", .Str(id))])
+}
+
+priv fn copy_link(w: World, db: pi.store.Store, p: std.json.Value, place: str, id: str) -> std.json.Value fails { pi.core.Error } {
+    let row = at(w, db, "invites", one("invite", id))?
+    let secret = pi.text(row, "secret")
+    if secret.is_empty() || pi.text(row, "workspace") != place || !open_link(w, row) { return .Null }
+    if !invite_check(w, db, p, place, pi.text(row, "target"), pi.text(row, "group"))?.is_empty() { fail denied() }
+    one("url", link_url(id, secret))
+}

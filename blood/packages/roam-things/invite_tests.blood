@@ -1,0 +1,96 @@
+namespace pi.things
+
+priv fn link_of(result: std.json.Value) -> str {
+    let url = pi.text(result, "url")
+    let prefix = "/_pi-roam/invite/#"
+    assert url.starts_with(prefix)
+    url[prefix.len..url.len].clone()
+}
+
+priv fn link_view(user: str, place: str, id: str = "") -> pi.host.Context {
+    let name = if id.is_empty() { "pi.things.invite-links" } else { "pi.things.invite-link" }
+    let params = one("workspace", place)
+    if !id.is_empty() { params = pi.extend(move params, [("invite", .Str(id.clone()))]) }
+    pi.host.Context { name, identity: "", principal: person(user), params }
+}
+
+test "one-use invitation replays only its pending registration and never exposes the secret in a list" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = open(mut db, 10)?
+        let place = project(w, mut db)?
+        let h = ctx(w.owner, place)
+        let args = pi.obj([("role", .Str("viewer")), ("note", .Str("Kim"))])
+        let issued = w.invoke(mut db, h, "invite", args)?
+        let link = link_of(issued)
+        let id = pi.text(issued, "invite")
+        let token = link.split(".")[1]
+        assert token.len == 43 && w.next_expiry(db)? == 10 + WEEK
+        let rev = db.meta.seq
+        let shown = w.view_of(db, link_view(w.owner, place))?
+        assert shown.encode().contains(id) && !shown.encode().contains(token)
+        assert link_of(w.invoke(mut db, h, "inviteLink", one("invite", id))?) == link
+        assert pi.text(w.redeem(mut db, "$link!")?, "reason") == "invalid"
+        assert pi.text(w.redeem(mut db, link)?, "note") == "Kim" && db.meta.seq == rev
+        let created = w.redeem(mut db, link, "", .Some("Leo"))?
+        let user = pi.text(created, "person")
+        assert pi.text(created, "kind") == "made" && !pi.flag(created, "several")
+        assert w.role(db, person(user), place)? == VIEWER
+        assert w.decide(db, link_view(user, place))? is .Deny(_)
+        assert w.invoke(mut db, h, "inviteLink", one("invite", id))?.is_null()
+        assert pi.schema.equal(created, w.redeem(mut db, link, "", .Some("Other"))?)
+        assert !w.spend(mut db, link, w.owner)? && w.spend(mut db, link, user)?
+        assert !w.spend(mut db, link, user)? && pi.text(w.redeem(mut db, link)?, "reason") == "invalid"
+        let view = w.view_of(db, link_view(w.owner, place, id))?
+        assert pi.flag(pi.items(pi.field(pi.field(view, "people"), "rows"))[0], "goes")
+        let _ = w.invoke(mut db, h, "revokeInvite", pi.obj([("invite", .Str(id)), ("removePeople", .Bool(true))]))?
+        assert w.person(db, user)?.is_null() && w.role(db, person(user), place)? == 0
+    }
+}
+
+test "recheck the inviter's role when a link is used, expire it, and sweep an unused link" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = open(mut db, 100)?
+        let place = project(w, mut db)?
+        let other = person("other")
+        let _ = db.commit([made("other", "Other", person(w.owner), false), grant(place, other, "admin", person(w.owner))])?
+        let args = pi.obj([("role", .Str("editor")), ("expires", pi.number(60000))])
+        let result = w.invoke(mut db, ctx("other", place), "invite", args)?
+        let link = link_of(result)
+        let _ = db.commit([grant(place, other, "viewer", person(w.owner))])?
+        assert pi.text(w.redeem(mut db, link)?, "reason") == "inviter"
+        assert (try w.invoke(mut db, ctx("other", place), "invite", args)).is_err()
+        w.now += 60000
+        assert pi.text(w.redeem(mut db, link)?, "reason") == "expired"
+        assert w.next_expiry(db)? == pi.store.MAX
+        let _ = w.invoke(mut db, ctx(w.owner, place), "invite", args)?
+        assert pi.text(w.redeem(mut db, link)?, "reason") == "invalid"
+    }
+}
+
+test "revoking a group invite preserves earlier stronger roles and later independent grants" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = open(mut db, 20)?
+        let place = project(w, mut db)?
+        let home = ctx(w.owner, place)
+        let _ = db.commit([made("kim", "Kim", person(w.owner), false), grant(place, person("kim"), "editor", person(w.owner))])?
+        let group = w.invoke(mut db, home, "makeGroup", one("name", "Team"))?
+        let args = pi.obj([("role", .Str("viewer")), ("uses", .Str("unlimited")), ("group", group)])
+        let result = w.invoke(mut db, home, "invite", args)?
+        let link = link_of(result)
+        assert pi.text(w.redeem(mut db, link, "kim")?, "kind") == "joined"
+        assert memberships(w, db, person("kim"))?.len() == 1 && w.role(db, person("kim"), place)? == EDITOR
+        let newcomer = w.redeem(mut db, link, "", .Some("Ada"))?
+        let ada = person(pi.text(newcomer, "person"))
+        assert pi.flag(newcomer, "several") && w.role(db, ada, place)? == VIEWER
+        let _ = w.invoke(mut db, home, "setRole", assign(ada, "participant"))?
+        let _ = w.invoke(mut db, home, "revokeInvite", pi.obj([("invite", pi.field(result, "invite")), ("removePeople", .Bool(true))]))?
+        assert w.role(db, ada, place)? == PARTICIPANT && w.role(db, person("kim"), place)? == EDITOR
+        assert memberships(w, db, person("kim"))?.is_empty() && memberships(w, db, ada)?.is_empty()
+    }
+}
