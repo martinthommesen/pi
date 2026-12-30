@@ -1,0 +1,25 @@
+// Hosts passed at startup are admitted for this process. Only the saved list determines copied links.
+namespace pi.things
+
+pub fn World.allow_host(mut w: World, typed: str) fails { pi.core.Error } {
+    let host = pi.publicaddress.host_name_of(typed) ?? fail invalid("Invalid --public-host")
+    let name = host.split(":")[0]
+    if name == "localhost" || name.ends_with(".localhost") || name == "0.0.0.0" ||
+        (name.starts_with("127.") && name.split(".").len() == 4 && (std.num.parse_u64(name.replace(".", "")) ?? 0) != 0) {
+        fail invalid("Invalid --public-host")
+    }
+    if !w.start_hosts.contains(host) {
+        w.start_hosts.push(host)
+        w.start_hosts.sort()
+    }
+}
+
+pub fn World.allows_host(w: World, db: pi.store.Store, host: str) -> bool fails { pi.core.Error } {
+    w.start_hosts.contains(host) || pi.string_list(pi.field(w.input(db, w.address_id)?, "hosts")).contains(host)
+}
+
+pub fn World.public_origin(w: World, db: pi.store.Store) -> str fails { pi.core.Error } {
+    let hosts = pi.string_list(pi.field(w.input(db, w.address_id)?, "hosts"))
+    if hosts.is_empty() { return "" }
+    "https://${hosts[0]}"
+}

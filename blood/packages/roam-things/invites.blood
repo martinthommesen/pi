@@ -8,7 +8,9 @@ priv fn open_link(w: World, row: std.json.Value) -> bool {
     pi.count(row, "expiresAt") > w.now && (pi.text(row, "uses") == "unlimited" || pi.count(row, "used") < pi.count(row, "uses"))
 }
 
-priv fn link_url(id: str, secret: str) -> str { "/_pi-roam/invite/#$id.$secret" }
+priv fn link_url(w: World, db: pi.store.Store, id: str, secret: str) -> str fails { pi.core.Error } {
+    "${w.public_origin(db)?}/_pi-roam/invite/#$id.$secret"
+}
 
 priv fn invite_check(w: World, db: pi.store.Store, p: std.json.Value, place: str, thing: str, group: str)
     -> str fails { pi.core.Error }
@@ -62,7 +64,7 @@ priv fn invite(w: World, db: pi.store.Store, p: std.json.Value, place: str, args
         ("used", pi.number(0)), ("expiresAt", pi.number(w.now + expires)), ("redeemedBy", .Str("")),
         ("byKey", .Str(key(maker))), ("by", maker),
     ])))
-    pi.obj([("url", .Str(link_url(id, secret))), ("invite", .Str(id))])
+    pi.obj([("url", .Str(link_url(w, db, id, secret)?)), ("invite", .Str(id))])
 }
 
 priv fn copy_link(w: World, db: pi.store.Store, p: std.json.Value, place: str, id: str) -> std.json.Value fails { pi.core.Error } {
@@ -70,5 +72,5 @@ priv fn copy_link(w: World, db: pi.store.Store, p: std.json.Value, place: str, i
     let secret = pi.text(row, "secret")
     if secret.is_empty() || pi.text(row, "workspace") != place || !open_link(w, row) { return .Null }
     if !invite_check(w, db, p, place, pi.text(row, "target"), pi.text(row, "group"))?.is_empty() { fail denied() }
-    one("url", link_url(id, secret))
+    one("url", link_url(w, db, id, secret)?)
 }

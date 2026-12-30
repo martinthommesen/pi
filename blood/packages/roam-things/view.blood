@@ -9,6 +9,18 @@ pub fn World.view_of(w: World, db: pi.store.Store, ctx: pi.host.Context, query: 
     let id = if named.is_empty() { w.root.clone() } else { named.clone() }
     let target = pi.text(args, "thing")
     match ctx.name {
+        "pi.things.public-base" => {
+            let origin = w.public_origin(db)?
+            let base: std.json.Value = if origin.is_empty() { .Null } else { .Str(origin) }
+            pi.obj([("base", base.clone()), ("host", base)])
+        }
+        name if name == pi.publicaddress.NAME => {
+            let current = w.input(db, target)?
+            let hosts = pi.string_list(pi.field(current, "hosts"))
+            let others = w.start_hosts.clone()
+            others.retain(|name: str| -> bool { !hosts.contains(name) })
+            pi.extend(current, [("name", pi.field(w.thing(db, target)?, "name")), ("others", pi.strings(others))])
+        }
         name if name == FRAME => pi.obj([("asks", pi.array([]))])
         name if name == WIDGET => widget_view(w, db, target)?
         name if name == BOARD_VIEWER => pi.obj([])

@@ -180,6 +180,12 @@ pub fn World.invoke(w: World, mut db: pi.store.Store, ctx: pi.host.Context, meth
         }
         "pi.things.archived-list" => return .Null
         "pi.sessions.agent" => result = change_agent(w, db, p, pi.text(params, "thing"), method, args, mut writes)?
+        name if name == pi.publicaddress.NAME => {
+            result = pi.publicaddress.edit(mut db, w.address_id, method, args, mut writes)?
+            let field = if method == "change" { "hosts" } else { "disabled" }
+            let current = pi.extend(w.input(db, w.address_id)?, [(field, result.clone())])
+            writes.push(input_row(w.address_id, current))
+        }
         name if w.knows(name) => result = change_setting(w, db, name, pi.text(params, "thing"), method, args, mut writes)?
         _ => fail pi.host.error("unavailable", "No provider for $method")
     }

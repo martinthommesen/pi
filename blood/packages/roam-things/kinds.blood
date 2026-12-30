@@ -240,5 +240,11 @@ priv const KINDS: str = r#"{
         "make":{"atLeast":{"people":"editor","agents":"editor"},"for":"all"},
         "input":{"type":"object","properties":{"html":{"type":"string","minLength":1,"maxLength":2097152}},"required":["html"],"additionalProperties":false},
         "permissions":{"read":{"for":"all","here":false,"people":"viewer","agents":"viewer"},"source":{"for":"agents","here":false,"people":"viewer","agents":"viewer"},"write":{"for":"all","here":false,"people":"participant","agents":"participant"}}
+    },
+    "pi.public-address.address":{
+        "seed":{"name":"Public address","input":{}},
+        "placeAtLeast":{"people":"editor","agents":"admin"},
+        "input":{"type":"object","properties":{},"additionalProperties":false},
+        "permissions":{"edit":{"for":"all","here":false,"people":"admin","agents":"admin"},"read":{"for":"all","here":false,"people":"viewer","agents":"viewer"}}
     }
 }"#

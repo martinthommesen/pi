@@ -1,0 +1,98 @@
+// The address store's singleton list and the address thing's keyed management switch.
+namespace pi.publicaddress
+
+pub const NAME: str = "pi.public-address.address"
+pub const HOSTS_MAX: u64 = 32
+priv const OWNER: str = "pi.public-address.store"
+priv const MANAGE: str = "pi.public-address.manage"
+
+priv fn invalid(message: str) -> pi.core.Error { pi.host.error("invalid/args", "public-address: $message") }
+
+priv fn names() -> pi.store.Document fails { pi.core.Error } {
+    let .Ok(shape) = try std.json.Value.parse(r#"{
+        "type":"object","required":["hosts"],"additionalProperties":false,
+        "properties":{"hosts":{"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":260,
+            "pattern":"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*(:[0-9]{1,5})?$"}}}
+    }"#) else { fail invalid("Invalid hosts declaration") }
+    pi.store.document("pi.public-address.hosts", 1, shape, pi.obj([("hosts", pi.array([]))]), false, 0)?
+}
+
+priv fn switches() -> pi.store.Document fails { pi.core.Error } {
+    let .Ok(shape) = try std.json.Value.parse(r#"{
+        "type":"object","required":["value"],"additionalProperties":false,
+        "properties":{"value":{"type":"array","items":{"anyOf":[{"type":"string","const":"manage"}]}}}
+    }"#) else { fail invalid("Invalid management declaration") }
+    pi.store.document(MANAGE, 1, shape, pi.obj([("value", pi.array([]))]), true, 0)?
+}
+
+pub fn read(mut db: pi.store.Store, thing: str) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error } {
+    let stored = db.draft(names()?, OWNER)?
+    let managed = db.draft(switches()?, MANAGE, thing)?
+    pi.extend(stored.value, [("disabled", pi.field(managed.value, "value"))])
+}
+
+/// Stage the document alongside the host's cached projection in the caller's transaction.
+pub fn edit(mut db: pi.store.Store, thing: str, method: str, args: std.json.Value, mut writes: Vec<std.json.Value>)
+    -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
+{
+    if method == "switchTool" {
+        if pi.text(args, "tool") != "manage" { fail invalid("Unknown switch") }
+        let doc = switches()?
+        let draft = db.draft(doc, MANAGE, thing)?
+        let off = if pi.flag(args, "on") { pi.array([]) } else { pi.strings(["manage"]) }
+        draft.value = pi.obj([("value", off.clone())])
+        writes.push(draft.save(doc)?)
+        return off
+    }
+    if method != "change" { fail invalid("Unknown method") }
+    let add = pi.string_list(pi.field(args, "add"))
+    let remove = pi.string_list(pi.field(args, "remove"))
+    for name in add {
+        if host_name_of(name) != .Some(name.clone()) { fail invalid("\"$name\" is no host name as a browser sends it") }
+    }
+    let doc = names()?
+    let draft = db.draft(doc, OWNER)?
+    let kept = Vec.new<str>()
+    for name in pi.string_list(pi.field(draft.value, "hosts")) {
+        if !remove.contains(name) { kept.push(name.clone()) }
+    }
+    for name in add {
+        if !kept.contains(name) { kept.push(name.clone()) }
+    }
+    if kept.len() > HOSTS_MAX { fail invalid("at most $HOSTS_MAX host names") }
+    let result = pi.strings(kept)
+    draft.value = pi.obj([("hosts", result.clone())])
+    writes.push(draft.save(doc)?)
+    result
+}
+
+pub fn host_name_of(typed: str) -> Option<str> {
+    let text = typed.trim()
+    if text.is_empty() { return Option.None }
+    let input = if text.contains("://") { text.clone() } else { "https://$text" }
+    let url = match try std.url.parse(input) {
+        .Ok(value) => value
+        .Err(_) => return Option.None
+    }
+    if !url.userinfo.is_empty() || url.host.is_empty() || url.host.starts_with("[") { return Option.None }
+    let host = url.host
+    if host.ends_with(".") { host = host[0..host.len - 1].clone() }
+    if !valid_host(host) { return Option.None }
+    match url.port {
+        .Some(port) => Option.Some("$host:$port"),
+        .None => Option.Some(host)
+    }
+}
+
+priv fn valid_host(host: str) -> bool {
+    if host.is_empty() { return false }
+    for label in host.split(".") {
+        if label.is_empty() { return false }
+        if label.starts_with("-") || label.ends_with("-") { return false }
+        for i in 0..label.len {
+            let b = label.byte(i)
+            if !((b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45) { return false }
+        }
+    }
+    true
+}

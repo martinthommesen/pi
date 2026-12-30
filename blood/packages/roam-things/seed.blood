@@ -122,5 +122,10 @@ pub fn open(mut db: pi.store.Store, now: u64, local: str = "local", name: str = 
         writes.push(patch("workspaces", one("workspace", session), pi.agents.facts(row)))
     }
     if !writes.is_empty() { let _ = db.commit(writes)? }
+    w.address_id = w.fixed(db, w.root, pi.publicaddress.NAME)?
+    let address = pi.publicaddress.read(mut db, w.address_id)?
+    if !pi.schema.equal(address, w.input(db, w.address_id)?) {
+        let _ = db.commit([input_row(w.address_id, address)])?
+    }
     w
 }

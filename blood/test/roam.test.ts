@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
+import { createServer, request } from "node:http";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -45,6 +45,7 @@ import { SkillMention } from "../../apps/roam/plugins/prompt/skill-mention.ts";
 import { SkillsList } from "../../apps/roam/plugins/prompt/skills-list.ts";
 import { TemplatesList } from "../../apps/roam/plugins/prompt/templates-list.ts";
 import { SessionModels } from "../../apps/roam/plugins/providers/contract.ts";
+import { PublicAddressKind } from "../../apps/roam/plugins/public-address/contract.ts";
 import { SessionSearch } from "../../apps/roam/plugins/search/contract.ts";
 import {
 	AgentConversation,
@@ -71,6 +72,7 @@ import {
 	NO_WORKSPACE,
 	NOT_ASKED,
 	PI_WORKSPACE,
+	PublicBase,
 	RequestInbox,
 	Request as RoamRequest,
 	RolePlaces,
@@ -146,10 +148,10 @@ async function run(dir: string, test: (host: Host) => Promise<void>) {
 	assert.deepEqual(errors, []);
 }
 
-async function runHttp(dir: string, test: (host: Host, port: number) => Promise<void>) {
+async function runHttp(dir: string, test: (host: Host, port: number) => Promise<void>, options: string[] = []) {
 	const errors: unknown[] = [];
 	const client = createHost({ onError: (e) => errors.push(e), readyTimeout: 5000 });
-	const pipe = new Pipe(dir, ["--http", "--port", "0"]);
+	const pipe = new Pipe(dir, ["--http", "--port", "0", ...options]);
 	try {
 		await client.load([], context);
 		client.connect(pipe, { principal: { kind: "server" } }, context);
@@ -2226,6 +2228,76 @@ text(left.comments.length);`;
 });
 
 
+it("updates the public address, HTTP admission and invite origin together and keeps only saved hosts", { timeout: 35000 }, async () => {
+	const dir = mkdtempSync(join(tmpdir(), "roam-address-"));
+	const status = (port: number, host: string, extra: Record<string, string> = {}) =>
+		new Promise<number>((resolve, reject) => {
+			const req = request({ host: "127.0.0.1", port, path: "/chord", headers: { host, ...extra } }, (res) => {
+				res.resume();
+				resolve(res.statusCode ?? 0);
+			});
+			req.on("error", reject);
+			req.end();
+		});
+	const place = { workspace: PI_WORKSPACE };
+	try {
+		await runHttp(dir, async (client, port) => {
+			const list = await client.get(ThingsList, { ...place, kind: PublicAddressKind.name, from: "here" }, context, { follow: "all" });
+			assert.equal(list.list.value.rows.length, 1);
+			const thing = list.list.value.rows[0]!.thing;
+			const address = withTicks(await client.get(PublicAddressKind.contract, { ...place, thing }, context, { follow: "all" }), "edit");
+			assert.ok(address);
+			const base = await client.get(PublicBase, {}, context, { follow: "all" });
+			assert.equal(base.base.value, null);
+			assert.deepEqual(address.hosts.value, []);
+			assert.deepEqual(address.others.value, ["start.example:8443"]);
+			assert.equal(await status(port, "start.example:8443"), 401);
+			assert.equal(await status(port, "one.example"), 403);
+			assert.equal(await status(port, "localhost"), 403);
+			assert.equal(await status(port, `localhost:${port}`, { forwarded: "proto=https" }), 403);
+			await assert.rejects(address.change({ add: ["ok.example", "bad.example:443"] }, context), { code: "invalid" });
+			assert.deepEqual(address.hosts.value, []);
+			await Promise.all([
+				address.change({ add: ["one.example", "start.example:8443"] }, context),
+				address.change({ add: ["two.example", "one.example"] }, context),
+			]);
+			assert.deepEqual(address.hosts.value, ["one.example", "start.example:8443", "two.example"]);
+			assert.deepEqual(address.others.value, []);
+			assert.equal(base.base.value, "https://one.example");
+			assert.equal(await status(port, "one.example", { origin: "http://one.example" }), 403);
+			assert.equal(await status(port, "ONE.EXAMPLE", { origin: "https://one.example", "x-forwarded-proto": "https" }), 401);
+			const home = withTicks(await client.get(Workspace, place, context), "share");
+			assert.ok(home);
+			const link = await home.invite({ role: "viewer", note: "Test" }, context);
+			assert.ok(link.url.startsWith("https://one.example/_pi-roam/invite/#"));
+			await address.change({ remove: ["one.example", "start.example:8443"] }, context);
+			assert.equal(base.host.value, "https://two.example");
+			assert.equal(await status(port, "one.example"), 403);
+			assert.equal(await status(port, "start.example:8443"), 401);
+			assert.deepEqual(await address.switchTool({ tool: "manage", on: false }, context), ["manage"]);
+			home.release();
+			base.release();
+			address.release();
+			list.release();
+		}, ["--public-host", "https://Start.Example:08443/foo"]);
+		await runHttp(dir, async (client, port) => {
+			const list = await client.get(ThingsList, { ...place, kind: PublicAddressKind.name, from: "here" }, context, { follow: "all" });
+			const thing = list.list.value.rows[0]!.thing;
+			const address = withTicks(await client.get(PublicAddressKind.contract, { ...place, thing }, context, { follow: "all" }), "read");
+			assert.ok(address);
+			assert.deepEqual(address.others.value, []);
+			assert.deepEqual(address.hosts.value, ["two.example"]);
+			assert.deepEqual(address.disabled.value, ["manage"]);
+			assert.equal(await status(port, "start.example:8443"), 403);
+			assert.equal(await status(port, "two.example"), 401);
+			address.release();
+			list.release();
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 it("serves signed file downloads, ranges and sandboxed pages over the HTTP host", { timeout: 45000 }, async () => {
 	const dir = mkdtempSync(join(tmpdir(), "roam-http-"));
 	try {
@@ -2244,6 +2316,7 @@ it("serves signed file downloads, ranges and sandboxed pages over the HTTP host"
 			const base = `http://127.0.0.1:${port}`;
 			const { url } = await files.download({ path: join(dir, "a.txt") }, context);
 			assert.match(url, /^\/x\/pi\.files\/download\//);
+			assert.equal((await fetch(base + url, { headers: { origin: "https://other.example" } })).status, 403);
 			const whole = await fetch(base + url);
 			assert.equal(whole.status, 200);
 			assert.equal(await whole.text(), "0123456789");
@@ -2298,7 +2371,7 @@ it("serves signed file downloads, ranges and sandboxed pages over the HTTP host"
 			const denied = await new Promise<string>((resolve, reject) => {
 				const socket = createConnection(port, "127.0.0.1", () => {
 					socket.write(
-						"GET /chord HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+						`GET /chord HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`,
 					);
 				});
 				let data = "";

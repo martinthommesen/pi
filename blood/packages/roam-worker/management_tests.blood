@@ -18,6 +18,32 @@ priv fn manage(w: pi.things.World, mut db: pi.store.Store, s: str, kind: str, ve
     fail invalid("Missing tool $kind.$verb")
 }
 
+test "public address tools normalize pasted URLs, recheck Admin and honor the manage switch" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = pi.things.open(mut db, 501)?
+        let s = make_session(w, mut db, w.root)?
+        let name = "pi.public-address.address"
+        let id = w.fixed(db, w.root, name)?
+        let target = one("address", id)
+        let config = manage(w, mut db, s, name, "config", target)?
+        assert pi.flag(config, "manage") && pi.items(pi.field(config, "hosts")).is_empty()
+        let add = pi.extend(target.clone(), [("add", pi.strings(["https://One.Example:443/path", "two.example"]))])
+        assert (try manage(w, mut db, s, name, "configure", add)).is_err()
+        give(w, mut db, w.root, pi.things.agent(s), "admin")?
+        let saved = manage(w, mut db, s, name, "configure", add)?
+        assert pi.string_list(pi.field(saved, "hosts")) == ["one.example", "two.example"]
+        let bad = pi.extend(target.clone(), [("add", pi.strings(["ok.test", "no host"]))])
+        assert (try manage(w, mut db, s, name, "configure", bad)).is_err()
+        let off = pi.extend(target.clone(), [("remove", pi.strings(["One.Example"])), ("manage", .Bool(false))])
+        let after = manage(w, mut db, s, name, "configure", off)?
+        assert pi.string_list(pi.field(after, "hosts")) == ["two.example"]
+        assert (try manage(w, mut db, s, name, "config", target)).is_err()
+        assert !pi.string_list(toolbox(w, db, s, .Null, true, false)?).contains("pi__public_address__address__config")
+    }
+}
+
 test "settings validate the current authority and a switch immediately revokes its own tools" {
     provide { std.sys.Host } {
         let db = pi.store.open()?

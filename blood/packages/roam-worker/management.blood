@@ -8,6 +8,7 @@ priv fn settings_key(kind: str) -> str {
         "pi.prompt.skills" => "skills"
         "pi.prompt.templates" => "templates"
         "pi.mcp.files" => "files"
+        "pi.public-address.address" => "address"
         _ => "thing"
     }
 }
@@ -26,6 +27,7 @@ priv fn read_switches(w: pi.things.World, db: pi.store.Store, ctx: pi.host.Conte
     let fields = pi.without(w.view_of(db, ctx)?, ["name"])
     if key == "thing" { return fields }
     let manage = !pi.string_list(pi.field(fields, "disabled")).contains("manage")
+    if key == "address" { return pi.extend(pi.without(fields, ["disabled"]), [("manage", .Bool(manage))]) }
     if key == "defaults" { return pi.extend(pi.field(fields, "defaults"), [("manage", .Bool(manage))]) }
     pi.obj([("switches", pi.without(fields, ["disabled"])), ("manage", .Bool(manage))])
 }
@@ -77,6 +79,17 @@ priv fn management_tool(w: pi.things.World, mut db: pi.store.Store, session: str
     if a.kind != kind || !a.ticks.contains("read") { fail denied() }
     let ctx = tool_context(kind, p, pi.obj([("thing", .Str(id)), ("workspace", .Str(a.place.clone()))]))
     if verb == "config" { return read_switches(w, db, ctx, key)? }
+    if kind == pi.publicaddress.NAME && verb == "configure" {
+        if !a.ticks.contains("edit") {
+            fail pi.host.error("forbidden", "you may read ${a.thing} but not edit it (pi__things__workspace__ask_elevation asks for Admin for your session or a place above it)")
+        }
+        let change = pi.obj([("add", addresses(args, "add")?), ("remove", addresses(args, "remove")?)])
+        let hosts = w.invoke(mut db, ctx, "change", change)?
+        if pi.has(args, "manage") {
+            let _ = w.invoke(mut db, ctx, "switchTool", pi.obj([("tool", .Str("manage")), ("on", pi.field(args, "manage"))]))?
+        }
+        return pi.obj([("hosts", hosts)])
+    }
     if !a.ticks.contains("edit") { fail denied() }
     if verb == "switch" {
         let on = pi.field(args, "on")
@@ -101,4 +114,15 @@ priv fn management_tool(w: pi.things.World, mut db: pi.store.Store, session: str
     }
     if key == "defaults" { return read_switches(w, db, ctx, key)? }
     pi.obj([])
+}
+
+priv fn addresses(args: std.json.Value, field: str) -> std.json.Value fails { pi.core.Error } {
+    let hosts = Vec.new<str>()
+    for typed in pi.string_list(pi.field(args, field)) {
+        let .Some(host) = pi.publicaddress.host_name_of(typed) else {
+            fail pi.host.error("invalid/args", "public-address: \"${typed}\" is no host name (letters, digits, dots and dashes, and a port after a colon)")
+        }
+        hosts.push(host)
+    }
+    pi.strings(hosts)
 }

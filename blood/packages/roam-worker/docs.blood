@@ -21,7 +21,7 @@ priv fn manual(host: pi.harness.Host, w: pi.things.World, db: pi.store.Store, se
     let work = !device.is_empty() && w.answer(db, pi.things.agent(session), session, device)?.ticks.contains("work")
     let loaded = Set.new<str>()
     for name in ["agent-to-agent", "coding", "context", "docs", "environments", "harness", "markdown-documents", "mentions",
-                 "model-tools", "preferences", "prompt", "providers", "search", "sessions", "subagents", "things", "tools", "transcript"] {
+                 "model-tools", "preferences", "prompt", "providers", "public-address", "search", "sessions", "subagents", "things", "tools", "transcript"] {
         loaded.insert("pi.$name")
     }
     if host.tools.bin_dir.is_empty() { fail unavailable("Cannot locate the server manual") }

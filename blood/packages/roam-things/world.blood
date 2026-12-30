@@ -14,6 +14,8 @@ pub struct World {
     root: str,
     now: u64 = 0,
     scratch: str = "",
+    priv address_id: str = "",
+    priv start_hosts: Vec<str> = [],
     user_home: str = "",
     owner: str,
     agents: pi.agents.Registry,
@@ -155,6 +157,7 @@ pub fn World.providers(w: World) -> Vec<pi.host.Provider> fails { pi.core.Error 
     let result = Vec.new<pi.host.Provider>()
     for name in [
         "pi.things.me",
+        "pi.things.public-base",
         "pi.things.workspace",
         "pi.things.things-list",
         "pi.things.managed-things-list",

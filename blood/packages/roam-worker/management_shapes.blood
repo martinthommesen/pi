@@ -4,6 +4,14 @@ namespace pi.worker
 priv fn management() -> Vec<Group> {
     [
         Group {
+            kind: "pi.public-address.address", name: "pi__public_address__address", management: true, listed: "", seed: "Public address",
+            description: "Public address: the host names this Pi answers on besides localhost.",
+            source: r#"[
+                {"name":"pi__public_address__address__config","description":"Reads the public address (`address` from pi__things__workspace__things({ kind: \"pi__public_address__address\" }), the one thing of its kind at Pi): `hosts`, the host names set there, and `others`, those other plugins allow. `manage`: whether agents in Pi can change it.","parameters":{"type":"object","properties":{"address":{"type":"string"}},"required":["address"],"additionalProperties":false},"structuredOutputSchema":{"type":"object","properties":{"hosts":{"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":260,"pattern":"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*(:[0-9]{1,5})?$"}},"others":{"type":"array","items":{"type":"string"}},"manage":{"type":"boolean"}},"required":["hosts","others","manage"],"additionalProperties":false},"replay":"safe"},
+                {"name":"pi__public_address__address__configure","description":"Adds the host names in `add` and removes those in `remove` on the public address (`address` from pi__things__workspace__things; needs Admin of Pi), in one commit. A URL is cut to its host. Removing the name a page or a reverse proxy uses cuts it off. `manage`, when given: whether agents in Pi can change it. Answers `{ hosts }` as committed.","parameters":{"type":"object","properties":{"address":{"type":"string"},"add":{"type":"array","items":{"type":"string"}},"remove":{"type":"array","items":{"type":"string"}},"manage":{"type":"boolean"}},"required":["address"],"additionalProperties":false},"structuredOutputSchema":{"type":"object","properties":{"hosts":{"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":260,"pattern":"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*(:[0-9]{1,5})?$"}}},"required":["hosts"],"additionalProperties":false}}
+            ]"#,
+        },
+        Group {
             kind: "pi.harness.codemode", name: "pi__harness__codemode", management: true, listed: "", seed: "Code mode",
             description: "Code mode: whether the agents at and below their place get scripts, and a script's output budget.",
             source: r#"[

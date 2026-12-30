@@ -169,7 +169,7 @@ pub fn World.decide(w: World, db: pi.store.Store, ctx: pi.host.Context) -> pi.ho
             if rank == ADMIN || (human && rank >= EDITOR) { return allowed(["edit"], pi.obj([])) }
             return allowed([], pi.obj([]))
         }
-        "pi.things.me" => return allowed()
+        "pi.things.me" | "pi.things.public-base" => return allowed()
         "pi.things.move-preview" => { if can_move(w, db, p, args)? { return allowed() } }
         "pi.things.agents-picker" => { if role == ADMIN { return allowed() } }
         "pi.things.locate" => {

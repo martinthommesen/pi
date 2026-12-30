@@ -1,0 +1,37 @@
+namespace pi.things
+
+test "public hosts are administered in Pi and invite copies follow the first name" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = open(mut db, 100)?
+        let name = "pi.public-address.address"
+        let id = w.fixed(db, w.root, name)?
+        assert !id.is_empty()
+        let root = pi.host.Context { name: WORKSPACE, identity: "", params: one("workspace", w.root), principal: person(w.owner) }
+        let ctx = pi.host.Context { name, identity: "", params: pi.extend(root.params.clone(), [("thing", .Str(id))]), principal: root.principal.clone() }
+        let first = pi.obj([("add", pi.strings(["one.test", "two.test:8443", "one.test"]))])
+        let result = w.invoke(mut db, ctx, "change", first)?
+        assert pi.string_list(result) == ["one.test", "two.test:8443"]
+        let invite = w.invoke(mut db, root, "invite", pi.obj([("role", .Str("viewer")), ("note", .Str("Test"))]))?
+        assert pi.text(invite, "url").starts_with("https://one.test/_pi-roam/invite/#")
+        let viewer = w.redeem(mut db, pi.text(invite, "url").split("#")[1], "", .Some("Vera"))?
+        let read = ctx.clone()
+        read.principal = person(pi.text(viewer, "person"))
+        assert pi.field(w.view_of(db, read)?, "hosts") == result
+        assert (try w.invoke(mut db, read, "change", first)).is_err()
+        let link = w.invoke(mut db, root, "invite", pi.obj([("role", .Str("viewer")), ("note", .Str("Copy"))]))?
+        let before = db.meta.seq
+        for bad in ["one.test:443", "two.test:99999", "hi.example:00123", "not a host"] {
+            assert (try w.invoke(mut db, ctx, "change", pi.obj([("add", pi.strings(["ok.test", bad.clone()]))]))).is_err()
+        }
+        let many = Vec.new<str>()
+        for i in 0..31 { many.push("host-$i.example") }
+        assert (try w.invoke(mut db, ctx, "change", pi.obj([("add", pi.strings(many))]))).is_err()
+        assert db.meta.seq == before
+        let move_first = pi.obj([("remove", pi.strings(["one.test"])), ("add", pi.strings(["one.test"]))])
+        assert pi.string_list(w.invoke(mut db, ctx, "change", move_first)?) == ["two.test:8443", "one.test"]
+        let copy = w.invoke(mut db, root, "inviteLink", one("invite", pi.text(link, "invite")))?
+        assert pi.text(copy, "url") == pi.text(link, "url").replace("https://one.test/", "https://two.test:8443/")
+    }
+}

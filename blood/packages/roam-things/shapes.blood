@@ -3,6 +3,10 @@ namespace pi.things
 
 pub fn contract(name: str) -> pi.contract.Contract fails { pi.core.Error } {
     let text = match name {
+        "pi.things.public-base" => r#"{
+            "version":1,"params":{},
+            "state":{"base":{"anyOf":[{"type":"string"},{"type":"null"}]},"host":{"anyOf":[{"type":"string"},{"type":"null"}]}}
+        }"#
         "pi.things.me" => r#"{
             "version":1,
             "params":{},

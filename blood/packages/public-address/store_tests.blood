@@ -1,0 +1,11 @@
+namespace pi.publicaddress
+
+test "public host names use the browser's serialized host" {
+    assert host_name_of(" https://Pi.Example:0443/a?q=1 ") == .Some("pi.example")
+    assert host_name_of("Pi.Example.:08443") == .Some("pi.example:8443")
+    assert host_name_of("münchen.example") == .Some("xn--mnchen-3ya.example")
+    assert host_name_of("127.1") == .Some("127.0.0.1")
+    for name in ["", "not a host", "a@b", "none.example:65536", "[::1]", "pi-.example", "a..example"] {
+        assert host_name_of(name).is_none()
+    }
+}

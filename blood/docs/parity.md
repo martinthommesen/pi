@@ -9,11 +9,11 @@ Legend: `[x]` implemented and tested, `[~]` partial, `[ ]` not yet implemented.
 | Original package | Blood packages | Status | Verified / remaining |
 | --- | --- | --- | --- |
 | `packages/schema` | `packages/schema` | [x] | Builders, compile, coercion, formats, lookarounds and conformance tests. |
-| `packages/ai` | `packages/ai` | [~] | Catalog, selection, auth, streaming (OpenAI, Anthropic, Google, Bedrock), tool calls, images, decisions, System One and Cloudflare fixtures. Live subscription compatibility is unverified; no paid calls. |
-| `packages/agent` | `packages/agent` | [x] | Turn loop, events, client and proxy tests. |
-| `packages/coding-agent` | `packages/coding-agent` | [~] | CLI, print/JSONL, RPC, TUI, sessions v3, compaction, resources, extensions, skills, prompt templates, MCP, shell/file/search tools and PsychoScript codemode. Remaining: full extension API surface and interactive parity edge cases. |
+| `packages/ai` | `packages/ai` | [~] | Catalog, selection, credential resolution, streaming (OpenAI, Anthropic, Google, Bedrock), tool calls, images, decisions, System One and Cloudflare fixtures. Remaining: OAuth login, refresh, credential persistence and live subscription verification. |
+| `packages/agent` | `packages/agent` | [~] | Turn loop, events and sequential tool calls. Remaining: streaming proxy, parallel execution, request preparation, tool and turn hooks. |
+| `packages/coding-agent` | `packages/coding-agent` | [~] | Print/JSONL, RPC, TUI, sessions v3, compaction, resources, built-in extensions, skills, prompt templates, MCP, shell/file/search tools and PsychoScript codemode. Remaining: external extensions (`--extension` is parsed only), llama.cpp, auth and package management commands, config, startup selector and interactive parity. |
 | `packages/tui` | `packages/tui` | [~] | Terminal rendering, editor, autocomplete, fuzzy, Markdown, keys and interactive daemon tests. Remaining: full component/keybinding parity audit. |
-| `packages/codemode` | `packages/codemode`, `psychoscript/` | [x] | Standalone Blood PsychoScript worker and VM; isolated process and nested tool validation tests. |
+| `packages/codemode` | `packages/codemode`, `psychoscript/` | [~] | Standalone Blood PsychoScript worker and VM, nested tool validation and tool signatures. Remaining: portable and remote sandbox APIs, configurable limits and globals, declaration rendering and source grammar. |
 | `packages/chord` | `packages/chord-*` | [~] | Contracts, history/adapters, protocol 6 codecs, host activation/isolation/reload, jobs, store schema 4, queries, live watches, caches, migrations, series/replay, remote windows, state graph/registries, output streams. Remaining: exhaustive v1/v2 API parity audit. |
 | `packages/durable` | `packages/durable`, `durable-*`, `harness` | [~] | Records, memory/JSONL/SQLite backends, transactions, forks, documents, transcripts, model context, tasks, sleeps, children, cancellation, harness turns/tools/hooks/compaction/codemode. Remaining: full spec §7/§12 edge audit. |
 | `packages/env` | `packages/env`, `env-daemon` | [~] | Framed protocol, HTTP, process jobs, file search/list, watches, transfers, PTY terminals, remote abort and Windows ConPTY support. Remaining: SSH/remote-environment parity and daemon terminal retention. |
@@ -25,7 +25,7 @@ Legend: `[x]` implemented and tested, `[~]` partial, `[ ]` not yet implemented.
 
 | Original application | Blood equivalent | Status | Verified / remaining |
 | --- | --- | --- | --- |
-| `apps/roam` (Pi Roam server) | `apps/roam`, `packages/roam*` | [~] | Chord stdio server, things/roles/groups/invites/requests, preferences, sessions/workers, transcript/history/search, documents/text merging, boards/canvas, widgets/frame relay, files browsing/search, file mentions, terminals, version control review, manuals, network messages, model tools. Remaining: full sign-in link providers/pages, remote machines, plugins not yet ported (see Roam features). |
+| `apps/roam` | `apps/roam`, `packages/roam*` | [~] | Chord stdio and loopback HTTP server, workspaces, roles, groups, invites, requests and plugin features below. Remaining: browser application, sign-in pages, remote machines, supervisor and background lifecycle, plugin management, apply, config, login/logout, restore and migrate commands. |
 | `apps/roam-mac` (native desktop) | none | [ ] | Native macOS application and its tests remain. |
 | `apps/roam-windows` (native desktop) | none | [ ] | Native Windows application and its tests remain. |
 
@@ -40,10 +40,14 @@ Legend: `[x]` implemented and tested, `[~]` partial, `[ ]` not yet implemented.
 | `git` / `vcs` | [~] | `pi.vcs`: Blood `git` library backend for stack, changed files, patches, new-folder grouping and exact renames; `Vcs` object with comments store, admission and machine rules, drafts, reply/edit/resolve/remove, send to the main agent and review tools. Remaining: similarity rename detection, remote-machine repositories, Changes pane UI. |
 | `harness`, `prompt`, `tools`, `context`, `search`, `subagents` | [~] | Tool switches, prompts, instructions/skills/templates, context search/read, FTS5 message search, subagent spawn/wait/answers. Remaining: full parity audit of every tool switch and UI part. |
 | `markdown-documents`, `transcript`, `canvas`, `html-widgets` | [~] | Text merge/receipts, transcript views, board store/rendering, widget versions/state/frame relay. Remaining: full web/page UI components. |
-| `agent-to-agent`, `providers`, `model-tools`, `docs` | [~] | Networks, messages, reply grants, model catalog/tools, documentation shelf. Remaining: provider sign-in/OAuth and UI. |
-| `auth`, `sign-in`, `secrets`, `radius`, `public-address`, `ssh` | [~] | `pi.signin` ports sign-in rows with hashed `<id>.<secret>` tokens, idle expiry, touch throttling, revoke/named queries and path-bound URL tokens; local sign-in and loopback HTTP auth for file routes. `pi.secrets` core has authenticated AES-256-GCM values/sealed values, recovery keys and the file vault P4SK key custodian. Remaining: owner/device link providers and pages, sign-in contract objects, relayed identities, Secrets object/migration, Radius and SSH. |
+| `agent-to-agent`, `providers`, `model-tools`, `docs` | [~] | Networks, messages, reply grants, model catalog/tools, documentation shelf. Remaining: provider configuration objects, sign-in/OAuth, Secrets credentials, live catalog reload and UI. |
+| `commands` | [ ] | Command palette, keybinding editor and `keybindings.json`. |
+| `mcp` | [~] | Server tools setting and management metadata only. Remaining: Roam server objects, `mcp.json`, OAuth and worker tools. |
+| `public-address` | [~] | Persistent Chord documents, process-only `--public-host`, `PublicBase`, invite origins, management tools, HTTP and WebSocket admission and revocation. Remaining: relay contributions and settings UI. |
+| `auth`, `sign-in`, `secrets`, `radius`, `ssh` | [~] | `pi.signin` ports sign-in rows with hashed `<id>.<secret>` tokens, idle expiry, touch throttling, revoke/named queries and path-bound URL tokens; local sign-in and loopback HTTP auth for file routes. `pi.secrets` core has authenticated AES-256-GCM values/sealed values, recovery keys and the file vault P4SK key custodian. Remaining: owner/device link providers and pages, sign-in contract objects, relayed identities, Secrets object/migration, Radius and SSH. |
 | `backup`, `ports`, `shell-env`, `environments` | [~] | Local machine catalog and Work/Use rules; backup, ports, login shell env and remote machine connections remain. |
-| `chrome`, `coding`, `home`, `layout`, `onboarding`, `runner`, `control`, `debug`, `host-bridge` | [~] | Server-side coding/session/control pieces and the owner-only `Onboarding` remote object with persisted track progress and live session reuse exist; full page UI, app frame, plugin management and desktop host bridge remain. |
+| `runner` | [~] | Session workers run inside the server process. Remaining: separate processes, crash recovery, idle stop and rollout. |
+| `chrome`, `coding`, `home`, `layout`, `onboarding`, `control`, `debug`, `host-bridge` | [~] | Server-side coding/session/control pieces and the owner-only `Onboarding` remote object with persisted track progress and live session reuse exist; full page UI, app frame, plugin management and desktop host bridge remain. |
 
 ## Cross-cutting requirements
 

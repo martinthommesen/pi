@@ -22,6 +22,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env
     let command = ""
     let stdio = false
     let http = false
+    let public_host = ""
     let port = 0u16
     let i = 0u64
     while i < args.len() {
@@ -43,6 +44,11 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env
             "--json" => json = true
             "--stdio" => stdio = true
             "--http" => http = true
+            "--public-host" => {
+                if !public_host.is_empty() || i == args.len() || args[i].is_empty() { fail invalid("Choose one --public-host NAME") }
+                public_host = args[i].clone()
+                i += 1
+            }
             "--port" => {
                 if i == args.len() || args[i].is_empty() { fail invalid("Missing --port value") }
                 let parsed = std.num.parse_u64(args[i]) ?? fail invalid("Invalid --port value")
@@ -59,12 +65,14 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env
     }
     if named.is_empty() { named = "default" }
     let folders = dirs(named, dir)?
+    if !public_host.is_empty() && (!http || command != "server") { fail invalid("Use --public-host with server --http") }
     if command.is_empty() { usage()?; return 0 }
     if command == "paths" && !stdio { paths(folders, json)?; return 0 }
     if command != "server" || !stdio || json { fail invalid("Use server --stdio [--http [--port N]] or paths [--json]") }
     let file = database(folders)?
     let app = pi.roam.open(file, pi.env.join(pi.env.parent(file), "scratch"))?
     defer pi.roam.Server.close(move app)
+    if !public_host.is_empty() { app.world.allow_host(public_host)? }
     if agent_dir.is_empty() { agent_dir = pi.env.join(pi.text(folders, "config"), "agent") }
     app.start(pi.env.join(pi.env.parent(file), "sessions"), agent_dir)?
     serve(mut app, http, port)?
@@ -72,14 +80,14 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env
 }
 
 priv fn usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("Usage: pi-roam paths [--json] | server --stdio [--http [--port N]] [--pi NAME | --dir PATH] [--agent-dir PATH]\nRun a local Chord server for a trusted client on stdin and stdout.\n")?
+    std.sys.Stdio.write_out("Usage: pi-roam paths [--json] | server --stdio [--http [--port N] [--public-host NAME]] [--pi NAME | --dir PATH] [--agent-dir PATH]\nRun a local Chord server for a trusted client on stdin and stdout.\n")?
 }
 
 priv fn serve(mut app: pi.roam.Server, http: bool, port: u16)
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process, std.os.Libc, pi.env.Pipe, pty.PtySys } fails { pi.core.Error, std.sys.IoError }
 {
     let now = std.sys.Clock.now() / 1000000
-    let principal = if http { app.local_principal(now)? } else { pi.roam.person("local", "Owner") }
+    let principal = if http { app.local_principal(pi.now())? } else { pi.roam.person("local", "Owner") }
     let peer = app.accept(move principal, now)?
     let packets = pi.remote.Packets.new()
     if http {

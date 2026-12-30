@@ -37,6 +37,36 @@ priv fn header_of(text: str, name: str) -> str {
     ""
 }
 
+test "HTTP and WebSocket admission follows the listening port, forwarding headers and browser origin" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let s = open()?
+        defer Server.close(move s)
+        for name in ["localhost", "ab.localhost", "127.1", "0", "127.0.0.1:9090", "bad host", "a@b"] {
+            assert (try s.world.allow_host(name)).is_err()
+        }
+        s.world.allow_host("https://App.Example:08443/home")?
+        for host in ["localhost:8080", "[::1]:8080", "127.0.0.1:8080"] {
+            let req = parse_request("GET /chord HTTP/1.1\r\nHost: $host\r\nOrigin: http://$host\r\n\r\n") ?? fail pi.host.error("invalid", host)
+            assert admission(s, req, 8080, true) is .Ok("")
+            assert admission(s, req, 8081, true) is .Err(403)
+        }
+        let remote = parse_request("GET /chord HTTP/1.1\r\nHost: APP.example:8443\r\nX-Forwarded-Proto: https\r\nOrigin: https://app.example:8443\r\n\r\n") ?? fail pi.host.error("invalid", "remote")
+        assert admission(s, remote, 8080, true) is .Ok("app.example:8443")
+        for extra in ["Forwarded: ", "X-Forwarded-For: 127.0.0.1", "Host: localhost:8080", "Origin: null", "Origin: http://other.test", "Origin: http://localhost:8080\r\nOrigin: http://localhost:8080"] {
+            let req = parse_request("GET /chord HTTP/1.1\r\nHost: localhost:8080\r\n$extra\r\n\r\n") ?? fail pi.host.error("invalid", "headers")
+            assert admission(s, req, 8080, true) is .Err(403)
+            assert admission(s, req, 8080, false) is .Err(403)
+        }
+        for extra in ["Sec-Fetch-Site: same-site", "Sec-Fetch-Site: cross-site", "Sec-Fetch-Dest: iframe"] {
+            let req = parse_request("GET /chord HTTP/1.1\r\nHost: localhost:8080\r\n$extra\r\n\r\n") ?? fail pi.host.error("invalid", "fetch")
+            assert admission(s, req, 8080, true) is .Err(403)
+            assert admission(s, req, 8080, false) is .Err(401)
+        }
+        let put = parse_request("PUT / HTTP/1.1\r\nHost: localhost:8080\r\nSec-Fetch-Site: same-origin\r\n\r\n") ?? fail pi.host.error("invalid", "put")
+        assert admission(s, put, 8080, false) is .Err(403)
+    }
+}
+
 test "HTTP download and page routes authenticate, range, type and sandbox files" {
     provide { std.sys.Host, std.os.Libc, pty.PtySys } {
         let base = pi.env.join(std.sys.temp_dir(), "pi-roam-http-${pi.uuid()?}")
@@ -258,5 +288,27 @@ test "WebSocket /chord authenticates a sign-in, greets and answers ping frames" 
             if denied.len() == 0 { pause() }
         }
         assert std.text.from_utf8_lossy(denied.view_of()).starts_with("HTTP/1.1 401")
+        assert host.sockets.len() == 1
+        let address = "pi.public-address.address"
+        let ctx = pi.host.Context {
+            name: address, identity: "", principal: pi.things.person(s.world.owner),
+            params: pi.obj([("workspace", .Str(s.world.root.clone())), ("thing", .Str(s.world.fixed(s.db, s.world.root, address)?))]),
+        }
+        let _ = s.world.invoke(mut s.db, ctx, "change", pi.obj([("add", pi.strings(["pi.example"]))]))?
+        let public_client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move public_client)
+        let remote = req.replace("Host: 127.0.0.1:$port", "Host: pi.example\r\nOrigin: https://pi.example")
+        std.sys.Net.send(public_client, remote)?
+        let connected_by = std.sys.Clock.now() + 5000000000
+        while host.sockets.len() < 2 && std.sys.Clock.now() < connected_by {
+            let _ = host.poll(mut s, now)
+        }
+        assert host.sockets.len() == 2
+        let _ = s.world.invoke(mut s.db, ctx, "change", pi.obj([("remove", pi.strings(["pi.example"]))]))?
+        let _ = host.poll(mut s, now)
+        assert host.sockets.len() == 1 && host.sockets[0].allowed.is_empty()
+        assert pi.signin.revoke(mut s.db, "local", pi.text(made, "signIn"))?
+        let _ = host.poll(mut s, now)
+        assert host.sockets.is_empty()
     }
 }

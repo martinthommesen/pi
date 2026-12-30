@@ -29,4 +29,5 @@ test "thing kind contract versions match Roam v1" {
     assert thing_contract("pi.agent-to-agent.messages")?.fingerprint == "b12330a4990480f1"
     assert thing_contract("pi.canvas.board")?.fingerprint == "b4805a0cd94eb10b"
     assert thing_contract("pi.html-widgets.widget")?.fingerprint == "3ee853fe939ce839"
+    assert thing_contract("pi.public-address.address")?.fingerprint == "d78d1d92f92ca1ad"
 }

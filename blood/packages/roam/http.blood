@@ -146,6 +146,58 @@ priv fn authenticate(mut s: Server, req: HttpRequest, now: u64) -> Option<std.js
     Option.None
 }
 
+priv fn loopback_host(host: str, port: u16) -> bool {
+    for name in ["127.0.0.1", "localhost", "[::1]"] {
+        if host == "$name:$port" || (port == 80 && host == name) { return true }
+    }
+    false
+}
+
+// Chord admission runs before authentication, so a refused request does not spend a one-use URL.
+// Return the public host to watch for removal, or "" for a direct loopback connection.
+priv fn admission(s: Server, req: HttpRequest, port: u16, websocket: bool) -> Result<str, u16> {
+    let host = ""
+    let forwarded = false
+    let sent: Option<str> = .None
+    let site: Option<str> = .None
+    let frame = false
+    for (key, value) in req.headers {
+        if key == "host" {
+            if !host.is_empty() || value.is_empty() || value.contains(",") { return .Err(403) }
+            host = lower(value)
+        } else if key == "forwarded" || key.starts_with("x-forwarded-") {
+            forwarded = true
+        } else if key == "origin" {
+            if sent.is_some() { return .Err(403) }
+            sent = .Some(value.clone())
+        } else if key == "sec-fetch-site" {
+            if site.is_some() { return .Err(403) }
+            site = .Some(value.clone())
+        } else if key == "sec-fetch-dest" {
+            frame = frame || value == "iframe" || value == "frame" || value == "embed" || value == "object" || value == "fencedframe"
+        }
+    }
+    if host.is_empty() { return .Err(403) }
+    let local = loopback_host(host, port)
+    if local {
+        if forwarded { return .Err(403) }
+    } else if !((try s.world.allows_host(s.db, host)) is .Ok(true)) {
+        return .Err(403)
+    }
+    let origin = if local { "http://$host" } else { "https://$host" }
+    if sent is .Some(value) {
+        if value != origin { return .Err(403) }
+    } else if site.is_some() && req.method != "GET" && req.method != "HEAD" && req.method != "OPTIONS" {
+        return .Err(403)
+    }
+    if site != .Some("same-origin") && (frame || (site.is_some() && site != .Some("none"))) {
+        if websocket { return .Err(403) }
+        return .Err(401)
+    }
+    if local { return .Ok("") }
+    .Ok(host)
+}
+
 priv fn response_head(status: u16, reason: str, headers: Vec<(str, str)>, length: u64) -> str {
     let head = "HTTP/1.1 $status $reason\r\n"
     for pair in headers { head = "${head}${pair.0}: ${pair.1}\r\n" }
@@ -206,10 +258,19 @@ priv fn escape_filename(name: str) -> str {
     name.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", "").replace("\n", "")
 }
 
-pub fn handle_http(mut s: Server, raw: [u8], now: u64) -> Vec<u8>
+pub fn handle_http(mut s: Server, raw: [u8], now: u64, port: u16 = 80) -> Vec<u8>
     needs { std.sys.Fs, std.sys.Random }
 {
     let .Some(req) = parse_request(raw) else { return error_response(400, "Bad Request") }
+    serve_http(mut s, req, now, port)
+}
+
+priv fn serve_http(mut s: Server, req: HttpRequest, now: u64, port: u16) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Random }
+{
+    if admission(s, req, port, false) is .Err(status) {
+        return error_response(status, if status == 401 { "Unauthorized" } else { "Forbidden" })
+    }
     let upload = req.path.starts_with("${pi.files.UPLOAD_ROUTE}/")
     let download = req.path.starts_with("${pi.files.DOWNLOAD_ROUTE}/")
     let page = req.path.starts_with("${pi.files.PAGE_ROUTE}/")
@@ -379,6 +440,9 @@ priv fn ws_parse(data: [u8]) -> WsParse {
 priv struct WsSocket {
     raw: i32,
     endpoint: pi.remote.Endpoint,
+    allowed: str,
+    sign_in: str,
+    checked: u64,
     buffer: std.bytes.Bytes = std.bytes.Bytes.new(),
     closed: bool = false,
 }
@@ -483,15 +547,20 @@ priv fn has_token(value: str, token: str) -> bool {
     false
 }
 
-priv fn upgrade(mut s: Server, req: HttpRequest, now: u64) -> Result<(pi.remote.Endpoint, str), u16>
+priv fn upgrade(mut s: Server, req: HttpRequest, port: u16, tick: u64, now: u64) -> Result<(WsSocket, str), u16>
     needs { std.sys.Fs }
 {
     if req.path != "/chord" { return .Err(404) }
+    let allowed = match admission(s, req, port, true) {
+        .Ok(host) => host,
+        .Err(status) => return .Err(status)
+    }
     let principal = match authenticate(mut s, req, now) {
         .Some(p) => p,
         .None => return .Err(401)
     }
-    if pi.text(principal, "kind") != "person" || pi.text(principal, "signIn").is_empty() { return .Err(403) }
+    let sign_in = pi.text(principal, "signIn")
+    if pi.text(principal, "kind") != "person" || sign_in.is_empty() { return .Err(403) }
     if req.method != "GET" || !has_token(find_header(req.headers, "connection"), "upgrade") ||
         lower(find_header(req.headers, "upgrade")) != "websocket" {
         return .Err(400)
@@ -501,11 +570,11 @@ priv fn upgrade(mut s: Server, req: HttpRequest, now: u64) -> Result<(pi.remote.
     if find_header(req.headers, "sec-websocket-version") != "13" { return .Err(426) }
     let accept = ws_accept_key(key)
     if accept.is_empty() { return .Err(400) }
-    let endpoint = match try s.accept(principal, now) {
+    let endpoint = match try s.accept(principal, tick) {
         .Ok(value) => value,
         .Err(_) => return .Err(403)
     }
-    .Ok((endpoint, accept))
+    .Ok((WsSocket { raw: -1, endpoint, allowed, sign_in, checked: s.db.meta.seq }, accept))
 }
 
 priv fn write_raw(raw: i32, bytes: std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock } {
@@ -534,10 +603,18 @@ priv fn read_raw(raw: i32, mut buffer: std.bytes.Bytes) -> i64 needs { std.sys.N
     }
 }
 
-priv fn service_sockets(mut h: HttpHost, mut s: Server, now: u64) needs { std.sys.Net, std.sys.Clock } {
+priv fn service_sockets(mut h: HttpHost, mut s: Server, now: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
     for i in 0..h.sockets.len() {
         if h.sockets[i].closed { continue }
-        let reading = true
+        if h.sockets[i].checked != s.db.meta.seq {
+            let allowed = h.sockets[i].allowed
+            let listed = allowed.is_empty() || (try s.world.allows_host(s.db, allowed)) is .Ok(true)
+            if !listed || !((try pi.signin.principal_of(mut s.db, h.sockets[i].sign_in, pi.now())) is .Ok(.Some(_))) {
+                h.sockets[i].closed = true
+            }
+            h.sockets[i].checked = s.db.meta.seq
+        }
+        let reading = !h.sockets[i].closed
         while reading {
             let n = read_raw(h.sockets[i].raw, mut h.sockets[i].buffer)
             if n < 0 { h.sockets[i].closed = true; break }
@@ -619,15 +696,16 @@ pub fn HttpHost.poll(mut h: HttpHost, mut s: Server, now: u64) -> bool
             continue
         }
         if req.path == "/chord" {
-            match upgrade(mut s, req, now) {
+            match upgrade(mut s, req, h.port, now, pi.now()) {
                 .Ok(pair) => {
                     let offered = find_header(req.headers, "sec-websocket-protocol")
                     let response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${pair.1}\r\n${if offered.contains("pi-roam") { "Sec-WebSocket-Protocol: pi-roam\r\n" } else { "" }}\r\n"
                     let out = std.bytes.Bytes.new()
                     out.push_str(response)
                     write_all(mut client_fd, out)
-                    let raw_fd = std.os.into_raw(move client_fd)
-                    h.sockets.push(WsSocket { raw: raw_fd, endpoint: pair.0 })
+                    let socket = pair.0
+                    socket.raw = std.os.into_raw(move client_fd)
+                    h.sockets.push(move socket)
                     served = true
                     continue
                 }
@@ -642,7 +720,7 @@ pub fn HttpHost.poll(mut h: HttpHost, mut s: Server, now: u64) -> bool
                 }
             }
         }
-        let response = handle_http(mut s, raw, now)
+        let response = serve_http(mut s, req, pi.now(), h.port)
         let out = std.bytes.Bytes.new()
         out.push_bytes(response.view_of())
         write_all(mut client_fd, out)
