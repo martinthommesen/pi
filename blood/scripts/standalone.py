@@ -2,12 +2,12 @@
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import tempfile
 import threading
 
 import conversations
+import install
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "bin"
@@ -31,13 +31,7 @@ def check_sources():
 
 
 def stage(folder):
-    folder.mkdir()
-    for name in ("pi", "pi-env", "pi-fetch", "pi-psychoscript", "bgrep", "bfd", "pi-roam", "pi-roam-desktop"):
-        shutil.copy2(BIN / (name + EXT), folder)
-    shutil.copy2(BIN / "pi-models.json", folder)
-    if os.name == "nt":
-        for name in ("conpty.dll", "OpenConsole.exe"):
-            shutil.copy2(BIN / name, folder)
+    install.stage(folder, BIN)
 
 
 def check_writer(args, cwd, env):
@@ -65,6 +59,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp, conversations.project() as p:
         folder = Path(tmp) / "native binaries"
         stage(folder)
+        install.verify(folder)
         # Use a new profile and only staged programs, preserving the Windows loader's system paths.
         env = {k: v for k, v in os.environ.items() if k.upper() in {
             "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL",
