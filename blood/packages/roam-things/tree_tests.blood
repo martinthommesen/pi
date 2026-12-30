@@ -53,10 +53,12 @@ test "grant and withdraw a single thing through an inert parent and protect the 
         assert w.role(db, guest, p)? == 0
         assert w.decide(db, ctx("guest", ""))? is .Allow { .. }
         assert w.answer(db, guest, p, id)?.ticks.contains("write")
+        assert w.document_text(db, guest, id)? == .Some("Body")
         assert (try w.invoke(mut db, ctx("guest", p), "renameThing", pi.extend(one("thing", id), [("name", .Str("Changed"))]))).is_err()
         let _ = w.invoke(mut db, admin, "unsetRole", pi.without(args, ["role"]))?
         assert w.decide(db, ctx("guest", ""))? is .Deny(_)
         assert w.answer(db, guest, p, id)?.ticks.is_empty()
+        assert w.document_text(db, guest, id)? is .None
         assert (try w.invoke(mut db, ctx(w.owner, ""), "setRole", assign(person(w.owner), "none"))).is_err()
     }
 }

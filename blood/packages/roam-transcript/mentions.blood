@@ -1,0 +1,103 @@
+// Preserve the user's UTF-16 offsets and exact words independently of what the model is allowed to read.
+namespace pi.transcript
+
+pub const READ_MENTIONS: u64 = 20
+priv const INPUT_BYTES: u64 = 204800
+priv const CUT: str = "the text past this message's limit was left out; read it with your tools"
+priv const CLOSE: str = "</mention>"
+
+pub struct Expansion {
+    known: bool = true,
+    outcome: str = "expanded",
+    reason: str = "",
+    attributes: Vec<(str, str)> = [],
+    text: str = "",
+}
+
+pub fn share(count: u64) -> u64 { pi.min(51200, INPUT_BYTES / pi.max(1, pi.min(count, READ_MENTIONS))) }
+
+pub fn agent_name(name: str) -> str { std.text.replace(std.text.replace(name, ".", "__"), "-", "_") }
+
+priv fn words(s: str) -> str {
+    let end = 0u64
+    let n = 0u64
+    while end < s.len {
+        let step = std.text.scalar_len(s.byte(end))
+        n += if step == 4 { 2u64 } else { 1u64 }
+        if n > 200 { return "${s[0..end]}…" }
+        end += step
+    }
+    s.clone()
+}
+
+priv fn fit(s: str, size: u64) -> str {
+    let end = 0u64
+    let lines = 1u64
+    while end < s.len {
+        let step = std.text.scalar_len(s.byte(end))
+        if end + step > size { break }
+        if s.byte(end) == 10 {
+            if lines == 2000 { break }
+            lines += 1
+        }
+        end += step
+    }
+    s[0..end].clone()
+}
+
+priv fn place(mut content: Vec<std.json.Value>, item: std.json.Value, e: Expansion, n: u64, limit: u64, mut left: u64)
+    -> std.json.Value
+{
+    let name = agent_name(pi.text(item, "type"))
+    let head = "<mention n=\"$n\" type=\"${attribute(name)}\""
+    for (k, v) in e.attributes { head = "$head $k=\"${attribute(v)}\"" }
+    head = "$head label=\"${attribute(words(pi.text(item, "label")))}\""
+    let outcome = e.outcome.clone()
+    let body = ""
+    if n > READ_MENTIONS {
+        outcome = "over"
+        head = "$head over=\"past this message's first 20 mentions: not read\""
+    } else if outcome == "unavailable" {
+        let reason = if e.reason.is_empty() { "this session's agents may not read it; a person can give them a role where it is" }
+            else { e.reason.clone() }
+        head = "$head available=\"false\" reason=\"${attribute(words(reason))}\""
+    } else if outcome == "failed" {
+        head = "$head failed=\"${attribute(words(e.reason))}\""
+    } else {
+        let cut = e.reason.clone()
+        let overhead = head.len + " cut=\"\">".len + pi.max(CUT.len, attribute(words(cut)).len) + CLOSE.len
+        body = fit(e.text, if left > overhead { pi.min(limit, left - overhead) } else { 0 })
+        if body.len < e.text.len { cut = CUT }
+        if !cut.is_empty() {
+            outcome = "cut"
+            head = "$head cut=\"${attribute(words(cut))}\""
+        }
+    }
+    let blocks = if body.is_empty() { 1u64 } else { 3u64 }
+    let used = head.len
+    if body.is_empty() {
+        used += 2
+        content.push(text_part("$head/>"))
+    } else {
+        used += 1 + body.len + CLOSE.len
+        content.push(text_part("$head>"))
+        content.push(text_part(body))
+        content.push(text_part(CLOSE))
+    }
+    left -= pi.min(left, used)
+    let fields = if e.known { item.clone() } else { pi.extend(item.clone(), [("subject", .Null)]) }
+    pi.extend(move fields, [("blocks", pi.number(blocks)), ("outcome", .Str(outcome))])
+}
+
+priv fn place_all(mentions: Vec<std.json.Value>, expansions: Vec<Expansion>, mut content: Vec<std.json.Value>)
+    -> Vec<std.json.Value>
+{
+    let left = INPUT_BYTES
+    let limit = share(mentions.len())
+    let info = Vec.new<std.json.Value>()
+    for i in 0..mentions.len() {
+        let e = if i < expansions.len() { expansions[i].clone() } else { Expansion { outcome: "unavailable" } }
+        info.push(place(mut content, mentions[i], e, i + 1, limit, mut left))
+    }
+    info
+}

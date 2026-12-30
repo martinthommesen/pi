@@ -122,7 +122,8 @@ priv fn chat_draft(author: std.json.Value, msg: Message, now: u64) -> std.json.V
     pi.obj([("type", .Str("write")), ("entry", entry)])
 }
 
-priv fn input(author: std.json.Value, msg: Message, chat: std.json.Value, when_busy: str, drawn: std.json.Value = .Null)
+priv fn input(author: std.json.Value, msg: Message, chat: std.json.Value, when_busy: str, drawn: std.json.Value = .Null,
+    expansions: Vec<Expansion> = [])
     -> std.json.Value
 {
     let data = pi.obj([("author", author.clone())])
@@ -137,15 +138,12 @@ priv fn input(author: std.json.Value, msg: Message, chat: std.json.Value, when_b
             data = pi.extend(move data, [("chat", pi.obj([("messages", pi.number(count))]))])
             content.push(text_part(digest(chat)))
         }
-        if !msg.mentions.is_empty() {
-            let mentions = Vec.new<std.json.Value>()
-            for part in msg.mentions {
-                mentions.push(pi.extend(part.clone(), [("blocks", pi.number(0)), ("outcome", .Str("unavailable"))]))
-            }
-            data = pi.extend(move data, [("mentions", pi.array(move mentions))])
-        }
     }
     content.push(text_part(msg.said))
+    if !msg.mentions.is_empty() {
+        let mentions = place_all(msg.mentions, expansions, mut content)
+        data = pi.extend(move data, [("mentions", pi.array(move mentions))])
+    }
     let entry = pi.obj([("kind", .Str(kind)), ("data", data)])
     let draft = pi.obj([
         ("type", .Str("input")), ("entry", entry), ("content", pi.array(move content)), ("whenBusy", .Str(when_busy.clone())),
@@ -157,7 +155,7 @@ priv fn input(author: std.json.Value, msg: Message, chat: std.json.Value, when_b
 
 /// Place the message and the corresponding digest update as one admission. Retries cannot consume a newer digest.
 pub fn submit(mut s: pi.durable.Session, c: u64, session: str, author: std.json.Value, args: std.json.Value,
-    now: u64, settings: std.json.Value = .Null) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
+    now: u64, settings: std.json.Value = .Null, expansions: Vec<Expansion> = []) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
 {
     let who = pi.text(author, "person")
     if pi.text(author, "kind") != "person" || who.is_empty() { fail denied() }
@@ -167,7 +165,7 @@ pub fn submit(mut s: pi.durable.Session, c: u64, session: str, author: std.json.
     if !prev.is_null() { return prev }
     let doc = entries_doc(CHAT, c)
     let chat = s.snapshot(doc)?
-    let draft = if msg.to_agent { input(author, msg, chat, pi.text(args, "whenBusy")) } else { chat_draft(author, msg, now) }
+    let draft = if msg.to_agent { input(author, msg, chat, pi.text(args, "whenBusy"), .Null, expansions) } else { chat_draft(author, msg, now) }
     draft = pi.extend(move draft, [("requestId", .Str(request))])
     let tx = s.begin()?
     let id = tx.admit(mut s, c, draft, now, settings)?

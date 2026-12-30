@@ -6,6 +6,15 @@ pub struct DocumentChange {
     cursor: std.json.Value = .Null,
 }
 
+/// Follow a direct document identifier as the caller. A supplied workspace hint is never evidence of access.
+pub fn World.document_text(w: World, db: pi.store.Store, p: std.json.Value, id: str) -> Option<str> fails { pi.core.Error } {
+    let home = w.home(db, id)?
+    if home.is_empty() { return .None }
+    let a = w.answer(db, p, home, id)?
+    if a.kind != MARKDOWN || !a.ticks.contains("read") { return .None }
+    .Some(pi.texts.read(w.input(db, id)?))
+}
+
 pub fn World.document(w: World, mut db: pi.store.Store, ctx: pi.host.Context, method: str, args: std.json.Value)
     -> DocumentChange needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
 {

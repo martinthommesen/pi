@@ -1,0 +1,164 @@
+// Mentions are read by the session at send time. A preview does not confer or cache permissions.
+namespace pi.worker
+
+priv const PARTY_MENTION: str = "pi.mentions.party"
+priv const PLACE_MENTION: str = "pi.mentions.workspace"
+
+priv fn fields(subject: std.json.Value, names: Vec<str>) -> bool {
+    if pi.keys(subject).len != names.len() { return false }
+    for name in names {
+        if pi.field(subject, name).as_str() is .None { return false }
+    }
+    true
+}
+
+priv fn valid_subject(kind: str, s: std.json.Value) -> bool {
+    if kind == PLACE_MENTION { return fields(s, ["workspace"]) }
+    if kind == pi.things.MARKDOWN { return fields(s, ["workspace", "thing"]) }
+    if kind != PARTY_MENTION { return true }
+    (pi.text(s, "kind") == "person" && fields(s, ["kind", "person"])) ||
+        (pi.text(s, "kind") == "agent" && fields(s, ["kind", "session"]))
+}
+
+priv fn readable(w: pi.things.World, db: pi.store.Store, p: std.json.Value, item: std.json.Value)
+    -> bool fails { pi.core.Error }
+{
+    let kind = pi.text(item, "type")
+    let s = pi.field(item, "subject")
+    if !valid_subject(kind, s) { return false }
+    if kind == PARTY_MENTION { return true }
+    if kind == PLACE_MENTION { return w.role(db, p, pi.text(s, "workspace"))? > 0 }
+    if kind != pi.things.MARKDOWN { return false }
+    let id = pi.text(s, "thing")
+    let home = w.home(db, id)?
+    if home.is_empty() { return false }
+    let answer = w.answer(db, p, home, id)?
+    answer.kind == kind && !answer.ticks.is_empty()
+}
+
+priv fn availability(w: pi.things.World, db: pi.store.Store, session: str, args: std.json.Value)
+    -> std.json.Value fails { pi.core.Error }
+{
+    let result = Vec.new<str>()
+    let p = pi.things.agent(session)
+    for item in pi.items(pi.field(args, "mentions")) {
+        result.push(if readable(w, db, p, item)? { "readable" } else { "unavailable" })
+    }
+    pi.strings(result)
+}
+
+priv fn document_excerpt(markdown: str, budget: u64, mut e: pi.transcript.Expansion) {
+    let head = "Text now:\n"
+    let kept = 0u64
+    let last = 0u64
+    let lines = 0u64
+    for i in 0..markdown.len + 1 {
+        if i < markdown.len && markdown.byte(i) != 10 { continue }
+        lines += 1
+        if head.len + i <= budget && lines < 2000 {
+            kept = lines
+            last = i
+        }
+    }
+    e.text = "$head${markdown[0..last]}"
+    if kept < lines { e.reason = "${lines - kept} more lines; pi__markdown_documents__document__read gives the whole document" }
+}
+
+priv fn defaults_text(w: pi.things.World, db: pi.store.Store, p: std.json.Value, workspace: str)
+    -> str fails { pi.core.Error }
+{
+    let id = w.effective(db, workspace, pi.things.DEFAULTS)?
+    if id.is_empty() {
+        return "No session defaults are in effect there: a session made there starts in a new scratch folder on This device."
+    }
+    if !w.answer(db, p, workspace, id)?.ticks.contains("read") { return "Its session defaults are not yours to read." }
+    let data = pi.field(w.input(db, id)?, "defaults")
+    let model = pi.field(data, "model")
+    let chosen = if model.is_null() { "no model set" }
+        else { "model ${pi.text(model, "model")} (provider ${pi.text(model, "provider")}), thinking ${pi.text(model, "thinking")}" }
+    let choice = pi.field(data, "location")
+    let location = pi.field(choice, "location")
+    let folder = pi.text(location, "folder")
+    let machine = pi.text(location, "machine", pi.text(choice, "machine"))
+    let label = if machine.is_empty() { "This device" } else { "machine $machine" }
+    let start = if location.is_null() { "a new scratch folder" } else { "folder $folder" }
+    let line = "A session made there starts in $start on $label, with $chosen (its session defaults)."
+    if location.is_null() { return line }
+    "$line\nTo work in its folder: pi__sessions__session__configure({ location: { machine: \"$machine\", folder: \"$folder\" } })."
+}
+
+priv fn workspace_excerpt(w: pi.things.World, db: pi.store.Store, p: std.json.Value, id: str, mut e: pi.transcript.Expansion)
+    fails { pi.core.Error }
+{
+    if w.role(db, p, id)? == 0 {
+        e.outcome = "unavailable"
+        e.reason = "this session's agents have no role in this workspace; a person can give them one"
+        return
+    }
+    let place = w.place(db, id)?
+    let kind = pi.transcript.agent_name(pi.text(place, "kind"))
+    let name = pi.text(place, "name")
+    let names = Vec.new<str>()
+    for ancestor in pi.text(place, "pathText").split("/") {
+        if !ancestor.is_empty() && w.role(db, p, ancestor)? > 0 { names.push(pi.text(w.place(db, ancestor)?, "name")) }
+    }
+    e.attributes.push(("kind", kind.clone()))
+    e.attributes.push(("name", name.clone()))
+    e.attributes.push(("path", std.text.join(names, " › ")))
+    let defaults = defaults_text(w, db, p, id)?
+    e.text = "Workspace \"$name\" ($id), a $kind.\n$defaults\nIts things: pi__things__workspace__things({ workspace: \"$id\" })."
+}
+
+priv fn expand(w: pi.things.World, db: pi.store.Store, session: str, args: std.json.Value)
+    -> Vec<pi.transcript.Expansion> fails { pi.core.Error }
+{
+    let parts = pi.items(pi.field(args, "parts"))
+    let count = 0u64
+    let send = pi.text(args, "to") != "people"
+    for item in parts {
+        if item.as_str() is .Some(_) { continue }
+        count += 1
+        let s = pi.field(item, "subject")
+        if pi.text(item, "type") == PARTY_MENTION && pi.text(s, "session") == session &&
+            pi.text(s, "kind") == "agent" && pi.keys(s).len == 2 { send = true }
+    }
+    if !send || count == 0 { return [] }
+    if count > 100 { fail invalid("Too many mentions") }
+    let p = pi.things.agent(session)
+    let budget = pi.transcript.share(count)
+    let results = Vec.new<pi.transcript.Expansion>()
+    for item in parts {
+        if item.as_str() is .Some(_) { continue }
+        let kind = pi.text(item, "type")
+        let s = pi.field(item, "subject")
+        if !valid_subject(kind, s) { fail invalid("Invalid subject for $kind") }
+        let e = pi.transcript.Expansion {}
+        let read = results.len() < pi.transcript.READ_MENTIONS
+        if kind == PARTY_MENTION {
+            if pi.text(s, "kind") == "person" { e.attributes.push(("person", pi.text(s, "person"))) }
+            else {
+                let other = pi.text(s, "session")
+                e.attributes.push(("session", other.clone()))
+                e.text = if other == session { "You: this session's agent." } else { "Another session's agent." }
+            }
+        } else if kind == PLACE_MENTION {
+            let id = pi.text(s, "workspace")
+            e.attributes.push(("workspace", id.clone()))
+            if read { workspace_excerpt(w, db, p, id, mut e)? }
+        } else if kind == pi.things.MARKDOWN {
+            let id = pi.text(s, "thing")
+            e.attributes.push(("kind", pi.transcript.agent_name(kind)))
+            e.attributes.push(("thing", id.clone()))
+            if read {
+                if w.document_text(db, p, id)? is .Some(markdown) { document_excerpt(markdown, budget, mut e) }
+                else { e.outcome = "unavailable" }
+            }
+        } else {
+            e.known = false
+            e.outcome = "failed"
+            e.reason = "this Pi has no mention type ${pi.transcript.agent_name(kind)}"
+        }
+        results.push(e)
+    }
+    results
+}

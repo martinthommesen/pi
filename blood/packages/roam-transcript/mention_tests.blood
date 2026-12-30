@@ -1,0 +1,33 @@
+namespace pi.transcript
+
+test "mentions number and escape blocks, keep the label, and redact unknown subjects" {
+    let item = std.json.Value.parse(r#"{"type":"pi.doc-review.note","label":"A<\"&>","subject":{"private":true},"at":0,"end":6}"#)?
+    let content = Vec.new<std.json.Value>()
+    let first = Expansion { text: "top", attributes: [("thing", "a&b")] }
+    let second = Expansion { known: false, outcome: "failed", reason: "gone" }
+    let info = place_all([item.clone(), item.clone()], [first, second], mut content)
+    assert content.len() == 4 && pi.count(info[0], "blocks") == 3 && pi.count(info[1], "blocks") == 1
+    assert pi.text(content[0], "text") == r#"<mention n="1" type="pi__doc_review__note" thing="a&amp;b" label="A&lt;&quot;&amp;&gt;">"#
+    assert pi.text(content[1], "text") == "top" && pi.text(content[2], "text") == CLOSE
+    assert pi.text(content[3], "text").contains("failed=\"gone\"/>") && pi.field(info[1], "subject").is_null()
+}
+
+test "mentions share bytes, never split a code point, limit to twenty and cut text at line boundaries" {
+    assert fit("a🙂b", 4) == "a"
+    assert fit("a🙂b", 5) == "a🙂"
+    let lines = std.text.repeat("x\n", 2010)
+    assert fit(lines, 5000).len == 3999
+    let many = Vec.new<std.json.Value>()
+    let expanded = Vec.new<Expansion>()
+    for _ in 0..21 {
+        many.push(one("type", "test"))
+        expanded.push(Expansion { text: std.text.repeat("A", 20480) })
+    }
+    let content = Vec.new<std.json.Value>()
+    let info = place_all(many, expanded, mut content)
+    assert pi.text(info[0], "outcome") == "cut" && pi.text(content[1], "text").len == share(21)
+    assert pi.text(info[20], "outcome") == "over" && pi.count(info[20], "blocks") == 1
+    let bytes = 0u64
+    for item in content { bytes += pi.text(item, "text").len }
+    assert bytes <= INPUT_BYTES + 150
+}

@@ -6,6 +6,7 @@ pub const HERE: str = "pi.sessions.here"
 pub const CONVERSATION: str = "pi.sessions.agent-conversation"
 pub const SPEND: str = "pi.sessions.session-spend"
 pub const CONTROL: str = "pi.sessions.control"
+pub const MENTIONS: str = "pi.mentions.mentions"
 pub const START: str = "pi.sessions.start"
 pub const ACCESS: str = "pi.session-access"
 pub const CHOICE: str = "pi.sessions.conversation-choice"
@@ -18,7 +19,7 @@ pub fn route() -> pi.contract.HostKind fails { pi.core.Error } {
 
 priv fn destination(params: std.json.Value) -> str { pi.contract.join(["session", pi.text(params, "session")]) }
 
-pub fn worker(name: str) -> bool { name == CONVERSATION || name == CONTROL || name == SPEND || name == START }
+pub fn worker(name: str) -> bool { name == CONVERSATION || name == CONTROL || name == SPEND || name == START || name == MENTIONS }
 pub fn serves(name: str) -> bool {
     worker(name) || name == PRESENCE || name == HERE || name == CHOICE || name == RECENT || name == ACCESS
 }
@@ -28,9 +29,9 @@ priv fn waiting(ctx: pi.host.Context) -> pi.host.Decision {
 }
 
 pub fn register(mut providers: Vec<pi.host.Provider>) fails { pi.core.Error } {
-    for name in [PRESENCE, HERE, CHOICE, RECENT, ACCESS, CONVERSATION, CONTROL, SPEND, START] {
+    for name in [PRESENCE, HERE, CHOICE, RECENT, ACCESS, CONVERSATION, CONTROL, SPEND, START, MENTIONS] {
         let provider = pi.host.Provider {
-            plugin: "pi.sessions", revision: "1", history: pi.contract.history(contract(name)?), admit: .Some(waiting),
+            plugin: if name == MENTIONS { "pi.mentions" } else { "pi.sessions" }, revision: "1", history: pi.contract.history(contract(name)?), admit: .Some(waiting),
         }
         if worker(name) { provider.address = .Some(destination) }
         providers.push(provider)
@@ -80,6 +81,7 @@ pub fn decide(w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context) -> p
     }
     let a = access(w, db, session, p)?
     if a.ticks.is_empty() { return .Deny("denied") }
+    if ctx.name == MENTIONS && kind == "person" && a.ticks.contains("send") { return allowed(["send"]) }
     if ctx.name == CONTROL || ctx.name == START {
         if kind == "server" { return allowed() }
         return .Deny("denied")

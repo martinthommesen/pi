@@ -58,11 +58,13 @@ priv fn command(mut worker: Worker, w: pi.things.World, db: pi.store.Store, ctx:
     let archive = pi.count(w.agents.conversation(db, worker.agent, key)?, "archived") > 0
     if archive && (method == "submit" || method == "send" || method == "compact") { fail denied() }
     let json: std.json.Value = match method {
+        "check" if ctx.name == pi.sessions.MENTIONS => availability(w, db, worker.session, args)?
         "submit" => {
             if who.is_empty() { fail denied() }
             let row = w.person(db, who)?
             let author = pi.obj([("kind", .Str("person")), ("name", pi.field(row, "name")), ("person", .Str(who.clone()))])
-            let _ = pi.transcript.submit(mut worker.h.session, c, worker.session, author, args, w.now, worker.h.host.settings)?
+            let expansions = expand(w, db, worker.session, args)?
+            let _ = pi.transcript.submit(mut worker.h.session, c, worker.session, author, args, w.now, worker.h.host.settings, expansions)?
             .Null
         }
         "entries" => pi.transcript.entries(worker.h.session, c, args)?

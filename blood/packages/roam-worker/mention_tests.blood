@@ -1,0 +1,41 @@
+namespace pi.worker
+
+test "Markdown mentions cut by line at a UTF-8 byte budget and give the reader a recovery tool" {
+    let doc = pi.transcript.Expansion {}
+    document_excerpt("one\n🙂\nthree", 17, mut doc)
+    assert doc.text == "Text now:\none"
+    assert doc.reason == "2 more lines; pi__markdown_documents__document__read gives the whole document"
+    let whole = pi.transcript.Expansion {}
+    document_excerpt("one\n🙂\n", 19, mut whole)
+    assert whole.text == "Text now:\none\n🙂\n" && whole.reason.is_empty()
+}
+
+test "preview and send use the agent role actually in effect, never a workspace hint" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = pi.things.open(mut db, 100)?
+        let owner = pi.things.person(w.owner)
+        let make = std.json.Value.parse(r#"{"kind":"pi.coding.project","input":{"folder":"/src/project"},"name":"Project"}"#)?
+        let project = pi.text(w.make(mut db, owner, w.root, make, true)?, "workspace")
+        let session = std.json.Value.parse(r#"{"kind":"pi.sessions.session","input":{},"name":"Agent"}"#)?
+        let id = pi.text(w.make(mut db, owner, project, session, true)?, "workspace")
+        let doc = std.json.Value.parse(r#"{"kind":"pi.markdown-documents.document","input":{"markdown":"private"},"name":"Doc"}"#)?
+        let thing = pi.text(w.make(mut db, owner, w.root, doc, false)?, "thing")
+        let subject = pi.obj([("thing", .Str(thing.clone())), ("workspace", .Str(id.clone()))])
+        let ref = pi.obj([("type", .Str(pi.things.MARKDOWN.clone())), ("subject", subject)])
+        let check = pi.obj([("mentions", pi.array([ref.clone()]))])
+        let send = pi.obj([("parts", pi.array([ref.clone()]))])
+        let home = tool_context(pi.things.WORKSPACE, owner, one("workspace", w.root))
+        let grant = pi.obj([("thing", .Str(thing.clone())), ("party", pi.things.agent(id)), ("role", .Str("participant"))])
+        let _ = w.invoke(mut db, home, "setRole", grant)?
+        assert pi.string_list(availability(w, db, id, check)?) == ["readable"]
+        assert expand(w, db, id, send)?[0].text == "Text now:\nprivate"
+        let _ = w.invoke(mut db, home, "setRole", pi.extend(grant, [("role", .Str("none"))]))?
+        assert pi.string_list(availability(w, db, id, check)?) == ["unavailable"]
+        let denied = expand(w, db, id, send)?[0]
+        assert denied.text.is_empty() && denied.outcome == "unavailable"
+        let malformed = pi.extend(ref, [("subject", .Null)])
+        assert (try expand(w, db, id, pi.obj([("parts", pi.array([malformed]))]))).is_err()
+    }
+}

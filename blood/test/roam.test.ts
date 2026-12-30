@@ -12,6 +12,13 @@ import { it } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { Project } from "../../apps/roam/plugins/coding/contract.ts";
 import { DocumentKind } from "../../apps/roam/plugins/markdown-documents/contract.ts";
+import {
+	Mentions,
+	mentionPart,
+	PartyMention,
+	thingMentionType,
+	WorkspaceMention,
+} from "../../apps/roam/plugins/mentions/contract.ts";
 import { MyPreferences } from "../../apps/roam/plugins/preferences/contract.ts";
 import { SessionModels } from "../../apps/roam/plugins/providers/contract.ts";
 import {
@@ -450,6 +457,9 @@ text(await tools.pi__things__workspace__ask({question:"Which branch?",choices:["
 			} else if (requests.length === 2) {
 				res.write(event({ content: "The answer is 42." }));
 				res.write(event({}, "stop", { prompt_tokens: 42, completion_tokens: 4, total_tokens: 46 }));
+			} else if (requests.length === 5) {
+				res.write(event({ content: "Saw the note." }));
+				res.write(event({}, "stop"));
 			} else if (requests.length === 4) {
 				res.write(event({ content: "Received beta." }));
 				res.write(event({}, "stop"));
@@ -460,6 +470,7 @@ text(await tools.pi__things__workspace__ask({question:"Which branch?",choices:["
 			res.end("data: [DONE]\n\n");
 		});
 		let workspace!: WorkspaceId;
+		let note!: ThingId;
 		const input = { parts: ["read sample"], whenBusy: "followUp", requestId: "question" } as const;
 		try {
 			server.listen(0, "127.0.0.1");
@@ -534,10 +545,8 @@ text(await tools.pi__things__workspace__ask({question:"Which branch?",choices:["
 				const docs = await client.get(ThingsList, { workspace, from: "here", kind: DocumentKind.name }, context, {
 					follow: "all",
 				});
-				const doc = withTicks(
-					await client.get(DocumentKind.contract, { workspace, thing: docs.list.value.rows[0]!.thing }, context),
-					"read",
-				);
+				note = docs.list.value.rows[0]!.thing;
+				const doc = withTicks(await client.get(DocumentKind.contract, { workspace, thing: note }, context), "read");
 				assert.ok(doc);
 				assert.deepEqual(await doc.readText({}, context), { markdown: "Edited by agent" });
 				doc.release();
@@ -608,6 +617,52 @@ text(await tools.pi__things__workspace__ask({question:"Which branch?",choices:["
 				assert.equal(settled.delivery, "delivered");
 				assert.match(JSON.stringify(requests[3]?.messages.at(-1)), /Question status update/);
 				assert.match(JSON.stringify(requests[3]?.messages.at(-1)), /beta/);
+				const mentions = withTicks(
+					await client.get(Mentions, { session, conversation: ROOT_MAIN }, context),
+					"send",
+				);
+				assert.ok(mentions);
+				const review = mentionPart(thingMentionType(DocumentKind), { workspace, thing: note }, "R&D");
+				const me = mentionPart(PartyMention, { kind: "agent", session }, "Pi");
+				const place = mentionPart(WorkspaceMention, { workspace }, "Here");
+				const checked = [review, me, place].map(({ type, subject }) => ({ type, subject }));
+				assert.deepEqual(
+					await mentions.check(
+						{
+							mentions: [
+								...checked,
+								{ type: review.type, subject: { thing: note } },
+								{ type: review.type, subject: { workspace, thing: "not-here" } },
+							],
+						},
+						context,
+					),
+					["readable", "readable", "readable", "unavailable", "unavailable"],
+				);
+				await chat.submit(
+					{
+						requestId: "references",
+						whenBusy: "followUp",
+						to: "people",
+						parts: [me, " review ", review, " in ", place],
+					},
+					context,
+				);
+				await eventually(
+					() => JSON.stringify(chat.view.value).includes("Saw the note."),
+					() => chat.view.value,
+				);
+				const sent = JSON.stringify(requests[4]?.messages.at(-1));
+				assert.match(sent, /Text now:.*Edited by agent/);
+				assert.match(sent, /R&amp;D/);
+				assert.match(sent, /You: this session's agent/);
+				assert.match(sent, /pi__things__workspace__things/);
+				const original = (await chat.entries({ limit: 100 }, context)).items.find((e) =>
+					JSON.stringify(e).includes("@Pi review @R&D in @Here"),
+				);
+				assert.ok(original);
+				assert.doesNotMatch(JSON.stringify(original), /Edited by agent/);
+				mentions.release();
 				sheet.release();
 				inbox.release();
 				chat.release();
@@ -626,7 +681,7 @@ text(await tools.pi__things__workspace__ask({question:"Which branch?",choices:["
 				const page = await chat.entries({ limit: 100 }, context);
 				assert.equal(page.items.filter((e) => JSON.stringify(e).includes("pi.things.reply")).length, 1);
 				assert.equal(page.items.filter((e) => JSON.stringify(e).includes("pi.things.request")).length, 1);
-				assert.equal(requests.length, 4);
+				assert.equal(requests.length, 5);
 				chat.release();
 			});
 		} finally {

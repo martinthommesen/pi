@@ -123,6 +123,15 @@ pub fn contract(name: str) -> pi.contract.Contract fails { pi.core.Error } {
             },
             "followed":["things"]
         }"#
+        "pi.mentions.mentions" => r#"{
+            "version":1,
+            "params":{"session":{"type":"string"},"conversation":{"maxLength":20,"pattern":"^[1-9][0-9]*$","type":"string"}},
+            "admission":{"additionalProperties":false,"properties":{},"type":"object"},
+            "methods":{
+                "check":{"args":{"additionalProperties":false,"properties":{"mentions":{"items":{"additionalProperties":false,"properties":{"subject":{},"type":{"maxLength":200,"minLength":1,"type":"string"}},"required":["subject","type"],"type":"object"},"maxItems":100,"type":"array"}},"required":["mentions"],"type":"object"},"result":{"items":{"anyOf":[{"const":"readable","type":"string"},{"const":"unavailable","type":"string"}]},"type":"array"}}
+            },
+            "ticks":{"send":{"gives":["check"]}}
+        }"#
         _ => fail pi.core.Error { code: "unavailable", message: "No contract for $name" }
     }
     let .Ok(shape) = try std.json.Value.parse(text) else { fail pi.core.Error { message: "Invalid contract $name" } }
