@@ -1,0 +1,890 @@
+// A terminal's colours from the page's text and background colours, built as pi's `system` theme builds its tokens,
+// so a terminal in Pi Roam and pi's TUI agree in hue and contrast. A port of the original `terminal-palette.ts`
+// (`color-space.ts`, `color-levels.ts` and the `system-theme` solve), plus applying it to a Blood `vt.Terminal`.
+namespace pi.terminals
+
+/// The colours the page draws a terminal's pane in, as 0xRRGGBB: its text and its background.
+@derive(Copy, Eq)
+pub struct PageColors {
+    pub foreground: u32,
+    pub background: u32,
+}
+
+/// A terminal's colours, as 0xRRGGBB. ANSI 0-15 are black, red, green, yellow, blue, magenta, cyan, white, then
+/// the same bright.
+@derive(Eq)
+pub struct TerminalPalette {
+    pub scheme: vt.ColorScheme,
+    pub foreground: u32,
+    pub background: u32,
+    pub cursor: u32,
+    /// Behind selected text; the text keeps its colours.
+    pub selection: u32,
+    pub ansi: [u32; 16],
+}
+
+/// The page colours a terminal starts with before any page reports its own (`running.ts` `DEFAULT_PAGE`).
+pub const DEFAULT_PAGE: PageColors = PageColors { foreground: 0xE6E6E6u32, background: 0x141414u32 }
+
+/// The terminal's colours on the page's: the same colours for the same page colours.
+pub fn terminal_palette(page: PageColors) -> TerminalPalette {
+    let background = rgb_of(page.background)
+    let page_foreground = rgb_of(page.foreground)
+    let scheme = terminal_scheme(background, page_foreground)
+    let SolvedResult { colors, relaxation } = solved(background, scheme)
+    let foreground = number_of(foreground_of(page_foreground, background, colors, scheme, relaxation))
+    let ansi: [u32; 16] = [0u32; 16]
+    for slot in 0..16u64 {
+        ansi[slot] = number_of(colors.ansi[slot])
+    }
+    TerminalPalette {
+        scheme,
+        foreground,
+        background: page.background,
+        cursor: foreground,
+        selection: number_of(colors.selection),
+        ansi,
+    }
+}
+
+/// Sets the terminal's base colours to `palette` and its light/dark scheme.
+///
+/// Dynamic overrides a program made with OSC 4/10/11/12 survive, as Ghostty keeps them across a colour change.
+/// A scheme change with mode `?2031` enabled queues the `CSI ? 997 ; 1/2 n` report as a `vt.Event.Reply`; drain
+/// events with `vt.Terminal.drain_events` and send every `Reply`'s bytes to the program.
+pub fn apply_palette(mut screen: vt.Terminal, palette: TerminalPalette) {
+    let ansi: [vt.Rgb; 16] = [vt.Rgb.new(0u8, 0u8, 0u8); 16]
+    for slot in 0..16u64 {
+        ansi[slot] = vt_rgb_of(palette.ansi[slot])
+    }
+    let next = vt.Palette {
+        base_ansi: ansi,
+        base_fg: vt_rgb_of(palette.foreground),
+        base_bg: vt_rgb_of(palette.background),
+        base_cursor: vt_rgb_of(palette.cursor),
+        overrides: std.mem.replace(mut screen.palette.overrides, Vec.new<Option<vt.Rgb>>()),
+        fg_override: screen.palette.fg_override,
+        bg_override: screen.palette.bg_override,
+        cursor_override: screen.palette.cursor_override,
+    }
+    screen.set_palette(move next)
+    screen.set_color_scheme(palette.scheme)
+}
+
+priv fn rgb_of(color: u32) -> RgbColor {
+    RgbColor {
+        r: ((color >> 16u32) & 0xFFu32).to_f64(),
+        g: ((color >> 8u32) & 0xFFu32).to_f64(),
+        b: (color & 0xFFu32).to_f64(),
+    }
+}
+
+priv fn vt_rgb_of(color: u32) -> vt.Rgb {
+    vt.Rgb.new(((color >> 16u32) & 0xFFu32).to_u8(), ((color >> 8u32) & 0xFFu32).to_u8(), (color & 0xFFu32).to_u8())
+}
+
+priv fn number_of(color: RgbColor) -> u32 {
+    (color.r.to_u32() << 16u32) | (color.g.to_u32() << 8u32) | color.b.to_u32()
+}
+
+// --- The terminal palette (terminal-palette.ts) ---
+
+priv fn terminal_scheme(background: RgbColor, foreground: RgbColor) -> vt.ColorScheme {
+    let white = RgbColor { r: 255.0, g: 255.0, b: 255.0 }
+    let black = RgbColor { r: 0.0, g: 0.0, b: 0.0 }
+    let white_contrast = wcag_contrast(white, background)
+    let black_contrast = wcag_contrast(black, background)
+    let foreground_l = oklab_lightness(foreground)
+    let background_l = oklab_lightness(background)
+    if std.f64.abs(foreground_l - background_l) > 0.05 {
+        let scheme: vt.ColorScheme = if foreground_l > background_l { .Dark } else { .Light }
+        let best = if scheme is .Dark { white_contrast } else { black_contrast }
+        if best >= 4.5 { return scheme }
+    }
+    if white_contrast >= black_contrast { .Dark } else { .Light }
+}
+
+// The solved colours by levels: the selection (pi's `selectedBg`), the text on it and the background (pi's `text`).
+priv struct SolvedColors {
+    selection: RgbColor,
+    text: RgbColor,
+    ansi: [RgbColor; 16],
+}
+
+priv struct SolvedResult {
+    colors: SolvedColors,
+    relaxation: f64,
+}
+
+/// The colours at the smallest relaxation that fits, and that relaxation: mid-gray backgrounds cannot fit every
+/// level, so they relax as little as possible. Full relaxation always fits.
+priv fn solved(background: RgbColor, scheme: vt.ColorScheme) -> SolvedResult {
+    if solve(background, scheme, 0.0) is .Some(exact) {
+        return SolvedResult { colors: exact, relaxation: 0.0 }
+    }
+    let low = 0.0
+    let high = 2.0
+    let colors = full_solution(background, scheme)
+    for _ in 0..20 {
+        let middle = (low + high) / 2.0
+        if solve(background, scheme, middle) is .Some(attempt) {
+            high = middle
+            colors = attempt
+        } else {
+            low = middle
+        }
+    }
+    SolvedResult { colors, relaxation: high }
+}
+
+/// At relaxation 2 every level reaches the surface itself, so the solve always fits.
+priv fn full_solution(background: RgbColor, scheme: vt.ColorScheme) -> SolvedColors {
+    if solve(background, scheme, 2.0) is .Some(colors) { return colors }
+    let l = oklab_lightness(background)
+    let ansi: [RgbColor; 16] = [RgbColor { r: 0.0, g: 0.0, b: 0.0 }; 16]
+    for slot in 0..16u64 {
+        let rule = ansi_rule(slot)
+        ansi[slot] = paint_family(rule.family, l)
+    }
+    SolvedColors { selection: paint_family(family_blue(), l), text: paint_family(family_neutral(), l), ansi }
+}
+
+/// The colours at relaxation `t`, each surface before what is drawn on it, or none when a level is out of reach:
+/// the selection on the background, the text on both, the ANSI colours on the background.
+priv fn solve(background: RgbColor, scheme: vt.ColorScheme, t: f64) -> Option<SolvedColors> {
+    let .Some(panel) = target_on(.Panel, scheme, background, t) else { return .None }
+    let selection = limit_panel(family_blue(), panel, background, scheme)
+    let .Some(on_background) = target_on(.Text, scheme, background, t) else { return .None }
+    let .Some(on_selection) = target_on(.TextOnPanel, scheme, selection, t) else { return .None }
+    let text_l = if scheme is .Dark {
+        std.f64.max(on_background, on_selection)
+    } else {
+        std.f64.min(on_background, on_selection)
+    }
+    let ansi: [RgbColor; 16] = [RgbColor { r: 0.0, g: 0.0, b: 0.0 }; 16]
+    for slot in 0..16u64 {
+        let rule = ansi_rule(slot)
+        let level = if scheme is .Dark { rule.dark } else { rule.light }
+        let .Some(l) = target_on(level, scheme, background, t) else { return .None }
+        ansi[slot] = paint_family(rule.family, l)
+    }
+    .Some(SolvedColors { selection, text: paint_family(family_neutral(), text_l), ansi })
+}
+
+priv fn target_on(level: Level, scheme: vt.ColorScheme, surface: RgbColor, t: f64) -> Option<f64> {
+    let value = relaxed_target(level, scheme, oklab_lightness(surface), t)
+    if value is .Some(v) {
+        if v < 0.0 || v > 1.0 { return .None }
+        return .Some(v)
+    }
+    .None
+}
+
+/// A family's colour at an OKLab lightness: its hue, its saturation curve at that lightness.
+priv fn paint_family(family: Family, oklab_l: f64) -> RgbColor {
+    let lightness = oklab_to_okhsl_lightness(oklab_l)
+    let saturation = family.min_sat + (family.max_sat - family.min_sat) * bell_weight(lightness)
+    okhsl_to_rgb(family.hue, saturation, lightness)
+}
+
+/// The foreground: the page's own where it is clearly stronger than muted text (it reaches `emphasis` on the
+/// background and the selection), otherwise its hue at just enough lightness; at least 4.5:1 on both, also on
+/// relaxed mid-gray backgrounds.
+priv fn foreground_of(
+    page: RgbColor,
+    background: RgbColor,
+    colors: SolvedColors,
+    scheme: vt.ColorScheme,
+    relaxation: f64,
+) -> RgbColor {
+    let target_background = relaxed_target(.Emphasis, scheme, oklab_lightness(background), relaxation)
+    let target_selection = relaxed_target(.Emphasis, scheme, oklab_lightness(colors.selection), relaxation)
+    let text = colors.text
+    if target_background is .Some(on_background) && target_selection is .Some(on_selection) {
+        if on_background >= 0.0 && on_background <= 1.0 && on_selection >= 0.0 && on_selection <= 1.0 {
+            let needed = if scheme is .Dark {
+                std.f64.max(on_background, on_selection)
+            } else {
+                std.f64.min(on_background, on_selection)
+            }
+            let page_l = oklab_lightness(page)
+            if (scheme is .Dark && page_l >= needed) || (scheme is .Light && page_l <= needed) { return page }
+            text = anchored(source_of(page), family_neutral(), oklab_to_okhsl_lightness(needed))
+        }
+    }
+    with_text_contrast(text, background, colors.selection, scheme)
+}
+
+/// Keep a panel light enough (or dark enough) that white (or black) text still reaches the body text minimum on it.
+priv fn limit_panel(family: Family, l: f64, background: RgbColor, scheme: vt.ColorScheme) -> RgbColor {
+    let extreme_text = if scheme is .Dark {
+        RgbColor { r: 255.0, g: 255.0, b: 255.0 }
+    } else {
+        RgbColor { r: 0.0, g: 0.0, b: 0.0 }
+    }
+    let color = paint_family(family, l)
+    if wcag_contrast(extreme_text, color) >= 4.5 { return color }
+    let low = oklab_lightness(background)
+    let high = l
+    for _ in 0..20 {
+        let middle = (low + high) / 2.0
+        if wcag_contrast(extreme_text, paint_family(family, middle)) >= 4.5 { low = middle } else { high = middle }
+    }
+    paint_family(family, low)
+}
+
+@derive(Copy)
+priv struct SourceColor {
+    h: f64,
+    s: f64,
+    l: f64,
+    chroma: f64,
+}
+
+priv fn source_of(color: RgbColor) -> SourceColor {
+    let hsl = rgb_to_okhsl(color)
+    SourceColor { h: hsl.h, s: hsl.s, l: hsl.l, chroma: rgb_to_oklch(color).c }
+}
+
+/// A source color's hue at another OKHSL lightness; saturation falls off along the family's curve, chroma is
+/// capped at the source's too.
+priv fn anchored(source: SourceColor, family: Family, lightness: f64) -> RgbColor {
+    let anchor = saturation_curve(family, source.l)
+    let falloff = if anchor > 0.0 {
+        std.f64.min(1.0, saturation_curve(family, lightness) / anchor)
+    } else {
+        1.0
+    }
+    let color = okhsl_to_rgb(source.h, source.s * falloff, lightness)
+    let cap = source.chroma * falloff
+    let lch = rgb_to_oklch(color)
+    if lch.c <= cap { color } else { oklch_to_rgb(lch.l, cap, source.h) }
+}
+
+/// Move a text color toward white or black until it reaches the WCAG minimum on every surface.
+priv fn with_text_contrast(color: RgbColor, background: RgbColor, selection: RgbColor, scheme: vt.ColorScheme) -> RgbColor {
+    if meets_text_contrast(color, background, selection) { return color }
+    let hsl = rgb_to_okhsl(color)
+    let extreme = if scheme is .Dark { 1.0 } else { 0.0 }
+    let edge = okhsl_to_rgb(hsl.h, hsl.s, extreme)
+    if !meets_text_contrast(edge, background, selection) { return edge }
+    let low = hsl.l
+    let high = extreme
+    for _ in 0..20 {
+        let middle = (low + high) / 2.0
+        if meets_text_contrast(okhsl_to_rgb(hsl.h, hsl.s, middle), background, selection) {
+            high = middle
+        } else {
+            low = middle
+        }
+    }
+    okhsl_to_rgb(hsl.h, hsl.s, high)
+}
+
+priv fn meets_text_contrast(candidate: RgbColor, background: RgbColor, selection: RgbColor) -> bool {
+    wcag_contrast(candidate, background) >= 4.5 && wcag_contrast(candidate, selection) >= 4.5
+}
+
+/// OKLab lightness of an sRGB color, 0-1.
+priv fn oklab_lightness(color: RgbColor) -> f64 {
+    rgb_to_oklch(color).l
+}
+
+// --- Families, rules and contrast levels (color-levels.ts) ---
+
+@derive(Copy)
+priv struct Family {
+    hue: f64,
+    min_sat: f64,
+    max_sat: f64,
+}
+
+priv fn family_neutral() -> Family { Family { hue: 231.49, min_sat: 0.02, max_sat: 0.08 } }
+priv fn family_blue() -> Family { Family { hue: 231.49, min_sat: 0.1, max_sat: 0.68 } }
+priv fn family_green() -> Family { Family { hue: 158.68, min_sat: 0.1, max_sat: 0.76 } }
+priv fn family_red() -> Family { Family { hue: 20.0, min_sat: 0.1, max_sat: 0.92 } }
+priv fn family_yellow() -> Family { Family { hue: 82.36, min_sat: 0.5, max_sat: 1.0 } }
+priv fn family_violet() -> Family { Family { hue: 295.0, min_sat: 0.2, max_sat: 0.6 } }
+priv fn family_calamine() -> Family { Family { hue: 202.43, min_sat: 0.1, max_sat: 0.74 } }
+
+@derive(Copy)
+priv struct Rule {
+    family: Family,
+    dark: Level,
+    light: Level,
+}
+
+/// The 16 ANSI colours: each hue takes the family pi's TUI reads from its slot, normal at `readable`, bright at
+/// `emphasis`; black and white keep their meaning in both schemes.
+priv fn ansi_rule(slot: u64) -> Rule {
+    match slot {
+        0u64 => Rule { family: family_neutral(), dark: .Track, light: .Text }
+        1u64 => Rule { family: family_red(), dark: .Readable, light: .Readable }
+        2u64 => Rule { family: family_green(), dark: .Readable, light: .Readable }
+        3u64 => Rule { family: family_yellow(), dark: .Readable, light: .Readable }
+        4u64 => Rule { family: family_blue(), dark: .Readable, light: .Readable }
+        5u64 => Rule { family: family_violet(), dark: .Readable, light: .Readable }
+        6u64 => Rule { family: family_calamine(), dark: .Readable, light: .Readable }
+        7u64 => Rule { family: family_neutral(), dark: .Emphasis, light: .Subtle }
+        8u64 => Rule { family: family_neutral(), dark: .Subtle, light: .Readable }
+        9u64 => Rule { family: family_red(), dark: .Emphasis, light: .Emphasis }
+        10u64 => Rule { family: family_green(), dark: .Emphasis, light: .Emphasis }
+        11u64 => Rule { family: family_yellow(), dark: .Emphasis, light: .Emphasis }
+        12u64 => Rule { family: family_blue(), dark: .Emphasis, light: .Emphasis }
+        13u64 => Rule { family: family_violet(), dark: .Emphasis, light: .Emphasis }
+        14u64 => Rule { family: family_calamine(), dark: .Emphasis, light: .Emphasis }
+        _ => Rule { family: family_neutral(), dark: .Text, light: .Track }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Level {
+    Panel,
+    Track,
+    Subtle,
+    Readable,
+    Emphasis,
+    TextOnPanel,
+    Text,
+}
+
+@derive(Copy)
+priv struct Curve {
+    coefficients: [f64; 6],
+    lo: f64,
+    hi: f64,
+}
+
+/// Relaxation compresses levels stronger than this one toward it before weakening all levels.
+priv fn readable_floor(scheme: vt.ColorScheme) -> Level {
+    if scheme is .Dark { .Readable } else { .Subtle }
+}
+
+/// Target-lightness curves: a polynomial in the surface's OKLab lightness giving the OKLab lightness a colour
+/// needs on it. `lo..hi` is the surface lightness range where the level can be reached.
+priv fn level_curve(level: Level, scheme: vt.ColorScheme) -> Curve {
+    match level {
+        .Panel => if scheme is .Dark {
+            Curve { coefficients: [0.29131, -0.39746, 2.33185, -0.85524, -1.2076, 0.86276], lo: 0.0, hi: 0.979 }
+        } else {
+            Curve {
+                coefficients: [-3.74073, 27.94549, -78.44258, 112.6798, -79.60015, 22.11277],
+                lo: 0.348,
+                hi: 1.0,
+            }
+        },
+        .Track => if scheme is .Dark {
+            Curve { coefficients: [0.39028, -0.23015, 0.83573, 2.43829, -4.38292, 2.01582], lo: 0.0, hi: 0.946 }
+        } else {
+            Curve {
+                coefficients: [-5.24921, 38.37322, -107.28833, 152.10005, -106.17127, 29.18061],
+                lo: 0.368,
+                hi: 1.0,
+            }
+        },
+        .Subtle => if scheme is .Dark {
+            Curve { coefficients: [0.56762, -0.02475, -0.5383, 5.12628, -7.10931, 3.17324], lo: 0.0, hi: 0.848 }
+        } else {
+            Curve {
+                coefficients: [-232.85459, 1376.54473, -3249.11801, 3827.91186, -2248.29472, 526.55751],
+                lo: 0.657,
+                hi: 1.0,
+            }
+        },
+        .Readable => if scheme is .Dark {
+            Curve { coefficients: [0.66937, 0.04704, -1.06871, 6.43941, -8.9332, 4.17229], lo: 0.0, hi: 0.77 }
+        } else {
+            Curve {
+                coefficients: [-1554.52576, 8733.56817, -19604.93507, 21977.72696, -12300.99599, 2749.81288],
+                lo: 0.751,
+                hi: 1.0,
+            }
+        },
+        .Emphasis => if scheme is .Dark {
+            Curve { coefficients: [0.7303, 0.07695, -1.31626, 7.1681, -10.14436, 4.92846], lo: 0.0, hi: 0.712 }
+        } else {
+            Curve {
+                coefficients: [-4948.31942, 26870.91986, -58334.48399, 63280.17197, -34298.01053, 7430.30146],
+                lo: 0.811,
+                hi: 1.0,
+            }
+        },
+        .TextOnPanel => if scheme is .Dark {
+            Curve { coefficients: [0.86713, 0.05232, -0.89428, 4.79014, -5.5432, 1.75023], lo: 0.0, hi: 0.542 }
+        } else {
+            Curve {
+                coefficients: [-8570.89457, 43954.60805, -90084.00702, 92220.6791, -47152.15802, 9632.27113],
+                lo: 0.867,
+                hi: 1.0,
+            }
+        },
+        .Text => if scheme is .Dark {
+            Curve { coefficients: [0.89242, 0.02311, -0.44862, 2.34417, -0.06084, -2.63844], lo: 0.0, hi: 0.5 }
+        } else {
+            Curve {
+                coefficients: [-2004.67048, 6664.47299, -6060.70202, -1792.61209, 5133.82359, -1939.85583],
+                lo: 0.894,
+                hi: 1.0,
+            }
+        },
+    }
+}
+
+/// The target lightness for a level on a surface, or none where the level cannot be reached.
+priv fn level_target(level: Level, scheme: vt.ColorScheme, surface_l: f64) -> Option<f64> {
+    let curve = level_curve(level, scheme)
+    if surface_l < curve.lo || surface_l > curve.hi { return .None }
+    let sum = 0.0
+    for power in 0..6u64 {
+        sum += curve.coefficients[power] * std.f64.pow(surface_l, power.to_f64())
+    }
+    .Some(sum)
+}
+
+/// The lightness a level needs on a surface, relaxed by `t`: 0 to 1 compresses levels stronger than the readable
+/// floor toward it; 1 to 2 moves all levels toward the surface itself. None, unrelaxed, where unreachable.
+priv fn relaxed_target(level: Level, scheme: vt.ColorScheme, surface_l: f64, t: f64) -> Option<f64> {
+    let extreme = if scheme is .Dark { 1.0 } else { 0.0 }
+    let reached = level_target(level, scheme, surface_l)
+    if reached is .None && t == 0.0 { return .None }
+    let reached_value = match reached {
+        .Some(value) => value,
+        .None => extreme,
+    }
+    let distance = reached_value - surface_l
+    let floor_value = match level_target(readable_floor(scheme), scheme, surface_l) {
+        .Some(value) => value,
+        .None => extreme,
+    }
+    let floor = floor_value - surface_l
+    let compressed = if std.f64.abs(distance) > std.f64.abs(floor) {
+        distance - (distance - floor) * std.f64.min(t, 1.0)
+    } else {
+        distance
+    }
+    .Some(surface_l + compressed * (1.0 - std.f64.max(0.0, t - 1.0)))
+}
+
+/// Saturation weight at a lightness: a Gaussian (center 0.5, sigma 0.25), 0 at black and white, 1 in the middle.
+priv fn bell_weight(lightness: f64) -> f64 {
+    let gaussian = gaussian_weight(lightness)
+    let at_black = gaussian_weight(0.0)
+    (gaussian - at_black) / (1.0 - at_black)
+}
+
+priv fn gaussian_weight(x: f64) -> f64 {
+    let offset = x - 0.5
+    std.f64.exp(-(offset * offset) / (2.0 * 0.25 * 0.25))
+}
+
+/// A family's saturation curve relative to its maximum: 1 at mid lightness, `min / max` at black and white.
+priv fn saturation_curve(family: Family, lightness: f64) -> f64 {
+    let floor = if family.max_sat > 0.0 { family.min_sat / family.max_sat } else { 1.0 }
+    floor + (1.0 - floor) * bell_weight(lightness)
+}
+
+/// WCAG 2 contrast ratio, 1-21.
+priv fn wcag_contrast(first: RgbColor, second: RgbColor) -> f64 {
+    let a = relative_luminance(first)
+    let b = relative_luminance(second)
+    (std.f64.max(a, b) + 0.05) / (std.f64.min(a, b) + 0.05)
+}
+
+/// WCAG 2 relative luminance.
+priv fn relative_luminance(color: RgbColor) -> f64 {
+    0.2126 * luminance_channel(color.r) + 0.7152 * luminance_channel(color.g) + 0.0722 * luminance_channel(color.b)
+}
+
+priv fn luminance_channel(channel: f64) -> f64 {
+    let value = channel / 255.0
+    if value <= 0.04045 {
+        value / 12.92
+    } else {
+        std.f64.pow((value + 0.055) / 1.055, 2.4)
+    }
+}
+
+// --- OKLab, OKLCH and OKHSL colour maths (color-space.ts) ---
+
+@derive(Copy)
+priv struct RgbColor {
+    r: f64,
+    g: f64,
+    b: f64,
+}
+
+@derive(Copy)
+priv struct Oklch {
+    l: f64,
+    c: f64,
+    h: f64,
+}
+
+@derive(Copy)
+priv struct Okhsl {
+    h: f64,
+    s: f64,
+    l: f64,
+}
+
+priv const K1: f64 = 0.206
+priv const K2: f64 = 0.03
+priv const K3: f64 = (1.0 + K1) / (1.0 + K2)
+
+priv const LINEAR_SRGB_TO_LMS: [[f64; 3]; 3] = [
+    [0.4122214694707629, 0.5363325372617349, 0.0514459932675022],
+    [0.2119034958178251, 0.6806995506452344, 0.1073969535369405],
+    [0.0883024591900564, 0.2817188391361215, 0.6299787016738222],
+]
+
+priv const LMS_TO_LAB: [[f64; 3]; 3] = [
+    [0.210454268309314, 0.793617774702305, -0.0040720430116193],
+    [1.9779985324311684, -2.42859224204858, 0.450593709617411],
+    [0.0259040424655478, 0.7827717124575296, -0.8086757549230774],
+]
+
+priv const LAB_TO_LMS: [[f64; 3]; 3] = [
+    [1.0, 0.3963377773761749, 0.2158037573099136],
+    [1.0, -0.1055613458156586, -0.0638541728258133],
+    [1.0, -0.0894841775298119, -1.2914855480194092],
+]
+
+priv const LMS_TO_LINEAR_SRGB: [[f64; 3]; 3] = [
+    [4.0767416360759583, -3.3077115392580629, 0.2309699031821043],
+    [-1.2684379732850315, 2.6097573492876882, -0.341319376002657],
+    [-0.0041960761386756, -0.7034186179359362, 1.7076146940746117],
+]
+
+priv fn multiply(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    [
+        m[0u64][0u64] * v[0u64] + m[0u64][1u64] * v[1u64] + m[0u64][2u64] * v[2u64],
+        m[1u64][0u64] * v[0u64] + m[1u64][1u64] * v[1u64] + m[1u64][2u64] * v[2u64],
+        m[2u64][0u64] * v[0u64] + m[2u64][1u64] * v[1u64] + m[2u64][2u64] * v[2u64],
+    ]
+}
+
+/// OKLCH channels of an sRGB color.
+priv fn rgb_to_oklch(color: RgbColor) -> Oklch {
+    let lab = rgb_to_oklab(color)
+    Oklch {
+        l: lab[0u64],
+        c: std.f64.hypot(lab[1u64], lab[2u64]),
+        h: mod360(std.f64.atan2(lab[2u64], lab[1u64]) * 180.0 / std.f64.PI + 360.0),
+    }
+}
+
+/// An OKLCH color in sRGB, chroma reduced at a fixed hue until it fits the gamut.
+priv fn oklch_to_rgb(l: f64, c: f64, h: f64) -> RgbColor {
+    let radians = h * std.f64.PI / 180.0
+    let cos = std.f64.cos(radians)
+    let sin = std.f64.sin(radians)
+    let direct = oklab_to_linear_srgb([l, c * cos, c * sin])
+    if is_in_srgb_gamut(direct) { return linear_srgb_to_rgb(direct) }
+    let linear = oklab_to_linear_srgb([l, 0.0, 0.0])
+    let low = 0.0
+    let high = c
+    for _ in 0..20 {
+        let chroma = (low + high) / 2.0
+        let candidate = oklab_to_linear_srgb([l, chroma * cos, chroma * sin])
+        if is_in_srgb_gamut(candidate) {
+            low = chroma
+            linear = candidate
+        } else {
+            high = chroma
+        }
+    }
+    linear_srgb_to_rgb(linear)
+}
+
+priv fn is_in_srgb_gamut(linear: [f64; 3]) -> bool {
+    for index in 0..3u64 {
+        if linear[index] < -0.0000001 || linear[index] > 1.0000001 { return false }
+    }
+    true
+}
+
+/// Oklab lightness to OKHSL lightness.
+priv fn oklab_to_okhsl_lightness(x: f64) -> f64 {
+    let d = K3 * x - K1
+    0.5 * (d + std.f64.sqrt(d * d + 4.0 * K2 * K3 * x))
+}
+
+/// OKHSL lightness to Oklab lightness.
+priv fn okhsl_to_oklab_lightness(x: f64) -> f64 {
+    (x * x + K1 * x) / (K3 * (x + K2))
+}
+
+/// sRGB transfer function: linear to encoded channel, both 0-1.
+priv fn linear_to_srgb(value: f64) -> f64 {
+    if value > 0.0031308 {
+        1.055 * std.f64.pow(value, 1.0 / 2.4) - 0.055
+    } else {
+        12.92 * value
+    }
+}
+
+/// Inverse sRGB transfer function: encoded to linear channel, both 0-1.
+priv fn srgb_to_linear(value: f64) -> f64 {
+    if value <= 0.04045 {
+        value / 12.92
+    } else {
+        std.f64.pow((value + 0.055) / 1.055, 2.4)
+    }
+}
+
+/// Oklab [L, a, b] to linear sRGB [r, g, b] (0-1, may leave the gamut).
+priv fn oklab_to_linear_srgb(lab: [f64; 3]) -> [f64; 3] {
+    let lms = multiply(LAB_TO_LMS, lab)
+    let cubed: [f64; 3] = [
+        std.f64.pow(lms[0u64], 3.0),
+        std.f64.pow(lms[1u64], 3.0),
+        std.f64.pow(lms[2u64], 3.0),
+    ]
+    multiply(LMS_TO_LINEAR_SRGB, cubed)
+}
+
+/// Linear sRGB [r, g, b] (0-1) to Oklab [L, a, b].
+priv fn linear_srgb_to_oklab(rgb: [f64; 3]) -> [f64; 3] {
+    let lms = multiply(LINEAR_SRGB_TO_LMS, rgb)
+    let rooted: [f64; 3] = [std.f64.cbrt(lms[0u64]), std.f64.cbrt(lms[1u64]), std.f64.cbrt(lms[2u64])]
+    multiply(LMS_TO_LAB, rooted)
+}
+
+/// sRGB channels (0-255) to Oklab [L, a, b].
+priv fn rgb_to_oklab(color: RgbColor) -> [f64; 3] {
+    linear_srgb_to_oklab([
+        srgb_to_linear(color.r / 255.0),
+        srgb_to_linear(color.g / 255.0),
+        srgb_to_linear(color.b / 255.0),
+    ])
+}
+
+/// Linear sRGB [r, g, b] to sRGB channels (0-255, rounded), clipping out-of-gamut channels.
+priv fn linear_srgb_to_rgb(linear: [f64; 3]) -> RgbColor {
+    RgbColor {
+        r: encode_channel(linear[0u64]),
+        g: encode_channel(linear[1u64]),
+        b: encode_channel(linear[2u64]),
+    }
+}
+
+priv fn encode_channel(linear: f64) -> f64 {
+    let clamped = std.f64.min(1.0, std.f64.max(0.0, linear_to_srgb(linear)))
+    std.f64.floor(clamped * 255.0 + 0.5)
+}
+
+@derive(Copy)
+priv struct SaturationFit {
+    x: f64,
+    y: f64,
+    coefficients: [f64; 5],
+}
+
+/// Per sRGB channel (red, green, blue): the (a, b) half-plane where that channel clips first, and the polynomial
+/// approximating the maximum saturation there.
+priv fn saturation_fit(channel: u64) -> SaturationFit {
+    match channel {
+        0u64 => SaturationFit {
+            x: -1.8817031,
+            y: -0.80936501,
+            coefficients: [1.19086277, 1.76576728, 0.59662641, 0.75515197, 0.56771245],
+        }
+        1u64 => SaturationFit {
+            x: 1.8144408,
+            y: -1.19445267,
+            coefficients: [0.73956515, -0.45954404, 0.08285427, 0.12541073, -0.14503204],
+        }
+        _ => SaturationFit {
+            x: 0.13110758,
+            y: 1.81333971,
+            coefficients: [1.35733652, -0.00915799, -1.1513021, -0.50559606, 0.00692167],
+        }
+    }
+}
+
+/// Rate of change of each cube-root LMS component along a chroma direction (a, b).
+priv fn lms_slopes(a: f64, b: f64) -> [f64; 3] {
+    [
+        LAB_TO_LMS[0u64][1u64] * a + LAB_TO_LMS[0u64][2u64] * b,
+        LAB_TO_LMS[1u64][1u64] * a + LAB_TO_LMS[1u64][2u64] * b,
+        LAB_TO_LMS[2u64][1u64] * a + LAB_TO_LMS[2u64][2u64] * b,
+    ]
+}
+
+priv fn dot3(row: [f64; 3], values: [f64; 3]) -> f64 {
+    row[0u64] * values[0u64] + row[1u64] * values[1u64] + row[2u64] * values[2u64]
+}
+
+/// Largest saturation (C/L) inside sRGB for hue (a, b): polynomial fit plus one Halley step.
+priv fn max_saturation(a: f64, b: f64) -> f64 {
+    let channel = 2u64
+    for index in 0..2u64 {
+        let fit = saturation_fit(index)
+        if fit.x * a + fit.y * b > 1.0 {
+            channel = index
+            break
+        }
+    }
+    let fit = saturation_fit(channel)
+    let weights = LMS_TO_LINEAR_SRGB[channel]
+    let saturation = fit.coefficients[0u64]
+        + fit.coefficients[1u64] * a
+        + fit.coefficients[2u64] * b
+        + fit.coefficients[3u64] * a * a
+        + fit.coefficients[4u64] * a * b
+    let slopes = lms_slopes(a, b)
+    let base: [f64; 3] = [
+        1.0 + saturation * slopes[0u64],
+        1.0 + saturation * slopes[1u64],
+        1.0 + saturation * slopes[2u64],
+    ]
+    let cubes: [f64; 3] = [
+        std.f64.pow(base[0u64], 3.0),
+        std.f64.pow(base[1u64], 3.0),
+        std.f64.pow(base[2u64], 3.0),
+    ]
+    let first: [f64; 3] = [
+        3.0 * slopes[0u64] * base[0u64] * base[0u64],
+        3.0 * slopes[1u64] * base[1u64] * base[1u64],
+        3.0 * slopes[2u64] * base[2u64] * base[2u64],
+    ]
+    let second: [f64; 3] = [
+        6.0 * slopes[0u64] * slopes[0u64] * base[0u64],
+        6.0 * slopes[1u64] * slopes[1u64] * base[1u64],
+        6.0 * slopes[2u64] * slopes[2u64] * base[2u64],
+    ]
+    let f = dot3(weights, cubes)
+    let f1 = dot3(weights, first)
+    let f2 = dot3(weights, second)
+    saturation - (f * f1) / (f1 * f1 - 0.5 * f * f2)
+}
+
+/// Oklab lightness and chroma of the most saturated sRGB color of hue (a, b).
+priv fn cusp(a: f64, b: f64) -> [f64; 2] {
+    let saturation = max_saturation(a, b)
+    let linear = oklab_to_linear_srgb([1.0, saturation * a, saturation * b])
+    let lightness = std.f64.cbrt(1.0 / std.f64.max(linear[0u64], std.f64.max(linear[1u64], linear[2u64])))
+    [lightness, lightness * saturation]
+}
+
+/// Chroma where the constant-lightness line at `lightness` leaves the sRGB gamut.
+priv fn max_chroma(a: f64, b: f64, lightness: f64, cusp_l: f64, cusp_c: f64) -> f64 {
+    if lightness <= cusp_l { return (cusp_c * lightness) / cusp_l }
+    let t = (cusp_c * (lightness - 1.0)) / (cusp_l - 1.0)
+    let slopes = lms_slopes(a, b)
+    let lms: [f64; 3] = [
+        lightness + t * slopes[0u64],
+        lightness + t * slopes[1u64],
+        lightness + t * slopes[2u64],
+    ]
+    let cubes: [f64; 3] = [
+        std.f64.pow(lms[0u64], 3.0),
+        std.f64.pow(lms[1u64], 3.0),
+        std.f64.pow(lms[2u64], 3.0),
+    ]
+    let first: [f64; 3] = [
+        3.0 * slopes[0u64] * lms[0u64] * lms[0u64],
+        3.0 * slopes[1u64] * lms[1u64] * lms[1u64],
+        3.0 * slopes[2u64] * lms[2u64] * lms[2u64],
+    ]
+    let second: [f64; 3] = [
+        6.0 * slopes[0u64] * slopes[0u64] * lms[0u64],
+        6.0 * slopes[1u64] * slopes[1u64] * lms[1u64],
+        6.0 * slopes[2u64] * slopes[2u64] * lms[2u64],
+    ]
+    let steps: [f64; 3] = [std.f64.MAX, std.f64.MAX, std.f64.MAX]
+    for channel in 0..3u64 {
+        let row = LMS_TO_LINEAR_SRGB[channel]
+        let f = dot3(row, cubes) - 1.0
+        let f1 = dot3(row, first)
+        let f2 = dot3(row, second)
+        let u = f1 / (f1 * f1 - 0.5 * f * f2)
+        if u >= 0.0 { steps[channel] = -f * u }
+    }
+    t + std.f64.min(steps[0u64], std.f64.min(steps[1u64], steps[2u64]))
+}
+
+/// OKHSL's chroma reference points at lightness L and hue (a, b): [c0, cMid, cMax].
+priv fn chroma_stops(l: f64, a: f64, b: f64) -> [f64; 3] {
+    let peak = cusp(a, b)
+    let c_max = max_chroma(a, b, l, peak[0u64], peak[1u64])
+    let k = c_max / std.f64.min(l * (peak[1u64] / peak[0u64]), (1.0 - l) * (peak[1u64] / (1.0 - peak[0u64])))
+    let mid_s = 0.11516993
+        + 1.0
+            / (7.4477897
+                + 4.1590124 * b
+                + a * (-2.19557347
+                    + 1.75198401 * b
+                    + a * (-2.13704948 - 10.02301043 * b + a * (-4.24894561 + 5.38770819 * b + 4.69891013 * a))))
+    let mid_t = 0.11239642
+        + 1.0
+            / (1.6132032
+                - 0.68124379 * b
+                + a * (0.40370612
+                    + 0.90148123 * b
+                    + a * (-0.27087943 + 0.6122399 * b + a * (0.00299215 - 0.45399568 * b - 0.14661872 * a))))
+    let a4 = std.f64.pow(l * mid_s, 4.0)
+    let b4 = std.f64.pow((1.0 - l) * mid_t, 4.0)
+    let c_mid = 0.9 * k * std.f64.sqrt(std.f64.sqrt(1.0 / (1.0 / a4 + 1.0 / b4)))
+    let c0 = std.f64.sqrt(1.0 / (1.0 / std.f64.pow(l * 0.4, 2.0) + 1.0 / std.f64.pow((1.0 - l) * 0.8, 2.0)))
+    [c0, c_mid, c_max]
+}
+
+/// Convert OKHSL to sRGB channels (0-255, rounded), clipping out-of-gamut channels.
+priv fn okhsl_to_rgb(hue: f64, saturation: f64, lightness: f64) -> RgbColor {
+    let l = okhsl_to_oklab_lightness(lightness)
+    let lab: [f64; 3] = [l, 0.0, 0.0]
+    if l > 0.0 && l < 1.0 && saturation > 0.0 {
+        let angle = 2.0 * std.f64.PI * mod360(hue) / 360.0
+        let a = std.f64.cos(angle)
+        let b = std.f64.sin(angle)
+        let stops = chroma_stops(l, a, b)
+        let c0 = stops[0u64]
+        let c_mid = stops[1u64]
+        let c_max = stops[2u64]
+        let chroma = if saturation < 0.8 {
+            let t = 1.25 * saturation
+            let k1 = 0.8 * c0
+            (t * k1) / (1.0 - (1.0 - k1 / c_mid) * t)
+        } else {
+            let t = 5.0 * (saturation - 0.8)
+            let k1 = (0.2 * c_mid * c_mid * 1.25 * 1.25) / c0
+            c_mid + (t * k1) / (1.0 - (1.0 - k1 / (c_max - c_mid)) * t)
+        }
+        lab = [l, chroma * a, chroma * b]
+    }
+    linear_srgb_to_rgb(oklab_to_linear_srgb(lab))
+}
+
+/// Convert sRGB channels (0-255) to OKHSL: hue in degrees (0 for grays), saturation and lightness 0-1.
+priv fn rgb_to_okhsl(color: RgbColor) -> Okhsl {
+    let lab = rgb_to_oklab(color)
+    let l = lab[0u64]
+    let lab_a = lab[1u64]
+    let lab_b = lab[2u64]
+    let chroma = std.f64.hypot(lab_a, lab_b)
+    let lightness = oklab_to_okhsl_lightness(l)
+    if chroma < 0.000000001 || lightness <= 0.0 || lightness >= 1.0 {
+        return Okhsl { h: 0.0, s: 0.0, l: lightness }
+    }
+    let hue = mod360(std.f64.atan2(lab_b, lab_a) * 180.0 / std.f64.PI + 360.0)
+    let stops = chroma_stops(l, lab_a / chroma, lab_b / chroma)
+    let c0 = stops[0u64]
+    let c_mid = stops[1u64]
+    let c_max = stops[2u64]
+    let saturation = if chroma < c_mid {
+        let k1 = 0.8 * c0
+        0.8 * (chroma / (k1 + (1.0 - k1 / c_mid) * chroma))
+    } else {
+        let k1 = (0.2 * c_mid * c_mid * 1.25 * 1.25) / c0
+        let offset = chroma - c_mid
+        0.8 + 0.2 * (offset / (k1 + (1.0 - k1 / (c_max - c_mid)) * offset))
+    }
+    Okhsl { h: hue, s: std.f64.min(1.0, std.f64.max(0.0, saturation)), l: lightness }
+}
+
+/// JavaScript's `((x % 360) + 360) % 360` for finite `x`.
+priv fn mod360(x: f64) -> f64 {
+    let wrapped = x - std.f64.floor(x / 360.0) * 360.0
+    wrapped
+}

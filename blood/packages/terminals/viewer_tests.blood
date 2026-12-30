@@ -1,0 +1,100 @@
+namespace pi.terminals
+
+test "terminal viewer lag excludes snapshots, counts incremental acks and resyncs at a quarter window" {
+    let flow = OutputWindow {}
+    snapshot_sent(mut flow, 400000)
+    assert !flow.behind
+    output_sent(mut flow, OUTPUT_WINDOW)
+    assert !flow.behind
+    output_sent(mut flow, 1)
+    assert flow.behind
+    for invalid in [r#"{"type":"ack","bytes":-1}"#, r#"{"type":"ack","bytes":800000,"more":0}"#, r#"{"bytes":800000}"#, ""] {
+        assert !ack(mut flow, invalid)
+        assert flow.acked == 0
+    }
+    assert !ack(mut flow, r#"{"type":"ack","bytes":400000}"#)
+    assert !ack(mut flow, r#"{"type":"ack","bytes":196608}"#)
+    assert flow.behind
+    assert ack(mut flow, r#"{"type":"ack","bytes":1}"#)
+    snapshot_sent(mut flow, 500000)
+    assert !flow.behind
+    assert !ack(mut flow, r#"{"type":"ack","bytes":999999999}"#)
+    assert flow.acked == flow.sent
+}
+
+test "terminal drive numbers fence late resizes and only a lone writer takes over on detach" {
+    let d = Drives {}
+    let watcher = join_viewers(mut d, false)
+    assert current_drive(d, watcher) == 0
+    let first = join_viewers(mut d, true)
+    assert current_drive(d, first) == 0
+    leave_viewers(mut d, watcher)
+    assert current_drive(d, first) == 1
+    let second = join_viewers(mut d, true)
+    assert current_drive(d, first) == 1 && current_drive(d, second) == 0
+    take_drive(mut d, second)
+    take_drive(mut d, second)
+    assert current_drive(d, first) == 0 && current_drive(d, second) == 2
+    assert !accepts_drive(d, 1) && accepts_drive(d, 2)
+    leave_viewers(mut d, second)
+    assert current_drive(d, first) == 3 && !accepts_drive(d, 2)
+    leave_viewers(mut d, first)
+    assert !accepts_drive(d, 3)
+}
+
+test "terminal viewer rechecks grants, ignores Read input and closes when the window goes away" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        prepare(mut db)?
+        let w = pi.things.open(mut db, 100)?
+        let session = session_fixture(w, mut db)?
+        let machine = w.fixed(db, w.root, pi.things.DEVICE)?
+        let host = Host.new()
+        defer Host.close(move host)
+        let owner = pi.things.person(w.owner)
+        let home = pi.host.Context {
+            name: pi.things.WORKSPACE, identity: "", principal: owner.clone(), params: one("workspace", session),
+        }
+        w.enroll(mut db, "guest", "Ada")?
+        let party = pi.things.person("guest")
+        let guest = pi.extend(party.clone(), [("signIn", .Str("device"))])
+        let grant = pi.obj([("party", party)])
+        let location = pi.obj([("machine", .Str(machine)), ("folder", .Str(std.sys.Fs.resolve(".")?))])
+        let (id, _) = spawn_row(w, mut db, mut host, session, location, "", owner, 80, 24, "dark")?
+        assert (try attach_path(host, w, db, guest, session, id)).is_err()
+        let _ = w.invoke(mut db, home, "setRole", pi.extend(grant.clone(), [("role", .Str("viewer"))]))?
+        let path = attach_path(host, w, db, guest, session, id)?
+        let read = viewer(host, path, guest, 100)
+        assert read.admit(mut host, w, db).is_none()
+        let start = read.flush(host, 100)
+        assert start.len() == 2 && start[0] is .Text(_) && start[1] is .Binary(_)
+        read.receive(mut host, true, "exit\r")
+        assert read.flush(host, 15099).is_empty()
+        let ping = read.flush(host, 15100)
+        assert ping.len() == 1 && ping[0] is .Text(r#"{"type":"ping"}"#)
+        host.shell_ready(id)
+        host.type_keys(id, ["echo STILL-$((6*7))", "Enter"])?
+        assert host.wait(id, 0, pi.obj([("until", .Str("match")), ("pattern", .Str("STILL-42"))]))? == "match"
+        host.resize(id, 92, 30)?
+        let output = read.flush(host, 15101)
+        assert output.len() == 2 && output[0] is .Binary(_)
+        assert output[1] is .Text(r#"{"type":"size","cols":92,"rows":30}"#)
+        let _ = w.invoke(mut db, home, "setRole", pi.extend(grant.clone(), [("role", .Str("editor"))]))?
+        assert read.admit(mut host, w, db) is .Some(.Close(4409, _))
+        read.detach(mut host)
+        let editor = viewer(host, path, guest, 20000)
+        assert editor.admit(mut host, w, db).is_none()
+        let first = editor.flush(host, 20000)
+        assert first.len() == 3 && first[2] is .Text(r#"{"type":"driving","drive":1}"#)
+        host.terminals[0].input_closed = true
+        editor.receive(mut host, true, "late input")
+        assert editor.flush(host, 20001).is_empty()
+        let _ = w.invoke(mut db, home, "setRole", pi.extend(grant, [("role", .Str("none"))]))?
+        assert editor.admit(mut host, w, db) is .Some(.Close(4403, _))
+        editor.detach(mut host)
+        assert host.close_terminal(id)
+        let gone = viewer(host, path, guest, 20001)
+        assert gone.admit(mut host, w, db) is .Some(.Close(4404, _))
+    }
+}

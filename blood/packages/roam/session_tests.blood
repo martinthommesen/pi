@@ -12,7 +12,7 @@ priv fn enter(mut s: Server, session: str, who: str, name: str = pi.sessions.PRE
 }
 
 test "a person counts once until the last tab closes or access ends" {
-    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, pi.env.Pipe } {
         let s = open()?
         defer Server.close(move s)
         s.world.enroll(mut s.db, "guest", "Ada")?
@@ -53,7 +53,7 @@ test "a person counts once until the last tab closes or access ends" {
 }
 
 test "a session address cannot stand in for a different session and control is server-only" {
-    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, pi.env.Pipe } {
         let s = open()?
         defer Server.close(move s)
         let id = room(mut s)?

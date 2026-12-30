@@ -211,6 +211,23 @@ test "HTTP download and page routes authenticate, range, type and sandbox files"
     }
 }
 
+test "WebSocket joins partial binary messages around pings and rejects stray continuations" {
+    let socket = WsSocket { raw: -1, binding: .Closing, allowed: "", sign_in: "", checked: 0 }
+    let first: Vec<u8> = [2, 130, 1, 2, 3, 4, 64, 64, 137, 129, 0, 0, 0, 0, 120, 128, 129, 1]
+    socket.buffer.push_bytes(first.view_of())
+    assert parse_frames(mut socket).is_empty()
+    assert !socket.closed && socket.buffer.len() == 3
+    assert std.bytes.eq(socket.output.view_of(), ws_encode(10, "x").view_of())
+    let last: Vec<u8> = [2, 3, 4, 66]
+    socket.buffer.push_bytes(last.view_of())
+    let messages = parse_frames(mut socket)
+    assert messages.len() == 1 && messages[0].opcode == 2 && std.bytes.eq(messages[0].payload.view_of(), "ABC")
+    assert socket.buffer.is_empty() && socket.partial.is_empty()
+    let stray: Vec<u8> = [128, 128, 0, 0, 0, 0]
+    socket.buffer.push_bytes(stray.view_of())
+    assert parse_frames(mut socket).is_empty() && socket.closed
+}
+
 test "WebSocket /chord authenticates a sign-in, greets and answers ping frames" {
     provide { std.sys.Host, std.os.Libc, pty.PtySys } {
         let s = open()?

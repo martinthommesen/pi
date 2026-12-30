@@ -2,8 +2,8 @@
 namespace pi.terminals
 
 pub struct Ring {
-    priv data: Vec<u8> = Vec.new<u8>(),
-    priv cap: u64 = 262144,
+    priv data: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv cap: u64 = 1048576,
     start: u64 = 0,
     end: u64 = 0,
 }
@@ -12,16 +12,14 @@ pub fn Ring.append(mut r: Ring, bytes: [u8]) {
     if bytes.is_empty() { return }
     let incoming = bytes.len
     r.end += incoming
+    if r.end > r.cap { r.start = r.end - r.cap }
     if incoming >= r.cap {
-        r.data = bytes[incoming - r.cap..incoming].to_vec()
-        r.start = r.end - r.cap
-        return
-    }
-    for i in 0..incoming { r.data.push(bytes[i]) }
-    if r.data.len() > r.cap {
-        let drop = r.data.len() - r.cap
-        r.data = r.data.slice(drop, r.data.len())
-        r.start += drop
+        r.data.clear()
+        r.data.push_bytes(bytes[incoming - r.cap..incoming])
+    } else {
+        // Retire a whole window at a time so a small PTY read never shifts a megabyte on every poll.
+        if r.data.len() + incoming > 2 * r.cap { r.data.consume(r.data.len() + incoming - r.cap) }
+        r.data.push_bytes(bytes)
     }
 }
 
@@ -29,6 +27,6 @@ pub fn Ring.append(mut r: Ring, bytes: [u8]) {
 pub fn Ring.since(r: Ring, from: u64) -> (Vec<u8>, u64) {
     let begin = pi.min(pi.max(from, r.start), r.end)
     let skipped = if from < r.start { r.start - from } else { 0u64 }
-    let bytes = if begin >= r.end { Vec.new<u8>() } else { r.data.slice(begin - r.start, r.end - r.start) }
+    let bytes = r.data.view_range(r.data.len() - (r.end - begin), r.data.len()).to_vec()
     (bytes, skipped)
 }

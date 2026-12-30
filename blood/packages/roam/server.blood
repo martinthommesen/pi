@@ -208,11 +208,17 @@ priv fn activate(mut s: Server, ctx: pi.host.Context) -> std.json.Value
 }
 
 priv fn respond(mut s: Server, request: pi.host.Invocation) -> Option<pi.host.Value>
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Process, pty.PtySys, std.os.Libc } fails { pi.core.Error }
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Process, pty.PtySys, std.os.Libc, pi.env.Pipe } fails { pi.core.Error }
 {
     let .Some(ctx) = s.objects.get_view(request.object) else { fail pi.host.error("released", "Object ended") }
     if identity(ctx.principal) != identity(request.principal) { fail pi.host.error("forbidden", "denied") }
     if ctx.name == pi.terminals.NAME || ctx.name == pi.terminals.TOOLS {
+        if ctx.name == pi.terminals.NAME && request.name == "attach" {
+            let path = pi.terminals.attach_path(s.terminals, s.world, s.db, request.principal,
+                pi.text(ctx.params, "session"), pi.text(request.args.json, "terminal"))?
+            let json = pi.signin.issue_url(mut s.tokens, pi.text(request.principal, "signIn"), path, "once", pi.now())?
+            return .Some(pi.host.Value { json })
+        }
         let json = pi.terminals.invoke(s.world, mut s.db, mut s.terminals, ctx, request.name, request.args.json)?
         return .Some(pi.host.Value { json })
     }
@@ -228,7 +234,10 @@ priv fn respond(mut s: Server, request: pi.host.Invocation) -> Option<pi.host.Va
         return .Some(pi.host.Value { json })
     }
     if pi.files.serves(ctx.name) {
-        let json = pi.files.invoke_with_tokens(s.world, s.db, ctx, request.name, request.args.json, mut s.tokens, mut s.slots)?
+        // One object may serve several devices. A URL must belong to the sign-in that called it.
+        let caller = ctx.to_owned()
+        caller.principal = request.principal.clone()
+        let json = pi.files.invoke_with_tokens(s.world, s.db, caller, request.name, request.args.json, mut s.tokens, mut s.slots)?
         if request.name == "refresh" || request.name == "more" {
             let page = s.pages.lookup(ctx.identity) ?? Page { limit: pi.files.PAGE }
             if request.name == "more" { page.limit += pi.files.PAGE }
@@ -296,10 +305,11 @@ priv fn send_review(mut s: Server, ctx: pi.host.Context, args: std.json.Value) -
 
 /// Dispatch pending cancellations and messages before advancing model and tool work.
 pub fn Server.drive(mut s: Server, now: u64)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Process, pty.PtySys, std.os.Libc } fails { pi.core.Error }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Process, pty.PtySys, std.os.Libc, pi.env.Pipe } fails { pi.core.Error }
 {
     s.world.now = pi.now()
     s.terminals.poll(s.world.now)
+    s.terminals.record_exits(mut s.db)?
     s.host.tick(now)
     refresh(mut s)?
     loop {

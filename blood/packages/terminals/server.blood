@@ -129,12 +129,28 @@ pub fn initial(host: Host, mut db: pi.store.Store, ctx: pi.host.Context) -> std.
     ])
 }
 
-priv fn window_row(host: Host, row: std.json.Value) -> std.json.Value {
+// None means the shell is at its prompt. An empty name asks for confirmation where job control is unavailable.
+priv fn foreground(host: Host, id: str) -> Option<str> needs { std.sys.Fs, pi.env.Pipe } {
+    let .Some(i) = index(host, id) else { return .None }
+    if host.terminals[i].ended { return .None }
+    let front = pi.env.foreground(host.terminals[i].child)
+    match pi.text(front, "kind") {
+        "job" => .Some(pi.text(front, "name", "process ${pi.count(front, "pid")}"))
+        "unknown" => if std.os.target() is .Windows { .Some("") } else { .None }
+        _ => .None
+    }
+}
+
+priv fn window_row(host: Host, row: std.json.Value) -> std.json.Value needs { std.sys.Fs, pi.env.Pipe } {
     let id = pi.text(row, "terminal")
     let running = host.running(id)
     let result = pi.obj([
         ("window", pi.field(row, "number")), ("terminal", .Str(id.clone())), ("running", .Bool(running)),
     ])
+    if foreground(host, id) is .Some(program) {
+        if program.is_empty() { return pi.extend(move result, [("foregroundUnknown", .Bool(true))]) }
+        return pi.extend(move result, [("foreground", .Str(program))])
+    }
     if !running {
         if host.exit_code(id) is .Some(code) { return pi.extend(move result, [("exitCode", pi.number(code))]) }
         let stored = pi.field(pi.field(row, "run"), "exitCode")
@@ -144,7 +160,7 @@ priv fn window_row(host: Host, row: std.json.Value) -> std.json.Value {
 }
 
 priv fn read_result(mut host: Host, mut db: pi.store.Store, session: str, row: std.json.Value, from: u64,
-    wait: std.json.Value) -> std.json.Value needs { std.sys.Fs, pty.PtySys, std.os.Libc, std.sys.Clock } fails { pi.core.Error }
+    wait: std.json.Value) -> std.json.Value needs { std.sys.Fs, pty.PtySys, std.os.Libc, std.sys.Clock, pi.env.Pipe } fails { pi.core.Error }
 {
     let id = pi.text(row, "terminal")
     if !host.has(id) { fail invalid("terminals: no such terminal") }
@@ -177,7 +193,7 @@ priv fn spawn_row(w: pi.things.World, mut db: pi.store.Store, mut host: Host, se
 
 pub fn invoke(w: pi.things.World, mut db: pi.store.Store, mut host: Host, ctx: pi.host.Context, method: str,
     args: std.json.Value) -> std.json.Value
-    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, pty.PtySys, std.os.Libc } fails { pi.core.Error }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, pty.PtySys, std.os.Libc, pi.env.Pipe } fails { pi.core.Error }
 {
     let c = contract(ctx.name)?
     let .Some(i) = c.find(method) else { fail invalid("terminals: unknown method") }
@@ -217,6 +233,9 @@ pub fn invoke(w: pi.things.World, mut db: pi.store.Store, mut host: Host, ctx: p
                 let id = pi.text(args, "terminal")
                 let row = find_row(mut db, session, id)?
                 check_use(w, db, session, principal, pi.text(pi.field(row, "location"), "machine"))?
+                if !pi.flag(args, "force") && foreground(host, id) is .Some(program) {
+                    return pi.obj([("kind", .Str("busy")), ("program", .Str(program))])
+                }
                 let _ = host.close_terminal(id)
                 remove(mut db, session, id)?
                 pi.obj([("kind", .Str("closed"))])
@@ -232,6 +251,11 @@ pub fn invoke(w: pi.things.World, mut db: pi.store.Store, mut host: Host, ctx: p
                 let id = pi.text(args, "terminal")
                 let row = find_row(mut db, session, id)?
                 check_use(w, db, session, principal, pi.text(pi.field(row, "location"), "machine"))?
+                let by = pi.field(args, "by")
+                if pi.text(by, "kind") == "drive" {
+                    let i = index(host, id) ?? fail invalid("terminals: no such terminal")
+                    if !accepts_drive(host.terminals[i].drives, pi.count(by, "drive")) { return .Null }
+                }
                 host.resize(id, pi.count(args, "cols"), pi.count(args, "rows"))?
                 .Null
             }
@@ -239,6 +263,12 @@ pub fn invoke(w: pi.things.World, mut db: pi.store.Store, mut host: Host, ctx: p
                 let id = pi.text(args, "terminal")
                 let row = find_row(mut db, session, id)?
                 check_use(w, db, session, principal, pi.text(pi.field(row, "location"), "machine"))?
+                let i = index(host, id) ?? fail invalid("terminals: no such terminal")
+                let page = PageColors {
+                    foreground: pi.count(args, "foreground").to_u32(), background: pi.count(args, "background").to_u32(),
+                }
+                apply_palette(mut host.terminals[i].screen, terminal_palette(page))
+                if !host.terminals[i].ended { reply_to_program(mut host.terminals[i]) }
                 .Null
             }
             _ => fail invalid("terminals: unknown method")

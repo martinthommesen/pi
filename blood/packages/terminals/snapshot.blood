@@ -1,0 +1,56 @@
+// Replayable VT snapshot of a terminal screen for the attach protocol: a page that joins later rebuilds the screen
+// from these bytes in a fresh terminal of the same size.
+namespace pi.terminals
+
+/// The active screen with all its scrollback, styles, cursor and modes as VT sequences.
+///
+/// `vt.Terminal.format_vt` writes the rows, scrollback, margins, saved cursor, cursor position and shape, SGR
+/// styles, OSC 8 links, protection, charsets and the modes it owns (`?6`, `?7`, `?69`, `?2027`). The remaining
+/// modes, the working directory and the Kitty keyboard flags are written around it, as Ghostty's VT formatter
+/// does: mode switches that change how content is parsed go after the rows.
+pub fn snapshot(screen: vt.Terminal) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let modes = screen.modes()
+    if modes.screen is .Alternate { out.push_str("\x1b[?1049h") }
+    if modes.app_cursor { out.push_str("\x1b[?1h") }
+    if modes.reverse_video { out.push_str("\x1b[?5h") }
+    if modes.has_mouse_tracking_bit(9u64) { out.push_str("\x1b[?9h") }
+    if modes.has_mouse_tracking_bit(1000u64) { out.push_str("\x1b[?1000h") }
+    if modes.has_mouse_tracking_bit(1002u64) { out.push_str("\x1b[?1002h") }
+    if modes.has_mouse_tracking_bit(1003u64) { out.push_str("\x1b[?1003h") }
+    if modes.has_mouse_encoding_bit(1005u64) { out.push_str("\x1b[?1005h") }
+    if modes.has_mouse_encoding_bit(1006u64) { out.push_str("\x1b[?1006h") }
+    if modes.has_mouse_encoding_bit(1015u64) { out.push_str("\x1b[?1015h") }
+    if modes.has_mouse_encoding_bit(1016u64) { out.push_str("\x1b[?1016h") }
+    if modes.focus_events { out.push_str("\x1b[?1004h") }
+    if !modes.alt_scroll { out.push_str("\x1b[?1007l") }
+    if modes.sixel_display { out.push_str("\x1b[?80h") }
+    if modes.bracketed_paste { out.push_str("\x1b[?2004h") }
+    if modes.sync_output { out.push_str("\x1b[?2026h") }
+    if modes.color_scheme_reports { out.push_str("\x1b[?2031h") }
+    if modes.in_band_resize { out.push_str("\x1b[?2048h") }
+    if modes.win32_input { out.push_str("\x1b[?9001h") }
+    if modes.app_keypad { out.push_str("\x1b=") }
+    out.push_str(screen.format_vt(screen.scrollback_len()))
+    if modes.insert_mode { out.push_str("\x1b[4h") }
+    if modes.newline_mode { out.push_str("\x1b[20h") }
+    if !modes.bidi_implicit { out.push_str("\x1b[8l") }
+    match modes.modify_other_keys {
+        .Off => ()
+        .Other => out.push_str("\x1b[>4;1m")
+        .All => out.push_str("\x1b[>4;2m")
+    }
+    let cwd = screen.cwd()
+    if !cwd.is_empty() {
+        out.push_str("\x1b]7;")
+        out.push_str(cwd)
+        out.push_str("\x1b\\")
+    }
+    let kitty = screen.kitty_flags()
+    if !kitty.is_empty() {
+        out.push_str("\x1b[=")
+        out.push_u64(kitty.bits().to_u64())
+        out.push_str(";1u")
+    }
+    out.into_vec()
+}

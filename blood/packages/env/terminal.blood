@@ -64,7 +64,8 @@ priv fn front_name(pid: i32) -> str needs { std.sys.Fs, Pipe } {
     ""
 }
 
-priv fn foreground(p: pty.Pty) -> std.json.Value needs { std.sys.Fs, Pipe } {
+/// Report whether the PTY foreground group belongs to its initial program or a job it started.
+pub fn foreground(p: pty.Pty) -> std.json.Value needs { std.sys.Fs, Pipe } {
     let unknown = pi.obj([("kind", .Str("unknown"))])
     if std.os.target() is .Windows { return unknown }
     let .Some(fd) = p.wait_handle().as_raw_fd() else { return unknown }

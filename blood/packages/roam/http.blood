@@ -1,4 +1,4 @@
-// Loopback HTTP host for signed file downloads and sandboxed HTML pages.
+// Loopback HTTP host for signed file transfers, Chord links and terminal viewers.
 namespace pi.roam
 
 priv const MAX_HTTP_HEAD: u64 = 65536
@@ -437,13 +437,23 @@ priv fn ws_parse(data: [u8]) -> WsParse {
     .Frame(WsFrame { fin, opcode, payload, used: at + length })
 }
 
+priv enum Binding {
+    Chord(pi.remote.Endpoint),
+    Terminal(pi.terminals.Viewer),
+    Closing,
+}
+
 priv struct WsSocket {
     raw: i32,
-    endpoint: pi.remote.Endpoint,
+    binding: Binding,
     allowed: str,
     sign_in: str,
     checked: u64,
     buffer: std.bytes.Bytes = std.bytes.Bytes.new(),
+    output: std.bytes.Bytes = std.bytes.Bytes.new(),
+    partial: std.bytes.Bytes = std.bytes.Bytes.new(),
+    opcode: u8 = 0,
+    deadline: u64 = 0,
     closed: bool = false,
 }
 
@@ -477,7 +487,14 @@ pub fn HttpHost.port(h: HttpHost) -> u16 { h.port }
 pub fn HttpHost.close(move h: HttpHost) needs { std.sys.Net } {
     let HttpHost { listener, sockets, .. } = move h
     for socket in sockets {
-        std.sys.Net.close_quiet(std.os.from_raw(socket.raw))
+        let fd = std.os.from_raw(socket.raw)
+        if socket.binding is .Terminal(_) {
+            let frame = ws_close(1012, "restart")
+            // Shutdown is best effort: a blocked peer must not delay the listener closing.
+            let written = if socket.output.is_empty() { 0u64 } else { std.sys.Net.send_from(fd, socket.output, 0) ?? 0 }
+            if written == socket.output.len() { let _ = std.sys.Net.send_from(fd, frame, 0) ?? 0 }
+        }
+        std.sys.Net.close_quiet(move fd)
     }
     std.sys.Net.close_quiet(move listener)
 }
@@ -550,7 +567,8 @@ priv fn has_token(value: str, token: str) -> bool {
 priv fn upgrade(mut s: Server, req: HttpRequest, port: u16, tick: u64, now: u64) -> Result<(WsSocket, str), u16>
     needs { std.sys.Fs }
 {
-    if req.path != "/chord" { return .Err(404) }
+    let terminal = req.path.starts_with(pi.terminals.ATTACH_PATH)
+    if req.path != "/chord" && !terminal { return .Err(404) }
     let allowed = match admission(s, req, port, true) {
         .Ok(host) => host,
         .Err(status) => return .Err(status)
@@ -570,27 +588,31 @@ priv fn upgrade(mut s: Server, req: HttpRequest, port: u16, tick: u64, now: u64)
     if find_header(req.headers, "sec-websocket-version") != "13" { return .Err(426) }
     let accept = ws_accept_key(key)
     if accept.is_empty() { return .Err(400) }
-    let endpoint = match try s.accept(principal, tick) {
-        .Ok(value) => value,
+    let binding: Binding = if terminal {
+        .Terminal(pi.terminals.viewer(s.terminals, req.path, principal, tick))
+    } else { match try s.accept(principal, tick) {
+        .Ok(value) => .Chord(move value),
         .Err(_) => return .Err(403)
-    }
-    .Ok((WsSocket { raw: -1, endpoint, allowed, sign_in, checked: s.db.meta.seq }, accept))
+    } }
+    let socket = WsSocket { raw: -1, binding, allowed, sign_in, checked: s.db.meta.seq }
+    socket.buffer.push_bytes(req.body.view_of())
+    .Ok((move socket, accept))
 }
 
-priv fn write_raw(raw: i32, bytes: std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock } {
-    let fd = std.os.from_raw(raw)
+// A slow receiver must not block the other sockets or the single Chord writer.
+priv fn drain_socket(mut socket: WsSocket, now: u64) needs { std.sys.Net } {
+    if socket.output.is_empty() { return }
+    let fd = std.os.from_raw(socket.raw)
     defer { let _ = std.os.into_raw(move fd); }
-    let sent = 0u64
-    let start = std.sys.Clock.now()
-    while sent < bytes.len() && std.sys.Clock.now() - start < 5000000000 {
-        match try std.sys.Net.send_from(fd, bytes, sent) {
-            .Ok(n) => sent += n,
-            .Err(e) => {
-                if e.kind != .WouldBlock && e.kind != .TimedOut { break }
-                std.sys.Clock.sleep(std.time.millis(1))
-            }
+    match try std.sys.Net.send_from(fd, socket.output, 0) {
+        .Ok(0) => socket.closed = true
+        .Ok(n) => { socket.output.consume(n); socket.deadline = now + 5000 }
+        .Err(e) => {
+            if socket.deadline == 0 { socket.deadline = now + 5000 }
+            if (e.kind != .WouldBlock && e.kind != .TimedOut) || now >= socket.deadline { socket.closed = true }
         }
     }
+    if socket.output.is_empty() { socket.deadline = 0 }
 }
 
 priv fn read_raw(raw: i32, mut buffer: std.bytes.Bytes) -> i64 needs { std.sys.Net } {
@@ -603,66 +625,138 @@ priv fn read_raw(raw: i32, mut buffer: std.bytes.Bytes) -> i64 needs { std.sys.N
     }
 }
 
-priv fn service_sockets(mut h: HttpHost, mut s: Server, now: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+priv fn queue_frame(mut socket: WsSocket, opcode: u8, data: [u8]) {
+    socket.output.push_bytes(ws_encode(opcode, data).view_of())
+}
+
+priv fn ws_close(code: u16, reason: str) -> std.bytes.Bytes {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u16_be(code)
+    payload.push_str(reason)
+    ws_encode(8, payload.view_of())
+}
+
+priv fn terminal_message(mut socket: WsSocket, message: pi.terminals.Message) -> bool {
+    match message {
+        .Text(text) => queue_frame(mut socket, 1, text)
+        .Binary(bytes) => queue_frame(mut socket, 2, bytes.view_of())
+        .Close(code, reason) => {
+            socket.output.push_bytes(ws_close(code, reason).view_of())
+            return false
+        }
+    }
+    true
+}
+
+// Control frames may interrupt a fragmented data message. Dispatch only complete messages.
+priv fn incoming(mut socket: WsSocket) -> Vec<WsFrame> needs { std.sys.Net } {
+    for _ in 0..8 {
+        if socket.buffer.len() >= 67108878 { break }
+        let n = read_raw(socket.raw, mut socket.buffer)
+        if n < 0 { socket.closed = true; return [] }
+        if n == 0 { break }
+    }
+    parse_frames(mut socket)
+}
+
+priv fn parse_frames(mut socket: WsSocket) -> Vec<WsFrame> {
+    let messages = Vec.new<WsFrame>()
+    let at = 0u64
+    for _ in 0..256 {
+        match ws_parse(socket.buffer.view_range(at, socket.buffer.len())) {
+            .Incomplete => break
+            .Invalid => { socket.closed = true; return [] }
+            .Frame(frame) => {
+                at += frame.used
+                if frame.opcode == 9 { queue_frame(mut socket, 10, frame.payload.view_of()); continue }
+                if frame.opcode == 10 { continue }
+                if frame.opcode == 8 { messages.push(move frame); break }
+                if (socket.opcode == 0) == (frame.opcode == 0) { socket.closed = true; return [] }
+                if frame.fin && socket.opcode == 0 { messages.push(move frame); continue }
+                if frame.opcode != 0 { socket.opcode = frame.opcode }
+                if socket.partial.len() + frame.payload.len() > 67108864 { socket.closed = true; return [] }
+                socket.partial.push_bytes(frame.payload.view_of())
+                if !frame.fin { continue }
+                let payload = std.mem.replace(mut socket.partial, std.bytes.Bytes.new()).into_vec()
+                messages.push(WsFrame { fin: true, opcode: socket.opcode, payload, used: 0 })
+                socket.opcode = 0
+            }
+        }
+    }
+    socket.buffer.consume(at)
+    messages
+}
+
+priv fn service_socket(mut socket: WsSocket, mut s: Server, now: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, pty.PtySys, std.os.Libc }
+{
+    if socket.checked != s.db.meta.seq {
+        let listed = socket.allowed.is_empty() || (try s.world.allows_host(s.db, socket.allowed)) is .Ok(true)
+        if !listed || !((try pi.signin.principal_of(mut s.db, socket.sign_in, pi.now())) is .Ok(.Some(_))) {
+            socket.closed = true
+        }
+        socket.checked = s.db.meta.seq
+    }
+    let frames = if socket.closed || socket.binding is .Closing { [] } else { incoming(mut socket) }
+    let binding = move socket.binding
+    socket.binding = .Closing
+    match move binding {
+        .Chord(endpoint) => {
+            let active = !socket.closed
+            for frame in move frames {
+                if frame.opcode == 8 { queue_frame(mut socket, 8, frame.payload.view_of()); active = false; break }
+                if (try endpoint.receive(mut s.host, move frame.payload, now)).is_err() { active = false; break }
+            }
+            if active && socket.output.len() < 8 * 1024 * 1024 {
+                match try endpoint.flush(mut s.host, now) {
+                    .Ok(out) => for frame in out { queue_frame(mut socket, 2, frame.view_of()) }
+                    .Err(_) => active = false
+                }
+            }
+            if active && !endpoint.closed() { socket.binding = .Chord(move endpoint) }
+            else { endpoint.close(mut s.host) }
+        }
+        .Terminal(viewer) => {
+            let active = !socket.closed
+            if active && viewer.admit(mut s.terminals, s.world, s.db) is .Some(close) {
+                socket.output.clear()
+                active = terminal_message(mut socket, close)
+            }
+            for frame in frames {
+                if !active { break }
+                if frame.opcode == 8 { queue_frame(mut socket, 8, frame.payload.view_of()); active = false; break }
+                viewer.receive(mut s.terminals, frame.opcode == 2, frame.payload.view_of())
+            }
+            if active {
+                for message in viewer.flush(s.terminals, now) {
+                    if !terminal_message(mut socket, message) { active = false; break }
+                }
+                if socket.output.len() > 8 * 1024 * 1024 { socket.closed = true; active = false }
+            }
+            if active { socket.binding = .Terminal(move viewer) }
+            else { viewer.detach(mut s.terminals) }
+        }
+        .Closing => ()
+    }
+    if !socket.closed { drain_socket(mut socket, now) }
+    if socket.binding is .Closing && socket.output.is_empty() { socket.closed = true }
+    if socket.closed {
+        let remaining = move socket.binding
+        socket.binding = .Closing
+        match move remaining {
+            .Chord(endpoint) => endpoint.close(mut s.host)
+            .Terminal(viewer) => viewer.detach(mut s.terminals)
+            .Closing => ()
+        }
+        std.sys.Net.close_quiet(std.os.from_raw(socket.raw))
+    }
+}
+
+priv fn service_sockets(mut h: HttpHost, mut s: Server, now: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, pty.PtySys, std.os.Libc }
+{
     for i in 0..h.sockets.len() {
-        if h.sockets[i].closed { continue }
-        if h.sockets[i].checked != s.db.meta.seq {
-            let allowed = h.sockets[i].allowed
-            let listed = allowed.is_empty() || (try s.world.allows_host(s.db, allowed)) is .Ok(true)
-            if !listed || !((try pi.signin.principal_of(mut s.db, h.sockets[i].sign_in, pi.now())) is .Ok(.Some(_))) {
-                h.sockets[i].closed = true
-            }
-            h.sockets[i].checked = s.db.meta.seq
-        }
-        let reading = !h.sockets[i].closed
-        while reading {
-            let n = read_raw(h.sockets[i].raw, mut h.sockets[i].buffer)
-            if n < 0 { h.sockets[i].closed = true; break }
-            if n == 0 { break }
-        }
-        if !h.sockets[i].closed {
-            let parsing = true
-            while parsing {
-                let data = h.sockets[i].buffer.view_of()
-                match ws_parse(data) {
-                    .Incomplete => break,
-                    .Invalid => { h.sockets[i].closed = true; break }
-                    .Frame(frame) => {
-                        h.sockets[i].buffer.consume(frame.used)
-                        if frame.opcode == 9 {
-                            let pong = ws_encode(10u8, frame.payload.view_of())
-                            write_raw(h.sockets[i].raw, pong)
-                        } else if frame.opcode == 8 {
-                            let close = ws_encode(8u8, frame.payload.view_of())
-                            write_raw(h.sockets[i].raw, close)
-                            h.sockets[i].closed = true
-                            break
-                        } else if frame.opcode == 1 || frame.opcode == 2 {
-                            match try h.sockets[i].endpoint.receive(mut s.host, frame.payload, now) {
-                                .Ok(_) => ()
-                                .Err(_) => { h.sockets[i].closed = true; break }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if !h.sockets[i].closed {
-            match try h.sockets[i].endpoint.flush(mut s.host, now) {
-                .Ok(frames) => {
-                    for frame in frames {
-                        let encoded = ws_encode(2u8, frame.view_of())
-                        write_raw(h.sockets[i].raw, encoded)
-                    }
-                }
-                .Err(_) => h.sockets[i].closed = true
-            }
-            if pi.remote.Endpoint.closed(h.sockets[i].endpoint) { h.sockets[i].closed = true }
-        }
-        if h.sockets[i].closed {
-            h.sockets[i].endpoint.close(mut s.host)
-            std.sys.Net.close_quiet(std.os.from_raw(h.sockets[i].raw))
-        }
+        service_socket(mut h.sockets[i], mut s, now)
     }
     let i = h.sockets.len()
     while i > 0 {
@@ -695,11 +789,11 @@ pub fn HttpHost.poll(mut h: HttpHost, mut s: Server, now: u64) -> bool
             std.sys.Net.close_quiet(move client_fd)
             continue
         }
-        if req.path == "/chord" {
+        if req.path == "/chord" || req.path.starts_with(pi.terminals.ATTACH_PATH) {
             match upgrade(mut s, req, h.port, now, pi.now()) {
                 .Ok(pair) => {
                     let offered = find_header(req.headers, "sec-websocket-protocol")
-                    let response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${pair.1}\r\n${if offered.contains("pi-roam") { "Sec-WebSocket-Protocol: pi-roam\r\n" } else { "" }}\r\n"
+                    let response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${pair.1}\r\n${if has_token(offered, "pi-roam") { "Sec-WebSocket-Protocol: pi-roam\r\n" } else { "" }}\r\n"
                     let out = std.bytes.Bytes.new()
                     out.push_str(response)
                     write_all(mut client_fd, out)
