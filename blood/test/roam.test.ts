@@ -36,12 +36,16 @@ import { RecentFolders } from "../../apps/roam/plugins/sessions/own.ts";
 import {
 	InviteLink,
 	InviteLinks,
+	Locate,
 	Me,
 	NO_KIND,
+	NOT_ASKED,
 	PI_WORKSPACE,
 	RequestInbox,
 	Request as RoamRequest,
+	RolePlaces,
 	sessionOf,
+	TargetNames,
 	type ThingId,
 	ThingsList,
 	Workspace,
@@ -216,13 +220,48 @@ it(
 				const location = settings.defaults.value.location;
 				assert.equal(location?.kind, "folder");
 				assert.equal(location.location.folder, dir);
+				const places = await client.get(
+					RolePlaces,
+					{ under: PI_WORKSPACE, kind: SessionWorkspace.name, containers: false, makes: NO_KIND, activity: true },
+					context,
+					{ follow: "all" },
+				);
+				const names = await client.get(
+					TargetNames,
+					{ workspaces: project.workspace, things: inherited.list.value.rows[0]!.thing, at: session.workspace },
+					context,
+					{ follow: "all" },
+				);
+				const focus = await client.get(
+					Locate,
+					{ ...NOT_ASKED, ...session, thing: inherited.list.value.rows[0]!.thing },
+					context,
+				);
+				assert.equal(focus.located.value.kind, "ready");
+				assert.equal(focus.located.value.placement, "above");
+				assert.deepEqual(
+					focus.located.value.path.map((x) => x.name),
+					["Root", "My project", "Debug"],
+				);
+				assert.equal(places.list.value.rows[0]!.workspace, session.workspace);
+				assert.equal(places.list.value.rows[0]!.role, "admin");
+				assert.equal(names.things.value.rows[0]!.workspace, project.workspace);
 				settings.release();
 				inherited.release();
 				things.release();
 				await here.setName({ name: "Renamed" }, context);
 				assert.equal(root.children.value.rows[0]?.name, "Renamed");
+				assert.equal(focus.located.value.path[1]!.name, "Renamed");
+				assert.equal(places.list.value.rows[0]!.path[1]!.name, "Renamed");
+				assert.equal(names.workspaces.value.rows[0]!.name, "Renamed");
+				focus.release();
 				here.release();
 				await root.archiveWorkspace({ ...project, archived: true }, context);
+				assert.deepEqual(places.list.value.rows, []);
+				assert.deepEqual(names.workspaces.value.rows, []);
+				assert.deepEqual(names.things.value.rows, []);
+				names.release();
+				places.release();
 				assert.equal(root.children.value.rows.length, 0);
 				await root.archiveWorkspace({ ...project, archived: false }, context);
 				assert.equal(root.children.value.rows[0]?.name, "Renamed");

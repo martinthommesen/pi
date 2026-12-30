@@ -17,6 +17,9 @@ pub fn World.view_of(w: World, db: pi.store.Store, ctx: pi.host.Context) -> std.
         name if name == REQUEST || name == SESSION_REQUESTS || name == SESSION_WRITES => pi.obj([])
         name if name == INBOX => one("revision", "${db.meta.seq}")
         name if name == ELEVATIONS => elevations(w, db, p, id)?
+        "pi.things.role-places" => listing(role_places(w, db, p, args)?)
+        "pi.things.locate" => pi.obj([("located", located(w, db, p, args)?)])
+        "pi.things.target-names" => targets(w, db, p, args)?
         "pi.things.workspace" => workspace_view(w, db, p, id)?
         "pi.things.things-list" | "pi.things.managed-things-list" => {
             let managed = ctx.name == "pi.things.managed-things-list"

@@ -30,9 +30,7 @@ priv fn readable(w: pi.things.World, db: pi.store.Store, p: std.json.Value, item
     if kind == PLACE_MENTION { return w.role(db, p, pi.text(s, "workspace"))? > 0 }
     if kind != pi.things.MARKDOWN { return false }
     let id = pi.text(s, "thing")
-    let home = w.home(db, id)?
-    if home.is_empty() { return false }
-    let answer = w.answer(db, p, home, id)?
+    let answer = w.open_at(db, p, id)?
     answer.kind == kind && !answer.ticks.is_empty()
 }
 
@@ -99,9 +97,9 @@ priv fn workspace_excerpt(w: pi.things.World, db: pi.store.Store, p: std.json.Va
     let kind = pi.transcript.agent_name(pi.text(place, "kind"))
     let name = pi.text(place, "name")
     let names = Vec.new<str>()
-    for ancestor in pi.text(place, "pathText").split("/") {
-        if !ancestor.is_empty() && w.role(db, p, ancestor)? > 0 { names.push(pi.text(w.place(db, ancestor)?, "name")) }
-    }
+    let ctx = tool_context("pi.things.locate", p, one("workspace", id))
+    let located = pi.field(w.view_of(db, ctx)?, "located")
+    for row in pi.items(pi.field(located, "path")) { names.push(pi.text(row, "name")) }
     e.attributes.push(("kind", kind.clone()))
     e.attributes.push(("name", name.clone()))
     e.attributes.push(("path", std.text.join(names, " › ")))

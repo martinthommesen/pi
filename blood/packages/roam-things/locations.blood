@@ -1,0 +1,121 @@
+// Whole-list readers are evaluated as the requesting party. An inert path can name an ancestor without opening it.
+namespace pi.things
+
+priv fn ids(text: str) -> Vec<str> {
+    if text.is_empty() { return [] }
+    let result = Vec.new<str>()
+    for id in text.split(",") { if !result.contains(id) { result.push(id.clone()) } }
+    result.sort()
+    result
+}
+
+priv fn path_rows(w: World, db: pi.store.Store, p: std.json.Value, row: std.json.Value, under: str)
+    -> Vec<std.json.Value> fails { pi.core.Error }
+{
+    let result = Vec.new<std.json.Value>()
+    let found = under.is_empty()
+    for ancestor in path_ids(row) {
+        let entry = w.place(db, ancestor)?
+        if !live(entry) { return [] }
+        let visible = w.role(db, p, ancestor)? > 0
+        if visible && ancestor == under { found = true }
+        result.push(pi.extend(pick(entry, ["kind", "name", "workspace"]), [
+            ("present", .Bool(visible)), ("opensWith", opens(entry)),
+        ]))
+    }
+    if found { result } else { [] }
+}
+
+priv fn group_visible(w: World, db: pi.store.Store, p: std.json.Value, g: std.json.Value) -> bool fails { pi.core.Error } {
+    if g.is_null() { return false }
+    group_admin(w, db, p, g)? || owner(w, db, p)? || memberships(w, db, p)?.contains("group/${pi.text(g, "group")}")
+}
+
+priv fn ready(path: Vec<std.json.Value>, placement: str, row: std.json.Value) -> std.json.Value {
+    pi.obj([
+        ("kind", .Str("ready")), ("placement", .Str(placement.clone())), ("row", row.clone()), ("path", pi.array(path.clone())),
+    ])
+}
+
+priv fn locate_party(w: World, db: pi.store.Store, p: std.json.Value, id: str, path: Vec<std.json.Value>, person_id: str,
+    group_id: str, present: bool) -> std.json.Value fails { pi.core.Error }
+{
+    if present {
+        let is_group = person_id.is_empty()
+        let target = if is_group { group(group_id) } else { person(person_id) }
+        let rows = pi.items(pi.field(pi.field(sharing(w, db, p, id, "")?, "list"), "rows"))
+        for row in rows {
+            if pi.text(row, "partyKey") == key(target) { return pi.extend(ready(path, "people", row), [("through", .Null)]) }
+        }
+        if !is_group {
+            let groups = memberships(w, db, target)?
+            for row in rows {
+                if !groups.contains(pi.text(row, "partyKey")) { continue }
+                let gid = pi.text(pi.field(row, "party"), "group")
+                if !group_visible(w, db, p, at(w, db, "groups", one("group", gid))?)? { continue }
+                let level = w.role(db, target, id)?
+                if level == 0 || rung(level) != pi.text(row, "role") { continue }
+                let member = pi.extend(row.clone(), [
+                    ("partyKey", .Str(key(target))), ("party", target.clone()), ("owner", .Bool(owner(w, db, target)?)),
+                    ("name", .Str(party_name(w, db, p, target)?)), ("rowHere", .Bool(false)), ("unnamed", .Bool(false)),
+                    ("extrasHere", pi.array([])),
+                ])
+                return pi.extend(ready(path, "people", member), [("through", .Str(gid))])
+            }
+        }
+    }
+    if !group_id.is_empty() && person_id.is_empty() {
+        let g = at(w, db, "groups", one("group", group_id))?
+        let home = pi.text(pi.field(g, "managedBy"), "workspace", w.root)
+        if home == id && group_visible(w, db, p, g)? {
+            return ready(path, "group", pick(g, ["group", "managedBy", "name"]))
+        }
+    }
+    .Null
+}
+
+priv fn located(w: World, db: pi.store.Store, p: std.json.Value, args: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    let place = w.place(db, pi.text(args, "workspace"))?
+    let id = pi.text(place, "workspace")
+    let person = pi.text(args, "person")
+    let group = pi.text(args, "group")
+    let thing = pi.text(args, "thing")
+    let present = w.role(db, p, id)? > 0
+    if !live(place) || (!present && thing.is_empty() && group.is_empty()) { return .Null }
+    let path = path_rows(w, db, p, place, pi.text(args, "under"))?
+    if path.is_empty() { return .Null }
+    if !thing.is_empty() {
+        if !present && w.home(db, thing)? != id { return .Null }
+        for row in w.items(db, p, id, "", "", true, thing)? {
+            let how = if pi.flag(row, "hidden") { "hidden" } else if pi.field(row, "from").is_null() { "here" } else { "above" }
+            return ready(path, how, row)
+        }
+        return .Null
+    }
+    if !person.is_empty() || !group.is_empty() { return locate_party(w, db, p, id, path, person, group, present)? }
+    ready(path, "workspace", path[path.len() - 1])
+}
+
+priv fn targets(w: World, db: pi.store.Store, p: std.json.Value, args: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    let workspaces = Vec.new<std.json.Value>()
+    let things = Vec.new<std.json.Value>()
+    for id in ids(pi.text(args, "workspaces")) {
+        if id.is_empty() { continue }
+        let row = w.place(db, id)?
+        let present = w.role(db, p, id)? > 0
+        if !present && !reachable(w, db, p, row)? { continue }
+        workspaces.push(pi.extend(pick(row, ["workspace", "name", "kind"]), [("present", .Bool(present))]))
+    }
+    let also = pi.text(args, "at")
+    for id in ids(pi.text(args, "things")) {
+        let home = w.home(db, id)?
+        if home.is_empty() { continue }
+        let place = home.clone()
+        if w.answer(db, p, home, id)?.ticks.is_empty() {
+            if also.is_empty() || w.answer(db, p, also, id)?.ticks.is_empty() { continue }
+            place = also.clone()
+        }
+        things.push(pi.extend(pick(w.thing(db, id)?, ["thing", "name", "kind"]), [("workspace", .Str(place))]))
+    }
+    pi.obj([("workspaces", list(move workspaces)), ("things", list(move things))])
+}

@@ -82,13 +82,16 @@ pub fn World.answer(w: World, db: pi.store.Store, p: std.json.Value, workspace: 
 
 priv fn reachable(w: World, db: pi.store.Store, p: std.json.Value, row: std.json.Value) -> bool fails { pi.core.Error } {
     if !live(row) || !known(w, db, p)? { return false }
+    if !roots(w, db, p, row)?.is_empty() { return true }
     let path = pi.text(row, "pathText")
-    for item in by(w, db, "workspaces", "under", path)? {
-        if !live(item) { continue }
-        let id = pi.text(item, "workspace")
-        if w.role(db, p, id)? > 0 { return true }
-        for place in by(w, db, "places", "workspace", id)? {
-            if w.answer(db, p, id, pi.text(place, "thing"))?.rank > 0 { return true }
+    let keys = memberships(w, db, p)?
+    keys.push(key(p))
+    for who in keys {
+        for grant in by(w, db, "roles", "partyKey", who)? {
+            let thing = pi.text(grant, "at")
+            let home = w.home(db, thing)?
+            if home.is_empty() || !pi.text(w.place(db, home)?, "pathText").starts_with(path) { continue }
+            if !w.answer(db, p, home, thing)?.ticks.is_empty() { return true }
         }
     }
     false
@@ -144,6 +147,17 @@ pub fn World.decide(w: World, db: pi.store.Store, ctx: pi.host.Context) -> pi.ho
     let target = pi.text(args, "thing")
     match ctx.name {
         "pi.things.me" => return allowed()
+        "pi.things.locate" => {
+            if !located(w, db, p, args)?.is_null() { return allowed() }
+        }
+        "pi.things.target-names" => {
+            if ids(pi.text(args, "workspaces")).len() <= 50 && ids(pi.text(args, "things")).len() <= 50 { return allowed() }
+        }
+        "pi.things.role-places" => {
+            let start = w.place(db, pi.text(args, "under"))?
+            if w.role(db, p, pi.text(start, "workspace"))? > 0 && live(start) { return allowed() }
+            if reachable(w, db, p, start)? { return allowed() }
+        }
         name if name == REQUEST && human => return request_admission(w, db, ctx)?
         name if name == INBOX && human => return allowed()
         name if name == ELEVATIONS && role > 0 && pi.text(line, "kind") == SESSION => return allowed()
@@ -172,7 +186,7 @@ pub fn World.decide(w: World, db: pi.store.Store, ctx: pi.host.Context) -> pi.ho
         "pi.things.archived-list" => { if role >= EDITOR { return allowed() } }
         "pi.things.thing-place" => {
             let home = w.home(db, target)?
-            if !home.is_empty() && w.answer(db, p, home, target)?.rank > 0 { return allowed() }
+            if !home.is_empty() && !w.answer(db, p, home, target)?.ticks.is_empty() { return allowed() }
         }
         "pi.things.place-needs" | "pi.things.things-list" | "pi.things.managed-things-list" => {
             if role > 0 { return allowed() }

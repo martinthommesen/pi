@@ -1,0 +1,65 @@
+namespace pi.things
+
+// Take the highest non-overlapping subtrees where the party can appear, then apply the normal walk to each result.
+// This avoids scanning the rest of Pi for a guest with one grant far down the tree.
+priv fn roots(w: World, db: pi.store.Store, p: std.json.Value, start: std.json.Value) -> Vec<str> fails { pi.core.Error } {
+    let prefix = pi.text(start, "pathText")
+    if !live(start) || prefix.is_empty() { return [] }
+    if w.role(db, p, pi.text(start, "workspace"))? > 0 { return [prefix] }
+    let keys = memberships(w, db, p)?
+    keys.push(key(p))
+    let paths = Vec.new<str>()
+    for who in keys {
+        for table in ["roles", "elevations"] {
+            for grant in by(w, db, table, "partyKey", who)? {
+                let place = pi.text(grant, "at")
+                let line = w.place(db, place)?
+                let path = pi.text(line, "pathText")
+                if !path.starts_with(prefix) || !live(line) || w.role(db, p, place)? == 0 { continue }
+                paths.push(path)
+            }
+        }
+    }
+    paths.sort()
+    let kept = Vec.new<str>()
+    for path in paths {
+        if kept.is_empty() || !path.starts_with(kept[kept.len() - 1]) { kept.push(path.clone()) }
+    }
+    kept
+}
+
+priv fn role_places(w: World, db: pi.store.Store, p: std.json.Value, args: std.json.Value)
+    -> Vec<std.json.Value> fails { pi.core.Error }
+{
+    let start = w.place(db, pi.text(args, "under"))?
+    let rows = Vec.new<std.json.Value>()
+    let kind = pi.text(args, "kind")
+    let makes = pi.text(args, "makes")
+    let make = pi.field(w.kinds, makes)
+    let containers = pi.flag(args, "containers")
+    for prefix in roots(w, db, p, start)? {
+        for line in by(w, db, "workspaces", "under", prefix)? {
+            if !live(line) { continue }
+            let k = pi.text(line, "kind")
+            if !kind.is_empty() && k != kind { continue }
+            let def = pi.field(w.kinds, k)
+            let leaf = pi.flag(def, "leaf") || (def.is_null() && k != PI_KIND)
+            if containers && leaf { continue }
+            let id = pi.text(line, "workspace")
+            let role = w.role(db, p, id)?
+            if role == 0 { continue }
+            if !makes.is_empty() && (!may_make(make, audience(p), role) || (leaf && pi.flag(make, "workspace"))) { continue }
+            let path = Vec.new<std.json.Value>()
+            for ancestor in path_ids(line) { path.push(pick(w.place(db, ancestor)?, ["workspace", "name"])) }
+            let result = pi.extend(pick(line, ["workspace", "name", "kind"]), [
+                ("role", .Str(rung(role))), ("path", pi.array(move path)),
+            ])
+            if pi.flag(args, "activity") {
+                result = pi.extend(move result, [("activity", pick(line, ["madeAt", "touchedAt", "attention"]))])
+            }
+            rows.push(result)
+        }
+    }
+    rows.sort_by { a, b => pi.text(a, "workspace").cmp(pi.text(b, "workspace")) }
+    rows
+}

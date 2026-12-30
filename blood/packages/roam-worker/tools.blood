@@ -129,9 +129,9 @@ priv fn document_tool(w: pi.things.World, mut db: pi.store.Store, session: str, 
         return one("document", pi.text(made, "thing"))
     }
     let id = pi.text(args, "document")
-    let home = w.home(db, id)?
-    if home.is_empty() { fail denied() }
-    let params = pi.obj([("thing", .Str(id)), ("workspace", .Str(home))])
+    let a = w.open_at(db, p, id)?
+    if a.kind != pi.things.MARKDOWN || a.ticks.is_empty() { fail denied() }
+    let params = pi.obj([("thing", .Str(id)), ("workspace", .Str(a.place.clone()))])
     let ctx = tool_context(pi.things.MARKDOWN, p, params)
     let method = match verb {
         "write" => "writeText"

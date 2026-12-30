@@ -82,7 +82,7 @@ priv fn workspace_view(w: World, db: pi.store.Store, p: std.json.Value, id: str)
     result
 }
 
-pub fn World.items(w: World, db: pi.store.Store, p: std.json.Value, id: str, kind: str = "", origin: str = "", managed: bool = false)
+pub fn World.items(w: World, db: pi.store.Store, p: std.json.Value, id: str, kind: str = "", origin: str = "", managed: bool = false, only: str = "")
     -> Vec<std.json.Value> fails { pi.core.Error }
 {
     let here = w.place(db, id)?
@@ -94,8 +94,10 @@ pub fn World.items(w: World, db: pi.store.Store, p: std.json.Value, id: str, kin
         let source = path[i]
         let inherited = source != pi.text(here, "workspace")
         if (origin == "here" && inherited) || (origin == "above" && !inherited) { continue }
-        for place in by(w, db, "places", "workspace", source)? {
-            if !live(place) { continue }
+        let candidates: Vec<std.json.Value> = if only.is_empty() { by(w, db, "places", "workspace", source)? }
+            else { [at(w, db, "places", one("thing", only))?] }
+        for place in candidates {
+            if !live(place) || pi.text(place, "workspace") != source { continue }
             let name = pi.text(place, "kind")
             let def = pi.field(w.kinds, name)
             let interface = pi.text(def, "implements")

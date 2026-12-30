@@ -1,0 +1,41 @@
+namespace pi.things
+
+test "a session can name inert ancestors, locate inherited things and see only its own role subtree" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = open(mut db, 100)?
+        let folder = project(w, mut db)?
+        let other = project(w, mut db)?
+        let mine = session(w, mut db, folder)?
+        let sibling = session(w, mut db, folder)?
+        let p = agent(mine)
+        let list_args = pi.obj([("activity", .Bool(true)), ("under", .Str(w.root.clone()))])
+        let rows = role_places(w, db, p, list_args)?
+        assert rows.len() == 1 && pi.text(rows[0], "workspace") == mine && pi.text(rows[0], "role") == "editor"
+        assert pi.count(pi.field(rows[0], "activity"), "madeAt") == 100
+        assert role_places(w, db, p, pi.extend(list_args.clone(), [("containers", .Bool(true))]))?.is_empty()
+        assert located(w, db, p, one("workspace", folder))?.is_null()
+        assert located(w, db, p, one("workspace", sibling))?.is_null()
+        let arg = one("workspace", mine)
+        let path = pi.items(pi.field(located(w, db, p, arg)?, "path"))
+        assert path.len == 3 && !pi.flag(path[0], "present") && !pi.flag(path[1], "present") && pi.flag(path[2], "present")
+        let settings = w.fixed(db, folder, DEFAULTS)?
+        let thing = pi.extend(arg.clone(), [("thing", .Str(settings.clone()))])
+        assert pi.text(located(w, db, p, thing)?, "placement") == "above"
+        assert located(w, db, p, pi.extend(thing, [("under", .Str(folder.clone()))]))?.is_null()
+        let ask = pi.obj([("workspaces", .Str("$mine,$sibling,$mine,$other,$folder")), ("things", .Str(settings.clone()))])
+        let result = targets(w, db, p, ask)?
+        assert pi.items(pi.field(pi.field(result, "workspaces"), "rows")).len == 2
+        assert pi.items(pi.field(pi.field(result, "things"), "rows")).is_empty()
+        let names = targets(w, db, p, pi.extend(ask, [("at", .Str(mine.clone()))]))?
+        let items = pi.items(pi.field(pi.field(names, "things"), "rows"))
+        assert items.len == 1 && pi.text(items[0], "workspace") == mine
+        let _ = w.invoke(mut db, ctx(w.owner, folder), "setRole", assign(p, "editor"))?
+        let after = role_places(w, db, p, list_args)?
+        assert after.len() == 3
+        let filter = pi.obj([("containers", .Bool(true)), ("makes", .Str(SESSION))])
+        assert role_places(w, db, p, filter)?.len() == 1
+        assert pi.text(located(w, db, p, one("workspace", folder))?, "placement") == "workspace"
+    }
+}

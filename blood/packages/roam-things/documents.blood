@@ -6,11 +6,20 @@ pub struct DocumentChange {
     cursor: std.json.Value = .Null,
 }
 
-/// Follow a direct document identifier as the caller. A supplied workspace hint is never evidence of access.
-pub fn World.document_text(w: World, db: pi.store.Store, p: std.json.Value, id: str) -> Option<str> fails { pi.core.Error } {
+/// Check a worker's own session first, then a direct grant at the current home. Never trust a link's workspace hint.
+pub fn World.open_at(w: World, db: pi.store.Store, p: std.json.Value, id: str) -> Answer fails { pi.core.Error } {
+    let session = pi.text(p, "session")
+    if !session.is_empty() && pi.text(p, "kind") == "agent" {
+        let through = w.answer(db, p, session, id)?
+        if !through.ticks.is_empty() { return through }
+    }
     let home = w.home(db, id)?
-    if home.is_empty() { return .None }
-    let a = w.answer(db, p, home, id)?
+    if home.is_empty() { return Answer {} }
+    w.answer(db, p, home, id)?
+}
+
+pub fn World.document_text(w: World, db: pi.store.Store, p: std.json.Value, id: str) -> Option<str> fails { pi.core.Error } {
+    let a = w.open_at(db, p, id)?
     if a.kind != MARKDOWN || !a.ticks.contains("read") { return .None }
     .Some(pi.texts.read(w.input(db, id)?))
 }
