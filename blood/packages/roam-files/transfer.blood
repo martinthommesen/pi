@@ -168,6 +168,190 @@ priv fn signed_url(mut tokens: pi.signin.Tokens, ctx: pi.host.Context, path: str
     pi.signin.issue_url(mut tokens, pi.text(p, "signIn"), path, lasts, now)?
 }
 
+pub struct SlotKey {
+    pub machine: str,
+    pub path: str,
+}
+
+pub struct AttachSlots {
+    priv entries: Map<str, std.json.Value> = Map.new<str, std.json.Value>(),
+}
+
+pub fn AttachSlots.new() -> AttachSlots { AttachSlots {} }
+
+priv fn slot_key(at: SlotKey) -> str { "${at.machine}\x00${at.path}" }
+
+priv fn sweep_slots(mut entries: Map<str, std.json.Value>, now: u64) {
+    let expired = Vec.new<str>()
+    for key in entries.keys() {
+        let item = entries.lookup(key) ?? .Null
+        if pi.count(item, "expiresAt") <= now { expired.push(key.clone()) }
+    }
+    for key in expired { let _ = entries.remove(key) }
+}
+
+pub fn AttachSlots.issue(mut s: AttachSlots, at: SlotKey, person: str, now: u64) -> str
+    needs { std.sys.Random } fails { pi.core.Error }
+{
+    sweep_slots(mut s.entries, now)
+    let .Ok(raw) = try std.sys.Random.bytes(16) else { fail invalid("Cannot make an attachment slot") }
+    let secret = std.enc.hex_str(raw.view_of())
+    s.entries.insert(slot_key(at), pi.obj([
+        ("person", .Str(person.clone())), ("secret", .Str(secret.clone())), ("expiresAt", pi.number(now + 60000)),
+    ]))
+    secret
+}
+
+pub fn AttachSlots.take(mut s: AttachSlots, at: SlotKey, person: str, secret: str, now: u64) -> bool {
+    sweep_slots(mut s.entries, now)
+    let key = slot_key(at)
+    let .Some(item) = s.entries.lookup(key.clone()) else { return false }
+    if pi.text(item, "person") != person || pi.text(item, "secret") != secret { return false }
+    let _ = s.entries.remove(key)
+    true
+}
+
+priv fn attached_name(name: str, prefix: str) -> str {
+    let whole = "$prefix-$name"
+    if whole.len <= 255 { return whole }
+    let dot = name.rfind(".") ?? name.len
+    let extension = if dot > 0 && name.len - dot < 127 { name[dot..name.len].clone() } else { "" }
+    let base = if extension.is_empty() { name } else { name[0..dot].clone() }
+    let room = 255 - (prefix.len + 1 + extension.len)
+    let stem = ""
+    let i = 0u64
+    while i < base.len {
+        let size = std.text.scalar_len(base.byte(i))
+        if stem.len + size > room { break }
+        stem = "$stem${base[i..i + size]}"
+        i += size
+    }
+    "$prefix-$stem$extension"
+}
+
+pub fn mint_attach(mut tokens: pi.signin.Tokens, mut slots: AttachSlots, w: pi.things.World, db: pi.store.Store,
+    ctx: pi.host.Context, args: std.json.Value, now: u64) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let r = reach(w, db, ctx)?
+    let name = pi.text(args, "name")
+    if name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\\") || name.contains("\x00") ||
+        (std.os.target() is .Windows && name.contains(":")) {
+        fail invalid("Invalid attachment name")
+    }
+    if w.scratch.is_empty() { fail pi.host.error("unavailable", "files: no scratch folder") }
+    let workspace = pi.text(ctx.params, "workspace")
+    let folder = pi.env.join(pi.env.join(pi.env.parent(w.scratch), "uploads"), workspace)
+    if (try pi.env.mkdirs(folder)).is_err() { fail invalid("Cannot create uploads folder") }
+    folder = match try std.sys.Fs.resolve(folder) {
+        .Ok(real) => real
+        .Err(_) => folder
+    }
+    let path = ""
+    for _ in 0..100 {
+        let .Ok(raw) = try std.sys.Random.bytes(4) else { fail invalid("Cannot make an attachment name") }
+        let prefix = std.enc.hex_str(raw.view_of())
+        let candidate = pi.env.join(folder, attached_name(name, prefix))
+        match try std.sys.Fs.lstat(candidate) {
+            .Ok(_) => continue,
+            .Err(_) => { path = candidate; break }
+        }
+    }
+    if path.is_empty() { fail invalid("Cannot choose an attachment name") }
+    let machine = pi.text(ctx.params, "machine")
+    let minted = signed_url(mut tokens, ctx, upload_path(workspace, machine, path), "once", now)?
+    let url = pi.text(minted, "url")
+    if !r.full {
+        let p = ctx.principal
+        if pi.text(p, "kind") != "person" { fail pi.host.error("forbidden", "files: a transfer needs a sign-in") }
+        let secret = slots.issue(SlotKey { machine: machine.clone(), path: path.clone() }, pi.text(p, "person"), now)?
+        url = "$url&slot=$secret"
+    }
+    pi.obj([("url", .Str(url)), ("path", .Str(path))])
+}
+
+pub fn mint_upload(mut tokens: pi.signin.Tokens, w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context,
+    args: std.json.Value, now: u64) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let r = reach(w, db, ctx)?
+    if !r.full { fail pi.host.error("forbidden", "files: uploading needs Use on the machine") }
+    let name = pi.text(args, "name")
+    if name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\\") || name.contains("\x00") ||
+        (std.os.target() is .Windows && name.contains(":")) {
+        fail invalid("Invalid file name")
+    }
+    let folder = r.resolve(pi.text(args, "folder"))?
+    let s = stat(folder)?
+    if s.kind != .Dir { fail invalid("Expected a folder") }
+    let path = pi.env.join(folder, name)
+    signed_url(mut tokens, ctx, upload_path(pi.text(ctx.params, "workspace"), pi.text(ctx.params, "machine"), path), "once", now)?
+}
+
+pub fn upload_http(mut slots: AttachSlots, w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context,
+    path: str, body: [u8], secret: str, now: u64) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let r = reach(w, db, ctx)?
+    let name = pi.env.name(path)
+    if name.is_empty() || name == "." || name == ".." {
+        fail invalid("A file needs a name")
+    }
+    let folder = pi.env.parent(path)
+    let real_folder = r.resolve(folder)?
+    let info = stat(real_folder)?
+    if info.kind != .Dir { fail invalid("Expected a folder") }
+    let target = pi.env.join(real_folder, name)
+    if !r.full {
+        let p = ctx.principal
+        if pi.text(p, "kind") != "person" { fail pi.host.error("forbidden", "files: uploading needs Use on the machine") }
+        let at = SlotKey { machine: pi.text(ctx.params, "machine"), path: target.clone() }
+        if !slots.take(at, pi.text(p, "person"), secret, now) {
+            fail pi.host.error("forbidden", "files: uploading needs Use on the machine")
+        }
+    }
+    let temp = pi.env.join(real_folder, ".pi-roam-upload-${pi.uuid()?}")
+    let fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 0o666) {
+        .Ok(file) => move file
+        .Err(_) => fail invalid("Cannot create upload file")
+    }
+    let failed = false
+    match try std.sys.Fs.write_all(fd, body) {
+        .Ok(_) => ()
+        .Err(_) => failed = true
+    }
+    if !failed {
+        match try std.sys.Fs.sync(fd, .Stable) {
+            .Ok(_) => ()
+            .Err(_) => failed = true
+        }
+    }
+    match try std.sys.Fs.close(move fd) {
+        .Ok(_) => ()
+        .Err(_) => failed = true
+    }
+    if !failed {
+        match try std.sys.Fs.rename(temp, target) {
+            .Ok(_) => ()
+            .Err(_) => failed = true
+        }
+    }
+    if failed {
+        match try std.sys.Fs.remove(temp) {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+        fail invalid("Cannot land upload")
+    }
+    if !(std.os.target() is .Windows) {
+        match try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(real_folder)) {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+    }
+    pi.obj([])
+}
+
 pub fn mint_download(mut tokens: pi.signin.Tokens, w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context, args: std.json.Value, now: u64)
     -> std.json.Value needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
 {

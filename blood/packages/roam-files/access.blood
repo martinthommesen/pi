@@ -70,13 +70,19 @@ pub struct Reach {
     priv uploads: str = "",
 }
 
-pub fn reach(w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context) -> Reach fails { pi.core.Error } {
+pub fn reach(w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context) -> Reach needs { std.sys.Fs } fails { pi.core.Error } {
     let full = access(w, db, ctx)? == "use"
     let workspace = pi.text(w.place(db, pi.text(ctx.params, "workspace"))?, "workspace")
     let machine = pi.text(ctx.params, "machine")
     let folders = if full { Vec.new<str>() } else { w.agents.place_folders(db, workspace, machine)? }
     let uploads = if w.scratch.is_empty() || workspace.is_empty() { "" }
-        else { pi.env.join(pi.env.join(pi.env.parent(w.scratch), "uploads"), workspace) }
+        else {
+            let path = pi.env.join(pi.env.join(pi.env.parent(w.scratch), "uploads"), workspace)
+            match try std.sys.Fs.resolve(path) {
+                .Ok(real) => real
+                .Err(_) => path
+            }
+        }
     Reach { full, folders, uploads }
 }
 

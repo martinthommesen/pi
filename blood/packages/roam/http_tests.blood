@@ -2,10 +2,10 @@ namespace pi.roam
 
 priv fn cleanup(path: str) needs { std.sys.Fs } { if (try std.sys.Fs.remove_tree(path)).is_err() { assert false } }
 
-priv fn call(mut s: Server, target: str, extra: str, now: u64) -> (u64, str)
-    needs { std.sys.Fs }
+priv fn send(mut s: Server, method: str, target: str, extra: str, body: str, now: u64) -> (u64, str)
+    needs { std.sys.Fs, std.sys.Random }
 {
-    let raw = "GET $target HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n$extra\r\n"
+    let raw = "$method $target HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: ${body.len}\r\n$extra\r\n$body"
     let bytes = std.bytes.Bytes.new()
     bytes.push_str(raw)
     let response = handle_http(mut s, bytes.view_of(), now)
@@ -16,6 +16,12 @@ priv fn call(mut s: Server, target: str, extra: str, now: u64) -> (u64, str)
     let parts = lines[0].split(" ")
     let status = if parts.len() > 1 { std.num.parse_u64(parts[1]) ?? 0u64 } else { 0u64 }
     (status, text[end + 4..text.len].clone())
+}
+
+priv fn call(mut s: Server, target: str, extra: str, now: u64) -> (u64, str)
+    needs { std.sys.Fs, std.sys.Random }
+{
+    send(mut s, "GET", target, extra, "", now)
 }
 
 priv fn header_of(text: str, name: str) -> str {
@@ -41,7 +47,7 @@ test "HTTP download and page routes authenticate, range, type and sandbox files"
         pi.env.write_file(pi.env.join(dir, "page.html"), "<p>hi</p>")?
         pi.env.write_file(pi.env.join(dir, "x.svg"), "<svg/>")?
         pi.env.write_file(pi.env.join(dir, "beep.wav"), "RIFF")?
-        let s = open()?
+        let s = open(":memory:", pi.env.join(base, "scratch"))?
         defer Server.close(move s)
         let owner = pi.things.person("local")
         let machine = s.world.fixed(s.db, s.world.root, pi.things.DEVICE)?
@@ -68,7 +74,7 @@ test "HTTP download and page routes authenticate, range, type and sandbox files"
         let params = pi.obj([("workspace", .Str(session.clone())), ("machine", .Str(machine.clone()))])
         let ctx = pi.host.Context { name: pi.files.FILES.clone(), identity: "", params, principal }
         let file = pi.env.join(dir, "a.txt")
-        let minted = pi.files.invoke_with_tokens(s.world, s.db, ctx, "download", pi.obj([("path", .Str(file.clone()))]), mut s.tokens)?
+        let minted = pi.files.invoke_with_tokens(s.world, s.db, ctx, "download", pi.obj([("path", .Str(file.clone()))]), mut s.tokens, mut s.slots)?
         let url = pi.text(minted, "url")
         assert url.starts_with("/x/pi.files/download/")
         let auth = "Authorization: Bearer $token\r\n"
@@ -80,7 +86,7 @@ test "HTTP download and page routes authenticate, range, type and sandbox files"
         assert status == 416
         let (status, _) = call(mut s, url, "", now)
         assert status == 401
-        let hour_minted = pi.files.invoke_with_tokens(s.world, s.db, ctx, "download", pi.obj([("path", .Str(file.clone())), ("lasts", .Str("hour"))]), mut s.tokens)?
+        let hour_minted = pi.files.invoke_with_tokens(s.world, s.db, ctx, "download", pi.obj([("path", .Str(file.clone())), ("lasts", .Str("hour"))]), mut s.tokens, mut s.slots)?
         let hour_url = pi.text(hour_minted, "url")
         let (status, body) = call(mut s, hour_url, "Range: bytes=0-3\r\n", now)
         assert status == 206 && body == "0123"
@@ -88,7 +94,7 @@ test "HTTP download and page routes authenticate, range, type and sandbox files"
         assert status == 206 && body == "6789"
         let (status, _) = call(mut s, hour_url, "", now + 7200000)
         assert status == 401
-        let page_minted = pi.files.invoke_with_tokens(s.world, s.db, ctx, "page", pi.obj([("path", .Str(pi.env.join(dir, "page.html")))]), mut s.tokens)?
+        let page_minted = pi.files.invoke_with_tokens(s.world, s.db, ctx, "page", pi.obj([("path", .Str(pi.env.join(dir, "page.html")))]), mut s.tokens, mut s.slots)?
         let page_url = pi.text(page_minted, "url")
         let (status, body) = call(mut s, page_url, "", now)
         assert status == 200 && body == "<p>hi</p>"
@@ -103,7 +109,7 @@ test "HTTP download and page routes authenticate, range, type and sandbox files"
         assert header_of(page_headers, "content-security-policy").ends_with("; sandbox")
         assert header_of(page_headers, "x-frame-options") == "SAMEORIGIN"
         assert header_of(page_headers, "x-content-type-options") == "nosniff"
-        let bad_page = try pi.files.invoke_with_tokens(s.world, s.db, ctx, "page", pi.obj([("path", .Str(file.clone()))]), mut s.tokens)
+        let bad_page = try pi.files.invoke_with_tokens(s.world, s.db, ctx, "page", pi.obj([("path", .Str(file.clone()))]), mut s.tokens, mut s.slots)
         assert page_minted.is_object() && bad_page.is_err()
         let missing = pi.files.download_path(session, machine, pi.env.join(dir, "missing"))
         let (status, _) = call(mut s, missing, auth, now)
@@ -114,5 +120,61 @@ test "HTTP download and page routes authenticate, range, type and sandbox files"
         let svg = pi.files.download_path(session, machine, pi.env.join(dir, "x.svg"))
         let (status, body) = call(mut s, svg, "Authorization: Bearer $token\r\n", now)
         assert status == 200 && body == "<svg/>"
+        let up_minted = pi.files.invoke_with_tokens(s.world, s.db, ctx, "upload", pi.obj([
+            ("folder", .Str(dir.clone())), ("name", .Str("up.txt")),
+        ]), mut s.tokens, mut s.slots)?
+        let (status, body) = send(mut s, "PUT", pi.text(up_minted, "url"), auth, "uploaded!", now)
+        assert status == 200 && body == "{}"
+        assert pi.env.read_text(pi.env.join(dir, "up.txt"))? == "uploaded!"
+        let att = pi.files.invoke_with_tokens(s.world, s.db, ctx, "attach", pi.obj([("name", .Str("image.png"))]), mut s.tokens, mut s.slots)?
+        let att_path = pi.text(att, "path")
+        assert att_path.contains("image.png") && pi.text(att, "url").contains("/x/pi.files/upload/")
+        let (status, _) = send(mut s, "PUT", pi.text(att, "url"), auth, "pixels", now)
+        assert status == 200 && pi.env.read_text(att_path)? == "pixels"
+        let slots = pi.files.AttachSlots.new()
+        let at = pi.files.SlotKey { machine: "m", path: "/p" }
+        let secret = slots.issue(at, "p", 1000)?
+        assert !slots.take(at, "other", secret, 1000)
+        assert !slots.take(at, "p", "bad", 1000)
+        assert slots.take(at, "p", secret, 1000)
+        assert !slots.take(at, "p", secret, 1000)
+        let late = slots.issue(at, "p", 2000)?
+        assert !slots.take(at, "p", late, 2060000)
+        s.world.enroll(mut s.db, "guest", "Ben")?
+        let home = pi.host.Context {
+            name: pi.things.WORKSPACE.clone(), identity: "", params: pi.obj([("workspace", .Str(session.clone()))]),
+            principal: owner.clone(),
+        }
+        let _ = s.world.invoke(mut s.db, home, "setRole", pi.obj([
+            ("party", pi.things.person("guest")), ("role", .Str("participant")),
+        ]))?
+        let guest_made = pi.signin.issue(mut s.db, pi.signin.NewSignIn {
+            person: "guest", name: "Ben", provider: "owner", subject: "guest", label: "Guest", kind: "device",
+        }, now)?
+        let guest_token = pi.text(guest_made, "token")
+        let guest = pi.obj([
+            ("kind", .Str("person")), ("person", .Str("guest")), ("name", .Str("Ben")),
+            ("signIn", pi.field(guest_made, "signIn")),
+        ])
+        let guest_ctx = pi.host.Context {
+            name: pi.files.FILES.clone(), identity: "", params: pi.obj([("workspace", .Str(session.clone())), ("machine", .Str(machine.clone()))]),
+            principal: guest,
+        }
+        let guest_att = pi.files.invoke_with_tokens(s.world, s.db, guest_ctx, "attach", pi.obj([("name", .Str("note.txt"))]), mut s.tokens, mut s.slots)?
+        let guest_url = pi.text(guest_att, "url")
+        assert guest_url.contains("&slot=")
+        let guest_auth = "Authorization: Bearer $guest_token\r\n"
+        let bare = pi.text(guest_att, "url")
+        let without = bare[0..(std.text.find(bare, "&slot=") ?? bare.len)].clone()
+        let (status, _) = send(mut s, "PUT", without, guest_auth, "no slot", now)
+        assert status == 403
+        let (status, _) = send(mut s, "PUT", guest_url, guest_auth, "with slot", now)
+        assert status == 200 && pi.env.read_text(pi.text(guest_att, "path"))? == "with slot"
+        let (status, _) = send(mut s, "PUT", guest_url, guest_auth, "again", now)
+        assert status == 403
+        let outside = try pi.files.invoke_with_tokens(s.world, s.db, guest_ctx, "upload", pi.obj([
+            ("folder", .Str(dir.clone())), ("name", .Str("denied.txt")),
+        ]), mut s.tokens, mut s.slots)
+        assert outside.is_err()
     }
 }

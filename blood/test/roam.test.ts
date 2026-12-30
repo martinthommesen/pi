@@ -2281,6 +2281,18 @@ it("serves signed file downloads, ranges and sandboxed pages over the HTTP host"
 			await assert.rejects(files.download({ path: join(dir, "missing") }, context));
 			const other = await fetch(base + hour.url.replace("/a.txt?", "/page.html?"));
 			assert.equal(other.status, 401);
+			const up = await files.upload({ folder: dir, name: "up.txt" }, context);
+			assert.match(up.url, /^\/x\/pi\.files\/upload\//);
+			const uploaded = await fetch(base + up.url, { method: "PUT", body: "uploaded!" });
+			assert.equal(uploaded.status, 200);
+			assert.equal(await uploaded.text(), "{}");
+			assert.equal(readFileSync(join(dir, "up.txt"), "utf8"), "uploaded!");
+			const att = await files.attach({ name: "image.png" }, context);
+			assert.match(att.url, /^\/x\/pi\.files\/upload\//);
+			assert.ok(att.path.endsWith("image.png"));
+			const attached = await fetch(base + att.url, { method: "PUT", body: "pixels" });
+			assert.equal(attached.status, 200);
+			assert.equal(readFileSync(att.path, "utf8"), "pixels");
 			files.release();
 			devices.release();
 			root.release();

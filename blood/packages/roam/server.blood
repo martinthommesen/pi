@@ -7,6 +7,7 @@ pub linear struct Server {
     priv pool: pi.worker.Pool,
     priv terminals: pi.terminals.Host = pi.terminals.Host.new(),
     priv tokens: pi.signin.Tokens = pi.signin.Tokens.new(),
+    priv slots: pi.files.AttachSlots = pi.files.AttachSlots.new(),
     priv boards: Boards = Boards {},
     priv messages: pi.search.Index,
     priv published: u64 = 0,
@@ -220,7 +221,7 @@ priv fn respond(mut s: Server, request: pi.host.Invocation) -> Option<pi.host.Va
         return .Some(pi.host.Value { json })
     }
     if pi.files.serves(ctx.name) {
-        let json = pi.files.invoke_with_tokens(s.world, s.db, ctx, request.name, request.args.json, mut s.tokens)?
+        let json = pi.files.invoke_with_tokens(s.world, s.db, ctx, request.name, request.args.json, mut s.tokens, mut s.slots)?
         if request.name == "refresh" || request.name == "more" {
             let page = s.pages.lookup(ctx.identity) ?? Page { limit: pi.files.PAGE }
             if request.name == "more" { page.limit += pi.files.PAGE }
