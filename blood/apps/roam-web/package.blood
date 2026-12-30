@@ -1,0 +1,20 @@
+/// Pi Roam browser client in Blood: blood-web v4 DOM/WASM app and the minimal browser bridge.
+Package {
+    name: "roam.web"
+    src: "."
+    entry: "roam.web.bw_call"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["bw_call", "rw_init", "rw_push", "rw_take"] }
+    deps: [
+        Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "7455e0ebf55a8fe4691380ed100dc1eef2054687", path: "pkg/web" } }
+        Dep { name: "pi.core" }
+        Dep { name: "pi.schema" }
+        Dep { name: "pi.contract" }
+        Dep { name: "pi.host" }
+        Dep { name: "pi.link" }
+        Dep { name: "pi.delta" }
+        Dep { name: "pi.state" }
+        Dep { name: "pi.remote" }
+    ]
+}
