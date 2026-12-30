@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -23,6 +23,7 @@ import { Machines } from "../../apps/roam/plugins/environments/contract.ts";
 import { FileShown, Files, FolderListing } from "../../apps/roam/plugins/files/contract.ts";
 import { FileMention } from "../../apps/roam/plugins/files/file-mention.ts";
 import { Terminals } from "../../apps/roam/plugins/terminals/own.ts";
+import { Vcs } from "../../apps/roam/plugins/vcs/contract.ts";
 import { CodemodeKind } from "../../apps/roam/plugins/harness/codemode-kind.ts";
 import { ShownThings } from "../../apps/roam/plugins/harness/contract.ts";
 import { type FrameId, WidgetFrame, type WidgetId, WidgetKind } from "../../apps/roam/plugins/html-widgets/contract.ts";
@@ -2048,6 +2049,151 @@ text(x.window);`;
 			assert.match(result, /TERM-OK/);
 			assert.match(result, /Script completed/);
 			assert.match(result, /==> text 4\/4 <==/);
+			chat.release();
+		},
+	);
+});
+
+it("reads a git stack and delivers review comments through the original contract", { timeout: 45000 }, async () => {
+	await scriptedSession(
+		(_request, i) => (i === 0 ? "Review received." : "ok"),
+		async (client, workspace, turns, dir) => {
+			const git = (...args: string[]) =>
+				execFileSync("git", args, {
+					cwd: dir,
+					env: {
+						...process.env,
+						GIT_AUTHOR_NAME: "Ann",
+						GIT_AUTHOR_EMAIL: "ann@example.com",
+						GIT_COMMITTER_NAME: "Ann",
+						GIT_COMMITTER_EMAIL: "ann@example.com",
+						GIT_CONFIG_NOSYSTEM: "1",
+					},
+				});
+			git("init", "-q", "-b", "main");
+			writeFileSync(join(dir, "a.txt"), "one\ntwo\n");
+			git("add", "-A");
+			git("commit", "-qm", "Base");
+			git("switch", "-qc", "topic");
+			writeFileSync(join(dir, "a.txt"), "one\n2\nthree\n");
+			git("commit", "-qam", "Change");
+			writeFileSync(join(dir, "a.txt"), "one\n2\nthree\nfour\n");
+			const holder = await agentView(client, workspace);
+			const machine = holder.location.value!.machine;
+			const at = { machine, folder: dir };
+			const review = await client.get(Vcs, { session: sessionOf(workspace) }, context, { follow: "all" });
+			const read = await review.stack({ at }, context);
+			assert.equal(read.kind, "repository");
+			if (read.kind !== "repository") return;
+			assert.equal(read.stack.root, realpathSync(dir));
+			assert.equal(read.stack.base?.name, "main");
+			assert.deepEqual(
+				read.stack.revisions.map((revision) => revision.kind),
+				["working", "commit"],
+			);
+			const range = { from: read.stack.revisions.at(-1)!.revision, to: read.stack.revisions[0]!.revision };
+			const { files } = await review.files({ at, range }, context);
+			assert.deepEqual(
+				files.map((file) => [file.path, file.additions, file.deletions]),
+				[["a.txt", 3, 1]],
+			);
+			const patch = await review.patch({ at, range, path: "a.txt" }, context);
+			assert.match(patch.text, /^\+four$/m);
+			const made = await review.comment(
+				{ at, anchor: { path: "a.txt", side: "new", line: 4, endLine: 4, quote: ["four"], range }, body: "Why?" },
+				context,
+			);
+			await eventually(
+				() => review.comments.value?.rows.some((row) => row.comment === made.comment),
+				() => review.comments.value,
+			);
+			assert.equal(review.comments.value?.rows.find((row) => row.comment === made.comment)?.state, "draft");
+			const reply = await review.reply({ comment: made.comment, body: "Because." }, context);
+			await eventually(
+				() => review.comments.value?.rows.some((row) => row.comment === reply.comment),
+				() => review.comments.value,
+			);
+			const chat = await mainChat(client, workspace);
+			const sent = await review.send({ requestId: "r1" }, context);
+			assert.deepEqual(sent, { sent: 2 });
+			await eventually(
+				() => turns.length > 0 && JSON.stringify(chat.view.value).includes("Review received."),
+				() => ({ turns, chat: chat.view.value }),
+			);
+			const message = JSON.stringify(turns[0]!.messages.at(-1));
+			assert.match(message, /review-comments/);
+			assert.match(message, /Why\?/);
+			assert.match(message, /Because\./);
+			await eventually(
+				() => review.comments.value?.rows.every((row) => row.state === "open"),
+				() => review.comments.value,
+			);
+			await review.resolve({ comment: made.comment, resolved: true }, context);
+			await eventually(
+				() => review.comments.value?.rows.find((row) => row.comment === made.comment)?.state === "resolved",
+				() => review.comments.value,
+			);
+			await review.edit({ comment: made.comment, body: "Edited?" }, context);
+			assert.equal(review.comments.value?.rows.find((row) => row.comment === made.comment)?.body, "Edited?");
+			await review.remove({ comment: made.comment }, context);
+			await eventually(
+				() => !review.comments.value?.rows.some((row) => row.comment === made.comment),
+				() => review.comments.value,
+			);
+			await assert.rejects(review.send({ requestId: "r2" }, context));
+			chat.release();
+			review.release();
+			holder.release();
+		},
+	);
+});
+
+it("runs review tools from PsychoScript in a session worker", { timeout: 45000 }, async () => {
+	const code = `const made = await tools.pi__vcs__tools__comment({path:"a.txt", line:4, body:"Why?"});
+text(made.comment);
+const all = await tools.pi__vcs__tools__comments({});
+text(all.comments.length);
+text(all.comments[0].quote);
+const reply = await tools.pi__vcs__tools__reply({comment:made.comment, body:"Because."});
+text(reply.comment);
+const open = await tools.pi__vcs__tools__comments({});
+text(open.comments.length);
+const resolved = await tools.pi__vcs__tools__resolve({comment:made.comment});
+text(Object.keys(resolved).length);
+const left = await tools.pi__vcs__tools__comments({});
+text(left.comments.length);`;
+	await scriptedSession(
+		(_request, i) => (i === 0 ? { tool: "codemode", args: { code } } : "review checked"),
+		async (client, workspace, turns, dir) => {
+			const git = (...args: string[]) =>
+				execFileSync("git", args, {
+					cwd: dir,
+					env: {
+						...process.env,
+						GIT_AUTHOR_NAME: "Ann",
+						GIT_AUTHOR_EMAIL: "ann@example.com",
+						GIT_COMMITTER_NAME: "Ann",
+						GIT_COMMITTER_EMAIL: "ann@example.com",
+						GIT_CONFIG_NOSYSTEM: "1",
+					},
+				});
+			git("init", "-q", "-b", "main");
+			writeFileSync(join(dir, "a.txt"), "one\ntwo\n");
+			git("add", "-A");
+			git("commit", "-qm", "Base");
+			writeFileSync(join(dir, "a.txt"), "one\ntwo\nthree\nfour\n");
+			const chat = await mainChat(client, workspace);
+			await chat.submit({ requestId: "vcs", parts: ["Review the change"], whenBusy: "followUp" }, context);
+			await eventually(
+				() => JSON.stringify(chat.view.value).includes("review checked"),
+				() => ({ chat: chat.view.value, tail: turns.map((t) => t.messages.at(-1)) }),
+			);
+			assert.ok(turns[0]!.tools?.some((t) => t.function.name === "codemode"));
+			const result = JSON.stringify(turns[1]!.messages.find((m) => m.role === "tool"));
+			assert.match(result, /Script completed/);
+			assert.match(result, /four/);
+			assert.match(result, /==> text 5\/7 <==\\n2/);
+			assert.match(result, /==> text 7\/7 <==\\n0/);
 			chat.release();
 		},
 	);

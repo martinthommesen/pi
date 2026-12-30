@@ -1,0 +1,23 @@
+// Submit a person's review drafts to a session's main conversation as one control input.
+namespace pi.worker
+
+pub fn Pool.review_comments(mut pool: Pool, w: pi.things.World, mut db: pi.store.Store, session: str, move text: str,
+    move data: std.json.Value, move author: std.json.Value, request_id: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    let i = start(mut pool, w, db, session)?
+    let main = pi.text(w.agents.row(db, pool.workers[i].agent)?, "main")
+    let c = conversation(pool.workers[i].h.session, main)?
+    pool.workers[i].last_used = w.now
+    pool.workers[i].configured = pi.storage.CURRENT
+    configure(mut pool.workers[i], w, db)?
+    let entry = pi.obj([("kind", .Str("pi.vcs.comments")), ("data", data)])
+    let input = pi.obj([
+        ("text", .Str(text)), ("entry", entry), ("author", author),
+        ("requestId", .Str("vcs:$request_id")), ("whenBusy", .Str("followUp")),
+    ])
+    let _ = pool.workers[i].h.submit(c, pi.transcript.control(input))?
+    pool.busy = true
+    pool.changed = true
+    let _ = publish(mut pool.workers[i], w, mut db)?
+}

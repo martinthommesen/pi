@@ -1,0 +1,55 @@
+# Pi Blood parity checklist
+
+This checklist maps every original package, application and major feature to its Blood implementation and states what is verified and what remains. A checked item has native Blood tests and, where the original client defines a protocol, a compatibility test under `blood/test/`.
+
+Legend: `[x]` implemented and tested, `[~]` partial, `[ ]` not yet implemented.
+
+## Original packages
+
+| Original package | Blood packages | Status | Verified / remaining |
+| --- | --- | --- | --- |
+| `packages/schema` | `packages/schema` | [x] | Builders, compile, coercion, formats, lookarounds and conformance tests. |
+| `packages/ai` | `packages/ai` | [~] | Catalog, selection, auth, streaming (OpenAI, Anthropic, Google, Bedrock), tool calls, images, decisions, System One and Cloudflare fixtures. Live subscription compatibility is unverified; no paid calls. |
+| `packages/agent` | `packages/agent` | [x] | Turn loop, events, client and proxy tests. |
+| `packages/coding-agent` | `packages/coding-agent` | [~] | CLI, print/JSONL, RPC, TUI, sessions v3, compaction, resources, extensions, skills, prompt templates, MCP, shell/file/search tools and PsychoScript codemode. Remaining: full extension API surface and interactive parity edge cases. |
+| `packages/tui` | `packages/tui` | [~] | Terminal rendering, editor, autocomplete, fuzzy, Markdown, keys and interactive daemon tests. Remaining: full component/keybinding parity audit. |
+| `packages/codemode` | `packages/codemode`, `psychoscript/` | [x] | Standalone Blood PsychoScript worker and VM; isolated process and nested tool validation tests. |
+| `packages/chord` | `packages/chord-*` | [~] | Contracts, history/adapters, protocol 6 codecs, host activation/isolation/reload, jobs, store schema 4, queries, live watches, caches, migrations, series/replay, remote windows, state graph/registries, output streams. Remaining: exhaustive v1/v2 API parity audit. |
+| `packages/durable` | `packages/durable`, `durable-*`, `harness` | [~] | Records, memory/JSONL/SQLite backends, transactions, forks, documents, transcripts, model context, tasks, sleeps, children, cancellation, harness turns/tools/hooks/compaction/codemode. Remaining: full spec §7/§12 edge audit. |
+| `packages/env` | `packages/env`, `env-daemon` | [~] | Framed protocol, HTTP, process jobs, file search/list, watches, transfers, PTY terminals, remote abort and Windows ConPTY support. Remaining: SSH/remote-environment parity and daemon terminal retention. |
+| `packages/mcp` | `packages/mcp` | [~] | MCP client/server over stdio/HTTP, tool discovery/calls, resources and auth fixtures. Remaining: full OAuth edge parity. |
+| `packages/evals` | `packages/evals`, `eval-cli` | [~] | Discovery, paired plans, observations, reports, fixtures, transcript/session output and offline Docker worker test. Remaining: live-provider eval parity (not exercised offline). |
+| `packages/telemetry` | `packages/telemetry` | [~] | Memory/noop recorders, metrics and render tests. Remaining: full schema/export parity audit. |
+
+## Original applications
+
+| Original application | Blood equivalent | Status | Verified / remaining |
+| --- | --- | --- | --- |
+| `apps/roam` (Pi Roam server) | `apps/roam`, `packages/roam*` | [~] | Chord stdio server, things/roles/groups/invites/requests, preferences, sessions/workers, transcript/history/search, documents/text merging, boards/canvas, widgets/frame relay, files browsing/search, file mentions, terminals, version control review, manuals, network messages, model tools. Remaining: authenticated transport/sign-in, remote machines and file transfers, plugins not yet ported (see Roam features). |
+| `apps/roam-mac` (native desktop) | none | [ ] | Native macOS application and its tests remain. |
+| `apps/roam-windows` (native desktop) | none | [ ] | Native Windows application and its tests remain. |
+
+## Roam plugins and features
+
+| Plugin / feature | Status | Blood implementation / gap |
+| --- | --- | --- |
+| `things`, `sessions`, `preferences`, `translations` | [~] | `roam-things`, `roam-sessions`, `roam-preferences`; translations catalog/UI not ported. |
+| `mentions` | [~] | Party, workspace, skill, Markdown and file mentions with send-time permission checks (`roam-worker/mentions.blood`, `roam-transcript/mentions.blood`). Remaining: model mention types and UI completion. |
+| `files` | [~] | Local listing, read, search, completion, paging and file mentions. Remaining: upload/attach/download/page transfers (need signed-in HTTP host). |
+| `terminals` | [~] | Blood pty/VT runtime, `Terminals` contract object and agent tools with keyed writes, waits and capture. Remaining: daemon-persisted programs, attach sockets, foreground job detection, machine Settings list. |
+| `git` / `vcs` | [~] | `pi.vcs`: Blood `git` library backend for stack, changed files, patches, new-folder grouping and exact renames; `Vcs` object with comments store, admission and machine rules, drafts, reply/edit/resolve/remove, send to the main agent and review tools. Remaining: similarity rename detection, remote-machine repositories, Changes pane UI. |
+| `harness`, `prompt`, `tools`, `context`, `search`, `subagents` | [~] | Tool switches, prompts, instructions/skills/templates, context search/read, FTS5 message search, subagent spawn/wait/answers. Remaining: full parity audit of every tool switch and UI part. |
+| `markdown-documents`, `transcript`, `canvas`, `html-widgets` | [~] | Text merge/receipts, transcript views, board store/rendering, widget versions/state/frame relay. Remaining: full web/page UI components. |
+| `agent-to-agent`, `providers`, `model-tools`, `docs` | [~] | Networks, messages, reply grants, model catalog/tools, documentation shelf. Remaining: provider sign-in/OAuth and UI. |
+| `auth`, `sign-in`, `secrets`, `radius`, `public-address`, `ssh` | [ ] | Not yet ported; needs authenticated transport, sign-in host, secret vault and SSH forwarding. |
+| `backup`, `ports`, `shell-env`, `environments` | [~] | Local machine catalog and Work/Use rules; backup, ports, login shell env and remote machine connections remain. |
+| `chrome`, `coding`, `home`, `layout`, `onboarding`, `runner`, `control`, `debug`, `host-bridge` | [~] | Server-side coding/session/control pieces exist; full page UI, app frame, plugin management and onboarding remain. |
+
+## Cross-cutting requirements
+
+- [x] Standalone runtime isolation check (`blood/scripts/standalone.py`) keeps the native programs independent of Node and OpenCode.
+- [x] Offline provider fixtures; no paid API calls in tests.
+- [x] Native Blood tests (`blood --frozen test --all-reaching`), lint and check on Linux, macOS and Windows via `.github/workflows/blood.yml`.
+- [~] Authenticated transport, remote connectivity and file transfers.
+- [ ] Native Roam desktop applications (`apps/roam-mac`, `apps/roam-windows`).
+- [~] Complete installation and user documentation for every ported component.

@@ -1,0 +1,118 @@
+// Review comments for each session, stored in the server's Chord store.
+namespace pi.vcs
+
+pub const COMMENTS: str = "pi.vcs.store:pi.vcs.comments"
+
+priv fn store_invalid(message: str) -> pi.core.Error { pi.host.error("invalid/args", "vcs: $message") }
+priv fn key(session: str, comment: str) -> std.json.Value {
+    pi.obj([("session", .Str(session.clone())), ("comment", .Str(comment.clone()))])
+}
+priv fn strip(row: std.json.Value) -> std.json.Value {
+    pi.without(row, ["session"])
+}
+
+pub fn prepare(mut db: pi.store.Store) needs { std.sys.Fs } fails { pi.core.Error } {
+    let .Ok(shape) = try std.json.Value.parse(r#"{
+        "version":1,"key":["session","comment"],
+        "columns":{
+            "session":{"type":"str"},"comment":{"type":"str"},"parent":{"type":"str"},
+            "anchor":{"type":"json","version":1,"schema":{}},"body":{"type":"str"},
+            "author":{"type":"json","version":1,"schema":{}},"authorName":{"type":"str"},
+            "at":{"type":"int"},"state":{"type":"str"}
+        },"indexes":{"by_time":["session","at"]}
+    }"#) else { fail store_invalid("Invalid comments table") }
+    let _ = db.prepare(pi.store.define("pi.vcs.store", "pi.vcs.comments", shape)?)?
+}
+
+pub fn rows(mut db: pi.store.Store, session: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { pi.core.Error } {
+    let q = pi.store.Query {
+        table: COMMENTS.clone(), filter: pi.obj([("eq", pi.strings(["session", session.clone()]))]),
+        order: ["at", "comment"], desc: false,
+    }
+    pi.items(pi.field(db.page(q, 1000)?, "items")).to_vec()
+}
+
+pub fn get(mut db: pi.store.Store, session: str, comment: str) -> Option<std.json.Value>
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    db.get(COMMENTS, key(session, comment))?
+}
+
+pub fn add(mut db: pi.store.Store, session: str, parent: str, anchor: std.json.Value, body: str,
+    author: std.json.Value, author_name: str, state: str, now: u64) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let thread = ""
+    let where = anchor.clone()
+    if !parent.is_empty() {
+        let .Some(start) = db.get(COMMENTS, key(session, parent))? else { fail store_invalid("no comment $parent") }
+        let p = pi.text(start, "parent")
+        thread = if p.is_empty() { parent.clone() } else { p }
+        where = pi.field(start, "anchor")
+    }
+    if where.is_null() { fail store_invalid("a new thread needs an anchor") }
+    let existing = rows(mut db, session)?
+    let newest = 0u64
+    for item in existing { newest = pi.max(newest, pi.count(item, "at")) }
+    let at = if now > newest { now } else { newest + 1 }
+    let comment = pi.uuid()?
+    let row = pi.obj([
+        ("session", .Str(session.clone())), ("comment", .Str(comment.clone())), ("parent", .Str(thread)),
+        ("anchor", where), ("body", .Str(body.clone())), ("author", author.clone()),
+        ("authorName", .Str(author_name.clone())), ("at", pi.number(at)), ("state", .Str(state.clone())),
+    ])
+    let _ = db.commit([pi.store.put(COMMENTS, row)])?
+    pi.obj([("comment", .Str(comment))])
+}
+
+pub fn edit(mut db: pi.store.Store, session: str, comment: str, body: str)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    if db.get(COMMENTS, key(session, comment))?.is_none() { fail store_invalid("no comment $comment") }
+    let _ = db.commit([pi.store.update(COMMENTS, key(session, comment), pi.obj([("body", .Str(body.clone()))]))])?
+}
+
+pub fn set_thread(mut db: pi.store.Store, session: str, comment: str, state: str)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let .Some(row) = db.get(COMMENTS, key(session, comment))? else { fail store_invalid("no comment $comment") }
+    let parent = pi.text(row, "parent")
+    let start = if parent.is_empty() { comment.clone() } else { parent.clone() }
+    let writes = Vec.new<std.json.Value>()
+    for item in rows(mut db, session)? {
+        let id = pi.text(item, "comment")
+        if (id == start || pi.text(item, "parent") == start) && pi.text(item, "state") != "draft" {
+            writes.push(pi.store.update(COMMENTS, key(session, id), pi.obj([("state", .Str(state.clone()))])))
+        }
+    }
+    if !writes.is_empty() { let _ = db.commit(writes)? }
+}
+
+pub fn remove(mut db: pi.store.Store, session: str, comment: str) needs { std.sys.Fs } fails { pi.core.Error } {
+    let .Some(row) = db.get(COMMENTS, key(session, comment))? else { return }
+    let writes = Vec.new<std.json.Value>()
+    writes.push(pi.store.remove(COMMENTS, key(session, comment)))
+    if pi.text(row, "parent").is_empty() {
+        for item in rows(mut db, session)? {
+            if pi.text(item, "parent") == comment {
+                writes.push(pi.store.remove(COMMENTS, key(session, pi.text(item, "comment"))))
+            }
+        }
+    }
+    let _ = db.commit(writes)?
+}
+
+pub fn open_drafts(mut db: pi.store.Store, session: str, move ids: Vec<str>) needs { std.sys.Fs } fails { pi.core.Error } {
+    let writes = Vec.new<std.json.Value>()
+    for id in ids {
+        if db.get(COMMENTS, key(session, id))? is .Some(row) && pi.text(row, "state") == "draft" {
+            writes.push(pi.store.update(COMMENTS, key(session, id), pi.obj([("state", .Str("open"))])))
+        }
+    }
+    if !writes.is_empty() { let _ = db.commit(writes)? }
+}
+
+pub fn clear(mut db: pi.store.Store, session: str) needs { std.sys.Fs } fails { pi.core.Error } {
+    let filter = pi.obj([("eq", pi.strings(["session", session.clone()]))])
+    let _ = db.commit([pi.store.delete_where(COMMENTS, filter)])?
+}

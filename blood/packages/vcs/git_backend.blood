@@ -1,0 +1,515 @@
+// The git backend reads a repository with Blood's read-only git library: stack, changed files and patches.
+namespace pi.vcs
+
+pub const WORKING: str = "working"
+pub const STACK_MAX: u64 = 200
+pub const FILES_MAX: u64 = 3000
+pub const PATCH_MAX: u64 = 1048576
+pub const NEW_FOLDER_FILES: u64 = 100
+
+priv fn git_invalid(message: str) -> pi.core.Error { pi.host.error("invalid/args", "vcs: $message") }
+priv fn git_failed() -> pi.core.Error { git_invalid("git: the repository could not be read") }
+
+pub fn git_root(folder: str) -> Option<str> needs { std.sys.Fs } {
+    let result: Result<git.Repo, pi.core.Error> = try { .Ok(git.discover(folder)?) } catch { e => .Err(git_failed()) }
+    match result {
+        .Ok(repo) => Option.Some(repo.root)
+        .Err(_) => Option.None
+    }
+}
+
+priv fn open_repo(root: str) -> git.Repo needs { std.sys.Fs } fails { pi.core.Error } {
+    let result: Result<git.Repo, pi.core.Error> = try { .Ok(git.discover(root)?) } catch { e => .Err(git_failed()) }
+    match result {
+        .Ok(repo) => repo
+        .Err(_) => fail git_invalid("folder is in no repository")
+    }
+}
+
+priv fn open_store(repo: git.Repo) -> git.object.Store needs { std.sys.Fs } fails { pi.core.Error } {
+    let result: Result<git.object.Store, pi.core.Error> = try { .Ok(git.object.Store.open(repo)?) } catch { e => .Err(git_failed()) }
+    match result {
+        .Ok(store) => store
+        .Err(_) => fail git_failed()
+    }
+}
+
+priv fn resolve_head(repo: git.Repo, fmt: git.ObjectFormat) -> Option<git.Oid>
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let result: Result<Option<git.Oid>, pi.core.Error> = try { .Ok(git.refs.resolve_head_fmt(repo, fmt)?) } catch { e => .Err(git_failed()) }
+    match result {
+        .Ok(oid) => oid
+        .Err(_) => fail git_failed()
+    }
+}
+
+priv fn commit_id(spec: str) -> bool {
+    if spec.len() < 4 || spec.len() > 64 { return false }
+    for i in 0..spec.len() {
+        let b = spec.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false }
+    }
+    true
+}
+
+priv fn resolve_rev(repo: git.Repo, mut store: git.object.Store, spec: str) -> git.Oid
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    if !commit_id(spec) { fail git_invalid("${spec} is no revision of this repository") }
+    let result: Result<git.Oid, pi.core.Error> = try { .Ok(git.rev.rev_parse(repo, mut store, spec)?) } catch { e => .Err(git_invalid("${spec} is no revision of this repository")) }
+    match result {
+        .Ok(oid) => oid
+        .Err(_) => fail git_invalid("${spec} is no revision of this repository")
+    }
+}
+
+priv fn tree_of(mut store: git.object.Store, oid: git.Oid) -> git.Oid needs { std.sys.Fs } fails { pi.core.Error } {
+    let result: Result<git.Oid, pi.core.Error> = try { .Ok(store.peel_to_tree(oid)?) } catch { e => .Err(git_failed()) }
+    match result {
+        .Ok(tree) => tree
+        .Err(_) => fail git_failed()
+    }
+}
+
+priv fn parent_tree(mut store: git.object.Store, oid: git.Oid) -> Option<git.Oid>
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let read: Result<git.object.Commit, pi.core.Error> = try { .Ok(store.read_commit(oid)?) } catch { e => .Err(git_failed()) }
+    let commit = match read {
+        .Ok(c) => c
+        .Err(_) => fail git_failed()
+    }
+    if commit.parents.is_empty() { return Option.None }
+    Option.Some(tree_of(mut store, commit.parents[0])?)
+}
+
+priv fn read_blob(mut store: git.object.Store, oid: git.Oid) -> Vec<u8> needs { std.sys.Fs } fails { pi.core.Error } {
+    let result: Result<Vec<u8>, pi.core.Error> = try { .Ok(store.read_blob(oid)?) } catch { e => .Err(git_failed()) }
+    match result {
+        .Ok(data) => data
+        .Err(_) => fail git_failed()
+    }
+}
+
+priv fn tree_entry(mut store: git.object.Store, tree: Option<git.Oid>, path: str) -> Option<git.object.TreeEntry>
+    needs { std.sys.Fs }
+{
+    let .Some(t) = tree else { return Option.None }
+    let result: Result<git.object.TreeEntry, pi.core.Error> = try { .Ok(store.read_tree_path(t, path)?) } catch { e => .Err(git_failed()) }
+    match result {
+        .Ok(entry) => if entry.is_file() || entry.is_symlink() { Option.Some(entry) } else { Option.None }
+        .Err(_) => Option.None
+    }
+}
+
+priv fn tree_has_dir(mut store: git.object.Store, tree: Option<git.Oid>, path: str) -> bool needs { std.sys.Fs } {
+    let .Some(t) = tree else { return false }
+    let result: Result<git.object.TreeEntry, pi.core.Error> = try { .Ok(store.read_tree_path(t, path)?) } catch { e => .Err(git_failed()) }
+    match result {
+        .Ok(entry) => entry.is_dir()
+        .Err(_) => false
+    }
+}
+
+priv fn worktree_file(root: str, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let full = pi.env.join(root, path)
+    match try std.sys.Fs.read_regular_bounded(full, 67108864) {
+        .Ok(bytes) => Option.Some(bytes.view_of().to_vec())
+        .Err(_) => Option.None
+    }
+}
+
+priv fn status_of_file(entry: git.status.Entry) -> str {
+    if entry.worktree is .Untracked { return "added" }
+    if !(entry.conflict is .None) { return "modified" }
+    match entry.index {
+        .Added => if entry.worktree is .Deleted { "deleted" } else { "added" }
+        .Deleted => if entry.worktree is .Untracked || entry.worktree is .Added { "modified" } else { "deleted" }
+        .TypeChanged => "typechange"
+        .Modified => if entry.worktree is .Deleted { "deleted" } else { "modified" }
+        .Unchanged => match entry.worktree {
+            .Added | .Untracked => "added"
+            .Deleted => "deleted"
+            .TypeChanged => "typechange"
+            _ => "modified"
+        }
+    }
+}
+
+priv fn base_of(repo: git.Repo, mut store: git.object.Store, branch: str, head: git.Oid)
+    -> Option<(str, git.Oid)> needs { std.sys.Fs }
+{
+    let names = Vec.new<str>()
+    let origin: Result<git.refs.Ref, pi.core.Error> = try { .Ok(git.refs.read_ref_fmt(repo, store.format, "refs/remotes/origin/HEAD")?) } catch { e => .Err(git_failed()) }
+    match origin {
+        .Ok(head_ref) => {
+            match head_ref.target {
+                .Symbolic(target) => if target.starts_with("refs/remotes/") { names.push(target[13..target.len].clone()) }
+                .Direct(_) => ()
+            }
+        }
+        .Err(_) => ()
+    }
+    for candidate in ["origin/main", "origin/master", "main", "master"] {
+        if !names.contains(candidate) { names.push(candidate.clone()) }
+    }
+    for name in names {
+        if name == branch { continue }
+        let ref_name = "refs/remotes/$name"
+        let remote: Result<git.Oid, pi.core.Error> = try { .Ok(git.refs.resolve_ref_fmt(repo, store.format, ref_name)?) } catch { e => .Err(git_failed()) }
+        let oid: Option<git.Oid> = match remote {
+            .Ok(v) => Option.Some(v)
+            .Err(_) => {
+                let local: Result<git.Oid, pi.core.Error> = try { .Ok(git.refs.resolve_ref_fmt(repo, store.format, "refs/heads/$name")?) } catch { e => .Err(git_failed()) }
+                match local {
+                    .Ok(v) => Option.Some(v)
+                    .Err(_) => Option.None
+                }
+            }
+        }
+        let .Some(other) = oid else { continue }
+        let merged: Result<Option<git.Oid>, pi.core.Error> = try { .Ok(git.rev.merge_base(mut store, head, other)?) } catch { e => .Err(git_failed()) }
+        match merged {
+            .Ok(.Some(base)) => return Option.Some((name.clone(), base))
+            _ => ()
+        }
+    }
+    Option.None
+}
+
+pub fn git_stack(root: str, now: u64) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error } {
+    let repo = open_repo(root)?
+    let store = open_store(repo)?
+    let branch_result: Result<Option<str>, pi.core.Error> = try { .Ok(git.refs.head_branch(repo)?) } catch { e => .Err(git_failed()) }
+    let branch = match branch_result {
+        .Ok(value) => value ?? ""
+        .Err(_) => ""
+    }
+    let status_result: Result<Vec<git.status.Entry>, pi.core.Error> = try { .Ok(git.status.status(repo, git.status.Options.default())?) } catch { e => .Err(git_failed()) }
+    let statuses = match status_result {
+        .Ok(value) => value
+        .Err(_) => fail git_failed()
+    }
+    let revisions = Vec.new<std.json.Value>()
+    if !statuses.is_empty() {
+        revisions.push(pi.obj([
+            ("revision", .Str(WORKING)), ("kind", .Str("working")), ("short", .Str("")),
+            ("title", .Str("")), ("author", .Str("")), ("at", pi.number(now)),
+        ]))
+    }
+    let head = resolve_head(repo, store.format)?
+    let .Some(head_oid) = head else {
+        return pi.obj([
+            ("root", .Str(root.clone())), ("backend", .Str("git")), ("branch", .Str(branch)),
+            ("base", .Null), ("revisions", pi.array(move revisions)), ("cut", .Bool(false)),
+        ])
+    }
+    let base = base_of(repo, mut store, branch, head_oid)
+    let base_json: std.json.Value = if base is .Some(pair) {
+        pi.obj([("name", .Str(pair.0.clone())), ("revision", .Str(pair.1.to_hex()))])
+    } else { .Null }
+    let walk = git.rev.Walk.new(git.rev.WalkOptions { max_count: STACK_MAX + 1 })
+    walk.push(head_oid)
+    if base is .Some(pair) { walk.hide(pair.1) }
+    let walk_result: Result<Vec<git.rev.Entry>, pi.core.Error> = try { .Ok(walk.walk(mut store)?) } catch { e => .Err(git_failed()) }
+    let commits = match walk_result {
+        .Ok(value) => value
+        .Err(_) => fail git_failed()
+    }
+    let cut = commits.len() > STACK_MAX
+    for i in 0..pi.min(commits.len(), STACK_MAX) {
+        let entry = commits[i]
+        let commit = entry.commit
+        let at = if commit.committer.timestamp > 0 { commit.committer.timestamp.to_u64() * 1000 } else { 0u64 }
+        revisions.push(pi.obj([
+            ("revision", .Str(entry.oid.to_hex())), ("kind", .Str("commit")),
+            ("short", .Str(entry.oid.short_hex(7))),
+            ("title", .Str(if commit.summary.len > 500 { commit.summary[0..500].clone() } else { commit.summary.clone() })),
+            ("author", .Str(if commit.author.name.len > 200 { commit.author.name[0..200].clone() } else { commit.author.name.clone() })),
+            ("at", pi.number(at)),
+        ]))
+    }
+    pi.obj([
+        ("root", .Str(root.clone())), ("backend", .Str("git")), ("branch", .Str(branch)),
+        ("base", base_json), ("revisions", pi.array(move revisions)), ("cut", .Bool(cut)),
+    ])
+}
+
+priv struct Change {
+    path: str,
+    previous: str = "",
+    status: str,
+    old_oid: Option<git.Oid> = .None,
+    new_oid: Option<git.Oid> = .None,
+    old_mode: u32 = 0,
+    new_mode: u32 = 0,
+    old_tree: Option<git.Oid> = .None,
+    new_tree: Option<git.Oid> = .None,
+    worktree: bool = false,
+}
+
+priv struct Ends {
+    before: Option<git.Oid>,
+    after: Option<git.Oid>,
+    worktree: bool,
+    head: Option<git.Oid>,
+}
+
+priv fn ends_of(repo: git.Repo, mut store: git.object.Store, range: std.json.Value) -> Ends
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let from = pi.text(range, "from")
+    let to = pi.text(range, "to")
+    let head = resolve_head(repo, store.format)?
+    let head_tree: Option<git.Oid> = if head is .Some(h) { Option.Some(tree_of(mut store, h)?) } else { Option.None }
+    let before = if from == WORKING {
+        head_tree
+    } else {
+        let oid = resolve_rev(repo, mut store, from)?
+        parent_tree(mut store, oid)?
+    }
+    if to == WORKING {
+        return Ends { before, after: Option.None, worktree: true, head: head_tree }
+    }
+    let to_oid = resolve_rev(repo, mut store, to)?
+    Ends { before, after: Option.Some(tree_of(mut store, to_oid)?), worktree: false, head: head_tree }
+}
+
+priv fn changes_for(repo: git.Repo, mut store: git.object.Store, root: str, ends: Ends) -> Vec<Change>
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let out = Vec.new<Change>()
+    if !ends.worktree {
+        let diff_result: Result<Vec<git.diff.FileDiff>, pi.core.Error> = try { .Ok(git.diff.diff_trees(mut store, ends.before, ends.after, git.diff.TreeDiffOptions.default())?) } catch { e => .Err(git_failed()) }
+        let diffs = match diff_result {
+            .Ok(value) => value
+            .Err(_) => fail git_failed()
+        }
+        let deleted = Vec.new<git.diff.FileDiff>()
+        for d in diffs { if d.kind is .Deleted { deleted.push(d.clone()) } }
+        let used = Set.new<str>()
+        for d in diffs {
+            if d.kind is .Deleted { continue }
+            if d.kind is .Added {
+                let paired = for old in deleted {
+                    if !used.contains(old.path) && old.old_oid is .Some(o) && d.new_oid is .Some(n) && o == n {
+                        used.insert(old.path.clone())
+                        out.push(Change {
+                            path: d.path.clone(), previous: old.path.clone(), status: "renamed",
+                            old_oid: old.old_oid, new_oid: d.new_oid, old_mode: old.old_mode, new_mode: d.new_mode,
+                        })
+                        break true
+                    }
+                } else { false }
+                if paired { continue }
+            }
+            let status = match d.kind {
+                .Added => "added"
+                .Deleted => "deleted"
+                .TypeChanged => "typechange"
+                .Modified => "modified"
+            }
+            out.push(Change {
+                path: d.path.clone(), status, old_oid: d.old_oid, new_oid: d.new_oid,
+                old_mode: d.old_mode, new_mode: d.new_mode,
+            })
+        }
+        for old in deleted {
+            if used.contains(old.path) { continue }
+            out.push(Change {
+                path: old.path.clone(), status: "deleted", old_oid: old.old_oid, new_oid: old.new_oid,
+                old_mode: old.old_mode, new_mode: old.new_mode,
+            })
+        }
+        return out
+    }
+    let seen = Set.new<str>()
+    let head_result: Result<Vec<git.diff.FileDiff>, pi.core.Error> = try { .Ok(git.diff.diff_trees(mut store, ends.before, ends.head, git.diff.TreeDiffOptions.default())?) } catch { e => .Err(git_failed()) }
+    let head_changes = match head_result {
+        .Ok(value) => value
+        .Err(_) => fail git_failed()
+    }
+    for d in head_changes { if seen.insert(d.path.clone()) {
+        out.push(Change { path: d.path.clone(), status: "modified", worktree: true })
+    } }
+    let status_result: Result<Vec<git.status.Entry>, pi.core.Error> = try { .Ok(git.status.status(repo, git.status.Options.default())?) } catch { e => .Err(git_failed()) }
+    let statuses = match status_result {
+        .Ok(value) => value
+        .Err(_) => fail git_failed()
+    }
+    for entry in statuses {
+        if entry.worktree is .Ignored { continue }
+        let path = entry.path.clone()
+        if seen.insert(path.clone()) {
+            out.push(Change { path, status: status_of_file(entry), worktree: true })
+        }
+    }
+    out
+}
+
+priv fn old_bytes(mut store: git.object.Store, change: Change, ends: Ends) -> Vec<u8>
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let path = if change.previous.is_empty() { change.path.clone() } else { change.previous.clone() }
+    if tree_entry(mut store, ends.before, path) is .Some(entry) { return read_blob(mut store, entry.oid)? }
+    if change.old_oid is .Some(oid) { return read_blob(mut store, oid)? }
+    Vec.new<u8>()
+}
+
+priv fn new_bytes(mut store: git.object.Store, root: str, change: Change, ends: Ends) -> Vec<u8>
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    if ends.worktree {
+        if worktree_file(root, change.path) is .Some(bytes) { return bytes }
+        return Vec.new<u8>()
+    }
+    if tree_entry(mut store, ends.after, change.path) is .Some(entry) { return read_blob(mut store, entry.oid)? }
+    if change.new_oid is .Some(oid) { return read_blob(mut store, oid)? }
+    Vec.new<u8>()
+}
+
+priv fn under(path: str, folder: str) -> bool {
+    if folder.is_empty() { return true }
+    if path == folder { return true }
+    if !path.starts_with(folder) { return false }
+    if folder.ends_with("/") { return true }
+    path.len > folder.len && path.byte(folder.len) == 47
+}
+
+priv fn prefix_of(parts: Vec<str>, depth: u64) -> str {
+    let out = ""
+    for i in 0..depth {
+        if i == 0 { out = parts[i].clone() } else { out = "$out/${parts[i]}" }
+    }
+    out
+}
+
+priv fn under_any(path: str, folders: Map<str, u64>) -> bool {
+    let parts = path.split("/")
+    if parts.len() < 2 { return false }
+    for depth in 1..parts.len() {
+        let prefix = prefix_of(parts, depth)
+        if folders.lookup(prefix) is .Some(_) { return true }
+    }
+    false
+}
+
+priv fn new_folders(mut store: git.object.Store, before: Option<git.Oid>, changes: Vec<Change>, within: str) -> Map<str, u64> needs { std.sys.Fs } {
+    let skip = if within.is_empty() { 0u64 } else { within.split("/").len() }
+    let added = Map.new<str, u64>()
+    let touched = Set.new<str>()
+    let max_depth = 0u64
+    for change in changes {
+        if !under(change.path, within) { continue }
+        let parts = change.path.split("/")
+        for depth in skip + 1..parts.len() {
+            let path = prefix_of(parts, depth)
+            if change.status == "added" {
+                let count = added.lookup(path.clone()) ?? 0
+                added.insert(path, count + 1)
+            } else { touched.insert(path) }
+            let relative = depth - skip - 1
+            if relative + 1 > max_depth { max_depth = relative + 1 }
+        }
+    }
+    let candidates = Map.new<str, u64>()
+    for path in added.keys() {
+        let count = added.lookup(path) ?? 0
+        if count < NEW_FOLDER_FILES || touched.contains(path) { continue }
+        candidates.insert(path.clone(), count)
+    }
+    let found = Map.new<str, u64>()
+    for depth in 0..max_depth {
+        for path in candidates.keys() {
+            let count = candidates.lookup(path) ?? 0
+            let parts = path.split("/")
+            if parts.len() - skip - 1 != depth { continue }
+            if under_any(path, found) { continue }
+            if tree_has_dir(mut store, before, path) { continue }
+            found.insert(path.clone(), count)
+        }
+    }
+    let result = Map.new<str, u64>()
+    for path in found.keys() {
+        let count = found.lookup(path) ?? 0
+        let inner = path.clone()
+        for other in candidates.keys() {
+            if (candidates.lookup(other) ?? 0) == count && other.len > inner.len && other.starts_with("${inner}/") {
+                inner = other.clone()
+            }
+        }
+        result.insert(inner, count)
+    }
+    result
+}
+
+pub fn git_files(root: str, range: std.json.Value, folder: str) -> std.json.Value
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let repo = open_repo(root)?
+    let store = open_store(repo)?
+    let ends = ends_of(repo, mut store, range)?
+    let changes = changes_for(repo, mut store, root, ends)?
+    let grouped = new_folders(mut store, ends.before, changes, folder)
+    let rows = Vec.new<std.json.Value>()
+    for change in changes {
+        if !under(change.path, folder) { continue }
+        if under_any(change.path, grouped) { continue }
+        let old = old_bytes(mut store, change, ends)?
+        let new = new_bytes(mut store, root, change, ends)?
+        let same = std.bytes.eq(old.view_of(), new.view_of())
+        if same && change.status == "modified" { continue }
+        let blob = git.diff.diff_blobs(old.view_of(), new.view_of(), 3)
+        let status = if change.status == "renamed" { "renamed" }
+            else if change.status == "copied" { "copied" }
+            else if old.is_empty() && !new.is_empty() { "added" }
+            else if !old.is_empty() && new.is_empty() { "deleted" }
+            else if change.status == "typechange" { "typechange" } else { "modified" }
+        let row = pi.obj([
+            ("path", .Str(change.path.clone())), ("status", .Str(status)),
+            ("additions", pi.number(blob.stats.added)), ("deletions", pi.number(blob.stats.deleted)),
+            ("binary", .Bool(blob.is_binary)),
+        ])
+        rows.push(if change.previous.is_empty() { row } else {
+            pi.extend(move row, [("previous", .Str(change.previous.clone()))])
+        })
+    }
+    rows.sort_by { a, b => pi.text(a, "path").cmp(pi.text(b, "path")) }
+    let folder_rows = Vec.new<std.json.Value>()
+    for path in grouped.keys() {
+        folder_rows.push(pi.obj([("path", .Str(path.clone())), ("files", pi.number(grouped.lookup(path) ?? 0))]))
+    }
+    folder_rows.sort_by { a, b => pi.text(a, "path").cmp(pi.text(b, "path")) }
+    let cut = rows.len() > FILES_MAX || folder_rows.len() > FILES_MAX
+    let files = if rows.len() > FILES_MAX { rows.slice(0, FILES_MAX) } else { rows }
+    let folders = if folder_rows.len() > FILES_MAX { folder_rows.slice(0, FILES_MAX) } else { folder_rows }
+    pi.obj([
+        ("files", pi.array(move files)), ("folders", pi.array(move folders)), ("cut", .Bool(cut)),
+    ])
+}
+
+pub fn git_patch(root: str, range: std.json.Value, path: str, previous: str, full: bool) -> std.json.Value
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let repo = open_repo(root)?
+    let store = open_store(repo)?
+    let ends = ends_of(repo, mut store, range)?
+    let change = Change { path: path.clone(), previous: previous.clone(), status: "modified", worktree: ends.worktree }
+    let old = old_bytes(mut store, change, ends)?
+    let new = new_bytes(mut store, root, change, ends)?
+    let old_mode = if tree_entry(mut store, ends.before, if previous.is_empty() { path.clone() } else { previous.clone() }) is .Some(e) { e.mode } else if old.is_empty() { 0u32 } else { 0o100644u32 }
+    let new_mode = if ends.worktree {
+        if new.is_empty() { 0u32 } else { 0o100644u32 }
+    } else if tree_entry(mut store, ends.after, path) is .Some(e) { e.mode } else if new.is_empty() { 0u32 } else { 0o100644u32 }
+    let context = if full { 1000000000u64 } else { 3u64 }
+    let bytes = git.diff.format_file_patch(path, old_mode, new_mode, Option.None, Option.None, old.view_of(), new.view_of(), context)
+    let raw = bytes.view_of()
+    let cut = raw.len > PATCH_MAX
+    let end = if cut {
+        let limit = PATCH_MAX
+        let found = std.bytes.find_byte(raw, 0, limit, 10)
+        if found < limit { found + 1 } else { limit }
+    } else { raw.len }
+    pi.obj([("text", .Str(std.text.from_utf8_lossy(raw[0..end]))), ("cut", .Bool(cut))])
+}

@@ -4,6 +4,8 @@ namespace pi.worker
 priv const WORKSPACE_TOOLS: str = "pi__things__workspace__"
 priv const DOCUMENT_PREFIX: str = "pi__markdown_documents__document__"
 priv const TERMINAL_PREFIX: str = "pi__terminals__tools__"
+priv const VCS_PREFIX: str = "pi__vcs__tools__"
+priv const VCS_TOOLS: str = r#"[{"name":"pi__vcs__tools__comments","description":"The session's review comments, oldest first: { comments: [{ comment, thread?, path, side, line, endLine, quote, body, author, state }] }. A thread starts with a comment without `thread`; its replies name it. `state` is open or resolved; people's drafts are theirs until they send them. Pass `all: true` for resolved ones too.","parameters":{"type":"object","properties":{"all":{"type":"boolean","description":"Include resolved threads."}},"required":[],"additionalProperties":false},"structuredOutputSchema":{"type":"object","properties":{"comments":{"type":"array","items":{"type":"object","properties":{"comment":{"maxLength":64,"minLength":1,"pattern":"^[0-9a-f-]+$","type":"string"},"thread":{"maxLength":64,"minLength":1,"pattern":"^[0-9a-f-]+$","type":"string"},"path":{"type":"string"},"side":{"anyOf":[{"const":"old","type":"string"},{"const":"new","type":"string"}]},"line":{"type":"integer"},"endLine":{"type":"integer"},"quote":{"type":"string"},"body":{"type":"string"},"author":{"type":"string"},"state":{"type":"string"}},"required":["comment","path","side","line","endLine","quote","body","author","state"],"additionalProperties":false}}},"required":["comments"],"additionalProperties":false}},{"name":"pi__vcs__tools__comment","description":"Leave a review comment people see in the Changes pane, on lines `line` to `endLine` (1-based, both included; `endLine` defaults to `line`) of file `path` (relative to the repository's root) as it is on disk now: the diff's new side (a comment on the old side is a person's, from the pane). Point at code worth a person's attention: a risk, a question, an explanation of a change. Refused when the repository has no changes, or the line is past the file's end. Answers { comment }.","parameters":{"type":"object","properties":{"path":{"maxLength":4096,"minLength":1,"type":"string","description":"The file, relative to the repository's root."},"line":{"type":"integer","minimum":1,"description":"The first line."},"endLine":{"type":"integer","minimum":1,"description":"The last line (defaults to `line`)."},"body":{"maxLength":8000,"minLength":1,"type":"string","description":"What you say: Markdown."}},"required":["path","line","body"],"additionalProperties":false},"structuredOutputSchema":{"additionalProperties":false,"properties":{"comment":{"maxLength":64,"minLength":1,"pattern":"^[0-9a-f-]+$","type":"string"}},"required":["comment"],"type":"object"}},{"name":"pi__vcs__tools__reply","description":"Reply in the thread of comment `comment` (any comment of it). Answers { comment }.","parameters":{"type":"object","properties":{"comment":{"maxLength":64,"minLength":1,"pattern":"^[0-9a-f-]+$","type":"string","description":"A comment of the thread, from pi__vcs__tools__comments."},"body":{"maxLength":8000,"minLength":1,"type":"string","description":"What you say: Markdown."}},"required":["comment","body"],"additionalProperties":false},"structuredOutputSchema":{"additionalProperties":false,"properties":{"comment":{"maxLength":64,"minLength":1,"pattern":"^[0-9a-f-]+$","type":"string"}},"required":["comment"],"type":"object"}},{"name":"pi__vcs__tools__resolve","description":"Resolve the thread of comment `comment` once it is dealt with (`resolved: false` opens it again). Answers {}.","parameters":{"type":"object","properties":{"comment":{"maxLength":64,"minLength":1,"pattern":"^[0-9a-f-]+$","type":"string","description":"A comment of the thread, from pi__vcs__tools__comments."},"resolved":{"type":"boolean","description":"false opens the thread again; leave out to resolve."}},"required":["comment"],"additionalProperties":false},"structuredOutputSchema":{"type":"object","properties":{},"required":[],"additionalProperties":false}}]"#
 priv const TERMINAL_TOOLS: str = r#"[{"name":"pi__terminals__tools__open","description":"Open a new terminal window: a shell in your working directory (or `cwd`, relative to it), with `command` typed into it and Enter. Answers the window, terminal and output.","parameters":{"type":"object","properties":{"name":{"maxLength":60,"minLength":1,"pattern":"^[^\\n\\r]+$","type":"string"},"cwd":{"type":"string","minLength":1,"maxLength":4096},"command":{"type":"string","minLength":1,"maxLength":65536},"wait":{"anyOf":[{"type":"string","const":"quiet"},{"type":"string","const":"exit"},{"type":"string","const":"none"}],"description":"What to wait for: quiet, exit or none."},"match":{"type":"string","minLength":1,"maxLength":1000,"description":"Wait until the new output matches this regular expression."},"ignoreCase":{"type":"boolean","description":"`match` ignores case."},"timeout":{"type":"number","minimum":0,"maximum":120,"description":"Longest wait in seconds."}},"required":[],"additionalProperties":false},"structuredOutputSchema":{"additionalProperties":false,"properties":{"exitCode":{"type":"integer"},"foreground":{"type":"string"},"foregroundUnknown":{"const":true,"type":"boolean"},"output":{"type":"string"},"running":{"type":"boolean"},"screen":{"type":"boolean"},"skipped":{"minimum":0,"type":"integer"},"terminal":{"maxLength":64,"minLength":1,"pattern":"^[A-Za-z0-9_-]+$","type":"string"},"waited":{"anyOf":[{"const":"quiet","type":"string"},{"const":"exit","type":"string"},{"const":"match","type":"string"},{"const":"timeout","type":"string"},{"const":"closed","type":"string"}]},"window":{"minimum":1,"type":"integer"}},"required":["output","running","screen","skipped","terminal","window"],"type":"object"},"replay":"safe"},{"name":"pi__terminals__tools__send","description":"Type into a window. `keys` are tmux key names (Enter, C-c, Escape, Tab, Up, ...) sent as keys, any other element as text.","parameters":{"type":"object","properties":{"window":{"anyOf":[{"minimum":1,"type":"integer"},{"maxLength":60,"minLength":1,"pattern":"^[^\\n\\r]+$","type":"string"}]},"keys":{"type":"array","items":{"type":"string","maxLength":65536},"minItems":1},"wait":{"anyOf":[{"type":"string","const":"quiet"},{"type":"string","const":"exit"},{"type":"string","const":"none"}],"description":"What to wait for: quiet, exit or none."},"match":{"type":"string","minLength":1,"maxLength":1000,"description":"Wait until the new output matches this regular expression."},"ignoreCase":{"type":"boolean","description":"`match` ignores case."},"timeout":{"type":"number","minimum":0,"maximum":120,"description":"Longest wait in seconds."}},"required":["window","keys"],"additionalProperties":false},"structuredOutputSchema":{"additionalProperties":false,"properties":{"exitCode":{"type":"integer"},"foreground":{"type":"string"},"foregroundUnknown":{"const":true,"type":"boolean"},"output":{"type":"string"},"running":{"type":"boolean"},"screen":{"type":"boolean"},"skipped":{"minimum":0,"type":"integer"},"terminal":{"maxLength":64,"minLength":1,"pattern":"^[A-Za-z0-9_-]+$","type":"string"},"waited":{"anyOf":[{"const":"quiet","type":"string"},{"const":"exit","type":"string"},{"const":"match","type":"string"},{"const":"timeout","type":"string"},{"const":"closed","type":"string"}]},"window":{"minimum":1,"type":"integer"}},"required":["output","running","screen","skipped","terminal","window"],"type":"object"},"replay":"safe"},{"name":"pi__terminals__tools__read","description":"A window's output since this session's agents last read it, after an optional wait.","parameters":{"type":"object","properties":{"window":{"anyOf":[{"minimum":1,"type":"integer"},{"maxLength":60,"minLength":1,"pattern":"^[^\\n\\r]+$","type":"string"}]},"wait":{"anyOf":[{"type":"string","const":"quiet"},{"type":"string","const":"exit"},{"type":"string","const":"none"}],"description":"What to wait for: quiet, exit or none."},"match":{"type":"string","minLength":1,"maxLength":1000,"description":"Wait until the new output matches this regular expression."},"ignoreCase":{"type":"boolean","description":"`match` ignores case."},"timeout":{"type":"number","minimum":0,"maximum":120,"description":"Longest wait in seconds."}},"required":["window"],"additionalProperties":false},"structuredOutputSchema":{"additionalProperties":false,"properties":{"exitCode":{"type":"integer"},"foreground":{"type":"string"},"foregroundUnknown":{"const":true,"type":"boolean"},"output":{"type":"string"},"running":{"type":"boolean"},"screen":{"type":"boolean"},"skipped":{"minimum":0,"type":"integer"},"terminal":{"maxLength":64,"minLength":1,"pattern":"^[A-Za-z0-9_-]+$","type":"string"},"waited":{"anyOf":[{"const":"quiet","type":"string"},{"const":"exit","type":"string"},{"const":"match","type":"string"},{"const":"timeout","type":"string"},{"const":"closed","type":"string"}]},"window":{"minimum":1,"type":"integer"}},"required":["output","running","screen","skipped","terminal","window"],"type":"object"},"replay":"safe"},{"name":"pi__terminals__tools__capture","description":"The window's screen as plain text, with up to `scrollback` lines before it.","parameters":{"type":"object","properties":{"window":{"anyOf":[{"minimum":1,"type":"integer"},{"maxLength":60,"minLength":1,"pattern":"^[^\\n\\r]+$","type":"string"}]},"scrollback":{"type":"integer","minimum":0,"maximum":100000}},"required":["window"],"additionalProperties":false},"structuredOutputSchema":{"additionalProperties":false,"properties":{"exitCode":{"type":"integer"},"foreground":{"type":"string"},"foregroundUnknown":{"const":true,"type":"boolean"},"output":{"type":"string"},"running":{"type":"boolean"},"terminal":{"maxLength":64,"minLength":1,"pattern":"^[A-Za-z0-9_-]+$","type":"string"},"window":{"minimum":1,"type":"integer"}},"required":["output","running","terminal","window"],"type":"object"},"replay":"safe"},{"name":"pi__terminals__tools__list","description":"The session's windows, yours and the people's.","parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false},"structuredOutputSchema":{"additionalProperties":false,"properties":{"windows":{"items":{"additionalProperties":false,"properties":{"exitCode":{"type":"integer"},"foreground":{"type":"string"},"foregroundUnknown":{"const":true,"type":"boolean"},"location":{"additionalProperties":false,"properties":{"folder":{"maxLength":4096,"minLength":1,"pattern":"^(?:/|(?:/(?!\\.\\.?(?:/|$))[^/\\x00]+)+)$|^(?:[A-Za-z]:|\\\\\\\\(?!(?:\\.\\.?|\\?)\\\\)[^\\\\/\\x00]+\\\\(?!\\.\\.?\\\\)[^\\\\/\\x00]+)\\\\(?:(?!\\.\\.?(?:\\\\|$))[^\\\\/\\x00]+(?:\\\\(?!\\.\\.?(?:\\\\|$))[^\\\\/\\x00]+)*)?$","type":"string"},"machine":{"maxLength":200,"minLength":1,"type":"string"}},"required":["folder","machine"],"type":"object"},"name":{"type":"string"},"opener":{"anyOf":[{"const":"person","type":"string"},{"const":"agent","type":"string"}]},"running":{"type":"boolean"},"terminal":{"maxLength":64,"minLength":1,"pattern":"^[A-Za-z0-9_-]+$","type":"string"},"window":{"minimum":1,"type":"integer"}},"required":["location","name","opener","running","terminal","window"],"type":"object"},"type":"array"}},"required":["windows"],"type":"object"},"replay":"safe"},{"name":"pi__terminals__tools__close","description":"Close a window, killing what runs in it.","parameters":{"type":"object","properties":{"window":{"anyOf":[{"minimum":1,"type":"integer"},{"maxLength":60,"minLength":1,"pattern":"^[^\\n\\r]+$","type":"string"}]}},"required":["window"],"additionalProperties":false},"structuredOutputSchema":{"additionalProperties":false,"properties":{"terminal":{"maxLength":64,"minLength":1,"pattern":"^[A-Za-z0-9_-]+$","type":"string"},"window":{"minimum":1,"type":"integer"}},"required":["terminal","window"],"type":"object"},"replay":"safe"}]"#
 
 priv struct Group {
@@ -121,6 +123,11 @@ priv fn groups() -> Vec<Group> {
             kind: "pi.terminals.tools", name: "pi__terminals__tools",
             description: "Terminals people watch in the Terminals pane: drive interactive programs, dev servers, REPLs and editors; never instead of bash.",
             source: TERMINAL_TOOLS,
+        },
+        Group {
+            kind: "pi.vcs.tools", name: "pi__vcs__tools",
+            description: "Review comments on the diff in the Changes pane: read people's, leave yours on lines of files, reply and resolve.",
+            source: VCS_TOOLS,
         },
     ]
     result.append_cloned(management())
@@ -355,6 +362,74 @@ priv fn terminal_tool(mut worker: Worker, w: pi.things.World, mut db: pi.store.S
     pi.terminals.invoke(w, mut db, mut terminals, ctx, verb, server_args)?
 }
 
+
+priv fn tool_comment(row: std.json.Value) -> std.json.Value {
+    let anchor = pi.field(row, "anchor")
+    let author = pi.field(row, "author")
+    let name = if pi.text(author, "kind") == "person" { pi.text(row, "authorName") } else { "agent" }
+    let result = pi.obj([
+        ("comment", pi.field(row, "comment")), ("path", pi.field(anchor, "path")),
+        ("side", pi.field(anchor, "side")), ("line", pi.field(anchor, "line")),
+        ("endLine", pi.field(anchor, "endLine")),
+        ("quote", .Str(std.text.join(pi.string_list(pi.field(anchor, "quote")), "\n"))),
+        ("body", pi.field(row, "body")), ("author", .Str(name)), ("state", pi.field(row, "state")),
+    ])
+    if !pi.text(row, "parent").is_empty() { return pi.extend(move result, [("thread", pi.field(row, "parent"))]) }
+    result
+}
+
+priv fn vcs_tool(w: pi.things.World, mut db: pi.store.Store, session: str, call: pi.harness.Call)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    let verb = call.name[VCS_PREFIX.len..call.name.len]
+    let principal = pi.obj([("kind", .Str("worker")), ("session", .Str(session.clone()))])
+    let ctx = pi.host.Context {
+        name: pi.vcs.NAME, identity: "", params: one("session", session), principal,
+    }
+    let args = call.args
+    match verb {
+        "comments" => {
+            let all = pi.flag(args, "all")
+            let rows = pi.vcs.invoke(w, mut db, ctx, "list", pi.obj([]))?
+            let shown = Vec.new<std.json.Value>()
+            for row in pi.items(rows) {
+                let state = pi.text(row, "state")
+                if state == "open" || (all && state == "resolved") { shown.push(tool_comment(row)) }
+            }
+            pi.obj([("comments", pi.array(move shown))])
+        }
+        "comment" => {
+            let desired = w.agents.desired(db, worker_agent(w, db, session)?, "${call.conversation}")?
+            let location = pi.field(desired, "location")
+            if location.is_null() { fail invalid("vcs: this conversation works in no folder, so it has no repository to comment on") }
+            let end_line = if pi.has(args, "endLine") { pi.count(args, "endLine") } else { pi.count(args, "line") }
+            pi.vcs.invoke(w, mut db, ctx, "comment", pi.obj([
+                ("at", location),
+                ("anchor", pi.obj([
+                    ("path", pi.field(args, "path")), ("side", .Str("new")),
+                    ("line", pi.field(args, "line")), ("endLine", pi.number(end_line)),
+                ])),
+                ("body", pi.field(args, "body")),
+            ]))?
+        }
+        "reply" => pi.vcs.invoke(w, mut db, ctx, "reply", pi.obj([
+            ("comment", pi.field(args, "comment")), ("body", pi.field(args, "body")),
+        ]))?,
+        "resolve" => {
+            let resolved = if pi.has(args, "resolved") { pi.flag(args, "resolved") } else { true }
+            let _ = pi.vcs.invoke(w, mut db, ctx, "resolve", pi.obj([
+                ("comment", pi.field(args, "comment")), ("resolved", .Bool(resolved)),
+            ]))?
+            pi.obj([])
+        }
+        _ => fail invalid("Unknown review tool $verb")
+    }
+}
+
+priv fn worker_agent(w: pi.things.World, db: pi.store.Store, session: str) -> str fails { pi.core.Error } {
+    w.fixed(db, session, pi.things.AGENT)?
+}
+
 priv fn execute(w: pi.things.World, mut db: pi.store.Store, session: str, call: pi.harness.Call)
     -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
 {
@@ -402,6 +477,7 @@ priv fn handle_call(mut worker: Worker, w: pi.things.World, mut db: pi.store.Sto
         return manual(worker.h.host, w, db, worker.session, method, call.args)?
     }
     if call.name.starts_with(TERMINAL_PREFIX) { return terminal_tool(mut worker, w, mut db, mut terminals, call)? }
+    if call.name.starts_with(VCS_PREFIX) { return vcs_tool(w, mut db, worker.session, call)? }
     if call.name == "pi__context__tools__search" { return history_search(mut index, worker, w, db, call)? }
     if call.name == "pi__context__tools__read" { return pi.transcript.history_read(worker.h.session, call.conversation, call.args)? }
     if call.name.starts_with(SUB_PREFIX) { return subagent_tool(mut worker, w, mut db, call)? }

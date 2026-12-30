@@ -1,0 +1,59 @@
+// A person's review drafts delivered to the session's main agent as one escaped review-comments message.
+namespace pi.vcs
+
+pub const ENTRY: str = "pi.vcs.comments"
+
+pub fn escaped(text: str) -> str {
+    let out = text.replace("&", "&amp;").replace("\"", "&quot;")
+    out.replace("<", "&lt;").replace(">", "&gt;")
+}
+
+pub fn comments_text(drafts: Vec<std.json.Value>) -> str {
+    let root = ""
+    if !drafts.is_empty() { root = pi.text(pi.field(drafts[0], "anchor"), "root") }
+    let lines = Vec.new<str>()
+    for row in drafts {
+        let anchor = pi.field(row, "anchor")
+        let id = pi.text(row, "comment")
+        let path = pi.text(anchor, "path")
+        let side = pi.text(anchor, "side")
+        let line = pi.count(anchor, "line")
+        let end_line = pi.count(anchor, "endLine")
+        let span = if end_line > line { "$line-$end_line" } else { "$line" }
+        let reply = if pi.text(row, "parent").is_empty() { "" } else { " reply=\"true\"" }
+        let quote = pi.string_list(pi.field(anchor, "quote"))
+        let quoted = if quote.is_empty() { "" } else { "\n<quote>\n${escaped(std.text.join(quote, "\n"))}\n</quote>" }
+        lines.push("<comment id=\"${escaped(id)}\" path=\"${escaped(path)}\" side=\"$side\" lines=\"$span\"$reply>$quoted\n<text>${escaped(pi.text(row, "body"))}</text>\n</comment>")
+    }
+    "<review-comments root=\"${escaped(root)}\">\n${std.text.join(lines, "\n")}\n</review-comments>"
+}
+
+pub fn data(drafts: Vec<std.json.Value>) -> std.json.Value {
+    let root = ""
+    if !drafts.is_empty() { root = pi.text(pi.field(drafts[0], "anchor"), "root") }
+    let comments = Vec.new<std.json.Value>()
+    for row in drafts {
+        let anchor = pi.field(row, "anchor")
+        let item = pi.obj([
+            ("comment", pi.field(row, "comment")), ("path", pi.field(anchor, "path")),
+            ("side", pi.field(anchor, "side")), ("line", pi.field(anchor, "line")),
+            ("endLine", pi.field(anchor, "endLine")), ("quote", pi.field(anchor, "quote")),
+            ("body", pi.field(row, "body")),
+        ])
+        if !pi.text(row, "parent").is_empty() { item = pi.extend(move item, [("reply", .Bool(true))]) }
+        comments.push(move item)
+    }
+    pi.obj([("root", .Str(root)), ("comments", pi.array(move comments))])
+}
+
+pub fn drafts(mut db: pi.store.Store, session: str, person: str) -> Vec<std.json.Value>
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let result = Vec.new<std.json.Value>()
+    for row in rows(mut db, session)? {
+        if pi.text(row, "state") != "draft" { continue }
+        let author = pi.field(row, "author")
+        if pi.text(author, "kind") == "person" && pi.text(author, "person") == person { result.push(row.clone()) }
+    }
+    result
+}

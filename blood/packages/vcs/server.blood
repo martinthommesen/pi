@@ -1,0 +1,260 @@
+// `Vcs { session }`: a session's review comments and repository reads for people and its own agents.
+namespace pi.vcs
+
+pub const NAME: str = "pi.vcs.review"
+
+priv fn invalid(message: str) -> pi.core.Error { pi.host.error("invalid/args", "vcs: $message") }
+priv fn denied() -> pi.core.Error { pi.host.error("forbidden", "vcs: denied") }
+priv fn one(k: str, v: str) -> std.json.Value { pi.obj([(k.clone(), .Str(v.clone()))]) }
+
+priv fn waiting(_ctx: pi.host.Context) -> pi.host.Decision {
+    .Wait(pi.host.error("unavailable", "Waiting for vcs access"))
+}
+
+pub fn providers() -> Vec<pi.host.Provider> fails { pi.core.Error } {
+    [pi.host.Provider {
+        plugin: "pi.vcs", revision: "1", history: pi.contract.history(contract()?), admit: .Some(waiting),
+    }]
+}
+
+pub fn decide(w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context) -> pi.host.Decision fails { pi.core.Error } {
+    if ctx.name != NAME { return .Deny("denied") }
+    let session = pi.text(ctx.params, "session")
+    let p = ctx.principal
+    let kind = pi.text(p, "kind")
+    if kind == "server" { return .Allow { ticks: [], data: pi.obj([]) } }
+    if kind == "person" {
+        if w.person(db, pi.text(p, "person"))?.is_null() { return .Deny("denied") }
+        if w.role(db, p, session)? > 0 { return .Allow { ticks: [], data: pi.obj([]) } }
+        return .Deny("denied")
+    }
+    if (kind == "agent" || kind == "worker") && pi.text(p, "session") == session {
+        let row = w.place(db, session)?
+        if !row.is_null() && pi.text(row, "kind") == pi.things.SESSION && pi.count(row, "archivedAt") == 0 {
+            return .Allow { ticks: [], data: pi.obj([]) }
+        }
+    }
+    .Deny("denied")
+}
+
+pub fn initial(mut db: pi.store.Store, ctx: pi.host.Context) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error } {
+    let session = pi.text(ctx.params, "session")
+    let list = Vec.new<std.json.Value>()
+    for row in rows(mut db, session)? { list.push(strip(row)) }
+    pi.obj([("comments", pi.obj([("rows", pi.array(move list)), ("moreAfter", .Bool(false))]))])
+}
+
+priv fn caller(p: std.json.Value, session: str) -> std.json.Value {
+    match pi.text(p, "kind") {
+        "person" => pi.obj([("kind", .Str("person")), ("person", pi.field(p, "person"))])
+        "agent" | "worker" => pi.obj([("kind", .Str("agent")), ("session", .Str(session.clone()))])
+        _ => pi.obj([("kind", .Str("server"))])
+    }
+}
+
+priv fn caller_key(p: std.json.Value) -> str {
+    match pi.text(p, "kind") {
+        "person" => "person:${pi.text(p, "person")}"
+        "agent" | "worker" => "agent:${pi.text(p, "session")}"
+        _ => "server"
+    }
+}
+
+priv fn machine_mode(w: pi.things.World, db: pi.store.Store, session: str, p: std.json.Value, machine: str)
+    -> str fails { pi.core.Error }
+{
+    if machine.is_empty() || machine != w.fixed(db, w.root, pi.things.DEVICE)? { return "none" }
+    let kind = pi.text(p, "kind")
+    if kind == "server" { return "use" }
+    if kind == "person" {
+        let a = w.answer(db, p, session, machine)?
+        if a.ticks.contains("use") { return "use" }
+        if a.ticks.contains("read") { return "read" }
+        return "none"
+    }
+    let a = w.answer(db, pi.things.agent(session), session, machine)?
+    if a.ticks.contains("work") { return "use" }
+    if a.ticks.contains("read") { return "read" }
+    "none"
+}
+
+priv fn under_folder(path: str, folder: str) -> bool {
+    if folder.is_empty() { return false }
+    if path == folder { return true }
+    if !path.starts_with(folder) { return false }
+    if folder.ends_with("/") { return true }
+    path.len > folder.len && path.byte(folder.len) == 47
+}
+
+priv fn inside_folders(w: pi.things.World, db: pi.store.Store, session: str, machine: str, root: str) -> bool
+    fails { pi.core.Error }
+{
+    for folder in w.agents.place_folders(db, session, machine)? {
+        if under_folder(root, folder) { return true }
+    }
+    if !w.scratch.is_empty() {
+        let uploads = pi.env.join(pi.env.join(pi.env.parent(w.scratch), "uploads"), session)
+        if under_folder(root, uploads) { return true }
+    }
+    false
+}
+
+priv fn find_root(w: pi.things.World, db: pi.store.Store, session: str, p: std.json.Value, at: std.json.Value)
+    -> Option<str> needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let machine = pi.text(at, "machine")
+    let mode = machine_mode(w, db, session, p, machine)?
+    if mode == "none" { fail denied() }
+    let folder = pi.text(at, "folder")
+    if folder.is_empty() { fail invalid("missing folder") }
+    let root = git_root(folder)
+    let .Some(found) = root else { return Option.None }
+    if mode == "read" && !inside_folders(w, db, session, machine, found)? {
+        fail pi.host.error("forbidden", "Only people who may use this machine can open files outside this place's folders.")
+    }
+    Option.Some(found)
+}
+
+priv fn require_root(w: pi.things.World, db: pi.store.Store, session: str, p: std.json.Value, at: std.json.Value)
+    -> str needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let .Some(root) = find_root(w, db, session, p, at)? else {
+        fail invalid("${pi.text(at, "folder")} is in no repository")
+    }
+    root
+}
+
+priv fn author_of(w: pi.things.World, db: pi.store.Store, p: std.json.Value, session: str)
+    -> (std.json.Value, str) fails { pi.core.Error }
+{
+    if pi.text(p, "kind") == "person" {
+        let id = pi.text(p, "person")
+        let row = w.person(db, id)?
+        return (caller(p, session), pi.text(row, "name"))
+    }
+    (caller(p, session), "")
+}
+
+priv fn full_range(root: str, now: u64) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error } {
+    let stack = git_stack(root, now)?
+    let revisions = pi.items(pi.field(stack, "revisions"))
+    if revisions.is_empty() { fail invalid("the repository has no changes to comment on") }
+    pi.obj([
+        ("from", pi.field(revisions[revisions.len() - 1], "revision")),
+        ("to", pi.field(revisions[0], "revision")),
+    ])
+}
+
+priv fn valid_repo_path(path: str) -> bool {
+    if path.is_empty() || path.contains("\x00") || path.starts_with("/") || path.contains("\\") { return false }
+    if path.len > 4096 { return false }
+    for part in path.split("/") { if part.is_empty() || part == "." || part == ".." { return false } }
+    true
+}
+
+priv fn read_lines(root: str, path: str, line: u64, end_line: u64) -> Vec<str>
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    if !valid_repo_path(path) { fail invalid("$path is no path in the repository") }
+    let full = pi.env.join(root, path)
+    let bytes = match try std.sys.Fs.read_regular_bounded(full, 16777216) {
+        .Ok(value) => value
+        .Err(_) => fail invalid("$path: cannot read file")
+    }
+    let text = match try std.text.from_utf8_slice(bytes.view_of()) {
+        .Ok(value) => value
+        .Err(_) => fail invalid("$path: not UTF-8 text")
+    }
+    let lines = text.split("\n")
+    if line > lines.len() { fail invalid("$path has ${lines.len()} lines; line $line is past its end") }
+    let result = Vec.new<str>()
+    let last = pi.min(end_line, line - 1 + 50)
+    for i in line - 1..last {
+        let s = lines[i]
+        let end = if s.len > 4000 { std.text.floor_char_boundary(s, 4000) } else { s.len }
+        result.push(s[0..end].clone())
+    }
+    result
+}
+
+pub fn invoke(w: pi.things.World, mut db: pi.store.Store, ctx: pi.host.Context, method: str, args: std.json.Value)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    let c = contract()?
+    let .Some(i) = c.find(method) else { fail invalid("unknown method") }
+    if !c.members[i].accepts(args) { fail invalid("invalid $method arguments") }
+    let session = pi.text(ctx.params, "session")
+    let principal = ctx.principal
+    let who = caller_key(principal)
+    match method {
+        "list" => {
+            let result = Vec.new<std.json.Value>()
+            for row in rows(mut db, session)? { result.push(strip(row)) }
+            pi.array(move result)
+        }
+        "stack" => {
+            let at = pi.field(args, "at")
+            let root = find_root(w, db, session, principal, at)?
+            if root is .None { return pi.obj([("kind", .Str("none"))]) }
+            pi.obj([("kind", .Str("repository")), ("stack", git_stack(root ?? "", pi.now())?)])
+        }
+        "files" => {
+            let at = pi.field(args, "at")
+            let root = require_root(w, db, session, principal, at)?
+            git_files(root, pi.field(args, "range"), pi.text(args, "folder"))?
+        }
+        "patch" => {
+            let at = pi.field(args, "at")
+            let root = require_root(w, db, session, principal, at)?
+            git_patch(root, pi.field(args, "range"), pi.text(args, "path"), pi.text(args, "previous"), pi.flag(args, "full"))?
+        }
+        "comment" => {
+            let at = pi.field(args, "at")
+            let root = require_root(w, db, session, principal, at)?
+            let input = pi.field(args, "anchor")
+            let path = pi.text(input, "path")
+            if !valid_repo_path(path) { fail invalid("$path is no path in the repository") }
+            let line = pi.count(input, "line")
+            let end_line = pi.max(line, pi.count(input, "endLine", line))
+            let side = pi.text(input, "side")
+            let range = if pi.has(input, "range") && !pi.field(input, "range").is_null() {
+                pi.field(input, "range")
+            } else { full_range(root, pi.now())? }
+            let quote: std.json.Value = if pi.has(input, "quote") && !pi.field(input, "quote").is_null() {
+                pi.field(input, "quote")
+            } else { pi.strings(read_lines(root, path, line, end_line)?) }
+            let anchor = pi.obj([
+                ("machine", pi.field(at, "machine")), ("root", .Str(root.clone())), ("path", .Str(path)),
+                ("side", .Str(side)), ("line", pi.number(line)), ("endLine", pi.number(end_line)),
+                ("quote", quote), ("range", range),
+            ])
+            let (author, name) = author_of(w, db, principal, session)?
+            let state = if pi.text(principal, "kind") == "person" { "draft" } else { "open" }
+            add(mut db, session, "", anchor, pi.text(args, "body"), author, name, state, pi.now())?
+        }
+        "reply" => {
+            let (author, name) = author_of(w, db, principal, session)?
+            let state = if pi.text(principal, "kind") == "person" { "draft" } else { "open" }
+            add(mut db, session, pi.text(args, "comment"), .Null, pi.text(args, "body"), author, name, state, pi.now())?
+        }
+        "edit" => {
+            let id = pi.text(args, "comment")
+            let .Some(row) = get(mut db, session, id)? else { fail invalid("no comment $id") }
+            if caller_key(pi.field(row, "author")) != who { fail pi.host.error("forbidden", "vcs: only a comment's author changes it") }
+            edit(mut db, session, id, pi.text(args, "body"))?
+            .Null
+        }
+        "resolve" => {
+            set_thread(mut db, session, pi.text(args, "comment"), if pi.flag(args, "resolved") { "resolved" } else { "open" })?
+            .Null
+        }
+        "remove" => {
+            let id = pi.text(args, "comment")
+            let .Some(row) = get(mut db, session, id)? else { return .Null }
+            if caller_key(pi.field(row, "author")) != who { fail pi.host.error("forbidden", "vcs: only a comment's author changes it") }
+            remove(mut db, session, id)?
+            .Null
+        }
+        _ => fail invalid("unknown method")
+    }
+}
