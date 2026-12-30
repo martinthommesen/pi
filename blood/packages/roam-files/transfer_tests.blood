@@ -1,0 +1,22 @@
+namespace pi.files
+
+test "transfer paths distinguish URL encoding from Roam's escaped filenames on both systems" {
+    for path in ["/", "/home/anna", "/home/anna/my\\file:1", "/home/文書 100%23%2f+ #.html",
+        "C:\\", "C:\\Users\\anna\\文書\\議事録　12月.md", "\\\\server\\share\\データ\\文書 100%23%2f+ #.html"] {
+        let parts = path_segments(path)
+        assert segments_path(parts) == .Some(path.clone())
+        let routed = Vec.new<str>()
+        for part in parts {
+            assert !part.contains("\\")
+            let .Some(value) = decode_segment(encode_component(part)) else { assert false; return }
+            routed.push(value)
+        }
+        assert segments_path(routed) == .Some(path.clone())
+    }
+    for segment in ["%2f", "100%", "%5c", "%XX", "", ".", "..", "a/b", "a\\b", "%界"] {
+        assert segments_path(["home", segment.clone()]).is_none()
+    }
+    assert segments_path(["C:", "a%5Cb"]).is_none()
+    assert segments_path(["a%5Cb"]) == .Some("/a\\b")
+    assert segments_path(["a%255Cb"]) == .Some("/a%5Cb")
+}

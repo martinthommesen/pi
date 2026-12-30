@@ -1,0 +1,208 @@
+// Each attached page has its own output window. Only the page driving the terminal may resize by drive number.
+namespace pi.terminals
+
+priv const OUTPUT_WINDOW: u64 = 256 * 1024
+priv const PING_MS: u64 = 15000
+pub const ATTACH_PATH: str = "/x/pi.terminals/attach/"
+
+/// Return the route to sign for the invoking person after checking the terminal's current machine.
+pub fn attach_path(h: Host, w: pi.things.World, db: pi.store.Store, principal: std.json.Value, session: str, id: str)
+    -> str fails { pi.core.Error }
+{
+    let i = index(h, id) ?? fail invalid("terminals: no such terminal")
+    let t = h.terminals[i]
+    if t.session != session { fail invalid("terminals: no such terminal") }
+    check_read(w, db, session, principal, pi.text(t.location, "machine"))?
+    if pi.text(principal, "kind") != "person" || pi.text(principal, "signIn").is_empty() {
+        fail pi.host.error("forbidden", "terminals: attaching needs a sign-in")
+    }
+    let path = ATTACH_PATH.clone()
+    std.enc.push_percent(mut path, session, .Component)
+    path.push("/")
+    std.enc.push_percent(mut path, id, .Component)
+    path
+}
+
+pub enum Message {
+    Text(str),
+    Binary(Vec<u8>),
+    Close(u16, str),
+}
+
+pub struct Viewer {
+    priv terminal: str,
+    priv principal: std.json.Value,
+    priv viewer: u64 = 0,
+    priv access: str = "",
+    priv checked: u64 = 0,
+    priv flow: OutputWindow = OutputWindow {},
+    priv resync: bool = true,
+    priv offset: u64 = 0,
+    priv drive: u64 = 0,
+    priv cols: u64 = 0,
+    priv rows: u64 = 0,
+    priv ping_at: u64 = 0,
+}
+
+/// A socket with an invalid or no longer live target closes with the terminal protocol's gone code.
+pub fn viewer(h: Host, path: str, principal: std.json.Value, now: u64) -> Viewer {
+    let view = Viewer { terminal: "", principal: principal.clone(), ping_at: now + PING_MS }
+    if !path.starts_with(ATTACH_PATH) { return view }
+    let parts = path[ATTACH_PATH.len..path.len].clone().split("/")
+    if parts.len() != 2 { return view }
+    let .Ok(session) = try std.enc.percent_decode_bytes(parts[0]) else { return view }
+    let .Ok(id) = try std.enc.percent_decode_bytes(parts[1]) else { return view }
+    let .Ok(name) = try std.text.from_utf8_slice(id.view_of()) else { return view }
+    if !name.is_empty() && !session.is_empty() && std.bytes.eq(session.view_of(), h.session_of(name)) {
+        view.terminal = name.clone()
+    }
+    view
+}
+
+/// Recheck the machine before accepting any bytes after a grant change.
+pub fn Viewer.admit(mut v: Viewer, mut h: Host, w: pi.things.World, db: pi.store.Store) -> Option<Message> {
+    let .Some(i) = index(h, v.terminal) else { return .Some(.Close(4404, "gone")) }
+    if v.viewer != 0 && v.checked == db.meta.seq { return .None }
+    let t = h.terminals[i]
+    let access = match try machine_mode(w, db, t.session, v.principal, pi.text(t.location, "machine")) {
+        .Ok(mode) => mode
+        .Err(_) => return .Some(.Close(4409, "access"))
+    }
+    if access == "none" { return .Some(.Close(4403, "forbidden")) }
+    if v.viewer == 0 {
+        v.viewer = join_viewers(mut h.terminals[i].drives, access == "use")
+        v.access = access
+    } else if access != v.access { return .Some(.Close(4409, "access")) }
+    v.checked = db.meta.seq
+    .None
+}
+
+pub fn Viewer.detach(v: Viewer, mut h: Host) {
+    if v.viewer != 0 && index(h, v.terminal) is .Some(i) { leave_viewers(mut h.terminals[i].drives, v.viewer) }
+}
+
+pub fn Viewer.receive(mut v: Viewer, mut h: Host, binary: bool, bytes: [u8])
+    needs { pty.PtySys, std.os.Libc } fails { pi.core.Error }
+{
+    if !binary {
+        if (try std.text.from_utf8_slice(bytes)) is .Ok(text) && ack(mut v.flow, text) { v.resync = true }
+        return
+    }
+    if v.access != "use" || !h.running(v.terminal) { return }
+    let .Some(i) = index(h, v.terminal) else { return }
+    take_drive(mut h.terminals[i].drives, v.viewer)
+    h.write(v.terminal, bytes)?
+}
+
+pub fn Viewer.flush(mut v: Viewer, h: Host, now: u64) -> Vec<Message> {
+    let .Some(i) = index(h, v.terminal) else { return [.Close(4404, "gone")] }
+    let t = h.terminals[i]
+    let frames = Vec.new<Message>()
+    let cols = t.screen.cols()
+    let rows = t.screen.rows()
+    if v.resync || (v.flow.behind && t.ended) || (!v.flow.behind && v.offset < t.ring.start) {
+        frames.push(.Text("{\"type\":\"snapshot\",\"cols\":$cols,\"rows\":$rows}"))
+        let bytes = snapshot(t.screen)
+        snapshot_sent(mut v.flow, bytes.len())
+        frames.push(.Binary(move bytes))
+        v.offset = t.ring.end
+        v.resync = false
+    } else {
+        if v.cols != cols || v.rows != rows {
+            frames.push(.Text("{\"type\":\"size\",\"cols\":$cols,\"rows\":$rows}"))
+        }
+        if !v.flow.behind && v.offset < t.ring.end {
+            let (bytes, _) = t.ring.since(v.offset)
+            output_sent(mut v.flow, bytes.len())
+            frames.push(.Binary(move bytes))
+            v.offset = t.ring.end
+        }
+    }
+    v.cols = cols
+    v.rows = rows
+    if t.ended {
+        let code = if t.exit_code is .Some(n) { "$n" } else { "null" }
+        frames.push(.Text("{\"type\":\"ended\",\"exitCode\":$code}"))
+        frames.push(.Close(4000, "ended"))
+        return frames
+    }
+    let drive = current_drive(t.drives, v.viewer)
+    if drive != v.drive {
+        v.drive = drive
+        let number = if drive == 0 { "null" } else { "$drive" }
+        frames.push(.Text("{\"type\":\"driving\",\"drive\":$number}"))
+    }
+    if now >= v.ping_at {
+        frames.push(.Text(r#"{"type":"ping"}"#))
+        v.ping_at = now + PING_MS
+    }
+    frames
+}
+
+@derive(Copy)
+priv struct OutputWindow {
+    sent: u64 = 0,
+    acked: u64 = 0,
+    snapshot_end: u64 = 0,
+    behind: bool = false,
+}
+
+priv fn OutputWindow.lag(flow: OutputWindow) -> u64 { flow.sent - pi.max(flow.acked, flow.snapshot_end) }
+
+priv fn snapshot_sent(mut flow: OutputWindow, bytes: u64) {
+    flow.sent += bytes
+    flow.snapshot_end = flow.sent
+    flow.behind = false
+}
+
+priv fn output_sent(mut flow: OutputWindow, bytes: u64) {
+    flow.sent += bytes
+    flow.behind = flow.lag() > OUTPUT_WINDOW
+}
+
+// Acks are incremental and include snapshots. Excess credit cannot be saved for future output.
+priv fn ack(mut flow: OutputWindow, text: str) -> bool {
+    let .Ok(message) = try std.json.Value.parse(text) else { return false }
+    if pi.text(message, "type") != "ack" || pi.keys(message).len() != 2 { return false }
+    let .Some(bytes) = pi.field(message, "bytes").as_u64() else { return false }
+    flow.acked += pi.min(bytes, flow.sent - flow.acked)
+    flow.behind && flow.lag() <= OUTPUT_WINDOW / 4
+}
+
+priv struct Drives {
+    viewers: Map<u64, bool> = Map.new<u64, bool>(),
+    next: u64 = 0,
+    driver: u64 = 0,
+    number: u64 = 0,
+}
+
+priv fn take_drive(mut d: Drives, id: u64) {
+    if d.driver == id || !(d.viewers.lookup(id) ?? false) { return }
+    d.driver = id
+    d.number += 1
+}
+
+priv fn join_viewers(mut d: Drives, uses: bool) -> u64 {
+    d.next += 1
+    let id = d.next
+    d.viewers.insert(id, uses)
+    if d.viewers.len() == 1 { take_drive(mut d, id) }
+    id
+}
+
+priv fn leave_viewers(mut d: Drives, id: u64) {
+    let _ = d.viewers.remove(id)
+    if d.driver == id { d.driver = 0 }
+    if d.driver == 0 && d.viewers.len() == 1 {
+        let alone = d.viewers.keys()[0]
+        take_drive(mut d, alone)
+    }
+}
+
+priv fn current_drive(d: Drives, id: u64) -> u64 {
+    if d.driver == id { d.number } else { 0 }
+}
+
+priv fn accepts_drive(d: Drives, drive: u64) -> bool {
+    d.driver != 0 && d.number == drive
+}

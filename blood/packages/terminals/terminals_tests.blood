@@ -15,6 +15,23 @@ test "plain output removes escapes and applies carriage returns, backspaces and 
     assert plain_text("a\x07b") == "ab"
 }
 
+test "terminal output keeps the newest bytes through compaction and counts UTF-16 units in tool results" {
+    let ring = Ring { cap: 8 }
+    for chunk in ["abc", "d", "efgh", "ijkl", "mnop", "q"] { ring.append(chunk) }
+    let (all, skipped) = ring.since(1)
+    assert std.bytes.eq(all.view_of(), "jklmnopq") && skipped == 8
+    let (recent, lost) = ring.since(15)
+    assert std.bytes.eq(recent.view_of(), "pq") && lost == 0
+    ring.append("abcdefghijkl")
+    let (tail, missing) = ring.since(17)
+    assert std.bytes.eq(tail.view_of(), "efghijkl") && missing == 4 && ring.since(100).0.is_empty()
+    let text = "界".repeat(OUTPUT_CHARS - 2)
+    let (kept, cut) = output_tail("ab𐐀$text")
+    assert kept == "𐐀$text" && cut == 2
+    let (half, one) = output_tail("𐐀${text}z")
+    assert half == "�${text}z" && one == 1
+}
+
 test "tmux keys encode in terminal modes" {
     let screen = vt.Terminal.new(24, 80)
     let ctrl = screen.encode_key(tmux_key("C-c") ?? vt.KeyEvent { key: .Char(0u32) }, .Both)
@@ -66,7 +83,7 @@ priv fn session_fixture(w: pi.things.World, mut db: pi.store.Store) -> str
 }
 
 test "Terminals opens, lists, resizes, renames and closes with the machine rule" {
-    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, pi.env.Pipe } {
         let dir = pi.env.join(std.sys.Fs.resolve(".")?, ".term-server-${pi.uuid()?}")
         std.sys.Fs.create_dir(dir)?
         defer cleanup(dir)
@@ -101,6 +118,21 @@ test "Terminals opens, lists, resizes, renames and closes with the machine rule"
         let _ = invoke(w, mut db, mut host, ctx, "theme", pi.obj([
             ("terminal", .Str(id.clone())), ("foreground", pi.number(0)), ("background", pi.number(16777215)),
         ]))?
+        assert host.terminals[0].screen.modes().color_scheme == .Light
+        host.shell_ready(id)
+        if !(std.os.target() is .Windows) {
+            host.type_keys(id, ["cat -un", "Enter", "foreground", "Enter"])?
+            let wait = pi.obj([("until", .Str("match")), ("pattern", .Str("1\\s+foreground"))])
+            assert host.wait(id, 0, wait)? == "match"
+        }
+        let busy = invoke(w, mut db, mut host, ctx, "close", opened)?
+        assert pi.text(busy, "kind") == "busy" && host.running(id)
+        let tool = window_row(host, find_row(mut db, session, id)?)
+        if std.os.target() is .Windows {
+            assert pi.text(busy, "program") == "" && pi.flag(tool, "foregroundUnknown")
+        } else {
+            assert pi.text(busy, "program") == "cat" && pi.text(tool, "foreground") == "cat"
+        }
         let closed = invoke(w, mut db, mut host, ctx, "close", pi.obj([("terminal", .Str(id.clone())), ("force", .Bool(true))]))?
         assert pi.text(closed, "kind") == "closed" && !host.has(id)
         assert pi.items(pi.field(pi.field(initial(host, mut db, ctx)?, "terminals"), "rows")).is_empty()
@@ -114,7 +146,7 @@ test "Terminals opens, lists, resizes, renames and closes with the machine rule"
 }
 
 test "TerminalTools opens a command, reads output, sends keys, captures and closes idempotently" {
-    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, pi.env.Pipe } {
         let dir = pi.env.join(std.sys.Fs.resolve(".")?, ".term-tools-${pi.uuid()?}")
         std.sys.Fs.create_dir(dir)?
         defer cleanup(dir)

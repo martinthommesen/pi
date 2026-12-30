@@ -299,7 +299,7 @@ priv fn terminal_wait(args: std.json.Value, default_until: str, default_timeout:
 
 priv fn terminal_tool(mut worker: Worker, w: pi.things.World, mut db: pi.store.Store, mut terminals: pi.terminals.Host,
     call: pi.harness.Call) -> std.json.Value
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, pty.PtySys, std.os.Libc } fails { pi.core.Error }
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, pty.PtySys, std.os.Libc, pi.env.Pipe } fails { pi.core.Error }
 {
     let verb = call.name[TERMINAL_PREFIX.len..call.name.len]
     let session = worker.session.clone()
@@ -463,7 +463,7 @@ priv fn output(text: str, data: std.json.Value = .Null) -> pi.harness.ToolResult
 }
 
 priv fn handle_call(mut worker: Worker, w: pi.things.World, mut db: pi.store.Store, mut terminals: pi.terminals.Host, call: pi.harness.Call, mut index: pi.search.Index)
-    -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, pty.PtySys, std.os.Libc } fails { pi.core.Error }
+    -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, pty.PtySys, std.os.Libc, pi.env.Pipe } fails { pi.core.Error }
 {
     for group in management() {
         if !call.name.starts_with("${group.name}__") { continue }
@@ -491,7 +491,7 @@ priv fn handle_call(mut worker: Worker, w: pi.things.World, mut db: pi.store.Sto
 }
 
 priv fn dispatch(mut worker: Worker, w: pi.things.World, mut db: pi.store.Store, mut terminals: pi.terminals.Host, mut shown: Vec<(str, str)>, mut index: pi.search.Index)
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, pty.PtySys, std.os.Libc } fails { pi.core.Error }
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, pty.PtySys, std.os.Libc, pi.env.Pipe } fails { pi.core.Error }
 {
     for call in worker.h.calls() {
         if call.name.starts_with(WIDGET_PREFIX) || broker_tool(call.name) || typed_call(call.name) || !worker.h.permits(call.id)? { continue }

@@ -2035,6 +2035,7 @@ it("opens, renames and closes a session terminal through the original contract",
 			const terminals = await client.get(Terminals, { session: sessionOf(workspace) }, context, { follow: "all" });
 			const opened = await terminals.open({ at: { machine, folder: dir }, name: "dev", size: { cols: 80, rows: 24 } }, context);
 			assert.ok(opened.terminal);
+			await assert.rejects(terminals.attach(opened, context), { code: "forbidden" });
 			await eventually(
 				() => terminals.terminals.value?.rows.length === 1,
 				() => terminals.terminals.value,
@@ -2052,6 +2053,79 @@ it("opens, renames and closes a session terminal through the original contract",
 			holder.release();
 		},
 	);
+});
+
+it("attaches terminal viewers once, hands over resize control and reconnects to the ended screen", { timeout: 60000 }, async () => {
+	const dir = mkdtempSync(join(tmpdir(), "roam-attach-"));
+	try {
+		await runHttp(dir, async (client, port) => {
+			const root = withTicks(await client.get(Workspace, { workspace: PI_WORKSPACE }, context), "make");
+			assert.ok(root);
+			const made = await root.makeWorkspace({ kind: SessionWorkspace.name, name: "Local", input: {} }, context);
+			const machines = await client.get(Machines, made, context, { follow: "all" });
+			const device = machines.machines.value.rows.find((row) => row.status === "ready" && row.access === "use");
+			assert.ok(device);
+			const session = sessionOf(made.workspace);
+			const terminals = await client.get(Terminals, { session }, context, { follow: "all" });
+			const opened = await terminals.open({ at: { machine: device.machine, folder: dir }, size: { cols: 80, rows: 24 } }, context);
+			const attach = async () => {
+				const { url } = await terminals.attach(opened, context);
+				assert.ok(url.startsWith(`/x/pi.terminals/attach/${session}/${opened.terminal}?pi-roam-token=`));
+				const socket = new WebSocket(`ws://127.0.0.1:${port}${url}`);
+				socket.binaryType = "arraybuffer";
+				const events: { type: string; cols?: number; rows?: number; drive?: number | null }[] = [];
+				let text = "";
+				let closed = 0;
+				socket.onclose = (e) => { closed = e.code; };
+				socket.onmessage = ({ data }) => {
+					if (typeof data === "string") {
+						events.push(JSON.parse(data));
+						return;
+					}
+					const frame = new Uint8Array(data);
+					events.push({ type: "binary" });
+					text += new TextDecoder().decode(frame);
+					if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "ack", bytes: frame.byteLength }));
+				};
+				const state = () => ({ events, text, closed });
+				await eventually(() => events.length >= 2, state);
+				assert.equal(events[0]!.type, "snapshot");
+				assert.equal(events[1]!.type, "binary");
+				return { socket, events, state, url };
+			};
+			const first = await attach();
+			assert.deepEqual(first.events[0], { type: "snapshot", cols: 80, rows: 24 });
+			await eventually(() => first.events.some((e) => e.drive === 1), first.state);
+			assert.equal((await fetch(`http://127.0.0.1:${port}${first.url}`)).status, 401);
+			const second = await attach();
+			second.socket.send(new TextEncoder().encode("echo VIEWER-$((32+10))\r"));
+			await eventually(() => first.state().text.includes("VIEWER-42"), first.state);
+			await eventually(() => second.events.some((e) => e.drive === 2), second.state);
+			assert.ok(first.events.some((e) => e.type === "driving" && e.drive === null));
+			await terminals.resize({ ...opened, cols: 90, rows: 25, by: { kind: "drive", drive: 1 } }, context);
+			await terminals.resize({ ...opened, cols: 100, rows: 30, by: { kind: "drive", drive: 2 } }, context);
+			for (const viewer of [first, second]) {
+				await eventually(() => viewer.events.some((e) => e.type === "size" && e.cols === 100 && e.rows === 30), viewer.state);
+				assert.ok(!viewer.events.some((e) => e.cols === 90));
+			}
+			second.socket.close();
+			await eventually(() => first.events.some((e) => e.drive === 3), first.state);
+			first.socket.send(new TextEncoder().encode("exit\r"));
+			await eventually(() => first.state().closed === 4000, first.state);
+			assert.equal(first.events.at(-1)?.type, "ended");
+			const ended = await attach();
+			await eventually(() => ended.state().closed === 4000, ended.state);
+			assert.equal(ended.events.at(-1)?.type, "ended");
+			assert.match(ended.state().text, /VIEWER-42/);
+			assert.equal(terminals.terminals.value.rows[0]?.run.kind, "ended");
+			await terminals.close({ ...opened, force: true }, context);
+			terminals.release();
+			machines.release();
+			root.release();
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 it("runs terminal tools from PsychoScript in a session worker", { timeout: 45000 }, async () => {

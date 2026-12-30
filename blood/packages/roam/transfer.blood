@@ -1,0 +1,222 @@
+// HTTP request bodies and range responses advance with the server loop. Hold at most one file per connection.
+namespace pi.roam
+
+priv const UPLOAD_MAX: u64 = 2147483648
+priv const HTTP_CHUNK: u64 = 65536
+
+priv struct TransferWatch {
+    ctx: pi.host.Context,
+    allowed: str,
+    reach: pi.files.Reach,
+}
+
+priv struct HttpBody {
+    length: u64 = 0,
+    received: u64 = 0,
+    chunked: bool = false,
+    decoder: http.ChunkedDecoder = http.ChunkedDecoder.new(),
+}
+
+priv linear struct Exchange {
+    uploads: Vec<pi.files.Upload> = [],
+    downloads: Vec<pi.files.Download> = [],
+    offset: u64 = 0,
+    remaining: u64 = 0,
+    body: HttpBody = HttpBody {},
+    watch: Option<TransferWatch> = .None,
+    checked: u64 = 0,
+}
+
+priv fn close_exchange(move e: Exchange) needs { std.sys.Fs } {
+    let Exchange { uploads, downloads, .. } = move e
+    Vec.drain_with<pi.files.Upload>(move uploads) { move file => file.cancel() }
+    Vec.drain_with<pi.files.Download>(move downloads) { move file => file.close() }
+}
+
+priv fn Exchange.allowed(mut e: Exchange, mut s: Server) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(w) = e.watch else { return true }
+    if e.checked == s.db.meta.seq { return true }
+    if !w.allowed.is_empty() && !((try s.world.allows_host(s.db, w.allowed)) is .Ok(true)) { return false }
+    let id = pi.text(w.ctx.principal, "signIn")
+    if !((try pi.signin.principal_of(mut s.db, id, pi.now())) is .Ok(.Some(_))) { return false }
+    let .Ok(next) = try pi.files.reach(s.world, s.db, w.ctx) else { return false }
+    if !w.reach.unchanged(next) { return false }
+    e.checked = s.db.meta.seq
+    true
+}
+
+priv fn framing(headers: Vec<(str, str)>) -> Result<HttpBody, u16> {
+    let length: Option<u64> = .None
+    let chunked = false
+    for (key, value) in headers {
+        if key == "content-length" {
+            if length.is_some() || chunked { return .Err(400) }
+            length = parse_digits(value)
+            if length.is_none() { return .Err(400) }
+        } else if key == "transfer-encoding" {
+            if length.is_some() || chunked || lower(value) != "chunked" { return .Err(400) }
+            chunked = true
+        }
+    }
+    let count = length ?? 0
+    if count > UPLOAD_MAX { return .Err(413) }
+    .Ok(HttpBody { length: count, chunked })
+}
+
+priv fn body_error(status: u16) -> Vec<u8> {
+    error_response(status, if status == 413 { "Payload Too Large" } else { "Bad Request" })
+}
+
+priv fn HttpBody.consume(mut b: HttpBody, data: [u8], mut decoded: std.bytes.Bytes) -> Result<bool, u16> {
+    if !b.chunked {
+        let n = pi.min(data.len, b.length - b.received)
+        decoded.push_bytes(data[0..n])
+        b.received += n
+        return .Ok(b.received == b.length)
+    }
+    try {
+        let _ = b.decoder.feed_bounded(data, mut decoded, UPLOAD_MAX - b.received)?
+    } catch {
+        http.BadReply { .. } => return .Err(400)
+        http.BodyTooLarge { .. } => return .Err(413)
+    }
+    b.received += decoded.len()
+    .Ok(b.decoder.is_done())
+}
+
+priv fn receive_upload(mut e: Exchange, mut s: Server, bytes: [u8]) -> Vec<u8> needs { std.sys.Fs } {
+    let decoded = std.bytes.Bytes.new()
+    let done = match e.body.consume(bytes, mut decoded) {
+        .Ok(end) => end
+        .Err(status) => return body_error(status)
+    }
+    if !decoded.is_empty() && (try e.uploads[0].append(decoded.view_of())) is .Err(err) {
+        return file_error_response(err)
+    }
+    if !done { return [] }
+    if move e.uploads.try_remove(0) is .Some(file) {
+        let path = file.target.clone()
+        let folder = file.folder.clone()
+        if (try file.finish()) is .Err(err) { return file_error_response(err) }
+        if e.watch is .Some(w) { landed(mut s, pi.text(w.ctx.params, "machine"), folder, path) }
+        return http_respond(200, "OK", [("Content-Type", "application/json")], std.bytes.of_str("{}"))
+    }
+    error_response(500, "Internal Server Error")
+}
+
+// A failed refresh cannot undo a completed rename. Each holder reads only through its own current access.
+priv fn landed(mut s: Server, machine: str, folder: str, path: str) needs { std.sys.Fs } {
+    for id in s.objects.keys() {
+        let .Some(ctx) = s.objects.get_view(id) else { continue }
+        if ctx.name != pi.files.FOLDER && ctx.name != pi.files.SHOWN { continue }
+        if !s.host.active(id) || pi.text(ctx.params, "machine") != machine { continue }
+        let expected = if ctx.name == pi.files.FOLDER { folder } else { path }
+        if pi.text(ctx.params, "path") != expected { continue }
+        let page = s.pages.lookup(ctx.identity) ?? Page { limit: pi.files.PAGE }
+        let .Ok(state) = try pi.files.view_of(s.world, s.db, ctx, page.limit) else { continue }
+        if s.views.get_view(id) is .Some(old) && pi.schema.equal(old, state) { continue }
+        if (try s.host.publish(id, state)).is_ok() { s.views.insert(id, state.clone()) }
+    }
+}
+
+priv fn read_next(mut e: Exchange, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    let .Ok(n) = try e.downloads[0].read(e.offset, pi.min(HTTP_CHUNK, e.remaining), mut out) else { return false }
+    e.offset += n
+    e.remaining -= n
+    n > 0
+}
+
+priv linear struct Pending {
+    fd: std.os.Fd,
+    deadline: u64,
+    exchange: Exchange = Exchange {},
+    input: std.bytes.Bytes = std.bytes.Bytes.new(),
+    output: std.bytes.Bytes = std.bytes.Bytes.new(),
+    sent: u64 = 0,
+    answering: bool = false,
+}
+
+priv enum HttpStep { Wait, Progress, Close, Upgrade(WsSocket) }
+
+priv fn close_pending(move p: Pending) needs { std.sys.Net, std.sys.Fs } {
+    let Pending { fd, exchange, .. } = move p
+    close_exchange(move exchange)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn Pending.answer(mut p: Pending, response: Vec<u8>) {
+    if response.is_empty() { return }
+    p.answering = true
+    p.output.push_bytes(response.view_of())
+}
+
+priv fn Pending.request(mut p: Pending, mut s: Server, port: u16, now: u64) -> HttpStep
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    let start = p.input.len()
+    match try std.sys.Net.recv_upto(p.fd, mut p.input, HTTP_CHUNK) {
+        .Ok(0) => { p.answer(body_error(400)); return .Progress }
+        .Ok(_) => p.deadline = now + 30000
+        .Err(e) => return if e.kind == .WouldBlock || e.kind == .TimedOut { .Wait } else { .Close }
+    }
+    if p.exchange.uploads.len_linear() != 0 {
+        let response = receive_upload(mut p.exchange, mut s, p.input.view_of())
+        p.input.clear()
+        p.answer(response)
+        return .Progress
+    }
+    if head_end(p.input.view_of(), start).is_none() && p.input.len() < MAX_HTTP_HEAD { return .Progress }
+    let .Some(req) = parse_request(p.input.view_of()) else { p.answer(body_error(400)); return .Progress }
+    p.input.clear()
+    if req.path == "/chord" || req.path.starts_with(pi.terminals.ATTACH_PATH) {
+        match upgrade(mut s, req, port, now, pi.now()) {
+            .Ok(pair) => {
+                let offered = find_header(req.headers, "sec-websocket-protocol")
+                let protocol = if has_token(offered, "pi-roam") { "Sec-WebSocket-Protocol: pi-roam\r\n" } else { "" }
+                let socket = pair.0
+                socket.output.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${pair.1}\r\n$protocol\r\n")
+                return .Upgrade(move socket)
+            }
+            .Err(status) => {
+                let reason = match status {
+                    401 => "Unauthorized", 403 => "Forbidden", 426 => "Upgrade Required", 404 => "Not Found", _ => "Bad Request"
+                }
+                p.answer(error_response(status, reason))
+            }
+        }
+    } else {
+        let response = serve_http(mut s, mut p.exchange, req, pi.now(), port)
+        p.answer(response)
+        if !p.answering && lower(find_header(req.headers, "expect")) == "100-continue" {
+            p.output.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+        }
+    }
+    .Progress
+}
+
+priv fn advance_http(mut p: Pending, mut s: Server, port: u16, now: u64) -> HttpStep
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    if now >= p.deadline { return .Close }
+    if !p.exchange.allowed(mut s) {
+        if p.answering { return .Close }
+        p.answer(error_response(403, "Forbidden"))
+        p.exchange.watch = .None
+    }
+    if !p.answering && p.output.is_empty() {
+        let step = p.request(mut s, port, now)
+        if !(step is .Progress) || p.output.is_empty() { return step }
+    }
+    if p.output.is_empty() && !read_next(mut p.exchange, mut p.output) { return .Close }
+    match try std.sys.Net.send_from(p.fd, p.output, p.sent) {
+        .Ok(0) => return .Close
+        .Ok(n) => { p.sent += n; p.deadline = now + 30000 }
+        .Err(e) => return if e.kind == .WouldBlock || e.kind == .TimedOut { .Wait } else { .Close }
+    }
+    if p.sent == p.output.len() {
+        p.sent = 0
+        p.output.clear()
+        if p.answering && p.exchange.remaining == 0 { return .Close }
+    }
+    .Progress
+}

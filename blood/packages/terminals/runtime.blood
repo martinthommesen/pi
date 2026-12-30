@@ -6,8 +6,6 @@ pub const MAX_CAPTURE_SCROLLBACK: u64 = 5000
 
 priv fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000000).to_u64() }
 
-priv fn now_ns() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64() }
-
 priv linear struct Terminal {
     id: str,
     session: str,
@@ -19,11 +17,16 @@ priv linear struct Terminal {
     child: pty.Pty,
     screen: vt.Terminal,
     ring: Ring,
+    input: std.bytes.Bytes = std.bytes.Bytes.new(),
+    written: u64 = 0,
+    input_closed: bool = false,
+    drives: Drives = Drives {},
     ended: bool = false,
+    recorded: bool = false,
     ended_at: u64 = 0,
     exit_code: Option<u64> = .None,
     output_at: u64 = 0,
-    last_output_ns: u64 = 0,
+    output_pending: bool = false,
 }
 
 pub linear struct Host {
@@ -74,11 +77,22 @@ pub fn Host.open(mut h: Host, id: str, session: str, number: u64, name: str, loc
         .Ok(c) => move c
         .Err(e) => fail pi.host.error("unavailable", "terminals: cannot start shell: ${e.kind.message()}")
     }
-    let screen = vt.Terminal.new(rows, cols)
+    if !(std.os.target() is .Windows) && child.wait_handle().as_raw_fd() is .Some(fd) {
+        if (try std.os.fcntl_nonblocking(fd, true)).is_err() {
+            let _ = child.kill_and_close()
+            fail pi.host.error("unavailable", "terminals: cannot configure terminal input")
+        }
+    }
+    let palette = terminal_palette(DEFAULT_PAGE)
+    let screen = vt.Terminal.with_config(vt.Config {
+        size: vt.GridSize { rows, cols }, scrollback: .Lines(10000),
+        color_scheme: palette.scheme,
+    })
+    apply_palette(mut screen, palette)
     h.terminals.push_linear(Terminal {
         id: id.clone(), session: session.clone(), number, name: name.clone(), location: location.clone(),
         opener: opener.clone(), opened_at, child: move child, screen,
-        ring: Ring {}, output_at: opened_at,
+        ring: Ring {},
     })
 }
 
@@ -116,39 +130,82 @@ pub fn Host.session_of(h: Host, id: str) -> str {
 
 pub fn Host.count(h: Host) -> u64 { h.terminals.len_linear() }
 
-pub fn Host.poll(mut h: Host, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
+pub fn Host.poll(mut h: Host, now: u64) needs { pty.PtySys, std.os.Libc } {
     for i in 0..h.terminals.len_linear() { pump(mut h.terminals[i], now) }
 }
 
-priv fn pump(mut t: Terminal, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
+/// An agent can observe the exit inside wait(), before the next server tick.
+pub fn Host.record_exits(mut h: Host, mut db: pi.store.Store) needs { std.sys.Fs } fails { pi.core.Error } {
+    for i in 0..h.terminals.len_linear() {
+        let t = h.terminals[i]
+        if !t.ended || t.recorded { continue }
+        set_ended(mut db, t.session, t.id, t.ended_at, t.exit_code)?
+        h.terminals[i].recorded = true
+    }
+}
+
+// A program may stop reading while it is printing. Keep input ordered and let the next poll retry.
+priv fn flush_input(mut t: Terminal) needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    if t.written == t.input.len() { return }
+    let end = pi.min(t.input.len(), t.written + 16384)
+    match try t.child.write_some(t.input.view_range(t.written, end)) {
+        .Ok(n) => t.written += n
+        .Err(e) => if e.kind != .WouldBlock {
+            t.input.clear()
+            t.written = 0
+            t.input_closed = true
+            fail e
+        }
+    }
+    if t.written == t.input.len() { t.input.clear(); t.written = 0 }
+}
+
+priv fn queue_input(mut t: Terminal, bytes: [u8]) -> bool {
+    if t.input_closed || t.input.len() - t.written + bytes.len > pi.env.MAX_FRAME { return false }
+    if t.written >= 65536 { t.input.consume(t.written); t.written = 0 }
+    t.input.push_bytes(bytes)
+    true
+}
+
+priv fn pump(mut t: Terminal, now: u64) needs { pty.PtySys, std.os.Libc } {
+    if t.ended { return }
+    if (try flush_input(mut t)).is_err() { t.input_closed = true }
     let data = std.bytes.Bytes.new()
-    match try t.child.read_within(mut data, std.time.Duration { ns: 0 }) {
-        .Ok(_) => ()
-        .Err(_) => ()
+    if (try t.child.read_within(mut data, std.time.Duration { ns: 0 })) is .Err(e) &&
+        e.kind != .TimedOut && e.kind != .WouldBlock {
+        t.ended = true
+        t.ended_at = now
+        return
     }
     if !data.is_empty() {
         let bytes = data.view_of()
         t.screen.feed(bytes)
         t.ring.append(bytes)
-        let ns = now_ns()
-        if ns - t.last_output_ns >= 1000000000 {
-            t.output_at = now
-            t.last_output_ns = ns
-        }
+        t.output_pending = true
     }
-    if !t.ended {
-        if t.child.try_wait() is .Some(status) {
-            t.ended = true
-            t.ended_at = now
-            if status.code() is .Some(code) { t.exit_code = .Some(code.to_u64()) }
-        }
+    let events = Vec.new<vt.Event>()
+    t.screen.drain_events(mut events)
+    for event in events {
+        if event is .Reply(reply) { let _ = queue_input(mut t, reply.view_of()) }
+    }
+    if t.output_pending && (now >= t.output_at + 1000 || t.child.is_eof()) {
+        t.output_at = now
+        t.output_pending = false
+    }
+    // A child can exit before its last bytes have been read, especially through ConPTY.
+    if t.child.is_eof() && t.child.try_wait() is .Some(status) {
+        t.ended = true
+        t.ended_at = now
+        if status.code() is .Some(code) { t.exit_code = .Some(code.to_u64()) }
     }
 }
 
 pub fn Host.write(mut h: Host, id: str, bytes: [u8]) needs { pty.PtySys, std.os.Libc } fails { pi.core.Error } {
     let .Some(i) = index(h, id) else { fail pi.host.error("invalid/args", "terminals: no such window") }
     if h.terminals[i].ended { fail pi.host.error("invalid/args", "terminals: the program in this window has ended") }
-    match try h.terminals[i].child.write_all(bytes) {
+    if h.terminals[i].input_closed { fail pi.host.error("unavailable", "terminals: input closed") }
+    if !queue_input(mut h.terminals[i], bytes) { fail pi.host.error("unavailable", "terminals: input queue is full") }
+    match try flush_input(mut h.terminals[i]) {
         .Ok(_) => ()
         .Err(e) => fail pi.host.error("unavailable", "terminals: cannot write: ${e.kind.message()}")
     }
@@ -156,6 +213,7 @@ pub fn Host.write(mut h: Host, id: str, bytes: [u8]) needs { pty.PtySys, std.os.
 
 pub fn Host.resize(mut h: Host, id: str, cols: u64, rows: u64) needs { pty.PtySys, std.os.Libc } fails { pi.core.Error } {
     let .Some(i) = index(h, id) else { fail pi.host.error("invalid/args", "terminals: no such window") }
+    if h.terminals[i].ended || (h.terminals[i].screen.rows() == rows && h.terminals[i].screen.cols() == cols) { return }
     match try h.terminals[i].child.resize(pty.WinSize.new(rows.to_u16(), cols.to_u16())) {
         .Ok(_) => ()
         .Err(e) => fail pi.host.error("unavailable", "terminals: cannot resize: ${e.kind.message()}")
@@ -183,7 +241,7 @@ pub fn Host.type_keys(mut h: Host, id: str, keys: Vec<str>) needs { pty.PtySys, 
             let encoded = h.terminals[i].screen.encode_key(event, .Both)
             pending.push_bytes(encoded.view_of())
             if encoded.len() == 1 && encoded.byte(0) == 27 && at + 1 < keys.len() {
-                if (try h.terminals[i].child.write_all(pending.view_of())).is_err() { fail pi.host.error("unavailable", "terminals: cannot write") }
+                h.write(id, pending.view_of())?
                 pending.clear()
                 std.sys.Clock.sleep(std.time.millis(100))
             }
@@ -191,9 +249,7 @@ pub fn Host.type_keys(mut h: Host, id: str, keys: Vec<str>) needs { pty.PtySys, 
             pending.push_str(key)
         }
     }
-    if !pending.is_empty() {
-        if (try h.terminals[i].child.write_all(pending.view_of())).is_err() { fail pi.host.error("unavailable", "terminals: cannot write") }
-    }
+    if !pending.is_empty() { h.write(id, pending.view_of())? }
 }
 
 pub fn Host.capture(h: Host, id: str, scrollback: u64) -> str {
@@ -214,11 +270,25 @@ pub fn Host.since(h: Host, id: str, from: u64) -> (str, bool, u64, u64) {
     let (bytes, skipped) = t.ring.since(from)
     let plain = plain_text(std.text.from_utf8_lossy(bytes.view_of()))
     let screen = !t.ended && t.screen.is_alt_screen()
-    let output = if screen { capture(h, id, 0) } else {
-        let text = plain.clone()
-        if text.len > OUTPUT_CHARS { text[text.len - OUTPUT_CHARS..text.len].clone() } else { text }
+    let (output, cut) = output_tail(move plain)
+    (if screen { capture(h, id, 0) } else { output }, screen, skipped + cut, t.ring.end)
+}
+
+// The worker counts the omitted plain-text prefix in JavaScript string units, on top of lost ring bytes.
+priv fn output_tail(move text: str) -> (str, u64) {
+    if text.len <= OUTPUT_CHARS { return (text, 0) }
+    let units = pi.utf16_length(text)
+    if units <= OUTPUT_CHARS { return (text, 0) }
+    let cut = units - OUTPUT_CHARS
+    let at = 0u64
+    let removed = 0u64
+    while removed < cut {
+        let size = std.text.scalar_len(text.byte(at))
+        removed += if size == 4 { 2u64 } else { 1u64 }
+        at += size
     }
-    (output, screen, skipped, t.ring.end)
+    let prefix = if removed > cut { "�" } else { "" }
+    ("$prefix${text[at..text.len]}", cut)
 }
 
 pub fn Host.wait(mut h: Host, id: str, from: u64, wait: std.json.Value) -> str

@@ -1,0 +1,309 @@
+// Palette parity and terminal tests: the palette agrees with the original `terminalPalette` for light, dark,
+// weak-foreground and mid-gray pages (all 16 ANSI slots, selection, foreground and scheme), and applying it to a
+// Blood `vt.Terminal` answers OSC colour queries, keeps program overrides, and reports mode 2031 changes.
+namespace pi.terminals
+
+priv fn want(
+    scheme: vt.ColorScheme,
+    foreground: u32,
+    background: u32,
+    selection: u32,
+    ansi: [u32; 16],
+) -> TerminalPalette {
+    TerminalPalette { scheme, foreground, background, cursor: foreground, selection, ansi }
+}
+
+priv fn check(foreground: u32, background: u32, expected: TerminalPalette) {
+    let got = terminal_palette(PageColors { foreground, background })
+    assert got.scheme == expected.scheme
+    assert got.foreground == expected.foreground
+    assert got.background == expected.background
+    assert got.cursor == expected.cursor
+    assert got.selection == expected.selection
+    for slot in 0..16u64 {
+        assert got.ansi[slot] == expected.ansi[slot]
+    }
+}
+
+priv fn drain_events(mut screen: vt.Terminal) -> Vec<vt.Event> {
+    let events = Vec.new<vt.Event>()
+    screen.drain_events(mut events)
+    events
+}
+
+priv fn replies(mut screen: vt.Terminal) -> Vec<str> {
+    let events = drain_events(mut screen)
+    let out = Vec.new<str>()
+    for ev in move events {
+        match ev {
+            .Reply(bytes) => out.push(bytes.to_str() ?? ""),
+            _ => ()
+        }
+    }
+    out
+}
+
+priv fn expect_reply(mut screen: vt.Terminal, expected: str) {
+    let got = replies(mut screen)
+    assert got.len() == 1u64 && got[0u64] == expected
+}
+
+priv fn expect_silent(mut screen: vt.Terminal) {
+    assert replies(mut screen).is_empty()
+}
+
+test "terminal_palette matches the original for light, dark, weak-foreground and mid-gray pages" {
+    // Pins computed by the original TypeScript `terminalPalette` (`terminal-palette.ts`).
+    // LIGHT
+    check(0x111111u32, 0xeae6e3u32, want(.Light, 0x111111u32, 0xeae6e3u32, 0xc7d9e3u32, [
+        0x2e3233u32, 0xca253du32, 0x34825bu32, 0x916900u32,
+        0x307a9bu32, 0x785db8u32, 0x297e85u32, 0x889297u32,
+        0x697278u32, 0x9c2834u32, 0x2d6649u32, 0x725307u32,
+        0x2a607au32, 0x5f4992u32, 0x256469u32, 0xcfd2d4u32
+    ]))
+    // DARK
+    check(0xf6f6f6u32, 0x141a17u32, want(.Dark, 0xf6f6f6u32, 0x141a17u32, 0x1e313bu32, [
+        0x42474au32, 0xec656bu32, 0x55ab7eu32, 0xc08e12u32,
+        0x55a1c7u32, 0x9c89d4u32, 0x48a7afu32, 0xa4abafu32,
+        0x707a80u32, 0xe98c8cu32, 0x72bd94u32, 0xd5a02cu32,
+        0x75b3d3u32, 0xada0d8u32, 0x67b9c0u32, 0xdcdedfu32
+    ]))
+    // DEFAULT_PAGE
+    check(0xe6e6e6u32, 0x141414u32, want(.Dark, 0xe6e6e6u32, 0x141414u32, 0x1d2f38u32, [
+        0x404648u32, 0xec6369u32, 0x54ab7du32, 0xbf8d11u32,
+        0x53a1c6u32, 0x9b88d3u32, 0x47a7aeu32, 0xa3aaafu32,
+        0x6f797fu32, 0xe98a8au32, 0x71bc93u32, 0xd49f2bu32,
+        0x74b3d3u32, 0xac9fd8u32, 0x66b9bfu32, 0xdbdddeu32
+    ]))
+    // WHITE
+    check(0x333333u32, 0xffffffu32, want(.Light, 0x333333u32, 0xffffffu32, 0xedf1f3u32, [
+        0x51585cu32, 0xec535eu32, 0x4ba476u32, 0xb7860au32,
+        0x4a9ac0u32, 0x9580d1u32, 0x3fa0a7u32, 0xa7aeb2u32,
+        0x879197u32, 0xda2b43u32, 0x398d63u32, 0x9d7200u32,
+        0x3584a8u32, 0x8166c3u32, 0x2d8990u32, 0xecededu32
+    ]))
+    // WEAK_WHITE
+    check(0x9a9a9au32, 0xffffffu32, want(.Light, 0x666666u32, 0xffffffu32, 0xedf1f3u32, [
+        0x51585cu32, 0xec535eu32, 0x4ba476u32, 0xb7860au32,
+        0x4a9ac0u32, 0x9580d1u32, 0x3fa0a7u32, 0xa7aeb2u32,
+        0x879197u32, 0xda2b43u32, 0x398d63u32, 0x9d7200u32,
+        0x3584a8u32, 0x8166c3u32, 0x2d8990u32, 0xecededu32
+    ]))
+    // WEAK_DARK
+    check(0x707878u32, 0x141a17u32, want(.Dark, 0xacb2b2u32, 0x141a17u32, 0x1e313bu32, [
+        0x42474au32, 0xec656bu32, 0x55ab7eu32, 0xc08e12u32,
+        0x55a1c7u32, 0x9c89d4u32, 0x48a7afu32, 0xa4abafu32,
+        0x707a80u32, 0xe98c8cu32, 0x72bd94u32, 0xd5a02cu32,
+        0x75b3d3u32, 0xada0d8u32, 0x67b9c0u32, 0xdcdedfu32
+    ]))
+    // WEAK_LIGHT
+    check(0x6a5040u32, 0xeae6e3u32, want(.Light, 0x4d3c32u32, 0xeae6e3u32, 0xc7d9e3u32, [
+        0x2e3233u32, 0xca253du32, 0x34825bu32, 0x916900u32,
+        0x307a9bu32, 0x785db8u32, 0x297e85u32, 0x889297u32,
+        0x697278u32, 0x9c2834u32, 0x2d6649u32, 0x725307u32,
+        0x2a607au32, 0x5f4992u32, 0x256469u32, 0xcfd2d4u32
+    ]))
+    // MID_GRAY_LIGHT
+    check(0xffffffu32, 0x808080u32, want(.Light, 0x000000u32, 0x808080u32, 0x317c9eu32, [
+        0x000000u32, 0x000000u32, 0x000000u32, 0x000000u32,
+        0x000000u32, 0x000000u32, 0x000000u32, 0x000000u32,
+        0x000000u32, 0x000000u32, 0x000000u32, 0x000000u32,
+        0x000000u32, 0x000000u32, 0x000000u32, 0x60696eu32
+    ]))
+    // MID_GRAY_DARK
+    check(0x333333u32, 0x777777u32, want(.Light, 0x000000u32, 0x777777u32, 0x317c9eu32, [
+        0x000000u32, 0x000000u32, 0x000000u32, 0x000000u32,
+        0x000000u32, 0x000000u32, 0x000000u32, 0x000000u32,
+        0x000000u32, 0x000000u32, 0x000000u32, 0x000000u32,
+        0x000000u32, 0x000000u32, 0x000000u32, 0x575f64u32
+    ]))
+    // TINTED_DARK
+    check(0xffd0d0u32, 0x2b1a1au32, want(.Dark, 0xffd0d0u32, 0x2b1a1au32, 0x1f3540u32, [
+        0x444a4du32, 0xec696eu32, 0x57ad80u32, 0xc28f14u32,
+        0x57a3c8u32, 0x9e8bd4u32, 0x4ba9b1u32, 0xa5adb1u32,
+        0x727c82u32, 0xe98e8fu32, 0x75be96u32, 0xd6a22fu32,
+        0x78b5d4u32, 0xafa2d9u32, 0x6abbc1u32, 0xdddfe0u32
+    ]))
+    // TINTED_LIGHT
+    check(0x302010u32, 0xf5efe0u32, want(.Light, 0x302010u32, 0xf5efe0u32, 0xd4e0e7u32, [
+        0x3b4042u32, 0xdb2b44u32, 0x3a8e64u32, 0x9e7300u32,
+        0x3684a9u32, 0x8267c4u32, 0x2e8a91u32, 0x929ba0u32,
+        0x737d82u32, 0xb42538u32, 0x307452u32, 0x825e03u32,
+        0x2c6d8bu32, 0x6c52a7u32, 0x267177u32, 0xd9dbdcu32
+    ]))
+    // BLACK_BLACK
+    check(0x000000u32, 0x000000u32, want(.Dark, 0xafafafu32, 0x000000u32, 0x1d2e37u32, [
+        0x414649u32, 0xec6067u32, 0x52a97cu32, 0xbd8c10u32,
+        0x529fc5u32, 0x9a86d3u32, 0x46a5adu32, 0xa1a9adu32,
+        0x6f787eu32, 0xea8788u32, 0x6ebb91u32, 0xd39e28u32,
+        0x71b1d2u32, 0xab9dd8u32, 0x63b7beu32, 0xdadcddu32
+    ]))
+    // WHITE_WHITE
+    check(0xffffffu32, 0xffffffu32, want(.Light, 0x666666u32, 0xffffffu32, 0xedf1f3u32, [
+        0x51585cu32, 0xec535eu32, 0x4ba476u32, 0xb7860au32,
+        0x4a9ac0u32, 0x9580d1u32, 0x3fa0a7u32, 0xa7aeb2u32,
+        0x879197u32, 0xda2b43u32, 0x398d63u32, 0x9d7200u32,
+        0x3584a8u32, 0x8166c3u32, 0x2d8990u32, 0xecededu32
+    ]))
+    // BLACK_WHITE
+    check(0xffffffu32, 0x000000u32, want(.Dark, 0xffffffu32, 0x000000u32, 0x1d2e37u32, [
+        0x414649u32, 0xec6067u32, 0x52a97cu32, 0xbd8c10u32,
+        0x529fc5u32, 0x9a86d3u32, 0x46a5adu32, 0xa1a9adu32,
+        0x6f787eu32, 0xea8788u32, 0x6ebb91u32, 0xd39e28u32,
+        0x71b1d2u32, 0xab9dd8u32, 0x63b7beu32, 0xdadcddu32
+    ]))
+    // WHITE_BLACK
+    check(0x000000u32, 0xffffffu32, want(.Light, 0x000000u32, 0xffffffu32, 0xedf1f3u32, [
+        0x51585cu32, 0xec535eu32, 0x4ba476u32, 0xb7860au32,
+        0x4a9ac0u32, 0x9580d1u32, 0x3fa0a7u32, 0xa7aeb2u32,
+        0x879197u32, 0xda2b43u32, 0x398d63u32, 0x9d7200u32,
+        0x3584a8u32, 0x8166c3u32, 0x2d8990u32, 0xecededu32
+    ]))
+    // NEAR_MID
+    check(0x808080u32, 0x7a7a7au32, want(.Light, 0x000000u32, 0x7a7a7au32, 0x317c9eu32, [
+        0x000000u32, 0x000000u32, 0x000000u32, 0x000000u32,
+        0x000000u32, 0x000000u32, 0x000000u32, 0x000000u32,
+        0x000000u32, 0x000000u32, 0x000000u32, 0x000000u32,
+        0x000000u32, 0x000000u32, 0x000000u32, 0x5a6267u32
+    ]))
+}
+
+test "the scheme follows the background, whatever the page's foreground" {
+    assert terminal_palette(PageColors { background: 0xfafafau32, foreground: 0x202020u32 }).scheme == .Light
+    assert terminal_palette(PageColors { background: 0x202020u32, foreground: 0xfafafau32 }).scheme == .Dark
+    assert terminal_palette(PageColors { background: 0x202020u32, foreground: 0x202020u32 }).scheme == .Dark
+    assert terminal_palette(PageColors { background: 0xfafafau32, foreground: 0xfafafau32 }).scheme == .Light
+}
+
+test "terminal_palette is deterministic" {
+    let first = terminal_palette(PageColors { background: 0xeae6e3u32, foreground: 0x111111u32 })
+    let _ = terminal_palette(PageColors { background: 0x141a17u32, foreground: 0xf6f6f6u32 })
+    let again = terminal_palette(PageColors { background: 0xeae6e3u32, foreground: 0x111111u32 })
+    assert first == again
+}
+
+test "apply_palette sets the terminal's colours and answers OSC 4 and 10-12 queries from them" {
+    let t = vt.Terminal.new(2u64, 20u64)
+    let palette = terminal_palette(PageColors { background: 0x141a17u32, foreground: 0xf6f6f6u32 })
+    apply_palette(mut t, palette)
+    assert t.modes().color_scheme == .Dark
+    assert t.palette_color(.Foreground) == vt.Rgb.new(0xf6u8, 0xf6u8, 0xf6u8)
+    assert t.palette_color(.Background) == vt.Rgb.new(0x14u8, 0x1au8, 0x17u8)
+    assert t.palette_color(.Cursor) == vt.Rgb.new(0xf6u8, 0xf6u8, 0xf6u8)
+    for slot in 0..16u64 {
+        let color = palette.ansi[slot]
+        let expected = vt.Rgb.new(((color >> 16u32) & 0xFFu32).to_u8(), ((color >> 8u32) & 0xFFu32).to_u8(), (color & 0xFFu32).to_u8())
+        assert t.palette_color(.Palette(slot.to_u8())) == expected
+    }
+    t.feed_str("\x1b[31mR\x1b[91mB\x1b[37mW\x1b]4;1;?\x07\x1b]10;?\x07")
+    let got = replies(mut t)
+    assert got.len() == 2u64
+    assert got[0u64] == "\x1b]4;1;rgb:ecec/6565/6b6b\x07"
+    assert got[1u64] == "\x1b]10;rgb:f6f6/f6f6/f6f6\x07"
+    assert t.style_at(0u64, 0u64).fg() == vt.Color.Indexed(1u8)
+    assert t.style_at(0u64, 1u64).fg() == vt.Color.Indexed(9u8)
+    assert t.style_at(0u64, 2u64).fg() == vt.Color.Indexed(7u8)
+
+    t.feed_str("\x1b]11;?\x1b\\\x1b]12;?\x07\x1b]4;0;?;2;?\x07")
+    let more = replies(mut t)
+    assert more.len() == 3u64
+    assert more[0u64] == "\x1b]11;rgb:1414/1a1a/1717\x1b\\"
+    assert more[1u64] == "\x1b]12;rgb:f6f6/f6f6/f6f6\x07"
+    assert more[2u64] == "\x1b]4;0;rgb:4242/4747/4a4a\x07\x1b]4;2;rgb:5555/abab/7e7e\x07"
+
+    let light = terminal_palette(PageColors { background: 0xeae6e3u32, foreground: 0x111111u32 })
+    apply_palette(mut t, light)
+    t.feed_str("\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07")
+    let lit = replies(mut t)
+    assert lit.len() == 3u64
+    assert lit[0u64] == "\x1b]10;rgb:1111/1111/1111\x07"
+    assert lit[1u64] == "\x1b]11;rgb:eaea/e6e6/e3e3\x07"
+    assert lit[2u64] == "\x1b]12;rgb:1111/1111/1111\x07"
+}
+
+test "apply_palette keeps program OSC overrides and OSC 104/110 reset to the new base palette" {
+    let t = vt.Terminal.new(2u64, 20u64)
+    let dark = terminal_palette(PageColors { background: 0x141a17u32, foreground: 0xf6f6f6u32 })
+    apply_palette(mut t, dark)
+    t.feed_str("\x1b]4;1;#ff0000\x07\x1b]10;#ffffff\x07")
+    let changed = drain_events(mut t)
+    assert changed.len() == 2u64
+
+    let other = terminal_palette(PageColors { background: 0x141a17u32, foreground: 0xf6f6f6u32 })
+    apply_palette(mut t, other)
+    assert t.palette_color(.Palette(1u8)) == vt.Rgb.new(0xffu8, 0x00u8, 0x00u8)
+    assert t.palette_color(.Foreground) == vt.Rgb.new(0xffu8, 0xffu8, 0xffu8)
+
+    t.feed_str("\x1b]104;1\x07\x1b]110\x07")
+    let reset = drain_events(mut t)
+    assert reset.len() == 2u64
+    assert t.palette_color(.Palette(1u8)) == vt.Rgb.new(0xecu8, 0x65u8, 0x6bu8)
+    assert t.palette_color(.Foreground) == vt.Rgb.new(0xf6u8, 0xf6u8, 0xf6u8)
+}
+
+test "mode 2031 hears a scheme change as a queued reply, once, and only while enabled" {
+    let t = vt.Terminal.new(2u64, 20u64)
+    let dark = terminal_palette(PageColors { background: 0x141a17u32, foreground: 0xf6f6f6u32 })
+    let light = terminal_palette(PageColors { background: 0xeae6e3u32, foreground: 0x111111u32 })
+    let white = terminal_palette(PageColors { background: 0xffffffu32, foreground: 0x333333u32 })
+    apply_palette(mut t, dark)
+    expect_silent(mut t)
+
+    t.feed_str("\x1b[?2031h")
+    expect_silent(mut t)
+    apply_palette(mut t, light)
+    assert t.modes().color_scheme == .Light
+    expect_reply(mut t, "\x1b[?997;2n")
+
+    // Same scheme, different colours: no report.
+    apply_palette(mut t, white)
+    expect_silent(mut t)
+    assert t.palette_color(.Foreground) == vt.Rgb.new(0x33u8, 0x33u8, 0x33u8)
+
+    apply_palette(mut t, dark)
+    assert t.modes().color_scheme == .Dark
+    expect_reply(mut t, "\x1b[?997;1n")
+
+    // Querying the scheme reports the current one without changing it.
+    t.feed_str("\x1b[?996n")
+    expect_reply(mut t, "\x1b[?997;1n")
+    expect_silent(mut t)
+}
+
+test "a scheme change with mode 2031 off is silent; enabling it later reports only the next change" {
+    let t = vt.Terminal.new(2u64, 20u64)
+    let dark = terminal_palette(PageColors { background: 0x141a17u32, foreground: 0xf6f6f6u32 })
+    let light = terminal_palette(PageColors { background: 0xeae6e3u32, foreground: 0x111111u32 })
+    apply_palette(mut t, light)
+    assert t.modes().color_scheme == .Light
+    expect_silent(mut t)
+    t.feed_str("\x1b[?996n")
+    expect_reply(mut t, "\x1b[?997;2n")
+
+    t.feed_str("\x1b[?2031h")
+    expect_silent(mut t)
+    apply_palette(mut t, light)
+    expect_silent(mut t)
+    apply_palette(mut t, dark)
+    expect_reply(mut t, "\x1b[?997;1n")
+}
+
+test "default page setup starts dark with the original default colours and is silent" {
+    let palette = terminal_palette(DEFAULT_PAGE)
+    assert palette.scheme == .Dark
+    assert palette.foreground == 0xe6e6e6u32 && palette.background == 0x141414u32
+    assert palette.cursor == 0xe6e6e6u32 && palette.selection == 0x1d2f38u32
+    let t = vt.Terminal.with_config(vt.Config {
+        size: vt.GridSize { rows: 2u64, cols: 20u64 },
+        scrollback: .Lines(10u64),
+        color_scheme: palette.scheme,
+    })
+    apply_palette(mut t, palette)
+    t.feed_str("\x1b[?2031h")
+    expect_silent(mut t)
+    t.feed_str("\x1b]10;?\x07\x1b]11;?\x07")
+    let got = replies(mut t)
+    assert got.len() == 2u64
+    assert got[0u64] == "\x1b]10;rgb:e6e6/e6e6/e6e6\x07"
+    assert got[1u64] == "\x1b]11;rgb:1414/1414/1414\x07"
+}
