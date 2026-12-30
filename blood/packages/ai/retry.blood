@@ -1,0 +1,75 @@
+// Provider errors also arrive inside successful HTTP streams. Apply the same exclusions before
+// considering either the status from the transport or the message relayed by a proxy.
+namespace pi.ai
+
+priv fn provider_limit(text: str) -> bool {
+    for phrase in [
+        "gousagelimiterror", "freeusagelimiterror", "monthly usage limit reached", "available balance",
+        "insufficient_quota", "out of budget", "quota exceeded", "billing",
+        "subscription_sharing_usage_limit_exceeded", "subscription_sharing_workplace_individual_usage_limit_exceeded",
+        "monthly google ai ultra allowance reached", "is not available on the google ai ultra plan",
+    ] { if text.contains(phrase) { return true } }
+    if !text.contains("1308") && !text.contains("reached ") { return false }
+    let .Ok(re) = try regex.Matcher.compile(
+        r#""code"\s*:\s*"?1308(?:[^0-9]|$)|reached (?:your monthly|today's) .*?(?:allowance|limit)"#, budget: .Runtime,
+    ) else { return false }
+    regex.is_match(re, text)
+}
+
+/// Match Pi's provider and network failures, including statuses separated from request IDs and byte counts.
+pub fn retryable_error(message: str, code: str = "") -> bool {
+    let text = std.text.ascii_lower_str(message)
+    if provider_limit(text) { return false }
+    match code {
+        "408" | "409" | "425" | "429" | "500" | "502" | "503" | "504" | "520" | "524" | "525" | "529" |
+        "ECONNREFUSED" | "ECONNABORTED" | "ECONNRESET" | "ETIMEDOUT" | "ENOTFOUND" | "EAI_AGAIN" | "EPIPE" => return true
+        _ => ()
+    }
+    if text.is_empty() { return false }
+    if text.starts_with("throttling error:") { return true }
+    for phrase in [
+        "overloaded", "server_busy", "servers are currently busy", "currently experiencing high demand",
+        "model is at capacity", "admission ceiling", "too many requests", "rate increased too quickly",
+        "exceeded request buffer limit while retrying upstream", "unable to forward upstream",
+        "upstream_stream_read_error", "stream was interrupted", "other side closed", "fetch failed",
+        "getaddrinfo", "connection reset by peer", "enotfound", "eai_again", "reset before headers",
+        "socket hang up", "socket connection was closed", "timeout", "terminated", "schema_enforcement_failed",
+        "ended without", "stream ended before message_stop", "stream ended before a terminal response event",
+        "http2 request did not get a response", "provider finish_reason: error", "provider stopped with: error",
+        "provider stopped with: malformed_response", "returned an empty response",
+        "stopped before completing the response", "stream disconnected before completion",
+        "cut short after the reply had begun", "ended the response before it was complete",
+        "connection to the provider was reset", "reported a failure while generating the response",
+        "pending stream has been canceled", "retry delay", "you can retry your request", "try your request again",
+        "please retry your request", "repeat the request later", "resourceexhausted",
+        "subscription_sharing_usage_unavailable", "subscription_sharing_user_unavailable",
+    ] { if text.contains(phrase) { return true } }
+    let patterns: Vec<str> = [
+        r"(?:^|[^a-z0-9])(?:429|500|502|503|504|520|524|525)(?:[^a-z0-9]|$)",
+        r"(?:^|[^a-z0-9_])(?:econnreset|econnaborted|econnrefused|etimedout|epipe)(?:[^a-z0-9_]|$)",
+        r"rate.?limit|service.?(?:is.?)?(?:temporarily.?)?unavailable|provider.?(?:is.?)?temporarily.?unavailable",
+        r"(?:server|internal|network).?error|provider.?returned.?(?:an.?)?error",
+        r#""type"\s*:\s*"api_error""#,
+        r"upstream.?(?:request.?failed|sse.?stream.?failed|connect)|http/?2 stream failed",
+        r"connection.?(?:error|refused|lost|closed)|request to \S+ failed, reason:|timed? out",
+        r"websocket.?(?:closed|error|connection.?limit.?reached)",
+    ]
+    let .Ok(re) = try regex.Matcher.compile(std.text.join(patterns, "|"), budget: .Runtime) else { return false }
+    regex.is_match(re, text)
+}
+
+/// Classify a completed assistant message independently of the caller's retry budget.
+pub fn retryable_assistant_error(message: std.json.Value) -> bool {
+    pi.text(message, "stopReason") == "error" && retryable_error(pi.text(message, "errorMessage"))
+}
+
+/// Compute the delay for a one-based attempt without overflowing on a large attempt or delay.
+pub fn retry_delay_ms(base: u64, attempt: u64, limit: u64 = 60000) -> u64 {
+    let delay = pi.min(base, limit)
+    if delay == 0 { return 0 }
+    for _ in 1..pi.min(attempt, 65) {
+        if delay > limit / 2 { return limit }
+        delay *= 2
+    }
+    delay
+}

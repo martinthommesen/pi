@@ -1,0 +1,38 @@
+// Regression cases from the original Pi provider classifier, including codes embedded in unrelated strings.
+namespace pi.ai
+
+test "provider errors distinguish rate and network failures from permanent limits" {
+    for message in [
+        "The service is temporarily unavailable.", "The provider is temporarily unavailable.",
+        "ServiceUnavailableException", "provider returned an error", "OpenAI (429)", "525: handshake failed",
+        "read ECONNRESET", "ETIMEDOUT", "connect ECONNABORTED 127.0.0.1", "write EPIPE",
+        "Responses websocket connection limit reached", "websocket_connection_limit_reached",
+        "Throttling error: Too many tokens", "request to https://example.org failed, reason:",
+        "upstream_error: upstream SSE stream failed", "upstream_request_failed", "Upstream HTTP/2 stream failed",
+        "Connection closed by proxy server before the response completed", "subscription_sharing_user_unavailable",
+        "subscription_sharing_usage_unavailable", "Provider stopped with: MALFORMED_RESPONSE",
+        r#"{"type":"error","error":{"type": "api_error","message":"failed"}}"#,
+        "Rate-limit exceeded", "rate_limit_exceeded", "reached temporary capacity 503", "429: {\"code\":13081}",
+    ] {
+        assert retryable_assistant_error(pi.obj([("stopReason", .Str("error")), ("errorMessage", .Str(message.clone()))]))
+    }
+    for message in [
+        "401 invalid key req_011CU503xyz", "400 image exceeds 5242880 bytes", "ERR_EPIPE_ID", "EXECONNRESET",
+        "ETIMEDOUTX", "connection limit reached", "upstream authentication failed", "The provider is unavailable",
+        "Validation error: unexpected Throttling error: prefix", "Provider stopped with: MALFORMED_FUNCTION_CALL",
+        "The operation was aborted", "400 api_error_invalid", "invalid request", "",
+    ] { assert !retryable_error(message) }
+    for message in [
+        "quota exceeded", "monthly usage limit reached", "reached your monthly AI allowance", "Reached today's token limit",
+        "429 billing", "insufficient_quota", "subscription_sharing_workplace_individual_usage_limit_exceeded",
+        "subscription_sharing_usage_limit_exceeded", r#"rate limit {"code" : "1308"}"#, r#"{"code":1308}"#,
+    ] { assert !retryable_error(message, "429") }
+    assert !retryable_assistant_error(pi.obj([("stopReason", .Str("aborted")), ("errorMessage", .Str("500"))]))
+}
+
+test "retry delay doubles starting at attempt one, saturates at the cap and handles zero" {
+    assert retry_delay_ms(10, 0) == 10 && retry_delay_ms(10, 1) == 10
+    assert retry_delay_ms(10, 4) == 80 && retry_delay_ms(10, 5, 90) == 90
+    assert retry_delay_ms(1, 100, 500000) == 500000
+    assert retry_delay_ms(0, u64.MAX) == 0 && retry_delay_ms(u64.MAX, 2, u64.MAX) == u64.MAX
+}

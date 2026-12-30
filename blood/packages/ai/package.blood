@@ -6,5 +6,6 @@ Package {
         Dep { name: "pi.http" }
         Dep { name: "pi.schema" }
         Dep { name: "fuzzy", source: .Blood }
+        Dep { name: "regex", source: .Blood }
     ]
 }
