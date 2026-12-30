@@ -2098,7 +2098,8 @@ it("attaches terminal viewers once, hands over resize control and reconnects to 
 			await eventually(() => first.events.some((e) => e.drive === 1), first.state);
 			assert.equal((await fetch(`http://127.0.0.1:${port}${first.url}`)).status, 401);
 			const second = await attach();
-			const command = process.platform === "win32" ? "echo VIEWER-42" : "echo VIEWER-$((32+10))";
+			// A wrapped Bash prompt can move up and overwrite the result when readline redraws after widening.
+			const command = process.platform === "win32" ? "echo VIEWER-42" : "PS1='> '; echo VIEWER-$((32+10))";
 			second.socket.send(new TextEncoder().encode(`${command}\r`));
 			await eventually(() => first.state().text.includes("VIEWER-42"), first.state);
 			await eventually(() => second.events.some((e) => e.drive === 2), second.state);

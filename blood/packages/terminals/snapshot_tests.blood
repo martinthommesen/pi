@@ -94,6 +94,18 @@ test "snapshot replays soft wraps, BCE fills, margins and origin mode" {
     assert r.modes().origin && r.modes().left_right_margin
 }
 
+test "snapshot keeps the command and its output when widening reflows a wrapped prompt" {
+    let t = vt.Terminal.new(24, 80)
+    let prompt = "${"x".repeat(84)}: "
+    t.feed_str("${prompt}echo result\r\nVIEWER-42\r\n${prompt}")
+    assert t.row_wrapped(0) && t.row_wrapped(3)
+    t.resize(30, 100)
+    let r = replay_of(t)
+    assert r.row_text(0) == "${prompt}echo result"
+    assert r.row_text(1) == "VIEWER-42"
+    assert r.row_text(2) == prompt.trim()
+}
+
 test "snapshot replays modes and keeps key encoding the same" {
     let t = vt.Terminal.new(5u64, 24u64)
     t.feed_str("\x1b[?1h\x1b=\x1b[?1002h\x1b[?1006h\x1b[?1004h\x1b[?2004h\x1b[?5h\x1b[?1007l")
