@@ -13,11 +13,12 @@ priv fn generation(mut h: Harness, task: std.json.Value, now: u64)
         interrupted_request(mut h, task, now)?
         return
     }
-    if pi.count(task, "restarts") >= pi.max(1, pi.count(h.host.settings, "restartLimit", 5)) {
+    if pi.count(task, "restarts") >= restart_limit(h) {
         fail_run(mut h, task, "restart_limit", "Interrupted repeatedly in $phase", now)?
         return
     }
-    if phase == "tools" { finish_round(mut h, task, now)?; return }
+    if phase == "tools" || phase == "afterTools" { finish_round(mut h, task, now)?; return }
+    if phase == "yield" || phase == "finish" || phase == "drain" { resume_hooks(mut h, task, now)?; return }
     if phase != "prepare" && phase != "retry" && phase != "request" { fail error("Unsupported generation phase $phase") }
     let agent = h.agent(c)?
     let ref = if phase == "request" { pi.field(cp, "model") } else { pi.field(agent.settings, "model") }
@@ -60,7 +61,8 @@ priv fn send_request(mut h: Harness, task: std.json.Value, model: pi.ai.Model, n
     let c = pi.count(task, "conversationId")
     let ctx = h.session.context(c, pi.count(checkpoint(task), "cutoff"))?
     let agent = h.agent(c)?
-    let messages = agent.hook("context", pi.field(ctx, "messages"))
+    let event = agent.hook("beforeRequest", pi.obj([("messages", pi.field(ctx, "messages"))]))
+    let messages = pi.field(event, "messages")
     let request = pi.ai.normalize(pi.ai.Context { messages: pi.items(messages).to_vec() })
     launch(mut h, task, model, request, now)?
 }
@@ -120,7 +122,7 @@ priv fn retry(mut tx: pi.durable.Tx, mut s: pi.durable.Session, task: std.json.V
     tx.sleep_until(s, pi.count(task, "id"), move next, until)?
 }
 
-priv fn response(mut h: Harness, task: std.json.Value, move message: std.json.Value, code: str, hint: u64, now: u64)
+priv fn response(mut h: Harness, task: std.json.Value, move message: std.json.Value, code: str, hint: u64, now: u64, offered: Vec<str>)
     needs { std.sys.Fs } fails { pi.core.Error }
 {
     let id = pi.count(task, "id")
@@ -147,9 +149,9 @@ priv fn response(mut h: Harness, task: std.json.Value, move message: std.json.Va
             tx.end_run(mut h.session, id, .Failure { reason: "model_error", detail }, now, h.host.settings)?
         }
     } else if !calls.is_empty() && reason != "length" {
-        start_round(mut tx, mut h, task, assistant, calls)?
+        start_round(mut tx, mut h, task, assistant, calls, offered)?
     } else {
-        tx.end_run(mut h.session, id, .Answer(assistant), now, h.host.settings)?
+        answer(mut tx, mut h, task, agent, reply, assistant, now)?
     }
     let _ = h.session.commit(move tx)?
 }

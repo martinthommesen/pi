@@ -5,6 +5,8 @@ pub linear struct Session {
     db: pi.backend.Database,
     priv owner: u64,
     priv observers: Vec<Observation> = [],
+    priv blocked: Map<u64, str> = Map.new<u64, str>(),
+    priv gates: Set<u64> = Set.new<u64>(),
     priv next_watch: u64 = 1,
     priv failed: str = "",
 }

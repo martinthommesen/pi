@@ -1,0 +1,133 @@
+// Exercise hook boundaries without a network model by submitting terminal provider messages.
+namespace pi.harness
+
+priv fn answer_task(mut _tx: pi.durable.Tx, mut _s: pi.durable.Session, call: Invocation) -> Result<Next, pi.core.Error> {
+    .Ok(.Finish(.Completed(call.input.clone())))
+}
+
+priv fn work(input: std.json.Value) -> std.json.Value {
+    let job = pi.obj([("task", .Str("review")), ("input", input.clone())])
+    pi.obj([("kind", .Str("tasks")), ("tasks", pi.array([job]))])
+}
+
+priv fn review(_settings: std.json.Value, _value: std.json.Value) -> std.json.Value {
+    work(pi.obj([("continue", .Str("more"))]))
+}
+
+priv fn completed(_settings: std.json.Value, summary: std.json.Value) -> std.json.Value { work(summary) }
+
+priv fn observe(mut state: std.json.Value, s: pi.durable.Session, _settings: std.json.Value, event: std.json.Value) {
+    let seq = pi.count(event, "seq")
+    if seq <= s.db.store.seq { state = event.clone() }
+}
+
+priv fn review_extension() -> Extension {
+    let def = Definition { name: "review", initial: { _ => phase("start") }, invoke: answer_task }
+    Extension { name: "hooks", on_run_end: .Some(observe), tasks: [def], hooks: [Hook { event: "onYield", handle: review }, Hook { event: "afterRun", handle: completed }] }
+}
+
+priv fn claim(mut h: Harness, id: u64) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error } {
+    let task = h.session.reserve(id, 50)?
+    if task.is_null() { fail error("Could not reserve task $id") }
+    task
+}
+
+priv fn current(h: Harness) -> u64 fails { pi.core.Error } {
+    let live = h.session.snapshot(pi.durable.builtin("pi.live", 1))?
+    pi.count(pi.field(live, "run"), "taskId")
+}
+
+priv fn complete_child(mut h: Harness) needs { std.sys.Fs } fails { pi.core.Error } {
+    let ready = h.session.ready(50)?
+    if ready.len() != 1 { fail error("Expected a single hook task") }
+    let record = claim(mut h, ready[0])?
+    extension_step(mut h, record, 51)?
+}
+
+priv fn input(text: str) -> std.json.Value {
+    pi.obj([("type", .Str("input")), ("content", .Str(text.clone()))])
+}
+
+test "yield tasks keep inputs open and afterRun settles them before starting a queued follow up" {
+    provide { std.sys.Host } {
+        let s = pi.durable.open("memory")?
+        let h = open(move s, example_host())?
+        defer Harness.close(move h)
+        h.host.registry.install(review_extension())?
+        let record = h.submit(1, input("first"))?
+        let id = pi.count(record, "id")
+        let first = current(h)?
+        let task = claim(mut h, first)?
+        let message = std.json.Value.parse(r#"{"role":"assistant","content":[{"type":"text","text":"answer"}],"stopReason":"stop","timestamp":100}"#)?
+        response(mut h, task, message.clone(), "", 0, 50, [])?
+        assert pi.text(h.session.db.store.lookup("submission", id)?, "status") == "placed"
+        assert pi.text(checkpoint(h.session.db.store.lookup("task", first)?), "phase") == "yield"
+        complete_child(mut h)?
+        let yielded = claim(mut h, first)?
+        resume_hooks(mut h, yielded, 52)?
+        let next = current(h)?
+        assert next != 0 && next != first
+        assert pi.text(pi.field(h.session.context(1)?, "messages").at(2) ?? .Null, "content") == "more"
+        let task2 = claim(mut h, next)?
+        let queued = pi.count(h.submit(1, input("follow"))?, "id")
+        response(mut h, task2, message.clone(), "", 0, 60, [])?
+        complete_child(mut h)?
+        let final = claim(mut h, next)?
+        resume_hooks(mut h, final, 61)?
+        assert pi.text(h.session.db.store.lookup("submission", id)?, "status") == "done"
+        assert pi.text(h.session.db.store.lookup("submission", queued)?, "status") == "queued"
+        let finish = claim(mut h, next)?
+        assert pi.text(checkpoint(finish), "phase") == "finish"
+        resume_hooks(mut h, finish, 62)?
+        complete_child(mut h)?
+        let drain = claim(mut h, next)?
+        assert pi.text(checkpoint(drain), "phase") == "drain"
+        resume_hooks(mut h, drain, 63)?
+        assert pi.text(h.session.db.store.lookup("submission", queued)?, "status") == "placed"
+        assert current(h)? != next
+    }
+}
+
+test "aborting yield and afterRun preserves the answer and reports one committed run end" {
+    provide { std.sys.Host } {
+        for cut in ["yield", "finish", "drain"] {
+            let s = pi.durable.open("memory")?
+            let h = open(move s, example_host())?
+            defer Harness.close(move h)
+            h.host.registry.install(review_extension())?
+            let ends = h.session.watch(.RunEnds)?
+            let input_id = pi.count(h.submit(1, input("text"))?, "id")
+            let id = current(h)?
+            let task = claim(mut h, id)?
+            let message = std.json.Value.parse(r#"{"role":"assistant","content":[{"type":"text","text":"end"}],"stopReason":"stop","timestamp":1}"#)?
+            response(mut h, task, message, "", 0, 55, [])?
+            if cut != "yield" {
+                let _ = h.submit(1, input("queued"))?
+                complete_child(mut h)?
+                let yielded = claim(mut h, id)?
+                resume_hooks(mut h, yielded, 56)?
+            }
+            if cut == "drain" {
+                let finish = claim(mut h, id)?
+                resume_hooks(mut h, finish, 57)?
+            }
+            assert pi.text(checkpoint(h.session.db.store.lookup("task", id)?), "phase") == cut
+            assert h.session.poll_watch(ends)?.is_null()
+            let _ = h.session.abort(1, 58)?
+            pump(mut h)?
+            let event = h.session.poll_watch(ends)?
+            let end = pi.field(event, "value")
+            assert pi.count(event, "conversationId") == 1
+            assert pi.text(end, "kind") == "answered"
+            assert pi.text(end, "cut") == "aborted" && pi.count(end, "taskId") == id
+            assert pi.count(end, "first") < pi.count(end, "last")
+            assert pi.count(end, "last") == pi.count(end, "answer")
+            assert pi.schema.equal(event, h.host.registry.observed("hooks"))
+            let live = h.session.snapshot(pi.durable.builtin("pi.live", 1))?
+            assert !pi.has(live, "runFailure") && !pi.has(live, "run")
+            let submission = h.session.db.store.lookup("submission", input_id)?
+            assert pi.text(submission, "status") == "done" && pi.count(submission, "answer") == pi.count(end, "answer")
+            assert h.session.poll_watch(ends)?.is_null()
+        }
+    }
+}

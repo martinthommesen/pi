@@ -34,41 +34,56 @@ priv fn execute(mut h: Harness, task: std.json.Value, now: u64)
 {
     let call = call_for(h.session, task)?
     let c = pi.count(task, "conversationId")
-    if pi.flag(task, "abortRequested") { fail_tool(mut h, task, call, "Tool execution aborted", now)?; return }
+    if pi.flag(task, "abortRequested") { fail_tool(mut h, task, call, "Tool execution aborted", now, "aborted")?; return }
     let agent = h.agent(c)?
     let input = pi.field(task, "input")
     let nested = pi.text(input, "kind") == "nested"
     let name = pi.text(call, "name")
     let .Some(tool) = lookup_tool(agent.tools, name) else {
-        fail_tool(mut h, task, call, "Tool unavailable: $name", now)?
+        fail_tool(mut h, task, call, "Tool unavailable: $name", now, "tool_unavailable")?
         return
     }
     if pi.flag(input, "unoffered") || (nested && !tool.nested) || (!nested && !tool.model) {
-        fail_tool(mut h, task, call, "Tool not offered to this caller: $name", now)?
+        fail_tool(mut h, task, call, "Tool not offered to this caller: $name", now, "tool_unavailable")?
         return
     }
     let intent = checkpoint(task)
-    if pi.text(intent, "phase") == "execute" && pi.text(intent, "replay") != "safe" {
-        fail_tool(mut h, task, call, "Interrupted during $name. Verify the previous effect before retrying.", now)?
+    let safe = tool.safe || name == "codemode"
+    if pi.text(intent, "phase") == "execute" && (pi.text(intent, "replay") != "safe" || !safe) {
+        fail_tool(mut h, task, call, "Interrupted during $name. Verify the previous effect before retrying.", now, "interrupted")?
         return
     }
-    if pi.count(task, "restarts") >= pi.max(1, pi.count(h.host.settings, "restartLimit", 5)) {
-        fail_tool(mut h, task, call, "Tool restart limit reached", now)?
+    if pi.count(task, "restarts") >= restart_limit(h) {
+        fail_tool(mut h, task, call, "Tool restart limit reached", now, "restart_limit")?
         return
     }
     let replay = pi.text(intent, "phase") == "execute" || pi.text(intent, "phase") == "parked"
     let args = if replay { pi.field(intent, "arguments") } else {
-        if pi.has(call, "argumentsError") { fail_tool(mut h, task, call, pi.text(call, "argumentsError"), now)?; return }
-        let request = agent.hook("beforeTool", call.clone())
-        if pi.has(request, "deny") { fail_tool(mut h, task, call, pi.text(request, "deny"), now)?; return }
+        if pi.has(call, "argumentsError") { fail_tool(mut h, task, call, pi.text(call, "argumentsError"), now, "invalid_arguments")?; return }
+        let original = match try pi.tools.validate(name, pi.field(call, "arguments"), [tool.definition.clone()]) {
+            .Ok(value) => value
+            .Err(err) => { fail_tool(mut h, task, call, err.message, now, "invalid_arguments")?; return }
+        }
+        let request = gate(agent, task, call, move original, now)
+        if pi.has(request, "block") {
+            fail_tool(mut h, task, call, "Tool call blocked: ${pi.text(request, "block")}", now, "blocked")?
+            return
+        }
+        if pi.has(request, "sleep") {
+            if (try wait_gate(mut h.session, task, pi.field(request, "sleep"))) is .Err(e) {
+                if e.code == "SessionFailed" { fail e }
+                fail_tool(mut h, task, call, e.message, now, "invalid_park")?
+            }
+            return
+        }
         match try pi.tools.validate(name, pi.field(request, "arguments"), [tool.definition.clone()]) {
             .Ok(value) => value
-            .Err(err) => { fail_tool(mut h, task, call, err.message, now)?; return }
+            .Err(err) => { fail_tool(mut h, task, call, err.message, now, "invalid_arguments")?; return }
         }
     }
     // A replay at the same checkpoint preserves its restart count until progress is committed.
     if pi.text(intent, "phase") != "execute" {
-        save_intent(mut h.session, task, args, tool.safe || name == "codemode")?
+        save_intent(mut h.session, task, args, safe)?
     }
     if (try invoke(mut h, task, tool, agent, call, args, now)) is .Err(e) {
         if e.code == "SessionFailed" { fail e }
@@ -82,8 +97,16 @@ priv fn save_intent(mut s: pi.durable.Session, task: std.json.Value, args: std.j
     let plan = pi.obj([
         ("phase", .Str("execute")), ("arguments", args.clone()), ("replay", .Str(if safe { "safe" } else { "unsafe" })),
     ])
+    let cp = checkpoint(task)
+    if pi.text(cp, "phase") == "parked" {
+        let wake = pi.field(pi.field(task, "state"), "wake")
+        if !wake.is_null() { plan = pi.extend(move plan, [("wake", wake)]) }
+        if pi.has(cp, "checkpoint") { plan = pi.extend(move plan, [("checkpoint", pi.field(cp, "checkpoint"))]) }
+    }
     tx.checkpoint(s, id, move plan)?
-    slot(mut tx, mut s, task, pi.obj([("status", .Str("running"))]))?
+    let change = pi.obj([("status", .Str("running"))])
+    if pi.text(pi.field(task, "input"), "kind") == "nested" { change = pi.extend(move change, [("arguments", args.clone())]) }
+    slot(mut tx, mut s, task, change)?
     let _ = s.commit(move tx)?
 }
 
@@ -94,7 +117,8 @@ priv fn invoke(mut h: Harness, task: std.json.Value, tool: Tool, agent: Agent, c
     let name = pi.text(call, "name")
     let settings = h.host.tools.clone()
     if pi.has(agent.settings, "cwd") { settings.cwd = pi.env.resolve(settings.cwd, pi.text(agent.settings, "cwd"))? }
-    if tool.handler is .Some(run) {
+    if tool.execute.is_some() { custom_tool(mut h, task, tool, agent, call, args, now)? }
+    else if tool.handler is .Some(run) {
         let result = run(agent.settings, args)
         settle_tool(mut h, task, call, result, .Null, now)?
     } else if name == "codemode" {
@@ -130,8 +154,11 @@ priv fn slot(mut tx: pi.durable.Tx, mut s: pi.durable.Session, task: std.json.Va
     let id = pi.count(task, "id")
     for i in 0..slots.len() {
         if pi.count(slots[i], "taskId") != id { continue }
-        let prior = if pi.text(change, "status") == "done" { pi.without(slots[i], ["output", "details", "diagnostics"]) }
-            else { slots[i].clone() }
+        let prior = match pi.text(change, "status") {
+            "done" => pi.without(slots[i], ["output", "droppedBytes", "droppedLines", "details", "diagnostics"])
+            "waiting" | "sleeping" => pi.without(slots[i], ["output", "droppedBytes", "droppedLines"])
+            _ => slots[i].clone()
+        }
         slots[i] = pi.merge(move prior, change)
         live = pi.extend(move live, [(key, pi.array(move slots))])
         break
@@ -147,23 +174,35 @@ priv fn slot(mut tx: pi.durable.Tx, mut s: pi.durable.Session, task: std.json.Va
     tx.set_doc(mut s, d, move live)?
 }
 
-priv fn fail_tool(mut h: Harness, task: std.json.Value, call: std.json.Value, reason: str, now: u64)
+priv fn fail_tool(mut h: Harness, task: std.json.Value, call: std.json.Value, reason: str, now: u64, code: str = "execution_failed")
     needs { std.sys.Fs } fails { pi.core.Error }
 {
-    let result = ToolResult { output: pi.agent.result(reason), error: true }
+    let diagnostic = pi.obj([("code", .Str(code.clone())), ("message", .Str(reason.clone())), ("severity", .Str("error"))])
+    let output = pi.extend(pi.agent.result(reason), [("diagnostics", pi.array([diagnostic]))])
+    let result = ToolResult { output, error: true }
     settle_tool(mut h, task, call, result, .Null, now)?
 }
 
 priv fn settle_tool(mut h: Harness, task: std.json.Value, call: std.json.Value, result: ToolResult, store: std.json.Value, now: u64)
     needs { std.sys.Fs } fails { pi.core.Error }
 {
+    let tx = h.session.begin(pi.count(task, "id"))?
+    store_result(mut h, move tx, task, call, result, store, now)?
+}
+
+priv fn store_result(mut h: Harness, move tx: pi.durable.Tx, task: std.json.Value, call: std.json.Value,
+    initial: ToolResult, store: std.json.Value, now: u64) needs { std.sys.Fs } fails { pi.core.Error }
+{
     let c = pi.count(task, "conversationId")
     let id = pi.count(task, "id")
     let agent = h.agent(c)?
     let input = pi.field(task, "input")
-    let tx = h.session.begin(id)?
     let aborted = pi.flag(task, "abortRequested")
-    let output = agent.hook("afterTool", result.output.clone())
+    let result = if listens(agent, "afterTool") {
+        let current = h.session.db.store.lookup("task", id)?
+        after_tool(agent, current, call, initial, now)
+    } else { initial.clone() }
+    let output = result.output.clone()
     if pi.has(output, "usage") { tx.record_usage(mut h.session, c, "tools", pi.text(call, "name"), pi.field(output, "usage"))? }
     let receipt = pi.obj([("kind", .Str("nested"))])
     if pi.text(input, "kind") == "nested" {

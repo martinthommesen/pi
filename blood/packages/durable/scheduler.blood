@@ -36,7 +36,7 @@ pub fn Session.deadline(s: Session) -> Option<u64> fails { pi.core.Error } {
     let at = pi.storage.CURRENT
     for task in s.live_tasks()? {
         let state = pi.field(task, "state")
-        if status(task) == "sleeping" && !pi.flag(task, "abortRequested") {
+        if status(task) == "sleeping" && !pi.flag(task, "abortRequested") && s.blocked.get_view(pi.count(task, "id")).is_none() {
             at = pi.min(at, pi.count(state, "until", pi.storage.CURRENT))
         }
     }
@@ -44,15 +44,47 @@ pub fn Session.deadline(s: Session) -> Option<u64> fails { pi.core.Error } {
     .Some(at)
 }
 
-/// Recheck a task and atomically claim it. A null result means it is no longer ready.
-pub fn Session.reserve(mut s: Session, id: u64, now: u64) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error } {
+/// Mark a task that cannot proceed under the current host registry.
+pub fn Session.block(mut s: Session, id: u64, reason: str) {
+    if s.blocked.lookup(id) == .Some(reason.clone()) { return }
+    s.blocked.insert(id, reason.clone())
+    for i in 0..s.observers.len() { if s.observers[i].subject is .TaskGraph { s.observers[i].dirty = true } }
+}
+
+/// Re-evaluate sleeping tool gates once per registry change, preserving already-delivered signals.
+pub fn Session.recheck(mut s: Session) fails { pi.core.Error } {
+    s.gates = Set.new<u64>()
+    for task in s.live_tasks()? {
+        if status(task) != "sleeping" || pi.text(task, "kind") != "pi.tool" { continue }
+        let checkpoint = pi.field(pi.field(task, "state"), "checkpoint")
+        if pi.text(checkpoint, "phase") == "call" { s.gates.insert(pi.count(task, "id")) }
+    }
+    if s.blocked.len() == 0 { return }
+    s.blocked = Map.new<u64, str>()
+    for i in 0..s.observers.len() { if s.observers[i].subject is .TaskGraph { s.observers[i].dirty = true } }
+}
+
+/// Recheck and claim a task, applying a migrated input and checkpoint in the same commit.
+pub fn Session.reserve(mut s: Session, id: u64, now: u64, migration: std.json.Value = .Null) -> std.json.Value
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
     let tx = s.begin(id)?
     let task = require(tx, s, "task", id)?
     let g = tree(tx, s)?
     let next = claimable(tx, s, g, task, now)?
     if next.is_null() { return .Null }
+    if !migration.is_null() {
+        let version = pi.count(migration, "version")
+        if version <= pi.count(task, "version") || version > pi.storage.MAX_ID { fail problem("Expected a newer task version") }
+        let cp = pi.field(migration, "checkpoint")
+        identity(pi.text(cp, "phase"), "Task phase")?
+        let state = pi.extend(pi.field(next, "state"), [("checkpoint", cp)])
+        next = pi.extend(next.clone(), [("version", pi.number(version)), ("input", pi.field(migration, "input")), ("state", state)])
+    }
     row(mut tx, "task", next)
     let _ = s.commit(move tx)?
+    let _ = s.blocked.remove(id)
+    let _ = s.gates.remove(id)
     next
 }
 
@@ -69,7 +101,7 @@ priv fn claimable(tx: Tx, s: Session, g: Tree, task: std.json.Value, now: u64) -
         if wake.is_null() { return .Null }
     } else if kind == "sleeping" {
         wake = sleep_wake(task, now, mut memos)?
-        if wake.is_null() { return .Null }
+        if wake.is_null() && !s.gates.contains(pi.count(task, "id")) { return .Null }
     }
     let next = pi.obj([("status", .Str("running")), ("checkpoint", pi.field(state, "checkpoint"))])
     if !wake.is_null() { next = pi.extend(move next, [("wake", wake)]) }

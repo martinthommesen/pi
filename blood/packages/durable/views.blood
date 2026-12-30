@@ -71,6 +71,9 @@ pub fn Session.task_graph(s: Session) -> std.json.Value fails { pi.core.Error } 
             if pi.has(task, key) { fields.push((key.clone(), pi.field(task, key))) }
         }
         fields.push(("state", reduced))
+        if !pi.flag(task, "abortRequested") || pi.text(task, "abortReason") == "restart" {
+            if s.blocked.lookup(id) is .Some(reason) { fields.push(("blocked", .Str(reason))) }
+        }
         fields.push(("conversations", pi.array(move conversations)))
         nodes.push(("$id", pi.obj(move fields)))
     }

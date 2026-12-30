@@ -3,6 +3,9 @@ namespace pi.harness
 
 pub struct Registry {
     priv extensions: Vec<Extension> = [],
+    priv revision: u64 = 0,
+    priv tasks: Map<str, Definition> = Map.new<str, Definition>(),
+    priv signals: Map<str, pi.durable.Signal> = Map.new<str, pi.durable.Signal>(),
     priv names: Set<str> = Set.new<str>(),
     priv tools: Set<str> = Set.new<str>(),
     priv sections: Set<str> = Set.new<str>(),
@@ -10,9 +13,13 @@ pub struct Registry {
 
 pub struct Extension {
     name: str,
+    tasks: Vec<Definition> = [],
+    signals: Vec<pi.durable.Signal> = [],
     tools: Vec<Tool> = [],
     sections: Vec<Section> = [],
     hooks: Vec<Hook> = [],
+    on_run_end: Option<fn(mut std.json.Value, pi.durable.Session, std.json.Value, std.json.Value)> = .None,
+    observer_state: std.json.Value = .Null,
     enabled: bool = true,
 }
 
@@ -25,6 +32,8 @@ pub struct Section {
 pub struct Tool {
     definition: std.json.Value,
     handler: Option<fn(std.json.Value, std.json.Value) -> ToolResult> = .None,
+    execute: Option<fn(mut pi.durable.Tx, mut pi.durable.Session, ToolInvocation) -> Result<ToolDecision, pi.core.Error>> = .None,
+    output_schema: std.json.Value = .Null,
     deferred: bool = false,
     model: bool = true,
     nested: bool = true,
@@ -84,6 +93,8 @@ pub fn Registry.install(mut registry: Registry, move extension: Extension) fails
         let name = pi.text(tool.definition, "name")
         if name.is_empty() || registry.tools.contains(name) || tools.contains(name) { fail error("Duplicate or empty tool name: $name") }
         let _ = pi.schema.compile(pi.field(tool.definition, "parameters"))?
+        if tool.execute.is_some() && tool.handler.is_some() { fail error("Tool $name defines two handlers") }
+        if !tool.output_schema.is_null() { let _ = pi.schema.compile(tool.output_schema)? }
         tools.insert(name)
     }
     let keys = Set.new<str>()
@@ -93,21 +104,65 @@ pub fn Registry.install(mut registry: Registry, move extension: Extension) fails
         }
         keys.insert(section.key.clone())
     }
+    let tasks = Set.new<str>()
+    for def in extension.tasks {
+        if def.name.is_empty() || def.name.contains("\x00") || builtin_version(def.name) != 0 || def.version == 0 ||
+            def.version > pi.storage.MAX_ID || registry.tasks.get_view(def.name).is_some() || tasks.contains(def.name) {
+            fail error("Invalid or duplicate task definition: ${def.name}")
+        }
+        tasks.insert(def.name.clone())
+    }
+    let signals = Set.new<str>()
+    for token in extension.signals {
+        let _ = token.key("test")?
+        let _ = pi.schema.compile(token.schema)?
+        if token.version == 0 || token.version > pi.storage.MAX_ID || registry.signals.get_view(token.name).is_some() || signals.contains(token.name) {
+            fail error("Invalid or duplicate signal: ${token.name}")
+        }
+        signals.insert(token.name.clone())
+    }
+    registry.revision = std.sync.next_unique_id()
+    for def in extension.tasks { registry.tasks.insert(def.name.clone(), def.clone()) }
+    for token in extension.signals { registry.signals.insert(token.name.clone(), token.clone()) }
     registry.names.insert(extension.name.clone())
     for tool in extension.tools { registry.tools.insert(pi.text(tool.definition, "name")) }
     for section in extension.sections { registry.sections.insert(section.key.clone()) }
     registry.extensions.push(extension)
 }
 
+/// Remove one definition set as a unit. Existing calls keep their snapshots.
+pub fn Registry.uninstall(mut registry: Registry, name: str) -> bool fails { pi.core.Error } {
+    if !registry.names.contains(name) { return false }
+    let next = Registry {}
+    for extension in registry.extensions {
+        if extension.name != name { next.install(extension.clone())? }
+    }
+    next.revision = std.sync.next_unique_id()
+    registry = next
+    true
+}
+
+/// Read the process-local state of one extension's run observer.
+pub fn Registry.observed(registry: Registry, name: str) -> std.json.Value {
+    for extension in registry.extensions {
+        if extension.name == name { return extension.observer_state.clone() }
+    }
+    .Null
+}
+
+priv fn extension_names(registry: Registry, edit: std.json.Value) -> Vec<str> {
+    let names = Vec.new<str>()
+    for extension in registry.extensions { if extension.enabled { names.push(extension.name.clone()) } }
+    selection(names, edit)
+}
+
 /// Select extensions, tools, and model-visible declarations in their requested order.
 pub fn Registry.resolve(registry: Registry, config: std.json.Value, servers: pi.mcp.Snapshot) -> Agent {
     let selected = pi.field(config, "extensions")
-    let names = Vec.new<str>()
-    for extension in registry.extensions { if extension.enabled { names.push(extension.name.clone()) } }
     let sections = Vec.new<(str, std.json.Value)>()
     let agent = Agent { settings: config.clone(), sections: .Null }
     let all = Vec.new<Tool>()
-    for name in selection(names, selected) {
+    for name in extension_names(registry, selected) {
         for e in registry.extensions {
             if e.name != name { continue }
             for section in e.sections {

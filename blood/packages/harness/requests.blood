@@ -5,6 +5,7 @@ priv linear struct Request {
     id: u64,
     c: u64,
     summary: bool,
+    offered: Vec<str>,
     next_flush: u64,
     stream: pi.ai.Stream,
 }
@@ -51,16 +52,25 @@ priv fn launch(mut h: Harness, task: std.json.Value, model: pi.ai.Model, context
     let cp = checkpoint(task)
     let session = h.session.snapshot(pi.durable.builtin("pi.provider", c))?
     let options = options_for(pi.field(cp, "streamOptions"), pi.text(cp, "thinkingLevel"), pi.text(session, "sessionId"))
+    let offered = Vec.new<str>()
+    for tool in context.tools { offered.push(pi.text(tool, "name")) }
     let started = try {
+        let agent = h.agent(c)?
+        if listens(agent, "beforeProviderRequest") {
+            let event = pi.obj([("model", model.describe()), ("payload", pi.ai.chat_payload(model, context, options)?)])
+            let edited = agent.hook("beforeProviderRequest", move event)
+            options.payload = pi.field(edited, "payload")
+            if !options.payload.is_object() { fail error("beforeProviderRequest must return a JSON object payload") }
+        }
         let access = h.host.credentials.resolve(model)?
         pi.ai.stream(model, access, context, options, false)?
     } catch { pi.core.Error { message, code } => {
         let assistant = pi.ai.Assistant.new(model, now, options.thinking)
         assistant.stop(message, 0)
-        receive(mut h, task, assistant.message(), code, 0, now)?
+        receive(mut h, task, assistant.message(), code, 0, now, offered)?
         return
     } }
-    h.requests.push_linear(Request { id, c, summary, next_flush: now, stream: move started })
+    h.requests.push_linear(Request { id, c, summary, offered, next_flush: now, stream: move started })
 }
 
 priv fn poll_requests(mut h: Harness, now: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Fs } fails { pi.core.Error } {
@@ -74,12 +84,12 @@ priv fn poll_requests(mut h: Harness, now: u64) needs { std.sys.Clock, std.sys.N
         }
         if h.requests[i].stream.poll() {
             let .Some(r) = move h.requests.try_remove(i) else { break }
-            let Request { stream, .. } = move r
+            let Request { stream, offered, .. } = move r
             let code = stream.code.clone()
             let delay = stream.retry_ms()
             let assistant = stream.close()
             let task = h.session.db.store.lookup("task", id)?
-            receive(mut h, task, assistant.message(), code, delay, now)?
+            receive(mut h, task, assistant.message(), code, delay, now, offered)?
             continue
         }
         if !h.requests[i].summary && h.requests[i].next_flush <= now && h.requests[i].stream.assistant.received {
@@ -102,11 +112,11 @@ priv fn partial(mut s: pi.durable.Session, c: u64, id: u64, move message: std.js
     let _ = s.commit(move tx)?
 }
 
-priv fn receive(mut h: Harness, task: std.json.Value, move message: std.json.Value, code: str, hint: u64, now: u64)
+priv fn receive(mut h: Harness, task: std.json.Value, move message: std.json.Value, code: str, hint: u64, now: u64, offered: Vec<str>)
     needs { std.sys.Fs } fails { pi.core.Error }
 {
     if pi.text(task, "kind") == "pi.compaction" { summary_response(mut h, task, message, code, hint, now)? }
-    else { response(mut h, task, move message, code, hint, now)? }
+    else { response(mut h, task, move message, code, hint, now, offered)? }
 }
 
 priv fn account(mut tx: pi.durable.Tx, mut s: pi.durable.Session, c: u64, message: std.json.Value) fails { pi.core.Error } {

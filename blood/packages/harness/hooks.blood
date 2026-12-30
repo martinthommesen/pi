@@ -1,0 +1,154 @@
+// After an answer or tool round, extension tasks can decide whether to continue, terminate or hold the boundary.
+namespace pi.harness
+
+// Observers see the committed state, never drafts and never a replay after recovery.
+priv fn observe_ends(mut h: Harness) fails { pi.core.Error } {
+    loop {
+        let note = h.session.poll_watch(h.ends)?
+        if note.is_null() { break }
+        let settings = h.session.snapshot(pi.durable.builtin("pi.agent", pi.count(note, "conversationId")))?
+        for name in extension_names(h.host.registry, pi.field(settings, "extensions")) {
+            for i in 0..h.host.registry.extensions.len() {
+                if h.host.registry.extensions[i].name != name { continue }
+                if h.host.registry.extensions[i].on_run_end is .Some(observe) {
+                    observe(mut h.host.registry.extensions[i].observer_state, h.session, settings, note)
+                }
+                break
+            }
+        }
+    }
+}
+
+priv fn listens(agent: Agent, event: str) -> bool {
+    for h in agent.hooks { if h.event == event { return true } }
+    false
+}
+
+priv fn decide(agent: Agent, event: str, value: std.json.Value) -> std.json.Value {
+    for h in agent.hooks {
+        if h.event != event { continue }
+        let reply = (h.handle)(agent.settings, value)
+        if !reply.is_null() { return reply.clone() }
+    }
+    .Null
+}
+
+priv fn collect(agent: Agent, event: str, value: std.json.Value) -> std.json.Value {
+    let tasks = Vec.new<std.json.Value>()
+    for h in agent.hooks {
+        if h.event != event { continue }
+        let reply = (h.handle)(agent.settings, value)
+        for task in pi.items(pi.field(reply, "tasks")) { tasks.push(task.clone()) }
+    }
+    pi.array(move tasks)
+}
+
+priv fn children(mut tx: pi.durable.Tx, mut h: Harness, task: std.json.Value, jobs: std.json.Value)
+    -> Vec<u64> fails { pi.core.Error }
+{
+    let ids = Vec.new<u64>()
+    let c = pi.count(task, "conversationId")
+    for job in pi.items(jobs) {
+        let .Some(definition) = h.host.registry.tasks.lookup(pi.text(job, "task")) else { continue }
+        let child = definition.task(pi.field(job, "input"), pi.count(task, "id"))
+        if pi.text(child.checkpoint, "phase").is_empty() { continue }
+        ids.push(tx.spawn(mut h.session, c, move child)?)
+    }
+    ids
+}
+
+priv fn task_ids(ids: Vec<u64>) -> std.json.Value {
+    let numbers = Vec.new<std.json.Value>()
+    for id in ids { numbers.push(pi.number(id)) }
+    pi.array(move numbers)
+}
+
+priv fn hook_results(h: Harness, cp: std.json.Value) -> Vec<std.json.Value> fails { pi.core.Error } {
+    let results = Vec.new<std.json.Value>()
+    for item in pi.items(pi.field(cp, "tasks")) {
+        let rec = h.session.db.store.lookup("task", item.as_u64() ?? 0u64)?
+        let outcome = pi.field(pi.field(rec, "state"), "outcome")
+        if pi.text(outcome, "status") == "completed" { results.push(pi.field(outcome, "result")) }
+    }
+    results
+}
+
+priv fn answer(mut tx: pi.durable.Tx, mut h: Harness, task: std.json.Value, agent: Agent, message: std.json.Value, entry: u64, now: u64)
+    fails { pi.core.Error }
+{
+    let decision = decide(agent, "onYield", message)
+    if pi.text(decision, "kind") == "tasks" {
+        let ids = children(mut tx, mut h, task, pi.field(decision, "tasks"))?
+        if !ids.is_empty() {
+            let d = pi.durable.builtin("pi.live", pi.count(task, "conversationId"))
+            let live = tx.doc(mut h.session, d)?
+            let wait = pi.obj([("answer", pi.number(entry)), ("tasks", task_ids(ids))])
+            let run = pi.extend(pi.field(live, "run"), [("yield", wait.clone())])
+            tx.set_doc(mut h.session, d, pi.extend(pi.without(live, ["generation"]), [("run", run)]))?
+            let cp = pi.extend(move wait, [("phase", .Str("yield"))])
+            tx.wait(h.session, pi.count(task, "id"), move cp, ids, .AllSettled)?
+            return
+        }
+    }
+    let input = pi.field(decision, "continue")
+    conclude_answer(mut tx, mut h, task, agent, entry, input, now)?
+}
+
+priv fn valid_user(input: std.json.Value) -> bool {
+    if input.as_str().is_some() { return true }
+    if pi.items(input).is_empty() { return false }
+    for part in pi.items(input) {
+        match pi.text(part, "type") {
+            "text" => if pi.field(part, "text").as_str().is_none() { return false }
+            "image" => if pi.field(part, "mimeType").as_str().is_none() || pi.field(part, "data").as_str().is_none() { return false }
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn conclude_answer(mut tx: pi.durable.Tx, mut h: Harness, task: std.json.Value, agent: Agent, entry: u64, input: std.json.Value, now: u64)
+    fails { pi.core.Error }
+{
+    let id = pi.count(task, "id")
+    if valid_user(input) && tx.continue_answer(mut h.session, id, entry, input, now, h.host.settings)? { return }
+    if listens(agent, "afterRun") { tx.hold_answer(mut h.session, id, entry, "answer", entry, now)? }
+    else { tx.end_run(mut h.session, id, .Answer(entry), now, h.host.settings)? }
+}
+
+priv fn resume_hooks(mut h: Harness, task: std.json.Value, now: u64) needs { std.sys.Fs } fails { pi.core.Error } {
+    let cp = checkpoint(task)
+    let id = pi.count(task, "id")
+    let tx = h.session.begin(id)?
+    let c = pi.count(task, "conversationId")
+    let agent = h.agent(c)?
+    let entry = pi.count(cp, "answer")
+    match pi.text(cp, "phase") {
+        "yield" => {
+            let continuation = for result in hook_results(h, cp)? {
+                let input = pi.field(result, "continue")
+                if valid_user(input) { break input }
+            } else { std.json.Value.Null }
+            conclude_answer(mut tx, mut h, task, agent, entry, continuation, now)?
+        }
+        "finish" => {
+            let run = pi.field(cp, "run")
+            let jobs = collect(agent, "afterRun", run)
+            let ids = children(mut tx, mut h, task, jobs)?
+            let answer_id = pi.count(run, "answer")
+            if ids.is_empty() { tx.end_run(mut h.session, id, .Answer(answer_id), now, h.host.settings)? }
+            else {
+                let d = pi.durable.builtin("pi.live", c)
+                let live = tx.doc(mut h.session, d)?
+                let held = pi.obj([("summary", run.clone()), ("tasks", task_ids(ids))])
+                let current = pi.extend(pi.field(live, "run"), [("afterRun", held)])
+                tx.set_doc(mut h.session, d, pi.extend(move live, [("run", current)]))?
+                let next = pi.obj([("phase", .Str("drain")), ("answer", pi.number(answer_id)), ("tasks", task_ids(ids))])
+                tx.wait(h.session, id, move next, ids, .AllSettled)?
+            }
+        }
+        "drain" => tx.end_run(mut h.session, id, .Answer(entry), now, h.host.settings)?
+        _ => fail error("Unknown hook phase")
+    }
+    let _ = h.session.commit(move tx)?
+}

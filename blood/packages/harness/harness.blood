@@ -14,8 +14,11 @@ pub linear struct Harness {
     host: Host,
     telemetry: pi.telemetry.Recorder = pi.telemetry.Recorder {},
     priv hub: pi.mcp.Hub,
+    priv ends: u64,
     priv servers: pi.mcp.Snapshot = pi.mcp.Snapshot {},
     priv revision: u64 = 0,
+    priv installed: u64 = pi.storage.CURRENT,
+    priv failed_migrations: Set<u64> = Set.new<u64>(),
     priv checked: u64 = pi.storage.CURRENT,
     priv until: u64 = pi.storage.CURRENT,
     priv requests: Vec<Request> = [],
@@ -41,8 +44,12 @@ pub fn open(move session: pi.durable.Session, move host: Host, agent: std.json.V
     -> Harness needs { std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { pi.core.Error }
 {
     if (try initialize(mut session, agent)) is .Err(e) { session.close(); fail e }
+    let ends = match try session.watch(.RunEnds) {
+        .Ok(id) => id
+        .Err(e) => { session.close(); fail e }
+    }
     let hub = if session.db.store.read_only { pi.mcp.Hub.new() } else { pi.mcp.Hub.open(servers.clone()) }
-    Harness { session, host, hub }
+    Harness { session, host, hub, ends }
 }
 
 priv fn initialize(mut session: pi.durable.Session, agent: std.json.Value)
@@ -91,13 +98,25 @@ pub fn Harness.submit(mut h: Harness, conversation: u64, draft: std.json.Value)
 /// Return whether a poll could make immediate progress without receiving a new submission.
 pub fn Harness.busy(h: Harness) -> bool {
     !h.requests.is_empty_linear() || !h.runners.is_empty_linear() || !h.scripts.is_empty_linear() ||
-        !h.remote.is_empty() || h.servers.connecting || h.checked != h.session.db.store.seq
+        !h.remote.is_empty() || h.servers.connecting || h.checked != h.session.db.store.seq || h.installed != h.host.registry.revision
 }
 
 /// Advance transports, then reserve ready invocations in ID order. Does not block on a model or shell.
 pub fn Harness.poll(mut h: Harness)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random } fails { pi.core.Error }
 {
+    if h.installed != h.host.registry.revision {
+        h.installed = h.host.registry.revision
+        h.checked = pi.storage.CURRENT
+        h.failed_migrations = Set.new<u64>()
+        h.session.recheck()?
+        for task in h.session.live_tasks()? {
+            let state = pi.text(pi.field(task, "state"), "status")
+            if state == "running" || state == "completing" { continue }
+            let reason = fit(h.host.registry, task)
+            if !reason.is_empty() { h.session.block(pi.count(task, "id"), reason) }
+        }
+    }
     if h.session.db.store.read_only { h.checked = h.session.db.store.seq; return }
     let now = pi.now()
     h.hub.poll(h.host.credentials)
@@ -114,9 +133,8 @@ pub fn Harness.poll(mut h: Harness)
     for id in h.session.ready(now)? {
         let task = h.session.db.store.lookup("task", id)?
         let kind = pi.text(task, "kind")
-        let known = kind == "pi.generation" || kind == "pi.tool" || kind == "pi.compaction"
         let aborted = pi.flag(task, "abortRequested")
-        if !known && (!aborted || pi.text(task, "abortReason") == "restart") { continue }
+        let .Some(change) = resolution(mut h, task) else { continue }
         if !aborted && h.servers.connecting {
             if kind == "pi.generation" && h.hub.connecting(true) { continue }
             if kind == "pi.tool" {
@@ -125,8 +143,11 @@ pub fn Harness.poll(mut h: Harness)
                 if name == "codemode" || name == "tool_search" || pi.mcp.owns(name) { continue }
             }
         }
-        let reserved = h.session.reserve(id, now)?
+        let orphaned = pi.text(change, "orphaned")
+        let revision = if orphaned.is_empty() { change.clone() } else { std.json.Value.Null }
+        let reserved = h.session.reserve(id, now, revision)?
         if reserved.is_null() { continue }
+        if !orphaned.is_empty() { orphan(mut h, reserved, orphaned, now)?; continue }
         let span = h.telemetry.start("pi.durable.task", pi.obj([("task.id", pi.number(id)), ("task.kind", .Str(kind.clone()))]))
         match try step(mut h, reserved, now) {
             .Ok(_) => h.telemetry.finish(span)
@@ -137,22 +158,17 @@ pub fn Harness.poll(mut h: Harness)
             }
         }
     }
+    observe_ends(mut h)?
 }
 
 priv fn step(mut h: Harness, task: std.json.Value, now: u64)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random } fails { pi.core.Error }
 {
-    let aborted = pi.flag(task, "abortRequested")
-    let id = pi.count(task, "id")
     match pi.text(task, "kind") {
         "pi.generation" => generation(mut h, task, now)?
         "pi.tool" => execute(mut h, task, now)?
         "pi.compaction" => compact(mut h, task, now)?
-        _ => if aborted {
-            let tx = h.session.begin(id)?
-            tx.finish(h.session, id, .Orphaned("missing_task"), now)?
-            let _ = h.session.commit(move tx)?
-        }
+        _ => extension_step(mut h, task, now)?
     }
 }
 

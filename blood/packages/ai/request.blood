@@ -147,8 +147,8 @@ priv fn add_headers(mut request: pi.http.Request, m: Model, access: Access, opt:
 pub fn chat_request(m: Model, access: Access, ctx: Context, opt: Options) -> pi.http.Request
     needs { std.sys.Env } fails { pi.core.Error }
 {
-    let body = chat_payload(m, ctx, opt)?
-    if m.provider == "azure" || m.api == "azure-openai-responses" {
+    let body = if opt.payload.is_null() { chat_payload(m, ctx, opt)? } else { opt.payload.clone() }
+    if opt.payload.is_null() && (m.provider == "azure" || m.api == "azure-openai-responses") {
         body = pi.extend(move body, [("model", .Str(deployment(m.id)))])
     }
     let request = pi.http.Request {

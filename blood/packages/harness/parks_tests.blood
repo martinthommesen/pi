@@ -1,0 +1,93 @@
+// A permission gate runs before intent. The tool's own sleep resumes without asking that gate again.
+namespace pi.harness
+
+priv fn before_call(_settings: std.json.Value, value: std.json.Value) -> std.json.Value {
+    let memos = pi.field(value, "memos")
+    let permit = pi.field(memos, "pi.signal.ready/permit")
+    if permit.is_null() {
+        let key = pi.obj([("signal", .Str("ready")), ("key", .Str("permit"))])
+        let sleep = pi.obj([("signals", pi.array([key]))])
+        return pi.obj([("sleep", sleep)])
+    }
+    if pi.text(permit, "value") != "ok" { return pi.obj([("block", .Str("denied"))]) }
+    pi.obj([("arguments", pi.obj([("text", .Str("changed"))]))])
+}
+
+priv fn waiting_tool(mut _tx: pi.durable.Tx, mut _s: pi.durable.Session, req: ToolInvocation) -> Result<ToolDecision, pi.core.Error> {
+    if req.checkpoint.is_null() {
+        let key = pi.obj([("signal", .Str("ready")), ("key", .Str("finish"))])
+        return .Ok(.Sleep { checkpoint: pi.number(17), until: 0, signals: pi.array([key]) })
+    }
+    if req.checkpoint != pi.number(17) || pi.text(req.wake, "key") != "finish" { return .Err(error("Lost wake reason")) }
+    .Ok(.Done(ToolResult { output: pi.agent.result(pi.text(req.args, "text")) }))
+}
+
+priv fn rewrite(_settings: std.json.Value, event: std.json.Value) -> std.json.Value {
+    let call = pi.field(event, "call")
+    let result = pi.field(event, "result")
+    if pi.flag(result, "isError") { return .Null }
+    let args = pi.field(call, "arguments")
+    pi.agent.result("${pi.text(call, "name")} ${pi.text(args, "text")} ${pi.ai.message_text(result)}")
+}
+
+priv fn after_calls(_settings: std.json.Value, event: std.json.Value) -> std.json.Value {
+    if pi.items(pi.field(event, "results")).len != 1 { return .Null }
+    work(pi.obj([("terminate", .Bool(true))]))
+}
+
+priv fn gates() -> Extension {
+    let params = pi.schema.obj([pi.schema.field("text", pi.schema.string("Question"))])
+    let def = pi.tools.definition("ask", "Ask a question", move params)
+    let task = Definition { name: "review", initial: { _ => phase("start") }, invoke: answer_task }
+    let tool = Tool { definition: def, execute: .Some(waiting_tool) }
+    Extension {
+        name: "approval", signals: [token()], tasks: [task], tools: [tool],
+        hooks: [
+            Hook { event: "beforeTool", handle: before_call }, Hook { event: "afterTool", handle: rewrite },
+            Hook { event: "afterTools", handle: after_calls },
+        ],
+    }
+}
+
+test "beforeTool, a suspended tool and afterTools join settle a single generation" {
+    provide { std.sys.Host } {
+        let session = pi.durable.open("memory")?
+        let h = open(move session, example_host())?
+        defer Harness.close(move h)
+        h.host.registry.install(gates())?
+        let call = std.json.Value.parse(r#"{"role":"assistant","content":[{"type":"toolCall","id":"a","name":"ask","arguments":{"text":"question"}}],"stopReason":"toolUse","timestamp":17}"#)?
+        for answer in ["ok", "no"] {
+            let submission = h.submit(1, input("use ask"))?
+            let id = current(h)?
+            let task = claim(mut h, id)?
+            response(mut h, task, call.clone(), "", 0, 18, ["ask"])?
+            pump(mut h)?
+            let live = h.session.snapshot(pi.durable.builtin("pi.live", 1))?
+            let slot = pi.field(live, "tools").at(0) ?? .Null
+            assert pi.text(slot, "status") == "sleeping"
+            let child = pi.count(slot, "taskId")
+            assert pi.text(checkpoint(h.session.db.store.lookup("task", child)?), "phase") == "call"
+            assert h.signal(child, "ready", "permit", .Str(answer.clone()))? == "delivered"
+            pump(mut h)?
+            if answer == "ok" {
+                let parked = checkpoint(h.session.db.store.lookup("task", child)?)
+                assert pi.text(parked, "phase") == "parked"
+                assert pi.text(pi.field(parked, "arguments"), "text") == "changed"
+                assert h.signal(child, "ready", "finish", .Str("go"))? == "delivered"
+                pump(mut h)?
+            }
+            let record = h.session.db.store.lookup("submission", pi.count(submission, "id"))?
+            assert pi.text(record, "status") == "done"
+            let entries = pi.field(h.session.view_conversation(1)?, "entries")
+            let last = pi.items(entries)[pi.items(entries).len - 1]
+            let result = pi.field(last, "model").at(0) ?? .Null
+            if answer == "ok" {
+                assert pi.ai.message_text(result) == "ask changed changed" && !pi.flag(result, "isError")
+            } else {
+                assert pi.flag(result, "isError")
+                assert pi.text(pi.field(pi.field(last, "data"), "diagnostics").at(0) ?? .Null, "code") == "blocked"
+            }
+            assert h.session.live_tasks()?.is_empty()
+        }
+    }
+}

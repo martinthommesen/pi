@@ -1,0 +1,176 @@
+// Extension tasks run one transaction per invocation. The host schedules effects between checkpoints.
+namespace pi.harness
+
+pub struct Definition {
+    name: str,
+    version: u64 = 1,
+    initial: fn(std.json.Value) -> std.json.Value,
+    invoke: fn(mut pi.durable.Tx, mut pi.durable.Session, Invocation) -> Result<Next, pi.core.Error>,
+    migrate: Option<fn(Revision) -> Revision> = .None,
+    abort: Option<fn(mut pi.durable.Tx, mut pi.durable.Session, Invocation) -> Result<pi.durable.Outcome, pi.core.Error>> = .None,
+}
+
+pub struct Revision {
+    version: u64,
+    input: std.json.Value,
+    checkpoint: std.json.Value,
+}
+
+pub struct Invocation {
+    id: u64,
+    conversation: u64,
+    input: std.json.Value,
+    checkpoint: std.json.Value,
+    wake: std.json.Value,
+    record: std.json.Value,
+    now: u64,
+    settings: std.json.Value,
+}
+
+pub enum Next {
+    Advance { checkpoint: std.json.Value },
+    Wait { checkpoint: std.json.Value, on: Vec<u64>, policy: pi.durable.Join },
+    Sleep { checkpoint: std.json.Value, until: u64, signals: std.json.Value },
+    Finish { outcome: pi.durable.Outcome },
+}
+
+/// Construct a pending invocation with its definition's version and initial checkpoint.
+pub fn Definition.task(definition: Definition, move input: std.json.Value, owner: u64 = 0) -> pi.durable.Task {
+    let cp = (definition.initial)(input).clone()
+    pi.durable.Task { name: definition.name.clone(), version: definition.version, owner, input, checkpoint: cp }
+}
+
+/// Spawn a registered conversation task and return its durable identity.
+pub fn Harness.spawn(mut h: Harness, conversation: u64, name: str, move input: std.json.Value, background: bool = false)
+    -> u64 needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let .Some(def) = h.host.registry.tasks.lookup(name) else { fail error("Unknown extension task: $name") }
+    let tx = h.session.begin()?
+    let task = def.task(move input)
+    task.background = background
+    let id = tx.spawn(mut h.session, conversation, move task)?
+    let _ = h.session.commit(move tx)?
+    id
+}
+
+/// Deliver through the signal schema selected by the host, even before the recipient parks.
+pub fn Harness.signal(mut h: Harness, id: u64, signal: str, key: str, value: std.json.Value)
+    -> str needs { std.sys.Fs, std.sys.Clock } fails { pi.core.Error }
+{
+    let .Some(token) = h.host.registry.signals.lookup(signal) else { fail error("Unknown signal: $signal") }
+    let tx = h.session.begin()?
+    let result = tx.signal(h.session, id, token, key, value, pi.now())?
+    let _ = h.session.commit(move tx)?
+    result
+}
+
+priv fn builtin_version(name: str) -> u64 {
+    match name {
+        "pi.generation" => 3
+        "pi.tool" => 5
+        "pi.compaction" => 1
+        _ => 0
+    }
+}
+
+priv fn fit(reg: Registry, task: std.json.Value) -> str {
+    let name = pi.text(task, "kind")
+    let current = pi.count(task, "version")
+    let latest = builtin_version(name)
+    if latest != 0 {
+        if current > latest { return "task_too_old" }
+        return ""
+    }
+    let .Some(def) = reg.tasks.get_view(name) else { return "missing_task" }
+    if current > def.version { return "task_too_old" }
+    if current < def.version && def.migrate.is_none() { return "migration_failed" }
+    ""
+}
+
+priv fn extension_step(mut h: Harness, task: std.json.Value, now: u64) needs { std.sys.Fs } fails { pi.core.Error } {
+    let name = pi.text(task, "kind")
+    let id = pi.count(task, "id")
+    let tx = h.session.begin(id)?
+    let .Some(def) = h.host.registry.tasks.lookup(name) else { fail error("Unknown task '$name'") }
+    let call = Invocation {
+        id, now, record: task.clone(), settings: h.host.settings.clone(), input: pi.field(task, "input"), checkpoint: checkpoint(task),
+        conversation: pi.count(task, "conversationId"), wake: pi.field(pi.field(task, "state"), "wake"),
+    }
+    if pi.flag(task, "abortRequested") {
+        let outcome = if def.abort is .Some(abort) && pi.count(task, "restarts") < restart_limit(h) {
+            match abort(mut tx, mut h.session, call) { .Ok(result) => result.clone(), .Err(e) => fail e.clone() }
+        } else { pi.durable.Outcome.Aborted(pi.text(task, "abortReason", "aborted")) }
+        tx.finish(h.session, id, move outcome, now)?
+        let _ = h.session.commit(move tx)?
+        return
+    }
+    if pi.count(task, "restarts") >= restart_limit(h) { fail error("Restart limit reached for $name") }
+    let next = match (def.invoke)(mut tx, mut h.session, call) {
+        .Ok(state) => state.clone()
+        .Err(e) => fail e.clone()
+    }
+    match move next {
+        .Advance(cp) => {
+            if pi.schema.equal(cp, call.checkpoint) { fail error("Task $id returned without making progress") }
+            tx.checkpoint(h.session, id, move cp, true)?
+        }
+        .Sleep { checkpoint, until, signals } => tx.sleep_until(h.session, id, move checkpoint, until, signals)?
+        .Wait { checkpoint, on, policy } => tx.wait(h.session, id, move checkpoint, on, policy)?
+        .Finish(outcome) => tx.finish(h.session, id, move outcome, now)?
+    }
+    let _ = h.session.commit(move tx)?
+}
+
+priv fn restart_limit(h: Harness) -> u64 {
+    let limit = pi.count(h.host.settings, "restartLimit")
+    if limit == 0 { 5 } else { limit }
+}
+
+// Definitions can change while a task is parked. A successful migration and claim share a commit.
+priv fn migration(reg: Registry, task: std.json.Value) -> std.json.Value {
+    let name = pi.text(task, "kind")
+    let version = pi.count(task, "version")
+    let builtin = builtin_version(name)
+    let input = pi.field(task, "input")
+    let cp = checkpoint(task)
+    let latest = builtin
+    if builtin != 0 {
+        if builtin == version { return .Null }
+        if name == "pi.tool" && version == 1 { input = pi.extend(input.clone(), [("kind", .Str("model"))]) }
+    } else {
+        let .Some(def) = reg.tasks.get_view(name) else { return .Null }
+        if def.version == version { return .Null }
+        let .Some(migrate) = def.migrate else { return std.json.Value.Bool(false) }
+        let migrated = migrate(Revision { version, input: input.clone(), checkpoint: cp.clone() })
+        if migrated.version != def.version || pi.text(migrated.checkpoint, "phase").is_empty() { return .Bool(false) }
+        input = migrated.input.clone()
+        cp = migrated.checkpoint.clone()
+        latest = def.version
+    }
+    pi.obj([("version", pi.number(latest)), ("input", input), ("checkpoint", cp)])
+}
+
+priv fn resolution(mut h: Harness, task: std.json.Value) -> Option<std.json.Value> {
+    let id = pi.count(task, "id")
+    let abort = pi.flag(task, "abortRequested") && pi.text(task, "abortReason") != "restart"
+    let reason = fit(h.host.registry, task)
+    if h.failed_migrations.contains(id) { reason = "migration_failed" }
+    let migrated = if reason.is_empty() { migration(h.host.registry, task) } else { std.json.Value.Null }
+    if migrated.as_bool() == .Some(false) {
+        h.failed_migrations.insert(id)
+        reason = "migration_failed"
+    }
+    if reason.is_empty() { return .Some(migrated) }
+    if abort { return .Some(pi.obj([("orphaned", .Str(reason))])) }
+    h.session.block(id, reason)
+    .None
+}
+
+priv fn orphan(mut h: Harness, task: std.json.Value, reason: str, now: u64) needs { std.sys.Fs } fails { pi.core.Error } {
+    let id = pi.count(task, "id")
+    let tx = h.session.begin(id)?
+    if pi.text(task, "kind") == "pi.generation" {
+        tx.end_run(mut h.session, id, .Failure { reason: "orphaned", detail: reason.clone() }, now, h.host.settings)?
+    } else { tx.finish(h.session, id, .Orphaned(reason.clone()), now)? }
+    let _ = h.session.commit(move tx)?
+}

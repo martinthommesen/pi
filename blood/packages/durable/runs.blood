@@ -3,6 +3,7 @@ namespace pi.durable
 
 pub enum RunEnd {
     Answer { entry_id: u64 },
+    Terminate { assistant: u64, last: u64 },
     Failure { reason: str, detail: str },
 }
 
@@ -34,16 +35,26 @@ pub fn Tx.end_run(mut tx: Tx, mut s: Session, id: u64, move end: RunEnd, now: u6
     let advance = false
     match end {
         .Answer(entry_id) => {
-            let change = pi.obj([("status", .Str("done")), ("answer", pi.number(entry_id))])
-            settle_run(mut tx, s, run, change, now)?
+            answered(mut tx, s, c, run, entry_id, "answer", entry_id, now)?
             tx.finish(s, id, .Completed(pi.obj([("entryId", pi.number(entry_id))])), now)?
+            advance = true
+        }
+        .Terminate { assistant, last } => {
+            answered(mut tx, s, c, run, assistant, "terminate", last, now)?
+            tx.finish(s, id, .Completed(pi.obj([("entryId", pi.number(assistant))])), now)?
             advance = true
         }
         .Failure { reason, detail } => {
             let change = unanswered(reason, detail)
-            settle_run(mut tx, s, run, change, now)?
-            let failure = pi.merge(pi.without(run, ["turns", "yield", "afterRun"]), pi.without(change, ["status"]))
-            next = pi.extend(move next, [("runFailure", failure)])
+            let held = pi.field(pi.field(run, "afterRun"), "summary")
+            let answer = pi.count(held, "answer", pi.count(pi.field(run, "yield"), "answer"))
+            if answer != 0 {
+                // An interrupted observer cannot turn an already committed answer into a failed run.
+                answered(mut tx, s, c, run, answer, "answer", answer, now, reason)?
+            } else {
+                let failure = failed(mut tx, s, c, run, change, now)?
+                next = pi.extend(move next, [("runFailure", failure)])
+            }
             let outcome: Outcome = match reason {
                 "aborted" => .Aborted(detail.clone())
                 "orphaned" => .Orphaned(detail.clone())
@@ -51,7 +62,7 @@ pub fn Tx.end_run(mut tx: Tx, mut s: Session, id: u64, move end: RunEnd, now: u6
                 _ => .Failed { message: if detail.is_empty() { reason.clone() } else { detail.clone() }, detail: change }
             }
             tx.finish(s, id, move outcome, now)?
-            if reason != "aborted" && reason != "faulted" && reason != "orphaned" {
+            if answer == 0 && reason != "aborted" && reason != "faulted" && reason != "orphaned" {
                 match pi.text(settings, "afterFailedRun") {
                     "continue" => advance = true
                     "withdraw" => { let _ = withdraw_inputs(mut tx, mut s, c, "run_failed", now)? }
@@ -70,9 +81,46 @@ pub fn Tx.end_run(mut tx: Tx, mut s: Session, id: u64, move end: RunEnd, now: u6
     tx.set_doc(mut s, d, move next)?
 }
 
-priv fn settle_run(mut tx: Tx, s: Session, run: std.json.Value, change: std.json.Value, now: u64) fails { pi.core.Error } {
+priv fn answered(mut tx: Tx, s: Session, c: u64, run: std.json.Value, answer: u64, reason: str, last: u64, now: u64,
+    cut: str = "") fails { pi.core.Error }
+{
+    let change = pi.obj([("status", .Str("done")), ("answer", pi.number(answer))])
+    let summary = pi.field(pi.field(run, "afterRun"), "summary")
+    let data = pi.obj([
+        ("kind", .Str("answered")), ("reason", .Str(pi.text(summary, "reason", reason))), ("taskId", pi.field(run, "taskId")),
+        ("first", pi.number(pi.count(run, "first", answer))), ("answer", pi.number(answer)), ("last", pi.number(pi.count(summary, "last", last))),
+    ])
+    if !cut.is_empty() { data = pi.extend(move data, [("cut", .Str(cut.clone()))]) }
+    settle_run(mut tx, s, c, run, change, move data, now)?
+}
+
+priv fn failed(mut tx: Tx, s: Session, c: u64, run: std.json.Value, change: std.json.Value, now: u64, tail: u64 = 0)
+    -> std.json.Value fails { pi.core.Error }
+{
+    let failure = pi.merge(pi.without(run, ["turns", "yield", "afterRun"]), pi.without(change, ["status"]))
+    let data = pi.extend(pi.without(failure, ["inputs"]), [("kind", .Str("unanswered"))])
+    let last = tail
+    if last == 0 {
+        for write in tx.rows {
+            if pi.text(write, "type") != "entry" { continue }
+            let record = pi.field(write, "value")
+            if pi.count(record, "conversationId") == c { last = pi.count(record, "id") }
+        }
+    }
+    if last == 0 {
+        let page = s.db.store.scan("entry", pi.obj([("conversationId", pi.number(c))]), 1)?
+        last = pi.count(pi.field(page, "items").at(0) ?? .Null, "id")
+    }
+    if last != 0 { data = pi.extend(move data, [("last", pi.number(last))]) }
+    settle_run(mut tx, s, c, run, change, move data, now)?
+    failure
+}
+
+priv fn settle_run(mut tx: Tx, s: Session, c: u64, run: std.json.Value, change: std.json.Value, move end: std.json.Value, now: u64)
+    fails { pi.core.Error }
+{
     for id in pi.items(pi.field(run, "inputs")) { settle(mut tx, s, id.as_u64() ?? 0u64, change.clone(), now)? }
-    tx.note(pi.obj([("kind", .Str("runEnd")), ("run", run.clone()), ("settlement", change.clone())]))
+    tx.note(pi.obj([("kind", .Str("runEnd")), ("conversationId", pi.number(c)), ("end", end)]))
 }
 
 /// Move a completed round to its successor generation, honoring resets, steering and maxTurns.
@@ -85,10 +133,9 @@ pub fn Tx.after_tools(mut tx: Tx, mut s: Session, id: u64, assistant: u64, now: 
     let live = tx.doc(mut s, d)?
     let run = pi.field(live, "run")
     if pi.count(run, "taskId") != id { fail problem("Generation does not own this tool round") }
-    let turns = pi.count(run, "turns") + 1
+    let turns = pi.count(run, "turns") + (if pi.has(live, "tools") { 0u64 } else { 1u64 })
     let max = pi.count(tx.doc(mut s, builtin("pi.agent", c))?, "maxTurns")
-    let items = pi.field(tx.doc(mut s, builtin("pi.inbox", c))?, "items")
-    if max > 0 && turns >= max && !has_reset(items) {
+    if max > 0 && turns >= max {
         let detail = if turns == 1 { "1 turn" } else { "$turns turns" }
         tx.end_run(mut s, id, .Failure { reason: "turn_limit", detail }, now, settings)?
         return
@@ -97,7 +144,9 @@ pub fn Tx.after_tools(mut tx: Tx, mut s: Session, id: u64, assistant: u64, now: 
     tx.finish(s, id, .Completed(pi.obj([("entryId", pi.number(assistant))])), now)?
     let next = pi.without(live, ["run", "generation", "tools", "nestedTools"])
     if placed.reset {
-        settle_run(mut tx, s, run, unanswered("reset", ""), now)?
+        let page = s.db.store.scan("entry", pi.obj([("conversationId", pi.number(c))]), 1)?
+        let last = pi.count(pi.field(page, "items").at(0) ?? .Null, "id", assistant)
+        let _ = failed(mut tx, s, c, run, unanswered("reset", ""), now, last)?
         if !placed.users.is_empty() { start_run(mut tx, mut s, c, move next, move placed)?; return }
     } else {
         let users = pi.items(pi.field(run, "inputs")).to_vec()

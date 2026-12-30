@@ -19,6 +19,7 @@ pub struct Options {
     idle_ms: u64 = 300000,
     headers: std.json.Value = .Null,
     extra: std.json.Value = .Null,
+    payload: std.json.Value = .Null,
 }
 
 pub fn text_block(text: str) -> std.json.Value {

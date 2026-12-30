@@ -1,0 +1,50 @@
+// A deciding hook leaves the input open. An after-run hook holds the run after settlement, before the next boundary.
+namespace pi.durable
+
+/// Append a continuation to the same run unless a queued user message or reset takes precedence.
+pub fn Tx.continue_answer(mut tx: Tx, mut s: Session, id: u64, answer: u64, content: std.json.Value, now: u64,
+    settings: std.json.Value = .Null) -> bool fails { pi.core.Error }
+{
+    let task = running(tx, s, id)?
+    let c = pi.count(task, "conversationId")
+    let items = pi.field(tx.doc(mut s, builtin("pi.inbox", c))?, "items")
+    if has_reset(items) { return false }
+    for item in pi.items(items) { if pi.text(item, "mode") != "write" { return false } }
+    let d = builtin("pi.live", c)
+    let live = tx.doc(mut s, d)?
+    let run = pi.field(live, "run")
+    if pi.count(run, "taskId") != id { fail problem("Generation $id does not own the run") }
+    let _ = boundary(mut tx, mut s, c, .Final, now, settings)?
+    let user = pi.obj([("role", .Str("user")), ("content", content.clone()), ("timestamp", pi.number(now))])
+    let _ = tx.append(mut s, c, entry("pi.user", move user))?
+    let next = generation(mut tx, mut s, c)?
+    let continued = pi.extend(pi.without(run, ["yield"]), [("taskId", pi.number(next)), ("turns", pi.number(0))])
+    tx.set_doc(mut s, d, pi.extend(pi.without(live, ["generation"]), [("run", continued)]))?
+    tx.finish(s, id, .Completed(pi.obj([("entryId", pi.number(answer))])), now)?
+    true
+}
+
+/// Settle an answer now while deferring the final boundary until the extension tasks finish.
+pub fn Tx.hold_answer(mut tx: Tx, mut s: Session, id: u64, answer: u64, reason: str, last: u64, now: u64)
+    fails { pi.core.Error }
+{
+    let task = running(tx, s, id)?
+    let d = builtin("pi.live", pi.count(task, "conversationId"))
+    let live = tx.doc(mut s, d)?
+    let run = pi.field(live, "run")
+    if pi.count(run, "taskId") != id { fail problem("Generation $id does not own the run") }
+    let summary = pi.obj([
+        ("first", pi.number(pi.count(run, "first", answer))), ("answer", pi.number(answer)),
+        ("last", pi.number(last)), ("reason", .Str(reason.clone())),
+    ])
+    for input in pi.items(pi.field(run, "inputs")) {
+        let done = pi.obj([("status", .Str("done")), ("answer", pi.number(answer))])
+        settle(mut tx, s, input.as_u64() ?? 0u64, move done, now)?
+    }
+    let held = pi.extend(pi.without(run, ["yield"]), [
+        ("inputs", pi.array([])), ("afterRun", pi.obj([("summary", summary.clone())])),
+    ])
+    let next = pi.without(live, ["generation", "tools", "nestedTools"])
+    tx.set_doc(mut s, d, pi.extend(move next, [("run", held)]))?
+    tx.checkpoint(s, id, pi.obj([("phase", .Str("finish")), ("run", summary)]), true)?
+}

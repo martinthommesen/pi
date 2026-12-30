@@ -1,0 +1,116 @@
+// Tool gates precede durable intent. Suspended handlers resume with their validated arguments and checkpoint.
+namespace pi.harness
+
+pub struct ToolInvocation {
+    id: u64,
+    conversation: u64,
+    call: std.json.Value,
+    args: std.json.Value,
+    settings: std.json.Value,
+    record: std.json.Value,
+    checkpoint: std.json.Value,
+    wake: std.json.Value,
+    now: u64,
+}
+
+pub enum ToolDecision {
+    Done { result: ToolResult },
+    Sleep { checkpoint: std.json.Value, until: u64, signals: std.json.Value },
+    Wait { checkpoint: std.json.Value, on: Vec<u64>, policy: pi.durable.Join },
+}
+
+priv fn hook_call(task: std.json.Value, call: std.json.Value, move args: std.json.Value, now: u64) -> std.json.Value {
+    let input = pi.field(task, "input")
+    let view = pi.extend(call.clone(), [
+        ("taskId", pi.field(task, "id")), ("arguments", args), ("now", pi.number(now)),
+        ("wake", pi.field(pi.field(task, "state"), "wake")), ("memos", pi.field(task, "memos")),
+    ])
+    if pi.text(input, "kind") == "nested" {
+        let parent = pi.obj([("taskId", pi.field(input, "parent")), ("callId", pi.field(input, "parentCallId"))])
+        view = pi.extend(move view, [("parent", parent)])
+    }
+    view
+}
+
+priv fn gate(agent: Agent, task: std.json.Value, call: std.json.Value, move args: std.json.Value, now: u64) -> std.json.Value {
+    let view = hook_call(task, call, move args, now)
+    for hook in agent.hooks {
+        if hook.event != "beforeTool" { continue }
+        let decision = (hook.handle)(agent.settings, view).clone()
+        if pi.has(decision, "block") || pi.has(decision, "sleep") { return decision }
+        if pi.has(decision, "arguments") { view = pi.extend(move view, [("arguments", pi.field(decision, "arguments"))]) }
+    }
+    view
+}
+
+priv fn after_tool(agent: Agent, task: std.json.Value, call: std.json.Value, result: ToolResult, now: u64)
+    -> ToolResult
+{
+    let args = if pi.has(checkpoint(task), "arguments") { pi.field(checkpoint(task), "arguments") } else { pi.field(call, "arguments") }
+    let event = hook_call(task, call, move args, now)
+    let value = pi.extend(result.output.clone(), [("isError", .Bool(result.error))])
+    if !result.control.is_null() { value = pi.extend(move value, [("control", result.control.clone())]) }
+    for hook in agent.hooks {
+        if hook.event != "afterTool" { continue }
+        let payload = pi.obj([("call", event.clone()), ("result", value.clone())])
+        let replacement = (hook.handle)(agent.settings, payload)
+        if !replacement.is_null() { value = replacement.clone() }
+    }
+    ToolResult { output: pi.without(value, ["isError", "control"]), error: pi.flag(value, "isError"), control: pi.field(value, "control") }
+}
+
+priv fn wait_gate(mut s: pi.durable.Session, task: std.json.Value, delay: std.json.Value)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let id = pi.count(task, "id")
+    let tx = s.begin(id)?
+    let cp = pi.obj([("phase", .Str("call"))])
+    tx.sleep_until(s, id, move cp, pi.count(delay, "until"), pi.field(delay, "signals"))?
+    slot(mut tx, mut s, task, pi.obj([("status", .Str("sleeping"))]))?
+    let _ = s.commit(move tx)?
+}
+
+priv fn parked(intent: std.json.Value, move data: std.json.Value) -> std.json.Value {
+    let cp = pi.extend(pi.without(intent, ["wake", "checkpoint"]), [("phase", .Str("parked"))])
+    if data.is_null() { return cp }
+    pi.extend(move cp, [("checkpoint", data)])
+}
+
+priv fn custom_tool(mut h: Harness, task: std.json.Value, tool: Tool, agent: Agent, call: std.json.Value, args: std.json.Value, now: u64)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let .Some(run) = tool.execute else { fail error("Missing tool handler") }
+    let id = pi.count(task, "id")
+    let record = h.session.db.store.lookup("task", id)?
+    let intent = checkpoint(record)
+    let req = ToolInvocation {
+        id, conversation: pi.count(task, "conversationId"), call: call.clone(), args: args.clone(),
+        settings: agent.settings.clone(), record, checkpoint: pi.field(intent, "checkpoint"), wake: pi.field(intent, "wake"), now,
+    }
+    let tx = h.session.begin(id)?
+    let next = match run(mut tx, mut h.session, req) {
+        .Ok(next) => next.clone()
+        .Err(e) => fail e.clone()
+    }
+    match move next {
+        .Done(result) => {
+            if !result.error && !tool.output_schema.is_null() && !pi.schema.compile(tool.output_schema)?.check(pi.field(result.output, "structuredContent")) {
+                fail error("Invalid structured output for ${pi.text(call, "name")}")
+            }
+            store_result(mut h, move tx, task, call, result, .Null, now)?
+            return
+        }
+        .Sleep { checkpoint, until, signals } => {
+            tx.sleep_until(h.session, id, parked(intent, move checkpoint), until, signals)?
+            slot(mut tx, mut h.session, task, pi.obj([("status", .Str("sleeping"))]))?
+        }
+        .Wait { checkpoint, on, policy } => {
+            for child in on {
+                if pi.count(tx.get(h.session, "task", child)?, "owner") != id { fail error("Tool $id does not own task $child") }
+            }
+            tx.wait(h.session, id, parked(intent, move checkpoint), on, policy)?
+            slot(mut tx, mut h.session, task, pi.obj([("status", .Str("waiting"))]))?
+        }
+    }
+    let _ = h.session.commit(move tx)?
+}

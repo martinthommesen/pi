@@ -118,7 +118,10 @@ priv fn compact(mut h: Harness, task: std.json.Value, now: u64)
     let first = pi.count(pi.items(records)[index], "id")
     let source = summary_source(ctx, index)
     if select {
-        let hook = agent.hook("beforeCompact", pi.obj([("firstKept", pi.number(first)), ("messages", pi.array(source.clone()))]))
+        let selection = pi.extend(pi.field(task, "input"), [
+            ("entries", pi.array(pi.items(records)[0..index].to_vec())), ("messages", pi.array(source.clone())), ("firstKept", pi.number(first)),
+        ])
+        let hook = decide(agent, "beforeCompact", selection)
         if pi.text(hook, "kind") == "decline" { conclude(mut h, task, 0, "", "", .Null, now)?; return }
         if pi.text(hook, "kind") == "summary" { conclude(mut h, task, first, pi.text(hook, "summary"), "", .Null, now)?; return }
         let opts = pi.extend(pi.without(stream_settings(h.host.settings), ["maxTokens"]), [("cacheRetention", .Str("none"))])
@@ -130,7 +133,7 @@ priv fn compact(mut h: Harness, task: std.json.Value, now: u64)
     } else if pi.text(cp, "phase") == "retry" {
         let attempt = pi.count(cp, "attempt") + 1
         cp = pi.extend(pi.without(cp, ["until"]), [("phase", .Str("summarize")), ("attempt", pi.number(attempt))])
-    } else if pi.count(task, "restarts") >= pi.max(1, pi.count(h.host.settings, "restartLimit", 5)) {
+    } else if pi.count(task, "restarts") >= restart_limit(h) {
         conclude(mut h, task, 0, "", "Compaction restart limit", .Null, now)?
         return
     }

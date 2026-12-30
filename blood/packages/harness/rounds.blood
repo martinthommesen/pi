@@ -1,13 +1,11 @@
 // Turn the committed assistant calls into owned tasks. Sequential rounds only create the next task when its predecessor drains.
 namespace pi.harness
 
-priv fn start_round(mut tx: pi.durable.Tx, mut h: Harness, task: std.json.Value, assistant: u64, calls: Vec<std.json.Value>)
+priv fn start_round(mut tx: pi.durable.Tx, mut h: Harness, task: std.json.Value, assistant: u64, calls: Vec<std.json.Value>, offered: Vec<str>)
     fails { pi.core.Error }
 {
     let c = pi.count(task, "conversationId")
     let id = pi.count(task, "id")
-    let captured = h.session.context(c, pi.count(checkpoint(task), "cutoff"))?
-    let offered = pi.ai.normalize_json(captured).tools
     let agent = h.agent(c)?
     let sequential = pi.text(h.host.settings, "toolExecution") == "sequential"
     for call in calls {
@@ -23,7 +21,7 @@ priv fn start_round(mut tx: pi.durable.Tx, mut h: Harness, task: std.json.Value,
         if call_id.is_empty() || seen.contains(call_id) { fail error("Missing or duplicate tool call ID") }
         seen.insert(call_id.clone())
         let slot = pi.obj([("callId", .Str(call_id.clone())), ("name", .Str(name.clone())), ("status", .Str("pending"))])
-        if !offered_name(offered, name) { slot = pi.extend(move slot, [("unoffered", .Bool(true))]) }
+        if !offered.contains(name) { slot = pi.extend(move slot, [("unoffered", .Bool(true))]) }
         if sequential && !targets.is_empty() { pending.push(call_id) }
         else {
             let child = create_tool(mut tx, mut h.session, c, id, assistant, slot)?
@@ -34,12 +32,14 @@ priv fn start_round(mut tx: pi.durable.Tx, mut h: Harness, task: std.json.Value,
     }
     let d = pi.durable.builtin("pi.live", c)
     let live = tx.doc(mut h.session, d)?
-    let next = pi.extend(pi.without(live, ["generation"]), [("tools", pi.array(move slots))])
+    let run = pi.field(live, "run")
+    let current = pi.extend(run.clone(), [
+        ("turns", pi.number(pi.count(run, "turns") + 1)), ("first", pi.number(pi.count(run, "first", assistant))),
+    ])
+    let next = pi.extend(pi.without(live, ["generation"]), [("tools", pi.array(move slots)), ("run", current)])
     tx.set_doc(mut h.session, d, move next)?
-    let ids = Vec.new<std.json.Value>()
-    for target in targets { ids.push(pi.number(target)) }
     let state = pi.obj([
-        ("phase", .Str("tools")), ("assistant", pi.number(assistant)), ("tools", pi.array(move ids)), ("pending", pi.strings(pending)),
+        ("phase", .Str("tools")), ("assistant", pi.number(assistant)), ("tools", task_ids(targets)), ("pending", pi.strings(pending)),
     ])
     tx.wait(h.session, id, move state, targets, .AllSettled)?
 }
@@ -84,33 +84,62 @@ priv fn finish_round(mut h: Harness, task: std.json.Value, now: u64) needs { std
         let next = pi.extend(cp, [("tools", pi.array(move tools)), ("pending", pi.strings(pending))])
         tx.wait(h.session, id, move next, [child], .AllSettled)?
     } else {
-        let control = controls(h, cp)?
-        if pi.has(control, "addTools") { add_tools(mut tx, mut h.session, c, pi.string_list(pi.field(control, "addTools")))? }
-        let decision = h.agent(c)?.hook("afterTools", control)
-        if pi.has(decision, "handoff") {
-            let message = pi.ai.user(pi.field(decision, "handoff"), now)
-            let reset = pi.extend(pi.durable.entry("pi.reset", move message), [("head", .Str("self"))])
-            let _ = tx.append(mut h.session, c, reset)?
-        }
-        if pi.flag(decision, "terminate") { tx.end_run(mut h.session, id, .Answer(assistant), now, h.host.settings)? }
-        else { tx.after_tools(mut h.session, id, assistant, now, h.host.settings)? }
+        end_round(mut tx, mut h, task, now)?
     }
     let _ = h.session.commit(move tx)?
+}
+
+priv fn end_round(mut tx: pi.durable.Tx, mut h: Harness, task: std.json.Value, now: u64) fails { pi.core.Error } {
+    let id = pi.count(task, "id")
+    let c = pi.count(task, "conversationId")
+    let cp = checkpoint(task)
+    let assistant = pi.count(cp, "assistant")
+    let agent = h.agent(c)?
+    let control = controls(h, cp)?
+    let terminate = pi.flag(control, "terminate")
+    if pi.text(cp, "phase") == "afterTools" {
+        for result in hook_results(h, cp)? {
+            if pi.keys(result).len == 1 && pi.flag(result, "terminate") { terminate = true; break }
+        }
+    } else if listens(agent, "afterTools") {
+        let event = pi.obj([("assistant", pi.number(assistant)), ("results", pi.field(control, "results"))])
+        let ids = children(mut tx, mut h, task, collect(agent, "afterTools", event))?
+        if !ids.is_empty() {
+            let next = pi.extend(pi.without(cp, ["pending"]), [("phase", .Str("afterTools")), ("tasks", task_ids(ids))])
+            tx.wait(h.session, id, move next, ids, .AllSettled)?
+            return
+        }
+    }
+    if pi.has(control, "addTools") { add_tools(mut tx, mut h.session, c, pi.string_list(pi.field(control, "addTools")))? }
+    let last = assistant
+    for result in pi.items(pi.field(control, "results")) { last = pi.max(last, result.as_u64() ?? 0u64) }
+    if pi.has(control, "handoff") {
+        let message = pi.ai.user(pi.field(control, "handoff"), now)
+        let reset = pi.extend(pi.durable.entry("pi.reset", move message), [("head", .Str("self"))])
+        last = pi.count(tx.append(mut h.session, c, reset)?, "id")
+    }
+    if terminate && listens(agent, "afterRun") { tx.hold_answer(mut h.session, id, assistant, "terminate", last, now)? }
+    else if terminate { tx.end_run(mut h.session, id, .Terminate { assistant, last }, now, h.host.settings)? }
+    else { tx.after_tools(mut h.session, id, assistant, now, h.host.settings)? }
 }
 
 priv fn controls(h: Harness, cp: std.json.Value) -> std.json.Value fails { pi.core.Error } {
     let added = Vec.new<str>()
     let result = pi.obj([])
+    let entries = Vec.new<std.json.Value>()
+    let terminate = !pi.items(pi.field(cp, "tools")).is_empty()
     for id in pi.items(pi.field(cp, "tools")) {
         let task = h.session.db.store.lookup("task", id.as_u64() ?? 0u64)?
         let outcome = pi.field(pi.field(task, "state"), "outcome")
-        let control = pi.field(pi.field(outcome, "result"), "control")
+        let receipt = pi.field(outcome, "result")
+        if pi.has(receipt, "entryId") { entries.push(pi.field(receipt, "entryId")) }
+        let control = pi.field(receipt, "control")
         for name in pi.string_list(pi.field(control, "addTools")) { if !added.contains(name) { added.push(name.clone()) } }
-        if pi.flag(control, "terminate") { result = pi.extend(move result, [("terminate", .Bool(true))]) }
-        if pi.has(control, "handoff") && !pi.has(result, "handoff") { result = pi.extend(move result, [("handoff", pi.field(control, "handoff"))]) }
+        if !pi.flag(control, "terminate") { terminate = false }
+        if pi.has(control, "handoff") { result = pi.extend(move result, [("handoff", pi.field(control, "handoff"))]) }
     }
     if !added.is_empty() { result = pi.extend(move result, [("addTools", pi.strings(added))]) }
-    result
+    pi.extend(move result, [("results", pi.array(move entries)), ("terminate", .Bool(terminate))])
 }
 
 priv fn add_tools(mut tx: pi.durable.Tx, mut s: pi.durable.Session, c: u64, names: Vec<str>) fails { pi.core.Error } {

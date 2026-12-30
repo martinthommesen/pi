@@ -8,6 +8,7 @@ pub fn Harness.handle(mut h: Harness, request: std.json.Value)
     let method = pi.text(request, "method")
     let c = pi.count(request, "conversationId", if pi.has(request, "conversationId") { 0u64 } else { 1u64 })
     if c == 0 || c > pi.storage.MAX_ID { fail error("Invalid conversationId") }
+    if (method == "next" || method == "unwatch") && pi.count(request, "watchId") == h.ends { fail error("Unknown watch") }
     match method {
         "submit" => {
             let draft = pi.field(request, "draft")
@@ -31,6 +32,8 @@ pub fn Harness.handle(mut h: Harness, request: std.json.Value)
             .Str(result)
         }
         "create" | "fork" | "configure" => change(mut h.session, method, c, request)?
+        "spawn" => pi.number(h.spawn(c, pi.text(request, "kind"), pi.field(request, "input"), pi.flag(request, "background"))?)
+        "signal" => .Str(h.signal(pi.count(request, "taskId"), pi.text(request, "signal"), pi.text(request, "key"), pi.field(request, "value"))?)
         "compact" => pi.number(h.compact_conversation(c, pi.text(request, "instructions"))?)
         "view" => h.session.view_conversation(c, window(request))?
         "context" => h.session.context(c, pi.count(request, "at"))?
@@ -113,6 +116,7 @@ priv fn subscription(c: u64, request: std.json.Value) -> pi.durable.Subject fail
     match pi.text(request, "subject", "conversation") {
         "conversation" => .Conversation { id: c, window: window(request) }
         "commits" => .Commits
+        "runEnds" => .RunEnds
         "document" => .Document(document(c, request)?)
         "graph" => .TaskGraph
         _ => fail error("Unknown watch subject")

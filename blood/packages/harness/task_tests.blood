@@ -1,0 +1,117 @@
+// Drive the actual scheduler through a reload, an old checkpoint, a one-shot signal and a child join.
+namespace pi.harness
+
+priv fn example_host() -> Host {
+    Host {
+        catalog: pi.ai.Catalog {}, credentials: pi.ai.Credentials {}, registry: Registry {},
+        tools: pi.tools.Settings { cwd: "." },
+    }
+}
+
+priv fn phase(name: str) -> std.json.Value { pi.obj([("phase", .Str(name.clone()))]) }
+
+priv fn token() -> pi.durable.Signal {
+    pi.durable.Signal { name: "ready", schema: pi.schema.string("result") }
+}
+
+priv fn migrated(prior: Revision) -> Revision {
+    Revision { version: 2, checkpoint: phase("wait"), input: prior.input.clone() }
+}
+
+priv fn participant() -> Definition {
+    Definition { name: "participant", version: 2, initial: { _ => phase("wait") }, invoke: participant_step, migrate: .Some(migrated) }
+}
+
+priv fn participant_step(mut tx: pi.durable.Tx, mut s: pi.durable.Session, call: Invocation) -> Result<Next, pi.core.Error> {
+    try handle_example(mut tx, mut s, call)
+}
+
+priv fn handle_example(mut tx: pi.durable.Tx, mut s: pi.durable.Session, call: Invocation) -> Next fails { pi.core.Error } {
+    match pi.text(call.checkpoint, "phase") {
+        "wait" => .Sleep { checkpoint: phase("record"), until: 0, signals: pi.array([token().key("value")?]) }
+        "record" => {
+            let value = token().read(call.record, "value")?
+            let d = pi.durable.Doc { kind: "sample", scope: .Session }
+            tx.set_doc(mut s, d, value.clone())?
+            let child = tx.spawn(mut s, call.conversation, pi.durable.Task {
+                name: "participant", version: 2, owner: call.id, checkpoint: phase("child"), input: value,
+            })?
+            .Wait { checkpoint: pi.extend(phase("done"), [("child", pi.number(child))]), on: [child], policy: .AllSettled }
+        }
+        "child" => .Finish(.Completed(call.input.clone()))
+        "done" => {
+            let rec = tx.get(s, "task", pi.count(call.checkpoint, "child"))?
+            let result = pi.field(pi.field(pi.field(rec, "state"), "outcome"), "result")
+            .Finish(.Completed(result))
+        }
+        _ => fail error("Invalid phase")
+    }
+}
+
+priv fn pump(mut host: Harness)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    for _ in 0..20 {
+        host.poll()?
+        if !host.busy() { return }
+    }
+    fail error("Scheduler kept spinning")
+}
+
+test "extensions atomically migrate a task, checkpoint across a wake and read a child outcome" {
+    provide { std.sys.Host } {
+        let s = pi.durable.open("memory")?
+        let h = open(move s, example_host())?
+        defer Harness.close(move h)
+        let tx = h.session.begin()?
+        let id = tx.spawn(mut h.session, 1, pi.durable.Task { name: "participant", checkpoint: phase("v1") })?
+        let _ = h.session.commit(move tx)?
+        pump(mut h)?
+        let blocked = pi.field(pi.field(h.session.task_graph()?, "tasks"), "$id")
+        assert pi.text(blocked, "blocked") == "missing_task"
+        h.host.registry.install(Extension { name: "example", tasks: [participant()], signals: [token()] })?
+        pump(mut h)?
+        let record = h.session.db.store.lookup("task", id)?
+        assert pi.count(record, "version") == 2
+        assert pi.text(pi.field(record, "state"), "status") == "sleeping"
+        assert h.signal(id, "ready", "value", pi.number(42))? == "invalid"
+        assert h.signal(id, "ready", "value", .Str("continue"))? == "delivered"
+        assert h.signal(id, "ready", "value", .Str("wrong"))? == "duplicate"
+        pump(mut h)?
+        let outcome = pi.field(pi.field(h.session.db.store.lookup("task", id)?, "state"), "outcome")
+        assert pi.text(outcome, "status") == "completed"
+        assert pi.text(pi.field(outcome, "result"), "value") == "continue"
+        assert pi.text(h.session.snapshot(pi.durable.Doc { kind: "sample", scope: .Session })?, "value") == "continue"
+        let orphan = h.spawn(1, "participant", .Null)?
+        assert h.host.registry.uninstall("example")?
+        let _ = h.session.abort(1, pi.now())?
+        pump(mut h)?
+        let lost = pi.field(pi.field(h.session.db.store.lookup("task", orphan)?, "state"), "outcome")
+        assert pi.text(lost, "status") == "orphaned"
+        assert h.session.live_tasks()?.is_empty()
+    }
+}
+
+priv fn idle_step(mut _tx: pi.durable.Tx, mut _s: pi.durable.Session, call: Invocation) -> Result<Next, pi.core.Error> {
+    .Ok(.Advance(call.checkpoint.clone()))
+}
+
+test "a non-progressing extension faults instead of spinning and a newer task stays unclaimed" {
+    provide { std.sys.Host } {
+        let s = pi.durable.open("memory")?
+        let h = open(move s, example_host())?
+        defer Harness.close(move h)
+        let def = Definition { name: "noop", initial: { _ => phase("start") }, invoke: idle_step }
+        h.host.registry.install(Extension { name: "bad", tasks: [def] })?
+        let bad = h.spawn(1, "noop", .Null)?
+        let tx = h.session.begin()?
+        let future = tx.spawn(mut h.session, 1, pi.durable.Task { name: "noop", version: 7, checkpoint: phase("v7") })?
+        let _ = h.session.commit(move tx)?
+        pump(mut h)?
+        let result = pi.field(pi.field(h.session.db.store.lookup("task", bad)?, "state"), "outcome")
+        assert pi.text(result, "status") == "faulted"
+        let node = pi.field(pi.field(h.session.task_graph()?, "tasks"), "$future")
+        assert pi.text(node, "blocked") == "task_too_old"
+        assert !pi.has(h.session.db.store.lookup("task", future)?, "startedAt")
+    }
+}
