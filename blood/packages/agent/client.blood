@@ -2,62 +2,75 @@ namespace pi.agent
 
 // At most one transport belongs to a client. Commands such as abort and steer can run
 // between polls even while the provider is silent.
-pub linear struct Client { priv streams: Vec<pi.ai.Stream> = [] }
+pub linear struct Client {
+    priv streams: Vec<pi.ai.Stream> = [],
+    priv proxies: Vec<ProxyStream> = [],
+    priv proxy: Option<ProxyConfig> = .None,
+}
 
 pub fn Client.new() -> Client { Client {} }
 
+/// Route subsequent model requests through a proxy server instead of provider credentials.
+pub fn Client.use_proxy(mut client: Client, config: ProxyConfig) { client.proxy = .Some(config.clone()) }
+
+pub fn Client.clear_proxy(mut client: Client) { client.proxy = .None }
+
 pub fn Client.close(move client: Client) needs { std.sys.Net, std.sys.Process } {
-    let Client { streams } = move client
+    let Client { streams, proxies, .. } = move client
     Vec.drain_with<pi.ai.Stream>(move streams) { move s => let _ = s.close() }
+    Vec.drain_with<ProxyStream>(move proxies) { move s => let _ = s.close() }
 }
 
 pub fn Client.abort(mut client: Client, mut a: Agent)
     needs { std.sys.Net, std.sys.Process, std.sys.Clock }
 {
+    if move client.proxies.try_remove(0) is .Some(s) {
+        s.cancel()
+        let events = s.take_events()
+        let message = s.close()
+        for e in events { a.update(e) }
+        finish_request(mut a, move message, "aborted", 0, pi.now())
+    }
     if move client.streams.try_remove(0) is .Some(s) {
         s.cancel()
         let assistant = s.close()
         for e in assistant.take_events() { a.update(e) }
-        a.respond(assistant.message())
+        finish_request(mut a, assistant.message(), "aborted", 0, pi.now())
     }
     a.abort_turn(pi.now())
 }
 
-priv fn retryable(code: str) -> bool {
-    match code {
-        "408" | "409" | "425" | "429" | "500" | "502" | "503" | "504" | "529" |
-        "ECONNREFUSED" | "ECONNRESET" | "ETIMEDOUT" | "ENOTFOUND" | "EPIPE" => true
-        _ => false
-    }
-}
-
-priv fn retry_request(mut a: Agent, assistant: pi.ai.Assistant, code: str, hint: u64, now: u64) -> bool {
-    if a.retries >= a.max_retries || !retryable(code) || assistant.reason != "error" { return false }
+priv fn retry_request(mut a: Agent, message: std.json.Value, code: str, hint: u64, now: u64) -> bool {
+    if a.retries >= a.max_retries || pi.text(message, "stopReason") != "error" { return false }
+    let error = pi.text(message, "errorMessage")
+    if !pi.ai.retryable_error(error, code) { return false }
     if hint > a.retry_limit_ms { return false }
-    let delay = pi.min(a.retry_base_ms, a.retry_limit_ms)
-    for _ in 0..pi.min(a.retries, 16) { delay = pi.min(delay * 2, a.retry_limit_ms) }
-    delay = pi.max(delay, hint)
     a.retries += 1
+    let delay = pi.max(pi.ai.retry_delay_ms(a.retry_base_ms, a.retries, a.retry_limit_ms), hint)
     a.retry_at = now + delay
-    let msg = assistant.message()
-    if !a.started { a.events.push(message_event("message_start", msg)) }
-    a.events.push(message_event("message_end", msg))
-    a.events.push(event("turn_end", [("message", msg.clone()), ("toolResults", pi.array([]))]))
-    a.batch.push(move msg)
+    if !a.started { a.events.push(message_event("message_start", message)) }
+    a.events.push(message_event("message_end", message))
+    a.events.push(event("turn_end", [("message", message.clone()), ("toolResults", pi.array([]))]))
+    a.batch.push(message.clone())
     finish_run(mut a, true)
     a.events.push(event("auto_retry_start", [
         ("attempt", pi.number(a.retries)), ("maxAttempts", pi.number(a.max_retries)),
-        ("delayMs", pi.number(delay)), ("errorMessage", .Str(assistant.error.clone())),
+        ("delayMs", pi.number(delay)), ("errorMessage", .Str(error.clone())),
     ]))
     true
 }
 
-priv fn end_retry(mut a: Agent, failed: bool, reason: str) {
-    if a.retries == 0 { return }
-    let e = event("auto_retry_end", [("success", .Bool(!failed)), ("attempt", pi.number(a.retries))])
-    if failed { e = pi.extend(move e, [("finalError", .Str(reason.clone()))]) }
-    a.events.push(move e)
-    a.retries = 0
+priv fn finish_request(mut a: Agent, move message: std.json.Value, code: str, hint: u64, now: u64) {
+    if retry_request(mut a, message, code, hint, now) { return }
+    if a.retries > 0 {
+        let reason = pi.text(message, "stopReason")
+        let ok = reason != "error" && reason != "aborted"
+        let e = event("auto_retry_end", [("success", .Bool(ok)), ("attempt", pi.number(a.retries))])
+        if reason == "error" { e = pi.extend(move e, [("finalError", pi.field(message, "errorMessage"))]) }
+        a.events.push(move e)
+        a.retries = 0
+    }
+    a.respond(move message)
 }
 
 priv fn open_stream(a: Agent, auth: pi.ai.Credentials) -> pi.ai.Stream
@@ -89,24 +102,43 @@ pub fn Client.poll(mut client: Client, mut a: Agent, auth: pi.ai.Credentials, wa
             a.fail_turn("Reached limit of ${a.max_turns} turns", pi.now())
             return
         }
-        match try open_stream(a, auth) {
-            .Err(e) => {
-                let now = pi.now()
-                let assistant = pi.ai.Assistant.new(a.model, now, a.options.thinking)
-                assistant.stop(e.message, 0)
-                if !retry_request(mut a, assistant, e.code, 0, now) {
-                    end_retry(mut a, true, e.message)
-                    a.respond(assistant.message())
+        let configured = client.proxy.clone()
+        if configured is .Some(config) {
+            let proxy = stream_proxy(a.model, a.context, ProxyOptions {
+                auth_token: config.auth_token.clone(), proxy_url: config.proxy_url.clone(),
+                options: a.options.clone(), extra: config.extra.clone(),
+            })
+            client.proxies.push_linear(move proxy)
+            a.phase = .Streaming
+        } else {
+            match try open_stream(a, auth) {
+                .Err(e) => {
+                    let now = pi.now()
+                    let assistant = pi.ai.Assistant.new(a.model, now, a.options.thinking)
+                    assistant.stop(e.message, 0)
+                    finish_request(mut a, assistant.message(), e.code, 0, now)
+                    return
                 }
-                return
-            }
-            .Ok(s) => {
-                client.streams.push_linear(move s)
-                a.phase = .Streaming
+                .Ok(s) => {
+                    client.streams.push_linear(move s)
+                    a.phase = .Streaming
+                }
             }
         }
     }
     if a.phase != .Streaming { return }
+    if !client.proxies.is_empty_linear() {
+        let done = client.proxies[0].poll(wait_ns)
+        let events = client.proxies[0].take_events()
+        for e in events { a.update(e) }
+        if done {
+            if move client.proxies.try_remove(0) is .Some(s) {
+                let code = s.code.clone()
+                finish_request(mut a, s.close(), code, 0, pi.now())
+            }
+        }
+        return
+    }
     let done = client.streams[0].poll(wait_ns)
     let events = client.streams[0].assistant.take_events()
     for e in events { a.update(e) }
@@ -115,9 +147,7 @@ pub fn Client.poll(mut client: Client, mut a: Agent, auth: pi.ai.Credentials, wa
             let hint = s.retry_ms()
             let code = s.code.clone()
             let assistant = s.close()
-            if retry_request(mut a, assistant, code, hint, pi.now()) { return }
-            end_retry(mut a, assistant.reason == "error", assistant.error)
-            a.respond(assistant.message())
+            finish_request(mut a, assistant.message(), code, hint, pi.now())
         }
     }
 }

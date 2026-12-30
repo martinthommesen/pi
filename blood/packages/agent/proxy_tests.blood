@@ -1,0 +1,842 @@
+namespace pi.agent
+
+priv fn fixture_model() -> pi.ai.Model {
+    pi.ai.Model {
+        id: "gpt-5.4", name: "GPT-5.4", api: "openai-responses", provider: "openai",
+        base_url: "https://api.openai.com/v1", reasoning: true,
+        metadata: pi.obj([
+            ("input", pi.strings(["text"])),
+            ("cost", pi.obj([
+                ("input", pi.number(0)), ("output", pi.number(0)),
+                ("cacheRead", pi.number(0)), ("cacheWrite", pi.number(0)),
+            ])),
+        ]),
+    }
+}
+
+priv fn fixture_context() -> pi.ai.Context {
+    pi.ai.Context { system: "", messages: [] }
+}
+
+priv fn fixture_usage() -> std.json.Value {
+    pi.obj([
+        ("input", pi.number(0)), ("output", pi.number(0)),
+        ("cacheRead", pi.number(0)), ("cacheWrite", pi.number(0)), ("totalTokens", pi.number(0)),
+        ("cost", pi.obj([
+            ("input", pi.number(0)), ("output", pi.number(0)),
+            ("cacheRead", pi.number(0)), ("cacheWrite", pi.number(0)), ("total", pi.number(0)),
+        ])),
+    ])
+}
+
+priv linear struct Fixture {
+    listener: std.os.Fd,
+    port: u16,
+}
+
+priv fn listen() -> Fixture needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(port) => port,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        }
+    }
+    Fixture { listener, port }
+}
+
+priv fn content_length(head: str) -> u64 {
+    for line in head.split("\r\n") {
+        if (try std.text.split_once(line, ":")) is .Ok(pair) &&
+            std.text.eq_ignore_ascii_case(pair.before.trim(), "Content-Length") {
+            return std.num.parse_u64(pair.after.trim()) ?? 0
+        }
+    }
+    0
+}
+
+priv fn header(request: str, name: str) -> str {
+    let end = std.text.find(request, "\r\n\r\n") ?? 0
+    let lines = request[0..end].clone().split("\r\n")
+    for i in 1..lines.len() {
+        if (try std.text.split_once(lines[i], ":")) is .Ok(pair) &&
+            std.text.eq_ignore_ascii_case(pair.before.trim(), name) {
+            return pair.after.trim().clone()
+        }
+    }
+    ""
+}
+
+priv fn read_request(client: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    while true {
+        let n = std.sys.Net.recv_upto(client, mut data, 65536)?
+        if n == 0 { break }
+        let text = std.text.from_utf8_lossy(data.view_of())
+        if (try std.text.find(text, "\r\n\r\n")) is .Ok(end) {
+            let length = content_length(text[0..end].clone())
+            if text.len >= end + 4 + length { return text.clone() }
+        }
+    }
+    std.text.from_utf8_lossy(data.view_of())
+}
+
+priv fn request_body(request: str) -> str {
+    let end = std.text.find(request, "\r\n\r\n") ?? 0
+    request[end + 4..request.len].clone()
+}
+
+priv fn send_response(client: std.os.Fd, status: u64, reason: str, body: str)
+    needs { std.sys.Net } fails { std.sys.IoError }
+{
+    let head = "HTTP/1.1 $status $reason\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: ${body.len}\r\n\r\n"
+    std.sys.Net.send(client, head)?
+    std.sys.Net.send(client, body)?
+}
+
+priv fn event_line(event: std.json.Value) -> str { "data: ${event.encode()}\n\n" }
+
+priv fn event_body(events: Vec<std.json.Value>) -> str {
+    let body = ""
+    for event in events { body.push(event_line(event)) }
+    body
+}
+
+priv fn event_types(events: Vec<std.json.Value>) -> Vec<str> {
+    let kinds = Vec.new<str>()
+    for event in events { kinds.push(pi.text(event, "type")) }
+    kinds
+}
+
+priv fn first_event(events: Vec<std.json.Value>, kind: str) -> std.json.Value {
+    for event in events { if pi.text(event, "type") == kind { return event.clone() } }
+    .Null
+}
+
+priv fn close_stream(move stream: ProxyStream) needs { std.sys.Net, std.sys.Process } {
+    let _ = stream.close()
+}
+
+priv fn close_client(move client: Client) needs { std.sys.Net, std.sys.Process } {
+    client.close()
+}
+
+priv fn drain(mut stream: ProxyStream) -> (Vec<std.json.Value>, std.json.Value)
+    needs { std.sys.Net, std.sys.Clock }
+{
+    let events = Vec.new<std.json.Value>()
+    while !stream.poll(0) {
+        for event in move stream.take_events() { events.push(event) }
+    }
+    for event in move stream.take_events() { events.push(event) }
+    let result = stream.message()
+    (events, result)
+}
+
+priv fn open_fixture(port: u16) -> ProxyStream needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    stream_proxy(fixture_model(), fixture_context(), ProxyOptions {
+        auth_token: "test-token", proxy_url: "http://127.0.0.1:$port",
+    })
+}
+
+test "proxy preserves tool-call metadata received only on toolcall_end" {
+    provide { std.sys.Host } {
+        let usage = fixture_usage()
+        let body = event_body([
+            pi.obj([("type", .Str("start"))]),
+            pi.obj([
+                ("type", .Str("toolcall_start")), ("contentIndex", pi.number(0)),
+                ("id", .Str("call_test|fc_test")), ("toolName", .Str("lookup")),
+            ]),
+            pi.obj([
+                ("type", .Str("toolcall_delta")), ("contentIndex", pi.number(0)),
+                ("delta", .Str("{\"value\":\"hello\"}")),
+            ]),
+            pi.obj([
+                ("type", .Str("toolcall_end")), ("contentIndex", pi.number(0)),
+                ("toolCall", pi.obj([
+                    ("type", .Str("toolCall")), ("id", .Str("call_test|fc_test")),
+                    ("name", .Str("lookup")), ("arguments", pi.obj([("value", .Str("hello"))])),
+                    ("namespace", .Str("dynamic_tools")),
+                ])),
+            ]),
+            pi.obj([("type", .Str("done")), ("reason", .Str("toolUse")), ("usage", usage)]),
+        ])
+        let Fixture { listener, port } = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let stream = open_fixture(port)
+        defer close_stream(move stream)
+        let _ = stream.poll(0)
+        let client = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move client)
+        let request = read_request(client)?
+        assert request.starts_with("POST /api/stream HTTP/1.1")
+        send_response(client, 200, "OK", body)?
+        let (events, result) = drain(mut stream)
+        let end_event = first_event(events, "toolcall_end")
+        assert pi.text(pi.field(end_event, "toolCall"), "namespace") == "dynamic_tools"
+        let block = pi.items(pi.field(result, "content"))[0]
+        assert pi.text(block, "type") == "toolCall"
+        assert pi.text(pi.field(block, "arguments"), "value") == "hello"
+        assert pi.text(block, "namespace") == "dynamic_tools"
+    }
+}
+
+test "proxy processes terminal metadata when the event is not newline-terminated" {
+    provide { std.sys.Host } {
+        let start = event_line(pi.obj([("type", .Str("start"))]))
+        let done = "data: ${pi.obj([
+            ("type", .Str("done")), ("reason", .Str("stop")),
+            ("usage", fixture_usage()), ("providerThinkingLevel", .Str("high")),
+        ]).encode()}"
+        let Fixture { listener, port } = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let stream = open_fixture(port)
+        defer close_stream(move stream)
+        let _ = stream.poll(0)
+        let client = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move client)
+        let _ = read_request(client)?
+        send_response(client, 200, "OK", "${start}${done}")?
+        let (events, result) = drain(mut stream)
+        assert event_types(events) == ["start", "done"]
+        assert pi.text(result, "stopReason") == "stop"
+        assert pi.text(result, "providerThinkingLevel") == "high"
+    }
+}
+
+test "proxy emits an error instead of hanging when the stream ends without a terminal event" {
+    provide { std.sys.Host } {
+        let body = event_line(pi.obj([("type", .Str("start"))]))
+        let Fixture { listener, port } = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let stream = open_fixture(port)
+        defer close_stream(move stream)
+        let _ = stream.poll(0)
+        let client = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move client)
+        let _ = read_request(client)?
+        send_response(client, 200, "OK", body)?
+        let (events, result) = drain(mut stream)
+        assert event_types(events) == ["start", "error"]
+        assert pi.text(result, "stopReason") == "error"
+        assert pi.text(result, "errorMessage").contains("Connection closed by proxy server")
+    }
+}
+
+test "proxy parses each argument delta once and shows growing partial arguments without raw text on the block" {
+    provide { std.sys.Host } {
+        let content = std.text.repeat("line \"quoted\" \\ end\n", 20_000)
+        let text = pi.obj([("path", .Str("a.ts")), ("content", .Str(content.clone()))]).encode()
+        let body = ""
+        body.push(event_line(pi.obj([("type", .Str("start"))])))
+        body.push(event_line(pi.obj([
+            ("type", .Str("toolcall_start")), ("contentIndex", pi.number(0)),
+            ("id", .Str("call_1")), ("toolName", .Str("write")),
+        ])))
+        let index: u64 = 0
+        while index < text.len {
+            let end = pi.min(text.len, index + 32)
+            body.push(event_line(pi.obj([
+                ("type", .Str("toolcall_delta")), ("contentIndex", pi.number(0)),
+                ("delta", .Str(text[index..end].clone())),
+            ])))
+            index = end
+        }
+        body.push(event_line(pi.obj([
+            ("type", .Str("toolcall_end")), ("contentIndex", pi.number(0)),
+            ("toolCall", pi.obj([
+                ("type", .Str("toolCall")), ("id", .Str("call_1")), ("name", .Str("write")),
+                ("arguments", pi.obj([("path", .Str("a.ts")), ("content", .Str(content.clone()))])),
+            ])),
+        ])))
+        body.push(event_line(pi.obj([
+            ("type", .Str("done")), ("reason", .Str("toolUse")), ("usage", fixture_usage()),
+        ])))
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: ${body.len}\r\n\r\n"
+        let response = std.bytes.Bytes.new()
+        response.push_str(head)
+        response.push_str(body)
+        let Fixture { listener, port } = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let stream = open_fixture(port)
+        defer close_stream(move stream)
+        let _ = stream.poll(0)
+        let client = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move client)
+        let _ = read_request(client)?
+        std.sys.Net.set_nonblocking(client, true)?
+        let shown: u64 = 0
+        let deltas: u64 = 0
+        let sent: u64 = 0
+        let done = false
+        let started = std.sys.Clock.now()
+        while !done {
+            if sent < response.len() {
+                let n = std.sys.Net.send_from(client, response, sent) ?? 0
+                sent += n
+            }
+            if stream.poll(1_000_000) { done = true }
+            for event in move stream.take_events() {
+                if pi.text(event, "type") != "toolcall_delta" { continue }
+                let .Some(message) = event.get_view("partial") else { assert false; return }
+                let .Some(blocks) = message.get_view("content") else { assert false; return }
+                let block = pi.items(blocks)[0]
+                let keys = std.slice.to_vec<str>(pi.keys(block))
+                keys.sort()
+                assert keys == ["arguments", "id", "name", "type"]
+                let .Some(args) = block.get_view("arguments") else { assert false; return }
+                let .Some(partial) = args.get_view("content") else { assert false; return }
+                let .Some(partial_text) = partial.as_str() else { assert false; return }
+                if deltas % 500 == 0 { assert content.starts_with(partial_text) }
+                assert partial_text.len >= shown
+                shown = partial_text.len
+                deltas += 1
+            }
+        }
+        let result = stream.message()
+        let elapsed_ms = (std.sys.Clock.now() - started) / 1_000_000
+        assert deltas == (text.len + 31) / 32
+        assert shown > content.len - 64
+        let calls = pi.ai.tool_calls(result)
+        assert calls.len() == 1
+        assert pi.text(pi.field(calls[0], "arguments"), "path") == "a.ts"
+        assert pi.text(pi.field(calls[0], "arguments"), "content") == content
+        assert elapsed_ms < 10_000
+    }
+}
+
+test "proxy sends the expected request and reconstructs text and thinking events" {
+    provide { std.sys.Host } {
+        let context = pi.ai.Context {
+            system: "be brief",
+            messages: [pi.ai.user(.Str("hi"), 1)],
+            tools: [pi.obj([
+                ("name", .Str("read")),
+                ("description", .Str("Read a file")),
+                ("parameters", pi.obj([("type", .Str("object"))])),
+            ])],
+        }
+        let options = ProxyOptions {
+            auth_token: "test-token", proxy_url: "",
+            options: pi.ai.Options {
+                max_tokens: 128, temperature: .Some(0.25), thinking: "high",
+                cache: "long", session_id: "session-1",
+                headers: pi.obj([("X-Test", .Str("yes"))]),
+            },
+            extra: pi.obj([
+                ("apiKey", .Str("local-only")), ("signal", .Str("local-only")),
+                ("samplingParams", pi.obj([("top_p", pi.decimal(0.9))])),
+                ("disableContinuation", .Bool(true)),
+                ("metadata", pi.obj([("user_id", .Str("u1"))])),
+                ("transport", .Str("websocket")),
+                ("thinkingBudgets", pi.obj([("high", pi.number(2048))])),
+                ("maxRetryDelayMs", pi.number(5000)),
+            ]),
+        }
+        let Fixture { listener, port } = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let proxy_url = "http://127.0.0.1:$port"
+        let stream = stream_proxy(fixture_model(), context, ProxyOptions {
+            auth_token: options.auth_token, proxy_url,
+            options: options.options, extra: options.extra,
+        })
+        defer close_stream(move stream)
+        let _ = stream.poll(0)
+        let client = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move client)
+        let request = read_request(client)?
+        assert request.starts_with("POST /api/stream HTTP/1.1")
+        assert header(request, "Authorization") == "Bearer test-token"
+        assert header(request, "Content-Type") == "application/json"
+        let payload = std.json.Value.parse(request_body(request))?
+        let model = pi.field(payload, "model")
+        assert pi.text(model, "id") == "gpt-5.4"
+        assert pi.text(model, "provider") == "openai"
+        assert pi.text(model, "api") == "openai-responses"
+        assert pi.text(model, "baseUrl") == "https://api.openai.com/v1"
+        assert pi.flag(model, "reasoning")
+        let messages = pi.items(pi.field(pi.field(payload, "context"), "messages"))
+        assert pi.text(messages[0], "role") == "system"
+        assert pi.text(messages[0], "content") == "be brief"
+        assert pi.text(messages[1], "role") == "user"
+        let options_json = pi.field(payload, "options")
+        assert pi.real(options_json, "temperature") == 0.25
+        assert pi.count(options_json, "maxTokens") == 128
+        assert pi.text(options_json, "reasoning") == "high"
+        assert pi.text(options_json, "cacheRetention") == "long"
+        assert pi.text(options_json, "sessionId") == "session-1"
+        assert pi.text(pi.field(options_json, "headers"), "X-Test") == "yes"
+        assert pi.real(pi.field(options_json, "samplingParams"), "top_p") == 0.9
+        assert pi.flag(options_json, "disableContinuation")
+        assert pi.text(pi.field(options_json, "metadata"), "user_id") == "u1"
+        assert pi.text(options_json, "transport") == "websocket"
+        assert pi.count(pi.field(options_json, "thinkingBudgets"), "high") == 2048
+        assert pi.count(options_json, "maxRetryDelayMs") == 5000
+        assert !pi.has(options_json, "payload") && !pi.has(options_json, "extra")
+        assert !pi.has(options_json, "apiKey") && !pi.has(options_json, "signal")
+        let usage = fixture_usage()
+        let body = event_body([
+            pi.obj([("type", .Str("start"))]),
+            pi.obj([("type", .Str("thinking_start")), ("contentIndex", pi.number(0))]),
+            pi.obj([("type", .Str("thinking_delta")), ("contentIndex", pi.number(0)), ("delta", .Str("plan"))]),
+            pi.obj([
+                ("type", .Str("thinking_end")), ("contentIndex", pi.number(0)),
+                ("contentSignature", .Str("sig1")),
+            ]),
+            pi.obj([("type", .Str("text_start")), ("contentIndex", pi.number(1))]),
+            pi.obj([("type", .Str("text_delta")), ("contentIndex", pi.number(1)), ("delta", .Str("hello "))]),
+            pi.obj([("type", .Str("text_delta")), ("contentIndex", pi.number(1)), ("delta", .Str("你好"))]),
+            pi.obj([
+                ("type", .Str("text_end")), ("contentIndex", pi.number(1)),
+                ("contentSignature", .Str("sig2")),
+            ]),
+            pi.obj([
+                ("type", .Str("toolcall_end")), ("contentIndex", pi.number(1)),
+                ("toolCall", pi.obj([("type", .Str("toolCall")), ("id", .Str("ignored")), ("name", .Str("x")), ("arguments", pi.obj([]))])),
+            ]),
+            pi.obj([("type", .Str("done")), ("reason", .Str("stop")), ("usage", usage)]),
+        ])
+        send_response(client, 200, "OK", body)?
+        let (events, result) = drain(mut stream)
+        assert event_types(events) == [
+            "start", "thinking_start", "thinking_delta", "thinking_end",
+            "text_start", "text_delta", "text_delta", "text_end", "done",
+        ]
+        let blocks = pi.items(pi.field(result, "content"))
+        assert blocks.len() == 2
+        assert pi.text(blocks[0], "type") == "thinking"
+        assert pi.text(blocks[0], "thinking") == "plan"
+        assert pi.text(blocks[0], "thinkingSignature") == "sig1"
+        assert pi.text(blocks[1], "type") == "text"
+        assert pi.text(blocks[1], "text") == "hello 你好"
+        assert pi.text(blocks[1], "textSignature") == "sig2"
+        assert pi.text(result, "stopReason") == "stop"
+    }
+}
+
+test "proxy reports HTTP error bodies and fallback status text" {
+    provide { std.sys.Host } {
+        for (status, reason, response, expected) in [
+            (401u64, "Unauthorized", "{\"error\":\"bad token\"}", "Proxy error: bad token"),
+            (503u64, "Service Unavailable", "not json", "Proxy error: 503 Service Unavailable"),
+            (599u64, "Provider Timeout", "not json", "Proxy error: 599 Provider Timeout"),
+        ] {
+            let Fixture { listener, port } = listen()?
+            defer std.sys.Net.close_quiet(move listener)
+            let stream = open_fixture(port)
+            defer close_stream(move stream)
+            let _ = stream.poll(0)
+            let client = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move client)
+            let _ = read_request(client)?
+            send_response(client, status, reason, response)?
+            let (events, result) = drain(mut stream)
+            assert event_types(events) == ["error"]
+            let error = events[0]
+            assert pi.text(error, "reason") == "error"
+            assert pi.text(result, "stopReason") == "error"
+            assert pi.text(result, "errorMessage") == expected
+        }
+    }
+}
+
+test "proxy surfaces server error events with usage and thinking metadata" {
+    provide { std.sys.Host } {
+        let usage = pi.obj([
+            ("input", pi.number(3)), ("output", pi.number(2)),
+            ("cacheRead", pi.number(0)), ("cacheWrite", pi.number(0)), ("totalTokens", pi.number(5)),
+            ("cost", pi.obj([("input", pi.number(0)), ("output", pi.number(0)), ("cacheRead", pi.number(0)), ("cacheWrite", pi.number(0)), ("total", pi.number(0))])),
+        ])
+        let body = event_body([
+            pi.obj([("type", .Str("start"))]),
+            pi.obj([
+                ("type", .Str("error")), ("reason", .Str("error")), ("errorMessage", .Str("provider down")),
+                ("usage", usage), ("providerThinkingLevel", .Str("low")),
+            ]),
+        ])
+        let Fixture { listener, port } = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let stream = open_fixture(port)
+        defer close_stream(move stream)
+        let _ = stream.poll(0)
+        let client = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move client)
+        let _ = read_request(client)?
+        send_response(client, 200, "OK", body)?
+        let (events, result) = drain(mut stream)
+        assert event_types(events) == ["start", "error"]
+        assert pi.text(events[1], "reason") == "error"
+        assert pi.text(result, "stopReason") == "error"
+        assert pi.text(result, "errorMessage") == "provider down"
+        assert pi.count(pi.field(result, "usage"), "totalTokens") == 5
+        assert pi.text(result, "providerThinkingLevel") == "low"
+    }
+}
+
+test "proxy cancellation aborts the partial response and closes the transport" {
+    provide { std.sys.Host } {
+        let partial = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+        partial.push(event_body([
+            pi.obj([("type", .Str("start"))]),
+            pi.obj([("type", .Str("text_start")), ("contentIndex", pi.number(0))]),
+            pi.obj([("type", .Str("text_delta")), ("contentIndex", pi.number(0)), ("delta", .Str("partial"))]),
+        ]))
+        let Fixture { listener, port } = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let stream = open_fixture(port)
+        defer close_stream(move stream)
+        let _ = stream.poll(0)
+        let client = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move client)
+        let _ = read_request(client)?
+        std.sys.Net.send(client, partial)?
+        let before = Vec.new<std.json.Value>()
+        let deadline = std.sys.Clock.now() + 5_000_000_000
+        while before.len() < 3 && std.sys.Clock.now() < deadline {
+            let _ = stream.poll(1_000_000)
+            for event in move stream.take_events() { before.push(event) }
+        }
+        assert event_types(before) == ["start", "text_start", "text_delta"]
+        stream.cancel()
+        assert stream.complete()
+        let after = stream.take_events()
+        assert event_types(after) == ["error"]
+        assert pi.text(after[0], "reason") == "aborted"
+        let result = stream.message()
+        assert pi.text(result, "stopReason") == "aborted"
+        assert pi.text(result, "errorMessage") == "Request aborted by user"
+        assert pi.ai.message_text(result) == "partial"
+    }
+}
+
+test "Client.use_proxy drives an Agent turn without provider credentials" {
+    provide { std.sys.Host } {
+        let Fixture { listener, port } = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let agent = Agent.new(fixture_model(), fixture_context())
+        agent.prompt([pi.ai.user(.Str("hi"), 1)])?
+        let client = Client.new()
+        defer close_client(move client)
+        client.use_proxy(ProxyConfig {
+            auth_token: "proxy-token", proxy_url: "http://127.0.0.1:$port",
+        })
+        client.poll(mut agent, pi.ai.Credentials {}, 0)
+        let server = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        let request = read_request(server)?
+        assert header(request, "Authorization") == "Bearer proxy-token"
+        let body = event_body([
+            pi.obj([("type", .Str("start"))]),
+            pi.obj([("type", .Str("text_start")), ("contentIndex", pi.number(0))]),
+            pi.obj([("type", .Str("text_delta")), ("contentIndex", pi.number(0)), ("delta", .Str("proxied"))]),
+            pi.obj([("type", .Str("text_end")), ("contentIndex", pi.number(0))]),
+            pi.obj([("type", .Str("done")), ("reason", .Str("stop")), ("usage", fixture_usage())]),
+        ])
+        send_response(server, 200, "OK", body)?
+        let deadline = std.sys.Clock.now() + 5_000_000_000
+        while !agent.idle() && std.sys.Clock.now() < deadline {
+            client.poll(mut agent, pi.ai.Credentials {}, 1_000_000)
+        }
+        assert agent.idle()
+        assert pi.ai.message_text(agent.last) == "proxied"
+        assert pi.text(agent.last, "stopReason") == "stop"
+    }
+}
+
+test "Client.abort cancels an active proxy stream" {
+    provide { std.sys.Host } {
+        let Fixture { listener, port } = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let agent = Agent.new(fixture_model(), fixture_context())
+        agent.prompt([pi.ai.user(.Str("hi"), 1)])?
+        let client = Client.new()
+        defer close_client(move client)
+        client.use_proxy(ProxyConfig {
+            auth_token: "proxy-token", proxy_url: "http://127.0.0.1:$port",
+        })
+        client.poll(mut agent, pi.ai.Credentials {}, 0)
+        let server = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        let _ = read_request(server)?
+        let partial = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+        partial.push(event_body([
+            pi.obj([("type", .Str("start"))]),
+            pi.obj([("type", .Str("text_start")), ("contentIndex", pi.number(0))]),
+            pi.obj([("type", .Str("text_delta")), ("contentIndex", pi.number(0)), ("delta", .Str("partial"))]),
+        ]))
+        std.sys.Net.send(server, partial)?
+        let saw = false
+        let deadline = std.sys.Clock.now() + 5_000_000_000
+        while !saw && std.sys.Clock.now() < deadline {
+            client.poll(mut agent, pi.ai.Credentials {}, 1_000_000)
+            for event in move agent.take_events() {
+                if pi.text(event, "type") == "message_update" &&
+                    pi.text(pi.field(event, "assistantMessageEvent"), "type") == "text_delta" {
+                    saw = true
+                }
+            }
+        }
+        assert saw
+        client.abort(mut agent)
+        assert agent.idle()
+        assert pi.text(agent.last, "stopReason") == "aborted"
+        assert pi.ai.message_text(agent.last) == "partial"
+    }
+}
+
+test "proxy reports malformed events and local connection failures as stream errors" {
+    provide { std.sys.Host } {
+        let Fixture { listener, port } = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let stream = open_fixture(port)
+        defer close_stream(move stream)
+        let _ = stream.poll(0)
+        let client = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move client)
+        let _ = read_request(client)?
+        let body = event_body([
+            pi.obj([("type", .Str("start"))]),
+            pi.obj([("type", .Str("text_delta")), ("contentIndex", pi.number(0)), ("delta", .Str("x"))]),
+        ])
+        send_response(client, 200, "OK", body)?
+        let (events, result) = drain(mut stream)
+        assert event_types(events) == ["start", "error"]
+        assert pi.text(result, "errorMessage") == "Received text_delta for non-text content"
+        let bad = open_fixture(1)
+        defer close_stream(move bad)
+        let _ = bad.poll(0)
+        let bad_events = bad.take_events()
+        assert event_types(bad_events) == ["error"]
+        let bad_result = bad.message()
+        assert pi.text(bad_result, "stopReason") == "error"
+        assert !pi.text(bad_result, "errorMessage").is_empty()
+    }
+}
+
+test "proxy emits a toolcall_delta snapshot on the poll that reads it and never regresses to empty" {
+    provide { std.sys.Host } {
+        let Fixture { listener, port } = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let stream = open_fixture(port)
+        defer close_stream(move stream)
+        let _ = stream.poll(0)
+        let client = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move client)
+        let _ = read_request(client)?
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+        std.sys.Net.send(client, head)?
+        std.sys.Net.send(client, event_body([
+            pi.obj([("type", .Str("start"))]),
+            pi.obj([
+                ("type", .Str("toolcall_start")), ("contentIndex", pi.number(0)),
+                ("id", .Str("call_1")), ("toolName", .Str("write")),
+            ]),
+        ]))?
+
+        let first = "{\"a\":\"x"
+        std.sys.Net.send(client, event_line(pi.obj([
+            ("type", .Str("toolcall_delta")), ("contentIndex", pi.number(0)), ("delta", .Str(first)),
+        ])))?
+        let deadline = std.sys.Clock.now() + 5_000_000_000
+        let shown = ""
+        while shown.is_empty() && std.sys.Clock.now() < deadline {
+            let _ = stream.poll(1_000_000)
+            for event in move stream.take_events() {
+                if pi.text(event, "type") != "toolcall_delta" { continue }
+                let block = pi.items(pi.field(pi.field(event, "partial"), "content"))[0]
+                shown = pi.text(pi.field(block, "arguments"), "a")
+            }
+        }
+        assert shown == "x"
+
+        let second = "\",\"b\":\"${std.text.repeat("y", 5000)}"
+        std.sys.Net.send(client, event_line(pi.obj([
+            ("type", .Str("toolcall_delta")), ("contentIndex", pi.number(0)), ("delta", .Str(second)),
+        ])))?
+        let next = ""
+        let arrived = false
+        while !arrived && std.sys.Clock.now() < deadline {
+            let _ = stream.poll(1_000_000)
+            for event in move stream.take_events() {
+                if pi.text(event, "type") != "toolcall_delta" { continue }
+                let block = pi.items(pi.field(pi.field(event, "partial"), "content"))[0]
+                next = pi.text(pi.field(block, "arguments"), "a")
+                arrived = true
+            }
+        }
+        assert arrived && next == "x"
+    }
+}
+
+test "proxy accepts each data line without waiting for a blank separator or EOF" {
+    provide { std.sys.Host } {
+        let start = pi.obj([("type", .Str("start"))]).encode()
+        let text_start = pi.obj([("type", .Str("text_start")), ("contentIndex", pi.number(0))]).encode()
+        let text_delta = pi.obj([
+            ("type", .Str("text_delta")), ("contentIndex", pi.number(0)), ("delta", .Str("hi")),
+        ]).encode()
+        let done = pi.obj([
+            ("type", .Str("done")), ("reason", .Str("stop")), ("usage", fixture_usage()),
+        ]).encode()
+        let body = "data: $start\ndata: $text_start\ndata: $text_delta\ndata: $done\n"
+        let Fixture { listener, port } = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let stream = open_fixture(port)
+        defer close_stream(move stream)
+        let _ = stream.poll(0)
+        let client = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move client)
+        let _ = read_request(client)?
+        std.sys.Net.send(client, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n$body")?
+        let deadline = std.sys.Clock.now() + 2_000_000_000
+        while !stream.poll(1_000_000) && std.sys.Clock.now() < deadline {}
+        assert stream.complete()
+        let events = stream.take_events()
+        let result = stream.message()
+        assert event_types(events) == ["start", "text_start", "text_delta", "done"]
+        assert pi.text(result, "stopReason") == "stop"
+        assert pi.ai.message_text(result) == "hi"
+    }
+}
+
+test "proxy preserves the order and timestamps of later system messages" {
+    let context = pi.ai.Context {
+        system: "base", messages: [pi.ai.user(.Str("hi"), 1), pi.ai.system("after", [], 2)],
+    }
+    let request = proxy_request(fixture_model(), context, ProxyOptions { auth_token: "token", proxy_url: "http://localhost" })
+    let body = std.json.Value.parse_bytes(request.body.view_of())?
+    let messages = pi.items(pi.field(pi.field(body, "context"), "messages"))
+    assert messages.len == 3
+    assert pi.text(messages[0], "content") == "base"
+    assert pi.text(messages[2], "content") == "after" && pi.count(messages[2], "timestamp") == 2
+}
+
+test "proxy preserves index and event boundaries for interleaved tool calls in the same packet" {
+    provide { std.sys.Host } {
+        let Fixture { listener, port } = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let stream = open_fixture(port)
+        defer close_stream(move stream)
+        let _ = stream.poll(0)
+        let client = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move client)
+        let _ = read_request(client)?
+        let body = "data:{\"type\":\"start\"}\n"
+        for line in [
+            r#"{"type":"toolcall_start","contentIndex":1,"id":"second","toolName":"write"}"#,
+            r#"{"type":"toolcall_start","contentIndex":0,"id":"first","toolName":"read"}"#,
+            r#"{"type":"toolcall_delta","contentIndex":1,"delta":"{\"a\":"}"#,
+            r#"{"type":"toolcall_delta","contentIndex":1,"delta":"42}"}"#,
+            r#"{"type":"done","reason":"toolUse"}"#,
+        ] { body.push("data: $line\n\n") }
+        send_response(client, 200, "OK", body)?
+        let (events, result) = drain(mut stream)
+        assert event_types(events) == ["toolcall_start", "toolcall_start", "toolcall_delta", "toolcall_delta", "done"]
+        assert pi.text(events[2], "delta") == "{\"a\":" && pi.text(events[3], "delta") == "42}"
+        let blocks = pi.items(pi.field(result, "content"))
+        assert pi.text(blocks[0], "id") == "first" && pi.text(blocks[1], "id") == "second"
+        assert pi.count(pi.field(blocks[1], "arguments"), "a") == 42
+    }
+}
+
+test "Client retries transient proxy stream errors and clean EOF like reference" {
+    provide { std.sys.Host } {
+        for first_body in [
+            event_body([
+                pi.obj([("type", .Str("start"))]),
+                pi.obj([
+                    ("type", .Str("error")), ("reason", .Str("error")),
+                    ("errorMessage", .Str("Overloaded")),
+                ]),
+            ]),
+            event_body([pi.obj([("type", .Str("start"))])]),
+        ] {
+            let Fixture { listener, port } = listen()?
+            defer std.sys.Net.close_quiet(move listener)
+            let agent = Agent.new(fixture_model(), fixture_context())
+            agent.max_retries = 1
+            agent.retry_base_ms = 0
+            agent.retry_limit_ms = 0
+            agent.prompt([pi.ai.user(.Str("hi"), 1)])?
+            let client = Client.new()
+            defer close_client(move client)
+            client.use_proxy(ProxyConfig {
+                auth_token: "proxy-token", proxy_url: "http://127.0.0.1:$port",
+            })
+            client.poll(mut agent, pi.ai.Credentials {}, 0)
+            let first = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move first)
+            let _ = read_request(first)?
+            send_response(first, 200, "OK", first_body)?
+            let deadline = std.sys.Clock.now() + 5_000_000_000
+            while agent.phase != .Retry && std.sys.Clock.now() < deadline {
+                client.poll(mut agent, pi.ai.Credentials {}, 1_000_000)
+            }
+            assert agent.phase == .Retry
+            client.poll(mut agent, pi.ai.Credentials {}, 0)
+            assert agent.phase == .Streaming
+            let second = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move second)
+            let _ = read_request(second)?
+            send_response(second, 200, "OK", event_body([
+                pi.obj([("type", .Str("start"))]),
+                pi.obj([("type", .Str("text_start")), ("contentIndex", pi.number(0))]),
+                pi.obj([
+                    ("type", .Str("text_delta")), ("contentIndex", pi.number(0)),
+                    ("delta", .Str("recovered")),
+                ]),
+                pi.obj([("type", .Str("text_end")), ("contentIndex", pi.number(0))]),
+                pi.obj([
+                    ("type", .Str("done")), ("reason", .Str("stop")), ("usage", fixture_usage()),
+                ]),
+            ]))?
+            while !agent.idle() && std.sys.Clock.now() < deadline {
+                client.poll(mut agent, pi.ai.Credentials {}, 1_000_000)
+            }
+            assert agent.idle()
+            assert pi.text(agent.last, "stopReason") == "stop"
+            assert pi.ai.message_text(agent.last) == "recovered"
+            let events = agent.take_events()
+            let ended = first_event(events, "auto_retry_end")
+            assert pi.flag(ended, "success")
+        }
+    }
+}
+
+test "Client does not retry permanent proxy stream errors" {
+    provide { std.sys.Host } {
+        let Fixture { listener, port } = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let agent = Agent.new(fixture_model(), fixture_context())
+        agent.max_retries = 1
+        agent.retry_base_ms = 0
+        agent.retry_limit_ms = 0
+        agent.prompt([pi.ai.user(.Str("hi"), 1)])?
+        let client = Client.new()
+        defer close_client(move client)
+        client.use_proxy(ProxyConfig {
+            auth_token: "proxy-token", proxy_url: "http://127.0.0.1:$port",
+        })
+        client.poll(mut agent, pi.ai.Credentials {}, 0)
+        let server = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        let _ = read_request(server)?
+        send_response(server, 200, "OK", event_body([
+            pi.obj([("type", .Str("start"))]),
+            pi.obj([
+                ("type", .Str("error")), ("reason", .Str("error")),
+                ("errorMessage", .Str("insufficient_quota: billing limit")),
+            ]),
+        ]))?
+        let deadline = std.sys.Clock.now() + 5_000_000_000
+        while !agent.idle() && std.sys.Clock.now() < deadline {
+            client.poll(mut agent, pi.ai.Credentials {}, 1_000_000)
+        }
+        assert agent.idle()
+        assert pi.text(agent.last, "stopReason") == "error"
+        let events = agent.take_events()
+        assert first_event(events, "auto_retry_start") == .Null
+    }
+}

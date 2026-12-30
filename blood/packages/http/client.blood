@@ -1,7 +1,7 @@
 // Incremental response decoding shared by the direct and worker transports.
 namespace pi.http
 
-pub struct Head { status: u64, headers: Vec<Header> }
+pub struct Head { status: u64, headers: Vec<Header>, reason: str = "" }
 pub struct Chunk { head: Option<Head> = .None, data: Vec<u8> = [], done: bool = false }
 pub struct Response { head: Head, data: Vec<u8> }
 
@@ -32,7 +32,9 @@ priv fn parse_head(data: str) -> Head fails { pi.core.Error } {
         if headers.len() >= 256 || !token(pair.before) { fail invalid_head }
         headers.push(Header { name: pair.before.clone(), value: pair.after.trim().clone() })
     }
-    Head { status, headers }
+    let line = lines[0].trim()
+    let at = parts[0].len + 4
+    Head { status, headers, reason: line[at..line.len].trim().clone() }
 }
 
 priv fn decode_head(mut buf: std.bytes.Bytes) -> Option<Head> fails { pi.core.Error } {

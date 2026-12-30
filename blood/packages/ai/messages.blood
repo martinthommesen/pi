@@ -149,7 +149,8 @@ pub fn normalize_json(v: std.json.Value) -> Context {
     normalize(c)
 }
 
-priv fn transcript(ctx: Context) -> std.json.Value {
+/// Put initial instructions and tools first, retaining later system changes in transcript order.
+pub fn transcript(ctx: Context) -> std.json.Value {
     let messages = Vec.new<std.json.Value>()
     if !ctx.system.is_empty() || !ctx.tools.is_empty() { messages.push(system(ctx.system, ctx.tools, 0)) }
     for m in ctx.messages { messages.push(m.clone()) }

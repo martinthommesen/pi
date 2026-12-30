@@ -1,0 +1,464 @@
+// Incremental, tolerant JSON arguments for streamed tool calls. The parser reads each
+// delta once and keeps the growing text off content blocks; only snapshots become JSON.
+namespace pi.agent
+
+priv const NONE: u64 = 18446744073709551615
+
+priv struct Node {
+    kind: str,
+    text: str = "",
+    keys: Vec<str> = [],
+    children: Vec<u64> = [],
+    complete: bool = false,
+    previous: u64 = NONE,
+}
+
+priv struct Frame {
+    node: u64,
+    array: bool,
+    phase: str,
+    key: str = "",
+    has_key: bool = false,
+}
+
+priv struct Arguments {
+    nodes: Vec<Node> = [],
+    root: u64 = NONE,
+    done: bool = false,
+    stack: Vec<Frame> = [],
+    string_active: bool = false,
+    string_key: bool = false,
+    string_node: u64 = NONE,
+    string_escape: str = "",
+    key_text: str = "",
+    scalar_active: bool = false,
+    scalar: str = "",
+    scalar_node: u64 = NONE,
+    high_surrogate: u32 = 0,
+}
+
+priv fn arguments_new() -> Arguments { Arguments {} }
+
+priv fn hex_digit(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+}
+
+priv fn hex_value(c: u8) -> u32 {
+    if c <= 57 { (c - 48).to_u32() }
+    else if c <= 70 { (c - 55).to_u32() }
+    else { (c - 87).to_u32() }
+}
+
+priv fn parse_hex(s: str) -> u32 {
+    let value: u32 = 0
+    for i in 0..s.len { value = value * 16 + hex_value(s.byte(i)) }
+    value
+}
+
+priv fn simple_escape(c: u8) -> Option<str> {
+    match c {
+        34 => .Some("\"")
+        92 => .Some("\\")
+        47 => .Some("/")
+        98 => .Some("\u{8}")
+        102 => .Some("\u{c}")
+        110 => .Some("\n")
+        114 => .Some("\r")
+        116 => .Some("\t")
+        _ => .None
+    }
+}
+
+priv fn append_scalar(mut a: Arguments, code: u32) {
+    if a.string_key { std.text.push_scalar(mut a.key_text, code) }
+    else if a.string_node != NONE { std.text.push_scalar(mut a.nodes[a.string_node].text, code) }
+}
+
+priv fn append_text(mut a: Arguments, text: str) {
+    if a.string_key { a.key_text.push(text) }
+    else if a.string_node != NONE { a.nodes[a.string_node].text.push(text) }
+}
+
+priv fn flush_high(mut a: Arguments) {
+    if a.high_surrogate != 0 {
+        a.high_surrogate = 0
+        append_scalar(mut a, 65533)
+    }
+}
+
+priv fn unicode_escape(mut a: Arguments, code: u32) {
+    if code >= 55296 && code <= 56319 {
+        flush_high(mut a)
+        a.high_surrogate = code
+        return
+    }
+    if code >= 56320 && code <= 57343 {
+        if a.high_surrogate != 0 {
+            let high = a.high_surrogate
+            a.high_surrogate = 0
+            append_scalar(mut a, 65536 + (high - 55296) * 1024 + (code - 56320))
+        } else { append_scalar(mut a, 65533) }
+        return
+    }
+    flush_high(mut a)
+    append_scalar(mut a, code)
+}
+
+priv fn value_slot(a: Arguments) -> bool {
+    if a.stack.is_empty() { return a.root == NONE }
+    let frame = a.stack[a.stack.len() - 1]
+    if frame.array { return true }
+    (frame.phase == "value" || frame.phase == "colon") && frame.has_key
+}
+
+priv fn new_node(mut a: Arguments, kind: str) -> u64 {
+    let id = a.nodes.len()
+    a.nodes.push(Node { kind: kind.clone() })
+    id
+}
+
+priv fn place(mut a: Arguments, node: u64) {
+    if a.stack.is_empty() {
+        if a.root == NONE { a.root = node }
+        return
+    }
+    let top = a.stack.len() - 1
+    let parent = a.stack[top].node
+    if a.stack[top].array {
+        a.nodes[parent].children.push(node)
+        return
+    }
+    if a.stack[top].has_key {
+        let key = a.stack[top].key.clone()
+        for i in 0..a.nodes[parent].keys.len() {
+            if a.nodes[parent].keys[i] == key {
+                a.nodes[node].previous = a.nodes[parent].children[i]
+                a.nodes[parent].children[i] = node
+                return
+            }
+        }
+        a.nodes[parent].keys.push(key)
+        a.nodes[parent].children.push(node)
+    }
+}
+
+priv fn value_ended(mut a: Arguments) {
+    if a.stack.is_empty() {
+        if a.root != NONE { a.done = true }
+        return
+    }
+    let top = a.stack.len() - 1
+    a.stack[top].phase = "comma"
+    a.stack[top].has_key = false
+}
+
+priv fn start_string(mut a: Arguments) {
+    flush_high(mut a)
+    a.string_active = true
+    a.string_escape = ""
+    let top = a.stack.len()
+    let key = top != 0 && !a.stack[top - 1].array &&
+        (a.stack[top - 1].phase == "key" || a.stack[top - 1].phase == "comma")
+    if key {
+        a.string_key = true
+        a.string_node = NONE
+        a.key_text = ""
+        return
+    }
+    a.string_key = false
+    if value_slot(a) {
+        a.string_node = new_node(mut a, "string")
+        place(mut a, a.string_node)
+    } else { a.string_node = NONE }
+}
+
+priv fn end_string(mut a: Arguments) {
+    a.string_active = false
+    flush_high(mut a)
+    if a.string_key {
+        let top = a.stack.len()
+        if top != 0 {
+            let i = top - 1
+            a.stack[i].key = a.key_text.clone()
+            a.stack[i].has_key = true
+            a.stack[i].phase = "colon"
+        }
+        a.key_text = ""
+        a.string_node = NONE
+        return
+    }
+    a.string_node = NONE
+    value_ended(mut a)
+}
+
+priv fn read_string(mut a: Arguments, delta: str, start: u64) -> u64 {
+    let i = start
+    let run = start
+    while i < delta.len {
+        if !a.string_escape.is_empty() {
+            let c = delta.byte(i)
+            if a.string_escape == "\\" {
+                if simple_escape(c) is .Some(decoded) {
+                    flush_high(mut a)
+                    append_text(mut a, decoded)
+                    a.string_escape = ""
+                    i += 1
+                    run = i
+                    continue
+                }
+                if c == 117 {
+                    a.string_escape = "\\u"
+                    i += 1
+                    run = i
+                    continue
+                }
+                flush_high(mut a)
+                append_text(mut a, "\\")
+                a.string_escape = ""
+            } else if hex_digit(c) {
+                a.string_escape.push(delta[i..i + 1].clone())
+                i += 1
+                run = i
+                if a.string_escape.len == 6 {
+                    unicode_escape(mut a, parse_hex(a.string_escape[2..6]))
+                    a.string_escape = ""
+                }
+                continue
+            } else {
+                let literal = a.string_escape.clone()
+                a.string_escape = ""
+                flush_high(mut a)
+                append_text(mut a, literal)
+            }
+        }
+        let c = delta.byte(i)
+        if c == 34 {
+            if i > run { append_text(mut a, delta[run..i].clone()) }
+            a.string_active = false
+            end_string(mut a)
+            return i + 1
+        }
+        if c == 92 {
+            if i > run { append_text(mut a, delta[run..i].clone()) }
+            a.string_escape = "\\"
+            i += 1
+            run = i
+            continue
+        }
+        if a.high_surrogate != 0 { flush_high(mut a) }
+        i += 1
+    }
+    if i > run { append_text(mut a, delta[run..i].clone()) }
+    i
+}
+
+priv fn is_delimiter(c: u8) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13 || c == 44 || c == 58 ||
+        c == 123 || c == 125 || c == 91 || c == 93 || c == 34
+}
+
+priv fn valid_number(token: str) -> bool {
+    if token.is_empty() { return false }
+    let i: u64 = 0
+    if token.byte(0) == 45 { i = 1 }
+    if i >= token.len { return false }
+    if token.byte(i) == 48 { i += 1 }
+    else if token.byte(i) >= 49 && token.byte(i) <= 57 {
+        i += 1
+        while i < token.len && token.byte(i) >= 48 && token.byte(i) <= 57 { i += 1 }
+    } else { return false }
+    if i < token.len && token.byte(i) == 46 {
+        i += 1
+        if i >= token.len || token.byte(i) < 48 || token.byte(i) > 57 { return false }
+        while i < token.len && token.byte(i) >= 48 && token.byte(i) <= 57 { i += 1 }
+    }
+    if i < token.len && (token.byte(i) == 101 || token.byte(i) == 69) {
+        i += 1
+        if i < token.len && (token.byte(i) == 43 || token.byte(i) == 45) { i += 1 }
+        if i >= token.len || token.byte(i) < 48 || token.byte(i) > 57 { return false }
+        while i < token.len && token.byte(i) >= 48 && token.byte(i) <= 57 { i += 1 }
+    }
+    i == token.len
+}
+
+priv fn number_value(token: str) -> Option<std.json.Value> {
+    if !valid_number(token) { return .None }
+    if (try std.json.Value.parse(token)) is .Ok(value) { return .Some(value) }
+    .None
+}
+
+priv fn pending_number(token: str) -> Option<std.json.Value> {
+    if token.len > 64 { return .None }
+    if number_value(token) is .Some(value) { return .Some(value) }
+    for i in 0..token.len {
+        let c = token.byte(i)
+        if c == 101 || c == 69 {
+            let tail = token[i + 1..token.len]
+            if tail.is_empty() || tail == "+" || tail == "-" {
+                return number_value(token[0..i].clone())
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn scalar_value(token: str, complete: bool) -> Option<std.json.Value> {
+    if token == "true" { return .Some(.Bool(true)) }
+    if token == "false" { return .Some(.Bool(false)) }
+    if token == "null" { return .Some(.Null) }
+    if complete { return number_value(token) }
+    if "true".starts_with(token) { return .Some(.Bool(true)) }
+    if "false".starts_with(token) { return .Some(.Bool(false)) }
+    if "null".starts_with(token) { return .Some(.Null) }
+    pending_number(token)
+}
+
+priv fn start_scalar(mut a: Arguments) {
+    a.scalar_active = true
+    a.scalar = ""
+    if value_slot(a) {
+        a.scalar_node = new_node(mut a, "scalar")
+        place(mut a, a.scalar_node)
+    } else { a.scalar_node = NONE }
+}
+
+priv fn end_scalar(mut a: Arguments) {
+    if a.scalar_node != NONE {
+        a.nodes[a.scalar_node].text = a.scalar.clone()
+        a.nodes[a.scalar_node].complete = true
+        if scalar_value(a.scalar, true) is .None { a.nodes[a.scalar_node].kind = "invalid" }
+    }
+    a.scalar = ""
+    a.scalar_active = false
+    a.scalar_node = NONE
+    value_ended(mut a)
+}
+
+priv fn read_scalar(mut a: Arguments, delta: str, start: u64) -> u64 {
+    let end = start
+    while end < delta.len && !is_delimiter(delta.byte(end)) { end += 1 }
+    if end > start {
+        let piece = delta[start..end]
+        a.scalar.push(piece)
+        if a.scalar_node != NONE { a.nodes[a.scalar_node].text.push(piece) }
+    }
+    if end == delta.len { return end }
+    end_scalar(mut a)
+    end
+}
+
+priv fn open_container(mut a: Arguments, array: bool) {
+    let node = new_node(mut a, if array { "array" } else { "object" })
+    if value_slot(a) { place(mut a, node) }
+    a.stack.push(Frame {
+        node, array, phase: if array { "value" } else { "key" },
+    })
+}
+
+priv fn close_container(mut a: Arguments) {
+    if a.stack.is_empty() { return }
+    let _ = a.stack.try_remove(a.stack.len() - 1)
+    value_ended(mut a)
+}
+
+priv fn colon(mut a: Arguments) {
+    if a.stack.is_empty() { return }
+    let top = a.stack.len() - 1
+    if !a.stack[top].array && a.stack[top].phase == "colon" { a.stack[top].phase = "value" }
+}
+
+priv fn comma(mut a: Arguments) {
+    if a.stack.is_empty() { return }
+    let top = a.stack.len() - 1
+    a.stack[top].phase = if a.stack[top].array { "value" } else { "key" }
+    a.stack[top].has_key = false
+}
+
+priv fn snapshot_node(nodes: Vec<Node>, id: u64, depth: u64) -> Option<std.json.Value> {
+    if depth > 256 || id >= nodes.len() { return .None }
+    let node = nodes[id]
+    if node.kind == "invalid" {
+        if node.previous != NONE { return snapshot_node(nodes, node.previous, depth + 1) }
+        return .None
+    }
+    if node.kind == "string" { return .Some(.Str(node.text.clone())) }
+    if node.kind == "scalar" {
+        if scalar_value(node.text, node.complete) is .Some(value) { return .Some(value) }
+        if node.previous != NONE { return snapshot_node(nodes, node.previous, depth + 1) }
+        return .None
+    }
+    if node.kind == "array" {
+        let items = Vec.new<std.json.Value>()
+        for child in node.children {
+            if snapshot_node(nodes, child, depth + 1) is .Some(value) { items.push(value) }
+        }
+        return .Some(pi.array(move items))
+    }
+    if node.kind == "object" {
+        let fields = Vec.new<(str, std.json.Value)>()
+        for i in 0..node.children.len() {
+            if snapshot_node(nodes, node.children[i], depth + 1) is .Some(value) {
+                fields.push((node.keys[i].clone(), value))
+            }
+        }
+        return .Some(pi.obj(move fields))
+    }
+    .None
+}
+
+priv fn arguments_snapshot(a: Arguments) -> std.json.Value {
+    if a.root == NONE || a.root >= a.nodes.len() || a.nodes[a.root].kind != "object" { return pi.obj([]) }
+    if snapshot_node(a.nodes, a.root, 0) is .Some(value) && value is .Object { return value }
+    pi.obj([])
+}
+
+priv fn arguments_feed(mut a: Arguments, delta: str) {
+    let i: u64 = 0
+    while i < delta.len && !a.done {
+        if a.string_active {
+            i = read_string(mut a, delta, i)
+            continue
+        }
+        if a.scalar_active {
+            i = read_scalar(mut a, delta, i)
+            continue
+        }
+        let c = delta.byte(i)
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            i += 1
+            continue
+        }
+        if c == 34 {
+            start_string(mut a)
+            i += 1
+            continue
+        }
+        if c == 123 || c == 91 {
+            open_container(mut a, c == 91)
+            i += 1
+            continue
+        }
+        if c == 125 || c == 93 {
+            close_container(mut a)
+            i += 1
+            continue
+        }
+        if c == 58 {
+            colon(mut a)
+            i += 1
+            continue
+        }
+        if c == 44 {
+            comma(mut a)
+            i += 1
+            continue
+        }
+        start_scalar(mut a)
+    }
+}
+
+priv fn arguments_append(mut a: Arguments, delta: str) -> std.json.Value {
+    arguments_feed(mut a, delta)
+    arguments_snapshot(a)
+}
