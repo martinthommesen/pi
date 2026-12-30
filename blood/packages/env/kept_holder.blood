@@ -1,0 +1,803 @@
+// `pi-env hold`: the detached process that owns one kept terminal and serves attachments.
+namespace pi.env
+
+@derive(std.Eq, Copy)
+priv enum PeerRole { First, Info, Attach, CloseReq }
+
+priv struct Peer {
+    id: u64,
+    conn: Conn,
+    role: PeerRole = .First,
+    offset: u64 = 0,
+    attached_sent: bool = false,
+    ended_sent: bool = false,
+    finish: bool = false,
+}
+
+pub struct Holder {
+    folder: str,
+    id: str,
+    scope: str,
+    tag: std.json.Value,
+    pid: u32,
+    started_at: u64,
+    cols: u64,
+    rows: u64,
+    ring: Ring = Ring {},
+    child: Option<pty.Pty> = .None,
+    raw_exit: Option<u64> = .None,
+    exit_code: Option<u64> = .None,
+    last_data_ns: u64 = 0,
+    eof: bool = false,
+    input: std.bytes.Bytes = std.bytes.Bytes.new(),
+    input_at: u64 = 0,
+    peers: Vec<Peer> = Vec.new<Peer>(),
+    next_peer: u64 = 1,
+    listener: i32 = -1,
+    win_listener: u64 = 0,
+    win_event: u64 = 0,
+    win_pending: bool = false,
+    win_ov: std.bytes.Bytes = std.bytes.Bytes.new(),
+    closing: bool = false,
+    close_started: u64 = 0,
+    close_peer: u64 = 0,
+    close_req_id: u32 = 0,
+    close_replied: bool = false,
+    ended_at_ns: u64 = 0,
+    last_check_ns: u64 = 0,
+}
+
+priv fn now_ns() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+
+priv fn error_json(code: str, message: str) -> std.json.Value {
+    pi.obj([("error", pi.obj([("code", .Str(code.clone())), ("message", .Str(message.clone()))]))])
+}
+
+priv fn report_error(e: pi.core.Error) -> u8 needs { std.sys.Stdio } {
+    let code = if e.code.is_empty() { "spawn_error" } else { e.code.clone() }
+    let report = error_json(code, e.message)
+    match try std.sys.Stdio.write_out("${report.encode()}\n") {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+    1
+}
+
+/// Entry point for `pi-env hold <folder> <id>`; reads the `pty` request JSON on stdin.
+pub fn hold(folder: str, id: str) -> u8
+    needs { std.os.Libc, KeptSys, Pipe, pty.PtySys, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Poll, std.sys.Unix }
+{
+    if !valid_id(id) { return 2 }
+    let raw = match try std.sys.Stdio.read_all_bytes(16 * 1024 * 1024) {
+        .Ok(b) => b
+        .Err(e) => {
+            let _ = report_error(pi.core.Error { code: io_code(e.kind), message: e.kind.message() })
+            return 1
+        }
+    }
+    prepare_holder()
+    let request = std.json.Value.parse_bytes(raw.view_of()) ?? .Null
+    let keep = pi.field(request, "keep")
+    let scope_value = pi.field(keep, "scope")
+    let scope = match scope_value.as_str() {
+        .Some(s) => s.clone()
+        .None => {
+            let _ = report_error(pi.core.Error { code: "EINVAL", message: "keep needs scope" })
+            return 1
+        }
+    }
+    let started = start_holder(folder, id, scope, request)
+    let h = match started {
+        .Err(e) => {
+            let _ = report_error(e)
+            return 1
+        }
+        .Ok(h) => h,
+    }
+    let report = pi.obj([("pid", pi.number(h.pid.to_u64()))])
+    if (try std.sys.Stdio.write_out("${report.encode()}\n")) is .Err(e) {
+        let _ = e
+        close_holder(move h)
+        return 1
+    }
+    detach_stdio()
+    run_holder(move h)
+}
+
+@derive(Copy)
+priv struct ListenerHandle { raw: i32 = -1, handle: u64 = 0 }
+
+priv fn bind_listener(folder: str, id: str, scope: str) -> Result<ListenerHandle, pi.core.Error>
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, KeptSys, std.sys.Unix }
+{
+    if std.os.target() is .Windows {
+        match kept_win_bind_pipe(folder, id, scope) {
+            .Ok(handle) => return .Ok(ListenerHandle { handle }),
+            .Err(e) => return .Err(e),
+        }
+    }
+    let final = socket_path(folder, id)
+    let attempts: u64 = 0
+    while attempts < 64u64 {
+        attempts += 1
+        // The last holder of the scope may remove the empty folder between mkdir and bind.
+        match claim_folder(folder, scope) { .Ok(_) => (), .Err(e) => return .Err(e) }
+        let fd = match try std.sys.Unix.listen_with_mode(final, 128, 0o600) {
+            .Ok(fd) => fd
+            .Err(e) => {
+                if e.kind == .NotFound { continue }
+                return .Err(pi.core.Error { code: io_code(e.kind), message: e.kind.message() })
+            }
+        }
+        let raw = std.os.into_raw(move fd)
+        match try std.os.fcntl_nonblocking(raw, true) {
+            .Ok(_) => ()
+            .Err(e) => {
+                std.os.close_quiet(std.os.from_raw(raw))
+                remove_quiet(final)
+                return .Err(pi.core.Error { code: "EIO", message: e.message() })
+            }
+        }
+        return .Ok(ListenerHandle { raw })
+    }
+    .Err(pi.core.Error { code: "EIO", message: "Cannot bind the kept terminal's socket" })
+}
+
+priv fn write_metadata_draft(h: Holder, end: Option<u64>, exit: Option<u64>) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let meta = metadata_json(std.sys.Process.pid(), h.pid, h.scope, h.tag, h.cols, h.rows, h.started_at, end, exit)
+    let text = meta.encode()
+    let draft = metadata_draft(h.folder, h.id)
+    let final = metadata_path(h.folder, h.id)
+    if (try write_file(draft, std.bytes.of_str(text).view_of(), .Truncate, false, 0o600)) is .Err(_) {
+        remove_quiet(draft)
+        return false
+    }
+    if (try std.sys.Fs.rename(draft, final)) is .Err(_) {
+        remove_quiet(draft)
+        return false
+    }
+    true
+}
+
+priv fn write_metadata(h: Holder, end: Option<u64>, exit: Option<u64>)
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, KeptSys, std.sys.Process }
+{
+    if write_metadata_draft(h, end, exit) { return }
+    if h.closing { return }
+    if claim_folder(h.folder, h.scope) is .Ok(_) {
+        let _ = write_metadata_draft(h, end, exit)
+    }
+}
+
+priv fn start_holder(folder: str, id: str, scope: str, request: std.json.Value) -> Result<Holder, pi.core.Error>
+    needs { std.os.Libc, KeptSys, Pipe, pty.PtySys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Unix }
+{
+    match validate_tty_request(request) {
+        .Ok(_) => ()
+        .Err(e) => return .Err(e),
+    }
+    match try check_address(folder, id) {
+        .Ok(_) => ()
+        .Err(e) => return .Err(e),
+    }
+    let bound = match bind_listener(folder, id, scope) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e),
+    }
+    let child = match try open_console(request) {
+        .Ok(p) => p
+        .Err(e) => {
+            if bound.raw >= 0 { std.os.close_quiet(std.os.from_raw(bound.raw)) }
+            if std.os.target() is .Windows && bound.handle != 0 { kept_win_close(bound.handle) }
+            remove_files(folder, id)
+            return .Err(pi.core.Error { code: "spawn_error", message: "${e.kind.message()}: ${e.path}" })
+        }
+    }
+    let pid = child.process_id().raw()
+    let started_at = pi.now()
+    let h = Holder {
+        folder: folder.clone(), id: id.clone(), scope: scope.clone(), tag: pi.field(pi.field(request, "keep"), "tag"),
+        pid, started_at, cols: pi.count(request, "cols"), rows: pi.count(request, "rows"),
+        child: .Some(move child), listener: bound.raw, win_listener: bound.handle, last_check_ns: now_ns(),
+    }
+    if std.os.target() is .Windows && h.win_listener != 0 {
+        h.win_event = KeptSys.create_event(.None, 1i32, 0i32, .None)
+        kept_win_accept(mut h)
+    }
+    write_metadata(h, .None, .None)
+    .Ok(h)
+}
+
+pub fn run_holder(move h: Holder) -> u8
+    needs { std.os.Libc, KeptSys, Pipe, pty.PtySys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Poll, std.sys.Unix }
+{
+    let poller = match try std.sys.Poll.open() {
+        .Ok(p) => p
+        .Err(_) => {
+            close_holder(move h)
+            return 1
+        }
+    }
+    if !(std.os.target() is .Windows) {
+        register_fd(mut poller, h.listener, 1)
+        if h.child is .Some(p) {
+            if p.wait_handle().as_raw_fd() is .Some(fd) { register_fd(mut poller, fd, 2) }
+        }
+    }
+    let events = Vec.new<std.sys.PollEvent>()
+    let code = loop {
+        let now = now_ns()
+        if std.os.target() is .Windows {
+            kept_win_accept(mut h)
+            read_win_peers(mut h, mut poller, now)
+        }
+        if h.closing { pump_close(mut h, now) }
+        pump_program(mut h, mut poller, now)
+        pump_peers(mut h, mut poller, now)
+        if h.closing {
+            if close_done(h) { break 0u8 }
+        }
+        if !h.closing && h.exit_code is .Some(_) && h.ended_at_ns > 0 && now - h.ended_at_ns >= KEPT_ENDED_LIFETIME_NS {
+            remove_files(h.folder, h.id)
+            break 0u8
+        }
+        if !h.closing && now - h.last_check_ns >= KEPT_CHECK_INTERVAL_NS {
+            h.last_check_ns = now
+            repair_holder(mut h, mut poller)
+        }
+        let active = h.child is .Some(_) || !h.peers.is_empty()
+        let pending = peers_pending(h)
+        let timeout = if pending || h.closing { 1000000u64 } else if active { 10000000u64 } else { 50000000u64 }
+        if std.os.target() is .Windows {
+            std.sys.Clock.sleep(std.time.Duration { ns: timeout.to_i64() })
+            continue
+        }
+        match try std.sys.Poll.wait(mut poller, mut events, .Some(timeout)) {
+            .Ok(_) => ()
+            .Err(_) => continue,
+        }
+        let ready = Vec.new<std.sys.PollEvent>()
+        for ev in events { ready.push(ev) }
+        for ev in ready {
+            let token = ev.token.raw
+            if token == 1 {
+                accept_peer(mut h, mut poller)
+            } else if token == 2 {
+                // The program's output is read in pump_program on every turn.
+            } else if token >= 100 {
+                let peer_id = token - 100
+                let i = find_peer(h, peer_id)
+                if i is .Some(idx) {
+                    if ev.readable || ev.hangup || ev.error {
+                        read_peer(mut h, mut poller, idx, now)
+                    }
+                }
+            }
+        }
+    }
+    close_holder(move h)
+    code
+}
+
+priv fn register_fd(mut poller: std.sys.Poller, raw: i32, token: u64) needs { std.sys.Poll } {
+    if raw < 0 { return }
+    match try std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: token }, std.sys.Interest.of(.Readable)) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+}
+
+priv fn deregister_fd(mut poller: std.sys.Poller, raw: i32) needs { std.sys.Poll } {
+    if raw < 0 { return }
+    match try std.sys.Poll.deregister(mut poller, raw) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+}
+
+priv fn close_holder(move h: Holder) needs { std.os.Libc, KeptSys, Pipe, pty.PtySys, std.sys.Fs } {
+    let Holder { peers, child, folder, id, pid, raw_exit, listener, win_listener, win_event, closing, .. } = move h
+    for i in 0..peers.len() {
+        peers[i].conn.close()
+    }
+    if move child is .Some(p) {
+        if !(std.os.target() is .Windows) && raw_exit is .None { kill_session(pid) }
+        let _ = p.kill_and_close()
+    }
+    if listener >= 0 {
+        std.os.close_quiet(std.os.from_raw(listener))
+    }
+    if std.os.target() is .Windows {
+        if win_listener != 0 { kept_win_close(win_listener) }
+        if win_event != 0 { let _ = KeptSys.close_handle(win_event) }
+    }
+    if !closing { remove_files(folder, id) }
+}
+
+priv fn find_peer(h: Holder, id: u64) -> Option<u64> {
+    for i in 0..h.peers.len() {
+        if h.peers[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn peers_pending(h: Holder) -> bool {
+    for i in 0..h.peers.len() {
+        if h.peers[i].conn.pending() { return true }
+    }
+    false
+}
+
+priv fn close_done(h: Holder) -> bool {
+    if !h.close_replied { return false }
+    let i = find_peer(h, h.close_peer)
+    if i is .Some(idx) { return !h.peers[idx].conn.pending() }
+    true
+}
+
+priv fn accept_peer(mut h: Holder, mut poller: std.sys.Poller) needs { std.os.Libc, KeptSys, std.sys.Poll, std.sys.Unix } {
+    if std.os.target() is .Windows {
+        return
+    }
+    let lfd = std.os.from_raw(h.listener)
+    defer { let _ = std.os.into_raw(move lfd) }
+    let accepted = match try std.sys.Unix.accept(lfd) {
+        .Ok(fd) => fd
+        .Err(_) => return,
+    }
+    let peer = match try std.sys.Unix.peer(accepted) {
+        .Ok(p) => p
+        .Err(_) => {
+            std.os.close_quiet(accepted)
+            return
+        }
+    }
+    let mine = std.os.current_euid() ?? 0
+    if peer.uid() != mine {
+        std.os.close_quiet(accepted)
+        return
+    }
+    let raw = std.os.into_raw(move accepted)
+    if (try std.os.fcntl_nonblocking(raw, true)) is .Err(_) {
+        std.os.close_quiet(std.os.from_raw(raw))
+        return
+    }
+    let id = h.next_peer
+    h.next_peer += 1
+    register_fd(mut poller, raw, 100 + id)
+    h.peers.push(Peer { id, conn: Conn.from_raw(raw) })
+}
+
+priv fn remove_peer(mut h: Holder, mut poller: std.sys.Poller, index: u64) needs { std.os.Libc, std.sys.Poll, KeptSys } {
+    if index >= h.peers.len() { return }
+    let peer = h.peers[index]
+    if peer.conn.raw_fd() >= 0 { deregister_fd(mut poller, peer.conn.raw_fd()) }
+    h.peers[index].conn.close()
+    let _ = h.peers.try_remove(index)
+}
+
+priv fn read_win_peers(mut h: Holder, mut poller: std.sys.Poller, now: u64)
+    needs { std.os.Libc, KeptSys, Pipe, pty.PtySys, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Process }
+{
+    let i = h.peers.len()
+    while i > 0 {
+        i -= 1
+        if i >= h.peers.len() { continue }
+        read_peer(mut h, mut poller, i, now)
+    }
+}
+
+priv fn read_peer(mut h: Holder, mut poller: std.sys.Poller, index: u64, now: u64)
+    needs { std.os.Libc, KeptSys, Pipe, pty.PtySys, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Process }
+{
+    let frames = Vec.new<Frame>()
+    let count: u64 = 0
+    while count < 16 {
+        let n = h.peers[index].conn.read_some()
+        if n == 0 { break }
+        if n == -2 {
+            h.peers[index].conn.bad = true
+            break
+        }
+        if n < 0 { break }
+        count += 1
+    }
+    loop {
+        let frame = h.peers[index].conn.next()
+        if frame is .None { break }
+        if frame is .Some(f) { frames.push(f) }
+    }
+    for f in frames {
+        handle_frame(mut h, index, f, now)
+    }
+    if h.peers[index].conn.eof || h.peers[index].conn.bad {
+        remove_peer(mut h, mut poller, index)
+    }
+}
+
+priv fn put_child(mut h: Holder, move p: pty.Pty) needs { pty.PtySys, std.os.Libc } {
+    let old = std.mem.replace<Option<pty.Pty>>(mut h.child, .Some(move p))
+    if move old is .Some(q) { let _ = q.kill_and_close() }
+}
+
+priv fn handle_frame(mut h: Holder, index: u64, f: Frame, now: u64)
+    needs { std.os.Libc, KeptSys, Pipe, pty.PtySys, std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    if h.peers[index].role == .First {
+        handle_first(mut h, index, f, now)
+        return
+    }
+    if h.peers[index].role != .Attach { return }
+    let op = pi.text(f.json, "op")
+    if op == "write" {
+        if h.exit_code is .None && h.input.len() - h.input_at + f.payload.len() <= MAX_FRAME * 4 {
+            if h.input_at > 65536 {
+                h.input.consume(h.input_at)
+                h.input_at = 0
+            }
+            h.input.push_bytes(f.payload.view_of())
+        }
+    } else if op == "resize" {
+        let cols = pi.count(f.json, "cols")
+        let rows = pi.count(f.json, "rows")
+        if cols >= 1 && cols <= 32767 && rows >= 1 && rows <= 32767 {
+            resize_holder(mut h, cols, rows)
+        }
+    } else if op == "foreground" {
+        let saved = std.mem.replace<Option<pty.Pty>>(mut h.child, .None)
+        if move saved is .Some(p) {
+            let answer = if h.exit_code is .Some(_) {
+                problem(f.id, "EBADF", "the terminal has ended")
+            } else {
+                reply(f.id, foreground(p))
+            }
+            put_child(mut h, move p)
+            let _ = h.peers[index].conn.queue(answer)
+        } else {
+            let _ = h.peers[index].conn.queue(problem(f.id, "EBADF", "the terminal has ended"))
+        }
+    }
+}
+
+priv fn handle_first(mut h: Holder, index: u64, f: Frame, now: u64)
+    needs { std.os.Libc, KeptSys, Pipe, pty.PtySys, std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    if pi.count(f.json, "protocol") != KEPT_PROTOCOL {
+        let _ = h.peers[index].conn.queue(problem(f.id, "EPROTO", "the kept terminal's holder speaks another version"))
+        h.peers[index].finish = true
+        return
+    }
+    if pi.text(f.json, "scope") != h.scope {
+        let _ = h.peers[index].conn.queue(problem(f.id, "ENOENT", "no kept terminal with this id"))
+        h.peers[index].finish = true
+        return
+    }
+    let op = pi.text(f.json, "op")
+    if op == "info" {
+        let info = info_json(h.id, h.pid, h.tag, h.cols, h.rows, h.started_at, h.ring.end(), h.exit_code)
+        let _ = h.peers[index].conn.queue(reply(f.id, info))
+        h.peers[index].role = .Info
+        h.peers[index].finish = true
+    } else if op == "close" {
+        h.peers[index].role = .CloseReq
+        h.close_peer = h.peers[index].id
+        h.close_req_id = f.id
+        begin_close(mut h, now)
+    } else if op == "attach" {
+        let requested = pi.count(f.json, "from")
+        let start = h.ring.start
+        let end = h.ring.end()
+        let from = pi.min(pi.max(requested, start), end)
+        let skipped = if start > requested { start - requested } else { 0u64 }
+        let attached = pi.obj([
+            ("kind", .Str("attached")), ("pid", pi.number(h.pid.to_u64())),
+            ("cols", pi.number(h.cols)), ("rows", pi.number(h.rows)),
+            ("from", pi.number(from)), ("skipped", pi.number(skipped)), ("end", pi.number(end)),
+        ])
+        let _ = h.peers[index].conn.queue(Frame { kind: EVENT, id: 0, json: attached })
+        h.peers[index].role = .Attach
+        h.peers[index].offset = from
+        h.peers[index].attached_sent = true
+    } else {
+        let _ = h.peers[index].conn.queue(problem(f.id, "EINVAL", "unknown holder operation"))
+        h.peers[index].finish = true
+    }
+}
+
+priv fn resize_holder(mut h: Holder, cols: u64, rows: u64)
+    needs { std.os.Libc, KeptSys, Pipe, pty.PtySys, std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    let saved = std.mem.replace<Option<pty.Pty>>(mut h.child, .None)
+    if move saved is .Some(p) {
+        let result = try p.resize(pty.WinSize.new(rows.to_u16(), cols.to_u16()))
+        if result is .Ok(_) {
+            h.cols = cols
+            h.rows = rows
+            write_metadata(h, if h.exit_code is .Some(_) { .Some(h.ring.end()) } else { .None }, h.exit_code)
+        }
+        put_child(mut h, move p)
+    }
+}
+
+priv fn pump_program(mut h: Holder, mut poller: std.sys.Poller, now: u64)
+    needs { std.os.Libc, KeptSys, Pipe, pty.PtySys, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Process }
+{
+    let saved = std.mem.replace<Option<pty.Pty>>(mut h.child, .None)
+    if move saved is .Some(p) {
+        if h.exit_code is .None {
+            if h.input_at < h.input.len() {
+                let end = pi.min(h.input.len(), h.input_at + 16384)
+                let chunk = h.input.view_range(h.input_at, end).to_vec()
+                match try p.write_some(chunk.view_of()) {
+                    .Ok(n) => h.input_at += n
+                    .Err(e) => {
+                        if e.kind != .WouldBlock && e.kind != .TimedOut && e.kind != .BrokenPipe {
+                            h.input_at = h.input.len()
+                        }
+                    }
+                }
+                if h.input_at >= h.input.len() {
+                    h.input.clear()
+                    h.input_at = 0
+                } else if h.input_at > 65536 {
+                    h.input.consume(h.input_at)
+                    h.input_at = 0
+                }
+            }
+            let data = std.bytes.Bytes.new()
+            match try p.read_within(mut data, std.time.Duration { ns: 0 }) {
+                .Ok(n) => {
+                    if n > 0 && !data.is_empty() {
+                        h.ring.push(data.view_of())
+                        h.last_data_ns = now
+                    }
+                }
+                .Err(e) => {
+                    if e.kind != .TimedOut && e.kind != .WouldBlock { h.eof = true }
+                }
+            }
+            if p.is_eof() { h.eof = true }
+            if h.raw_exit is .None {
+                if std.os.target() is .Windows {
+                    if p.try_wait() is .Some(status) {
+                        h.raw_exit = .Some(tty_exit(status))
+                        h.last_data_ns = now
+                    }
+                } else if child_exited_now(h.pid) {
+                    // Keep the leader unreaped while ending its session so its pid names no other session.
+                    kill_session(h.pid)
+                    if p.try_wait() is .Some(status) {
+                        h.raw_exit = .Some(tty_exit(status))
+                        h.last_data_ns = now
+                    }
+                }
+            }
+            let exited = h.raw_exit is .Some(_)
+            if exited && (h.eof || now - h.last_data_ns >= KEPT_EXIT_GRACE_NS) {
+                let code = h.raw_exit ?? 1
+                h.exit_code = .Some(code)
+                h.ended_at_ns = now
+                write_metadata(h, .Some(h.ring.end()), .Some(code))
+                if p.wait_handle().as_raw_fd() is .Some(fd) { deregister_fd(mut poller, fd) }
+                let _ = p.close()
+                return
+            }
+        }
+        put_child(mut h, move p)
+    }
+}
+
+priv fn pump_peers(mut h: Holder, mut poller: std.sys.Poller, now: u64)
+    needs { std.os.Libc, KeptSys, Pipe, pty.PtySys, std.sys.Poll }
+{
+    let i = h.peers.len()
+    while i > 0 {
+        i -= 1
+        if i >= h.peers.len() { continue }
+        if h.peers[i].conn.eof || h.peers[i].conn.bad {
+            remove_peer(mut h, mut poller, i)
+            continue
+        }
+        if h.peers[i].role == .Attach && !h.peers[i].finish && !h.peers[i].conn.pending() {
+            let end = h.ring.end()
+            if h.peers[i].offset < end {
+                let at = pi.max(h.peers[i].offset, h.ring.start)
+                let bytes = h.ring.read(at)
+                if !bytes.is_empty() {
+                    let size = bytes.len()
+                    let frame = Frame {
+                        kind: EVENT, id: 0,
+                        json: pi.obj([("kind", .Str("output")), ("offset", pi.number(at))]),
+                        payload: bytes,
+                    }
+                    if !h.peers[i].conn.queue(frame) {
+                        h.peers[i].finish = true
+                    }
+                    h.peers[i].offset = at + size
+                }
+            } else if h.exit_code is .Some(code) && !h.peers[i].ended_sent {
+                let ended = pi.obj([
+                    ("kind", .Str("ended")), ("exitCode", pi.number(code)), ("end", pi.number(end)),
+                ])
+                let _ = h.peers[i].conn.queue(Frame { kind: EVENT, id: 0, json: ended })
+                h.peers[i].ended_sent = true
+                h.peers[i].finish = true
+            }
+        }
+        let flushed = h.peers[i].conn.flush()
+        if flushed < 0 {
+            remove_peer(mut h, mut poller, i)
+            continue
+        }
+        if h.peers[i].finish && !h.peers[i].conn.pending() {
+            if h.peers[i].role == .Attach {
+                h.peers[i].conn.finish_writing()
+            }
+            remove_peer(mut h, mut poller, i)
+        }
+    }
+    if h.closing && h.close_replied {
+        let i = find_peer(h, h.close_peer)
+        if i is .Some(idx) && h.peers[idx].finish && !h.peers[idx].conn.pending() {
+            remove_peer(mut h, mut poller, idx)
+        }
+    }
+}
+
+priv fn active_attachments(h: Holder) -> u64 {
+    let n = 0u64
+    for i in 0..h.peers.len() {
+        if h.peers[i].id == h.close_peer { continue }
+        if h.peers[i].role == .Attach { n += 1 }
+    }
+    n
+}
+
+priv fn begin_close(mut h: Holder, now: u64)
+    needs { std.os.Libc, KeptSys, Pipe, pty.PtySys, std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    if h.closing { return }
+    h.closing = true
+    h.close_started = now
+    let saved = std.mem.replace<Option<pty.Pty>>(mut h.child, .None)
+    if move saved is .Some(p) {
+        if !(std.os.target() is .Windows) && h.raw_exit is .None { kill_session(h.pid) }
+        let status = p.kill_and_close()
+        let code = if std.os.target() is .Windows && status.signal() is .Some(sig) && sig == 9u32 { 1u64 } else { tty_exit(status) }
+        h.exit_code = .Some(code)
+        h.raw_exit = .Some(code)
+    } else if h.exit_code is .None {
+        h.exit_code = .Some(1)
+    }
+    h.ended_at_ns = now
+    write_metadata(h, .Some(h.ring.end()), h.exit_code)
+}
+
+priv fn pump_close(mut h: Holder, now: u64) needs { std.os.Libc, KeptSys, std.sys.Fs } {
+    if h.close_replied { return }
+    let active = active_attachments(h)
+    let expired = now - h.close_started >= KEPT_DRAIN_LIMIT_NS
+    if active > 0 && !expired { return }
+    // Force remaining attachments closed once the drain limit passes.
+    if expired {
+        let i = h.peers.len()
+        while i > 0 {
+            i -= 1
+            if i >= h.peers.len() { continue }
+            if h.peers[i].id == h.close_peer { continue }
+            h.peers[i].conn.close()
+            let _ = h.peers.try_remove(i)
+        }
+    }
+    remove_files(h.folder, h.id)
+    h.close_replied = true
+    let idx = find_peer(h, h.close_peer)
+    if idx is .Some(i) {
+        let _ = h.peers[i].conn.queue(reply(h.close_req_id, pi.obj([])))
+        h.peers[i].finish = true
+    }
+}
+
+priv fn repair_holder(mut h: Holder, mut poller: std.sys.Poller)
+    needs { std.os.Libc, KeptSys, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Unix, std.sys.Process }
+{
+    let folder_ok = is_private(h.folder)
+    let meta_ok = (std.sys.Fs.exists(metadata_path(h.folder, h.id)) ?? false)
+    let sock_ok = if std.os.target() is .Windows { true } else { (std.sys.Fs.exists(socket_path(h.folder, h.id)) ?? false) }
+    if folder_ok && meta_ok && sock_ok { return }
+    match claim_folder(h.folder, h.scope) {
+        .Ok(_) => ()
+        .Err(_) => return,
+    }
+    if !sock_ok {
+        deregister_fd(mut poller, h.listener)
+        if h.listener >= 0 { std.os.close_quiet(std.os.from_raw(h.listener)) }
+        h.listener = -1
+        match bind_listener(h.folder, h.id, h.scope) {
+            .Ok(bound) => {
+                h.listener = bound.raw
+                if h.listener >= 0 { register_fd(mut poller, h.listener, 1) }
+            }
+            .Err(_) => return,
+        }
+    }
+    write_metadata(h, if h.exit_code is .Some(_) { .Some(h.ring.end()) } else { .None }, h.exit_code)
+}
+
+priv const WIN_BAD_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+priv fn win_replace_listener(mut h: Holder, disconnect: bool) needs { KeptSys, std.os.Libc, std.sys.Env } {
+    let old = h.win_listener
+    let fresh = kept_win_new_instance(h.folder, h.id, false)
+    if old != 0 && old != WIN_BAD_HANDLE {
+        if disconnect { let _ = KeptSys.disconnect_named_pipe(old) }
+        let _ = KeptSys.close_handle(old)
+    }
+    h.win_listener = fresh
+    h.win_pending = false
+}
+
+priv fn win_start_connect(mut h: Holder) -> bool needs { KeptSys, std.os.Libc, std.sys.Env } {
+    if h.win_listener == 0 || h.win_listener == WIN_BAD_HANDLE { return false }
+    if h.win_event == 0 {
+        h.win_event = KeptSys.create_event(.None, 1i32, 0i32, .None)
+        if h.win_event == 0 { return false }
+    }
+    let _ = KeptSys.reset_event(h.win_event)
+    h.win_ov = std.bytes.Bytes.zeroed(32)
+    h.win_ov.put_u64_le(24, h.win_event)
+    let ov_buf = h.win_ov.slice_mut(0, 32)
+    let rc = KeptSys.connect_named_pipe(h.win_listener, mut ov_buf)
+    if rc != 0 { return true }
+    let error = KeptSys.last_error()
+    if error == 535 { return true }
+    if error == 997 {
+        h.win_pending = true
+        return false
+    }
+    win_replace_listener(mut h, true)
+    false
+}
+
+priv fn win_complete_accept(mut h: Holder) needs { KeptSys, std.os.Libc, std.sys.Env } {
+    let pipe = h.win_listener
+    if pipe == 0 || pipe == WIN_BAD_HANDLE { return }
+    let client_pid: u32 = 0
+    if KeptSys.client_process_id(pipe, mut client_pid) == 0 || !same_user(client_pid) {
+        win_replace_listener(mut h, true)
+        return
+    }
+    let event = KeptSys.create_event(.None, 1i32, 0i32, .None)
+    if event == 0 {
+        win_replace_listener(mut h, true)
+        return
+    }
+    let fresh = kept_win_new_instance(h.folder, h.id, false)
+    let id = h.next_peer
+    h.next_peer += 1
+    h.peers.push(Peer { id, conn: Conn.from_handle(pipe, event) })
+    h.win_listener = fresh
+    h.win_pending = false
+}
+
+pub fn kept_win_accept(mut h: Holder) needs { KeptSys, std.os.Libc, std.sys.Env } {
+    if h.win_listener == 0 || h.win_listener == WIN_BAD_HANDLE {
+        h.win_listener = kept_win_new_instance(h.folder, h.id, false)
+        h.win_pending = false
+        if h.win_listener == 0 || h.win_listener == WIN_BAD_HANDLE { return }
+    }
+    if h.win_pending {
+        if KeptSys.wait_object(h.win_event, 0) != 0 { return }
+        let transferred: u32 = 0
+        let ov_buf = h.win_ov.slice_mut(0, 32)
+        let ok = KeptSys.overlapped_result(h.win_listener, mut ov_buf, mut transferred, 0)
+        h.win_pending = false
+        if ok == 0 {
+            win_replace_listener(mut h, true)
+            return
+        }
+        win_complete_accept(mut h)
+    } else if win_start_connect(mut h) {
+        win_complete_accept(mut h)
+    }
+}

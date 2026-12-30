@@ -1,6 +1,19 @@
 Package {
     name: "pi.env"
-    ffi: Ffi { symbols: ["GetStdHandle", "PeekNamedPipe", "MoveFileExW", "GetLastError", "prctl", "waitpid", "tcgetpgrp", "proc_name"] }
+    ffi: Ffi {
+        symbols: [
+            "GetStdHandle", "PeekNamedPipe", "MoveFileExW", "GetLastError", "prctl", "waitpid", "tcgetpgrp", "proc_name",
+            "signal", "dup2", "confstr", "getsid", "kill", "waitid", "proc_listallpids", "pidfd_open", "pidfd_send_signal",
+            "CreateNamedPipeW", "ConnectNamedPipe", "DisconnectNamedPipe", "FlushFileBuffers", "CreateFileW", "ReadFile", "WriteFile",
+            "GetOverlappedResult", "CancelIoEx", "CreateEventW", "ResetEvent", "SetEvent", "WaitForSingleObject", "CloseHandle",
+            "WaitNamedPipeW", "GetNamedPipeClientProcessId", "GetNamedPipeServerProcessId", "SetStdHandle", "SetHandleInformation",
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW", "LocalFree", "CreatePipe",
+            "InitializeProcThreadAttributeList", "UpdateProcThreadAttribute", "DeleteProcThreadAttributeList",
+            "GetProcessHeap", "HeapAlloc", "HeapFree", "CreateProcessW", "TerminateProcess", "GetCurrentProcess",
+            "OpenProcessToken", "GetTokenInformation", "ConvertSidToStringSidW", "EqualSid", "OpenProcess", "lstrlenW", "WideCharToMultiByte",
+        ]
+        windows: Link { libs: ["advapi32"] }
+    }
     deps: [
         Dep { name: "pi.core" }
         Dep { name: "pi.http" }

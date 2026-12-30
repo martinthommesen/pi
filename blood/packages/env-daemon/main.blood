@@ -1,9 +1,12 @@
 namespace pi.envd
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Signals, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Signals, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Poll, std.sys.Unix } fails { std.sys.IoError } {
     let args = std.os.args()
     if args.len() == 3 && (args[0] == "serve" || args[0] == "http") && args[1] == "--token" {
-        return provide { std.os.Libc, pi.env.Pipe, pty.PtySys } { pi.env.serve(args[2], args[0] == "http")? }
+        return provide { std.os.Libc, pi.env.Pipe, pty.PtySys, pi.env.KeptSys } { pi.env.serve(args[2], args[0] == "http")? }
+    }
+    if args.len() == 3 && args[0] == "hold" {
+        return provide { std.os.Libc, pi.env.Pipe, pty.PtySys, pi.env.KeptSys } { pi.env.hold(args[1], args[2]) }
     }
     if args.len() == 1 && args[0] == "--version" {
         std.sys.Stdio.write_out("${pi.core.VERSION}\n")?

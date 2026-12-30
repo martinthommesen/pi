@@ -1,0 +1,84 @@
+// Kept terminal ring, ids and request validation.
+namespace pi.env
+
+priv fn cleanup(path: str) needs { std.sys.Fs } { if (try std.sys.Fs.remove_tree(path)).is_err() { assert false } }
+
+test "the kept ring keeps the last 4 MiB at absolute offsets and reads chunks" {
+    let ring = Ring.new()
+    let first: Vec<u8> = Vec.filled<u8>(KEPT_RING_BYTES - 2, 1u8)
+    ring.push(first.view_of())
+    ring.push([2u8, 3u8, 4u8, 5u8])
+    assert ring.start == 2
+    assert ring.end() == KEPT_RING_BYTES + 2
+    let tail = ring.read(KEPT_RING_BYTES - 2)
+    assert tail == [2u8, 3u8, 4u8, 5u8]
+    let head = ring.read(ring.start)
+    assert head.len() == KEPT_CHUNK
+    assert head[0] == 1u8
+    assert ring.read(ring.start + KEPT_CHUNK).len() == KEPT_CHUNK
+    assert ring.read(ring.end()).is_empty()
+    ring.push([9u8, 8u8, 7u8])
+    assert ring.start == 5
+    assert ring.end() == KEPT_RING_BYTES + 5
+    assert ring.read(ring.end() - 3) == [9u8, 8u8, 7u8]
+}
+
+test "kept terminal ids are 12 characters of lowercase base32" {
+    provide { std.sys.Host } {
+        let id = new_id()?
+        assert valid_id(id) && id.len() == 12
+        assert valid_id("abcdefgh2345")
+        assert !valid_id("../aaaaaaaaaa")
+        assert !valid_id("aaaaaaaaaaa")
+        assert !valid_id("aaaaaaaaaaa0")
+        assert !valid_id("abcdefghijklm")
+    }
+}
+
+test "the scope folder uses the first 12 hex digits of the scope SHA-256" {
+    provide { std.sys.Host, std.os.Libc, KeptSys } {
+        let path = scope_path("a")
+        assert path.ends_with("ca978112ca1b")
+        assert path.ends_with("pi-env-${user_tag()}/ca978112ca1b")
+    }
+}
+
+test "kept request validation rejects missing cwd, bad sizes and non-string environment values" {
+    provide { std.sys.Host } {
+        let cwd = std.sys.Fs.resolve(".")?
+        let ok = pi.obj([("cwd", .Str(cwd.clone())), ("argv", pi.strings(["sh"])), ("cols", pi.number(80)), ("rows", pi.number(24))])
+        assert (validate_tty_request(ok)).is_ok()
+        let missing = pi.obj([("cwd", .Str(join(cwd, "does-not-exist-kept"))), ("argv", pi.strings(["sh"])), ("cols", pi.number(80)), ("rows", pi.number(24))])
+        let bad = validate_tty_request(missing)
+        assert bad.is_err()
+        if bad is .Err(e) { assert e.code == "spawn_error" }
+        let size = pi.obj([("cwd", .Str(cwd.clone())), ("argv", pi.strings(["sh"])), ("cols", pi.number(0)), ("rows", pi.number(24))])
+        if (validate_tty_request(size)) is .Err(e) { assert e.code == "EINVAL" } else { assert false }
+        let env = pi.obj([("cwd", .Str(cwd)), ("argv", pi.strings(["sh"])), ("env", pi.obj([("X", pi.number(1))])), ("cols", pi.number(80)), ("rows", pi.number(24))])
+        if (validate_tty_request(env)) is .Err(e) { assert e.code == "EINVAL" } else { assert false }
+    }
+}
+
+test "kept info and metadata JSON carry null while running and the exit code after" {
+    let info = info_json("abcdefghij2345", 42, pi.obj([("name", .Str("t"))]), 80, 24, 1000, 12, .None)
+    assert pi.text(info, "id") == "abcdefghij2345" && pi.count(info, "pid") == 42 && pi.count(info, "end") == 12
+    assert pi.field(info, "exitCode").is_null()
+    let meta = metadata_json(7, 42, "s", .Null, 80, 24, 1000, .Some(12), .Some(3))
+    assert pi.count(meta, "holder") == 7 && pi.count(meta, "exitCode") == 3 && pi.count(meta, "end") == 12
+}
+
+test "kept folder ids ignore socket and metadata drafts" {
+    provide { std.sys.Host } {
+        let dir = join(std.sys.temp_dir(), "pi-env-kept-ids-${pi.uuid()?}")
+        std.sys.Fs.create_dir(dir)?
+        defer cleanup(dir)
+        let first = "abcdefgh2345"
+        let second = "bbbbbbbbbbbb"
+        write_file(join(dir, "$first.sock"), [1u8], .Truncate, true, 0o600)?
+        write_file(join(dir, "$second.json"), [1u8], .Truncate, true, 0o600)?
+        write_file(join(dir, "$first.bind"), [1u8], .Truncate, true, 0o600)?
+        write_file(join(dir, "$second.temp"), [1u8], .Truncate, true, 0o600)?
+        let ids = folder_ids(dir)
+        assert ids.len() == 2 && ids[0] == first && ids[1] == second
+    }
+}
