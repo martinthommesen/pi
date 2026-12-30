@@ -1,0 +1,132 @@
+// Hydrate the Durable indexes from a consistent snapshot. Persist each group
+// under a single SQLite transaction with an optimistic writer sequence check.
+namespace pi.backend
+
+priv fn error(message: str) -> pi.core.Error { pi.core.Error { code: "Storage", message: message.clone() } }
+
+priv fn sqlite(path: str, options: std.json.Value) -> Database needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error } {
+    let prefix = checked_prefix(options)?
+    let read_only = pi.flag(options, "readOnly")
+    let sql = pi.sqlite.open(path, read_only)?
+    let store = match try load(mut sql, prefix, read_only) {
+        .Ok(s) => s
+        .Err(e) => { sql.close(); fail e }
+    }
+    let db = Database { store, prefix }
+    db.connections.push_linear(move sql)
+    move db
+}
+
+priv fn load(mut sql: pi.sqlite.Connection, p: str, read_only: bool) -> pi.storage.Store needs { std.sys.Fs } fails { pi.core.Error } {
+    sql.script(if read_only { "BEGIN" } else { "BEGIN IMMEDIATE" })?
+    migrate(mut sql, p, read_only)?
+    let store = pi.storage.Store.new()
+    let meta = sql.rows("SELECT next_id, next_seq FROM ${p}durable_metadata WHERE singleton=1")?
+    if meta.len() != 1 { fail error("Missing Durable metadata") }
+    let next_id = std.num.parse_u64(pi.text(meta[0], "next_id")) ?? 0u64
+    let next_seq = pi.count(meta[0], "next_seq")
+    let restored = 0u64
+    for pair in [("conversation", "conversations"), ("entry", "entries"), ("task", "tasks"), ("submission", "submissions"), ("document", "documents")] {
+        let table = "$p${pair.1}"
+        let extra = if pair.0 == "entry" { ", commit_seq" } else { "" }
+        for row in sql.rows("SELECT id, record$extra FROM $table ORDER BY id")? {
+            let .Ok(record) = try std.json.Value.parse(pi.text(row, "record")) else { fail error("Malformed $table record") }
+            if pi.count(record, "id") != pi.count(row, "id") { fail error("Inconsistent $table record") }
+            store.restore(pair.0, move record, pi.count(row, "commit_seq"))?
+            restored += 1
+        }
+    }
+    let counts = sql.rows("SELECT COUNT(*) AS total FROM ${p}record_ids")?
+    if counts.is_empty() || pi.count(counts[0], "total") != restored { fail error("Inconsistent Durable ID table") }
+    for row in sql.rows("SELECT document_id, seq, kind, version, content FROM ${p}document_revisions ORDER BY document_id, seq")? {
+        let .Ok(payload) = try std.json.Value.parse(pi.text(row, "content")) else { fail error("Malformed document revision") }
+        let field = if pi.text(row, "kind") == "base" { "value" } else { "ops" }
+        let content = pi.obj([("kind", pi.field(row, "kind")), ("version", pi.field(row, "version")), (field, payload)])
+        store.restore_revision(pi.count(row, "document_id"), pi.count(row, "seq"), move content)?
+    }
+    store.resume(next_id, next_seq)?
+    store.read_only = read_only
+    sql.script("COMMIT")?
+    store
+}
+
+priv fn persist(mut sql: pi.sqlite.Connection, p: str, store: pi.storage.Store, commits: Vec<pi.storage.Commit>)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    sql.script("BEGIN IMMEDIATE")?
+    let n = sql.run("UPDATE ${p}durable_metadata SET next_id=?, next_seq=? WHERE singleton=1 AND next_seq=?",
+        [.Str("${store.next()}"), pi.number(store.seq + 1), pi.number(commits[0].seq)])?
+    if n != 1 { fail error("Another writer advanced the storage. Reopen before writing.") }
+    for batch in commits {
+        for w in batch.writes {
+            let kind = pi.text(w, "type")
+            let id = pi.storage.write_id(w)
+            if kind != "document.change" && kind != "document.retire" {
+                let table = if kind == "document.create" { "document" } else { kind.clone() }
+                let _ = sql.run("INSERT OR IGNORE INTO ${p}record_ids (id, record_type) VALUES (?,?)", [pi.number(id), .Str(table)])?
+            }
+            if kind.starts_with("document.") {
+                let record = store.lookup("document", id)?
+                document_write(mut sql, p, batch.seq, w, record)?
+            } else { write_record(mut sql, p, batch.seq, kind, pi.field(w, "value"))? }
+        }
+    }
+    sql.script("COMMIT")?
+}
+
+priv fn write_record(mut sql: pi.sqlite.Connection, p: str, seq: u64, kind: str, row: std.json.Value)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let id = pi.field(row, "id")
+    let data = std.json.Value.Str(row.encode())
+    let owner = pi.field(row, "owner")
+    let conversation = pi.field(row, "conversationId")
+    match kind {
+        "conversation" => {
+            let _ = sql.run("INSERT INTO ${p}conversations VALUES (?,?,?,?)",
+                [id, pi.field(owner, "conversationId"), pi.field(owner, "taskId"), data])?
+        }
+        "entry" => {
+            let _ = sql.run("INSERT INTO ${p}entries VALUES (?,?,?,?,?)",
+                [id, conversation, pi.field(row, "head"), pi.number(seq), data])?
+        }
+        "task" => {
+            let _ = sql.run("INSERT OR REPLACE INTO ${p}tasks VALUES (?,?,?,?,?,?,?)", [
+                id, conversation, pi.field(row, "kind"), pi.field(pi.field(row, "state"), "status"),
+                .Bool(pi.flag(row, "abortRequested")), .Bool(pi.flag(row, "background")), data,
+            ])?
+        }
+        "submission" => {
+            let _ = sql.run("INSERT OR REPLACE INTO ${p}submissions VALUES (?,?,?,?,?)",
+                [id, conversation, pi.field(row, "requestId"), pi.field(row, "status"), data])?
+        }
+        _ => fail error("Unknown stored record")
+    }
+}
+
+priv fn document_write(mut sql: pi.sqlite.Connection, p: str, seq: u64, w: std.json.Value, row: std.json.Value)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let operation = pi.text(w, "type")
+    let id = pi.count(row, "id")
+    if operation != "document.change" {
+        let scope = pi.field(row, "scope")
+        let owner = pi.count(scope, "conversationId", pi.count(scope, "taskId"))
+        let _ = sql.run("INSERT OR REPLACE INTO ${p}documents VALUES (?,?,?,?,?,?,?,?,?)", [
+            pi.number(id), pi.field(row, "kind"), .Bool(pi.has(row, "key")), .Str(pi.text(row, "key")),
+            pi.field(scope, "kind"), pi.number(owner), pi.field(row, "createdAt"), pi.field(row, "retiredAt"), .Str(row.encode()),
+        ])?
+    }
+    let content = pi.field(w, "content")
+    let base = pi.text(content, "kind") == "base"
+    let retired = pi.has(row, "retiredAt")
+    if pi.storage.latest(row) && (retired || base) {
+        let _ = sql.run("DELETE FROM ${p}document_revisions WHERE document_id=?", [pi.number(id)])?
+        if retired { return }
+    }
+    if operation == "document.retire" { return }
+    let value = pi.field(content, if base { "value" } else { "ops" })
+    let _ = sql.run("INSERT INTO ${p}document_revisions VALUES (?,?,?,?,?)", [
+        pi.number(id), pi.number(seq), pi.field(content, "kind"), pi.field(content, "version"), .Str(value.encode()),
+    ])?
+}

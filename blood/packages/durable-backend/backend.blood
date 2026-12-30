@@ -1,0 +1,51 @@
+// Backend lifetime and the point at which Durable may publish a commit.
+namespace pi.backend
+
+pub linear struct Database {
+    store: pi.storage.Store,
+    priv connections: Vec<pi.sqlite.Connection> = [],
+    priv prefix: str = "",
+    priv journal: Option<pi.journal.Journal> = .None,
+}
+
+/// Create an isolated in-memory database.
+pub fn Database.memory() -> Database { Database { store: pi.storage.Store.new() } }
+
+/// Recover a file-backed database before making it available to the session.
+pub fn open(kind: str, path: str, options: std.json.Value = .Null)
+    -> Database needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    if kind == "memory" { return Database.memory() }
+    if kind == "sqlite" && !path.is_empty() { return sqlite(path, options)? }
+    if kind == "jsonl" && !path.is_empty() {
+        let journal = pi.journal.Journal { dir: path.clone(), fsync: pi.flag(options, "fsync"), read_only: pi.flag(options, "readOnly") }
+        let store = journal.open()?
+        return Database { store, journal: .Some(journal) }
+    }
+    fail pi.core.Error { message: "Unknown storage backend or missing path" }
+}
+
+/// Store a group, in order, through the configured backend.
+pub fn Database.commit(mut db: Database, batches: std.json.Value)
+    -> pi.storage.Receipts needs { std.sys.Fs } fails { pi.core.Error }
+{
+    if db.journal is .Some(j) { return j.commit(mut db.store, batches)? }
+    let receipts = db.store.admit(batches)?
+    if !db.connections.is_empty_linear() && !receipts.commits.is_empty() {
+        if (try persist(mut db.connections[0], db.prefix, db.store, receipts.commits)) is .Err(e) {
+            db.store.poisoned = true
+            if (try db.connections[0].script("ROLLBACK")) is .Err(rollback) {
+                fail pi.core.Error { code: e.code.clone(), message: "${e.message} (rollback: ${rollback.message})" }
+            }
+            fail e
+        }
+    }
+    receipts
+}
+
+/// Release the database and its storage resources.
+pub fn Database.close(move db: Database) needs { std.sys.Fs } {
+    let Database { store, connections, .. } = move db
+    Vec.drain_with<pi.sqlite.Connection>(move connections) { move sql => sql.close() }
+    store.close()
+}

@@ -1,0 +1,50 @@
+// Durable uses one monotonically increasing ID space across all record types.
+namespace pi.storage
+
+pub const ROOT: u64 = 1
+pub const MAX_ID: u64 = 9007199254740991
+pub const CURRENT: u64 = std.u64.MAX
+
+priv struct Revision { seq: u64, content: std.json.Value }
+priv struct Record {
+    table: str,
+    data: std.json.Value,
+    seq: u64,
+    revisions: Vec<Revision> = [],
+}
+
+pub struct Store {
+    priv records: Map<u64, Record> = Map.new<u64, Record>(),
+    priv indexes: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>(),
+    priv next_id: u64 = 2,
+    seq: u64 = 0,
+    closed: bool = false,
+    read_only: bool = false,
+    poisoned: bool = false,
+}
+
+/// Create an empty store with ID 1 reserved for the root conversation.
+pub fn Store.new() -> Store { Store {} }
+
+priv fn invalid(message: str) -> pi.core.Error {
+    pi.core.Error { code: "StorageRequestError", message: message.clone() }
+}
+
+priv fn available(s: Store) fails { pi.core.Error } {
+    if s.closed { fail invalid("Storage is closed") }
+    if s.poisoned { fail invalid("Unknown commit outcome. Reopen the storage.") }
+}
+
+/// Reserve a record ID above all IDs already issued or restored.
+pub fn Store.mint(mut s: Store) -> u64 fails { pi.core.Error } {
+    available(s)?
+    let id = s.next_id
+    if id > MAX_ID { fail invalid("ID space is exhausted") }
+    s.next_id += 1
+    id
+}
+
+/// Release an in-memory index and refuse further requests.
+pub fn Store.close(mut s: Store) {
+    s = Store { closed: true }
+}

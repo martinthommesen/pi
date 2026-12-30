@@ -1,0 +1,75 @@
+// A slow consumer needs only the last primitive assignment and the combined
+// append on a path until a structural edit changes what that path names.
+namespace pi.delta
+
+pub struct Pending {
+    priv ops: Vec<Op> = [],
+    priv leaves: Map<str, u64> = Map.new<str, u64>(),
+    priv folding: bool = false,
+    priv overflow: bool = false,
+}
+
+pub enum Delivery {
+    Batch { ops: Vec<Op> },
+    Replace,
+}
+
+/// Create an empty reader backlog.
+pub fn Pending.new() -> Pending { Pending {} }
+
+/// Queue a revision without mutating the producer's batch.
+pub fn Pending.push(mut p: Pending, ops: Vec<Op>) {
+    if ops.is_empty() { return }
+    if ops[0].edit is .Replace(_) { p = Pending { ops: ops.clone() }; return }
+    if p.overflow { return }
+    if p.ops.is_empty() { p.ops = ops.clone(); return }
+    if !p.folding {
+        p.folding = true
+        let first = std.mem.replace(mut p.ops, Vec.new<Op>())
+        fold(mut p, first)
+    }
+    if !p.overflow { fold(mut p, ops) }
+}
+
+/// Number of operations a reader would receive now.
+pub fn Pending.size(p: Pending) -> u64 { if p.overflow { 1u64 } else { p.ops.len() } }
+
+/// Transfer the backlog to the consumer and start accepting a new batch.
+pub fn Pending.take(mut p: Pending) -> Delivery {
+    let batch = std.mem.replace(mut p, Pending {})
+    if batch.overflow { .Replace } else { .Batch(batch.ops) }
+}
+
+priv fn fold(mut p: Pending, ops: Vec<Op>) {
+    for op in ops {
+        let leaf = match op.edit {
+            .Append(_) => true
+            .Set(v) => !v.is_array() && !v.is_object()
+            _ => false
+        }
+        if leaf {
+            let key = path_key(op.path)
+            if p.leaves.lookup(key) is .Some(i) && merge_leaf(mut p.ops[i], op.edit) { continue }
+            p.leaves.insert(key, p.ops.len())
+        } else {
+            if op.edit is .Replace(_) { p.ops.clear() }
+            p.leaves.clear()
+        }
+        p.ops.push(op.clone())
+        if p.ops.len() > 10000 { p = Pending { overflow: true }; return }
+    }
+}
+
+priv fn merge_leaf(mut prior: Op, edit: Edit) -> bool {
+    if edit is .Set(_) { prior.edit = edit.clone(); return true }
+    let .Append(text) = edit else { return false }
+    match move std.mem.replace(mut prior.edit, .Delete) {
+        .Append(a) => { a.push(text); prior.edit = .Append(a) }
+        .Set(value) => match move value {
+            .Str(a) => { a.push(text); prior.edit = .Set(.Str(a)) }
+            v => { prior.edit = .Set(v); return false }
+        }
+        other => { prior.edit = other; return false }
+    }
+    true
+}

@@ -1,0 +1,97 @@
+// Parameterized access to the Blood SQLite engine shared by Chord and Durable.
+namespace pi.sqlite
+
+pub linear struct Connection {
+    priv db: bsqlite.Database,
+}
+
+/// Open a validated SQLite database, or an independent in-memory database.
+pub fn open(path: str, read_only: bool = false) -> Connection needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error } {
+    let .Ok(key) = try std.crypto.SipKey.random() else { fail pi.core.Error { message: "Cannot initialize SQLite hash tables" } }
+    let result = if path == ":memory:" { try bsqlite.Database.open_memory_rw_with_key(key) }
+        else if read_only { try bsqlite.Database.open_with_key(path, key) }
+        else { try bsqlite.Database.open_rw_with_key(path, key) }
+    match move result {
+        .Ok(db) => Connection { db: move db }
+        .Err(err) => fail problem(err)
+    }
+}
+
+/// Release the database lease and roll back an unfinished transaction.
+pub fn Connection.close(move c: Connection) needs { std.sys.Fs } {
+    let Connection { db } = move c
+    db.close()
+}
+
+/// Execute a script of fixed SQL statements.
+pub fn Connection.script(mut c: Connection, sql: str) needs { std.sys.Fs } fails { pi.core.Error } {
+    if (try c.db.exec(sql)) is .Err(err) { fail problem(err) }
+}
+
+/// Execute a write with bound arguments, returning the number of rows affected.
+pub fn Connection.run(mut c: Connection, sql: str, params: Vec<std.json.Value> = []) -> i64 needs { std.sys.Fs } fails { pi.core.Error } {
+    let values = bind(params)?
+    match try c.db.exec_params(sql, values.view_of()) {
+        .Ok(n) => n
+        .Err(err) => fail problem(err)
+    }
+}
+
+/// Return named columns for a bound query. JSON columns remain JSON text.
+pub fn Connection.rows(mut c: Connection, sql: str, params: Vec<std.json.Value> = [])
+    -> Vec<std.json.Value> needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let values = bind(params)?
+    let rows = match try c.db.query_params(sql, values.view_of()) {
+        .Ok(data) => data
+        .Err(err) => fail problem(err)
+    }
+    let result = Vec.with_capacity<std.json.Value>(rows.len())
+    for row in rows.rows {
+        let cells = Vec.with_capacity<(str, std.json.Value)>(rows.columns.len())
+        for i in 0..rows.columns.len() {
+            let cell: std.json.Value = match row.vals[i] {
+                .Int(n) => std.json.Value.from_i64(n)
+                .Real(n) => pi.decimal(n)
+                .Text(s) => .Str(std.text.from_utf8_lossy(s.view_of()))
+                .Blob(s) => pi.obj([("base64", .Str(std.enc.base64_str(s.view_of(), .Standard)))])
+                .Null => .Null
+            }
+            cells.push((rows.columns[i].name.clone(), cell))
+        }
+        result.push(pi.obj(move cells))
+    }
+    result
+}
+
+priv fn bind(values: Vec<std.json.Value>) -> Vec<bsqlite.OwnedVal> fails { pi.core.Error } {
+    let out = Vec.with_capacity<bsqlite.OwnedVal>(values.len())
+    for value in values {
+        if value.is_null() { out.push(.Null) }
+        else if value.as_i64() is .Some(n) { out.push(.Int(n)) }
+        else if value.as_f64() is .Some(n) { out.push(.Real(n)) }
+        else if value.as_str() is .Some(s) { out.push(bsqlite.OwnedVal.text(s)) }
+        else if value.as_bool() is .Some(b) { out.push(.Int(if b { 1i64 } else { 0i64 })) }
+        else if pi.has(value, "base64") && (try std.enc.base64_decode_vec(pi.text(value, "base64"), .Standard)) is .Ok(bytes) { out.push(.Blob(bytes)) }
+        else { fail pi.core.Error { code: "SQLite", message: "Invalid SQL parameter" } }
+    }
+    out
+}
+
+priv fn problem(err: bsqlite.Error) -> pi.core.Error {
+    pi.core.Error { code: "SQLite", message: bsqlite.error_text(err) }
+}
+
+test "SQLite transaction, bound values, JSON validity and rollback" {
+    provide { std.sys.Host } {
+        let db = open(":memory:")?
+        defer Connection.close(move db)
+        db.script("CREATE TABLE things (id INTEGER PRIMARY KEY, data TEXT CHECK(json_valid(data))) STRICT; BEGIN")?
+        let data = r#"{"name":"'test'"}"#
+        assert db.run("INSERT INTO things VALUES (?, ?)", [pi.number(23), .Str(data.clone())])? == 1
+        let rows = db.rows("SELECT id, data FROM things WHERE id = ?", [pi.number(23)])?
+        assert pi.text(rows[0], "data") == data && pi.count(rows[0], "id") == 23
+        db.script("ROLLBACK")?
+        assert db.rows("SELECT * FROM things")?.is_empty()
+    }
+}

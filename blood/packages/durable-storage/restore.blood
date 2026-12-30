@@ -1,0 +1,31 @@
+// Import an indexed snapshot. Backends build a fresh Store and publish it
+// only after loading every table and validating the stored counters.
+namespace pi.storage
+
+/// Restore a single record from a table in the backend snapshot.
+pub fn Store.restore(mut s: Store, table: str, move data: std.json.Value, seq: u64 = 0) fails { pi.core.Error } {
+    let id = pi.count(data, "id")
+    if id == 0 || id > MAX_ID || s.records.get_view(id).is_some() { fail invalid("Invalid stored $table record $id") }
+    store_row(mut s, table.clone(), move data, seq)
+}
+
+/// Restore the next base or delta for one document.
+pub fn Store.restore_revision(mut s: Store, id: u64, seq: u64, move content: std.json.Value) fails { pi.core.Error } {
+    let .Some(row) = s.records.get_view(id) else { fail invalid("Missing document $id") }
+    if row.table != "document" { fail invalid("Invalid revision owner $id") }
+    if row.revisions.is_empty() && pi.text(content, "kind") != "base" { fail invalid("Missing document base $id") }
+    if !row.revisions.is_empty() && seq <= row.revisions[row.revisions.len() - 1].seq { fail invalid("Invalid revision order $id") }
+    install_content(mut s, id, seq, move content)
+}
+
+/// Set counters from durable metadata after restoring records.
+pub fn Store.resume(mut s: Store, next_id: u64, next_seq: u64) fails { pi.core.Error } {
+    if next_id < s.next_id || next_id > MAX_ID + 1 || next_seq == 0 || next_seq > MAX_ID {
+        fail invalid("Invalid storage metadata")
+    }
+    s.next_id = next_id
+    s.seq = next_seq - 1
+}
+
+/// Return the next unused numeric ID, including IDs reserved before this transaction.
+pub fn Store.next(s: Store) -> u64 { s.next_id }

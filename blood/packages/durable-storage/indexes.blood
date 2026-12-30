@@ -1,0 +1,115 @@
+// Secondary indexes retain numeric order even when an import uses explicit
+// IDs. Task and submission replacements maintain their old and new keys.
+namespace pi.storage
+
+priv fn scope_key(scope: std.json.Value) -> str {
+    match pi.text(scope, "kind") {
+        "conversation" => "c/${pi.count(scope, "conversationId")}"
+        "task" => "t/${pi.count(scope, "taskId")}"
+        _ => "s"
+    }
+}
+
+priv fn address(row: std.json.Value) -> str {
+    let kind = pi.text(row, "kind")
+    let key = if pi.has(row, "key") { "k${pi.text(row, "key")}" } else { "s" }
+    "address/${scope_key(pi.field(row, "scope"))}/${kind.len}:$kind/$key"
+}
+
+priv fn index_keys(table: str, row: std.json.Value) -> Vec<str> {
+    let keys: Vec<str> = [table.clone()]
+    match table {
+        "conversation" => if row.get_view("owner") is .Some(owner) {
+            keys.push("owner/${pi.count(owner, "conversationId")}")
+            keys.push("task-owner/${pi.count(owner, "taskId")}")
+        }
+        "entry" => {
+            let conversation = pi.count(row, "conversationId")
+            keys.push("entries/$conversation")
+            if pi.has(row, "head") { keys.push("heads/$conversation") }
+        }
+        "task" => {
+            keys.push("tasks/${pi.count(row, "conversationId")}")
+            keys.push("task-status/${pi.text(pi.field(row, "state"), "status")}")
+        }
+        "submission" => {
+            let conversation = pi.count(row, "conversationId")
+            keys.push("submissions/$conversation")
+            keys.push("submission-status/${pi.text(row, "status")}")
+            if pi.has(row, "requestId") { keys.push("requests/$conversation/${pi.text(row, "requestId")}") }
+        }
+        "document" => {
+            keys.push(address(row))
+            keys.push("scope/${scope_key(pi.field(row, "scope"))}")
+        }
+        _ => ()
+    }
+    keys
+}
+
+priv fn lower(ids: Vec<u64>, n: u64) -> u64 {
+    let lo = 0u64
+    let hi = ids.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if ids[mid] < n { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn add_indexes(mut s: Store, table: str, row: std.json.Value) {
+    let id = pi.count(row, "id")
+    for key in index_keys(table, row) {
+        let pos = s.indexes.ensure(key.clone(), [])
+        s.indexes.with_value_mut(pos) { mut ids =>
+            if ids.is_empty() || ids[ids.len() - 1] < id { ids.push(id) }
+            else {
+                let i = lower(ids, id)
+                if ids[i] != id {
+                    ids.push(id)
+                    let end = ids.len() - 1
+                    while end > i {
+                        ids[end] = ids[end - 1]
+                        end -= 1
+                    }
+                    ids[i] = id
+                }
+            }
+        }
+    }
+}
+
+priv fn remove_indexes(mut s: Store, table: str, row: std.json.Value) {
+    let id = pi.count(row, "id")
+    for key in index_keys(table, row) {
+        let pos = s.indexes.ensure(key.clone(), [])
+        s.indexes.with_value_mut(pos) { mut ids =>
+            let i = lower(ids, id)
+            if i < ids.len() && ids[i] == id { let _ = ids.try_remove(i) }
+        }
+    }
+}
+
+priv fn store_row(mut s: Store, move table: str, move row: std.json.Value, seq: u64) {
+    let id = pi.count(row, "id")
+    let previous = s.records.replace(id, Record { table: table.clone(), data: row.clone(), seq })
+    if previous is .Some(old) { remove_indexes(mut s, table, old.data) }
+    add_indexes(mut s, table, row)
+    s.next_id = pi.max(s.next_id, id + 1)
+}
+
+/// Resolve the record for a global ID only when the table agrees.
+pub fn Store.lookup(s: Store, table: str, id: u64) -> std.json.Value fails { pi.core.Error } {
+    available(s)?
+    if s.records.get_view(id) is .Some(row) && row.table == table { return row.data.clone() }
+    .Null
+}
+
+/// Resolve a submission by the request identifier supplied by its sender.
+pub fn Store.by_request(s: Store, conversation: u64, request: str) -> std.json.Value fails { pi.core.Error } {
+    available(s)?
+    if s.indexes.get_view("requests/$conversation/$request") is .Some(ids) && !ids.is_empty() {
+        return s.lookup("submission", ids[ids.len() - 1])?
+    }
+    .Null
+}

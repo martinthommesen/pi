@@ -1,0 +1,9 @@
+Package {
+    name: "pi.backend"
+    deps: [
+        Dep { name: "pi.core" }
+        Dep { name: "pi.storage" }
+        Dep { name: "pi.sqlite", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "pi.journal", allow_ffi: true, caps: [.Env, .Fs] }
+    ]
+}

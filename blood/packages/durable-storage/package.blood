@@ -1,0 +1,8 @@
+Package {
+    name: "pi.storage"
+    deps: [
+        Dep { name: "pi.core" }
+        Dep { name: "pi.schema" }
+        Dep { name: "pi.delta" }
+    ]
+}

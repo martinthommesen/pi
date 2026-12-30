@@ -1,0 +1,37 @@
+// The process boundary carries the same JSON records as the embedded store.
+namespace pi.storage
+
+/// Resolve a read request using the public Durable storage method names.
+pub fn Store.read(s: Store, method: str, args: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    available(s)?
+    let a = args.at(0) ?? .Null
+    let b = args.at(1) ?? .Null
+    let id = a.as_u64() ?? 0u64
+    match method {
+        "task" | "submission" | "conversation" => s.lookup(method, id)?
+        "entry" => if b.as_u64() is .Some(n) { s.entry(n, id)? } else { s.entry(id)? }
+        "findLatestHeadMarker" => s.head(id, b.as_u64() ?? MAX_ID)?
+        "submissionByRequest" => s.by_request(id, b.as_str() ?? "")?
+        "findDocument" => s.find(a, point(b)?)?
+        "document" => s.document(id, point(b)?)?
+        "scanConversations" | "scanEntries" | "scanTasks" | "scanSubmissions" | "scanDocuments" => {
+            let table = match method {
+                "scanConversations" => "conversation"
+                "scanEntries" => "entry"
+                "scanTasks" => "task"
+                "scanSubmissions" => "submission"
+                _ => "document"
+            }
+            s.scan(table, a, b.as_u64() ?? 0u64, args.at(2) ?? .Null)?
+        }
+        _ => fail invalid("Unknown request $method")
+    }
+}
+
+/// Expose only the committed prefix and the first refusal.
+pub fn Receipts.result(r: Receipts) -> std.json.Value {
+    let seqs = Vec.new<std.json.Value>()
+    for commit in r.commits { seqs.push(pi.number(commit.seq)) }
+    let kind = if r.refused.is_empty() { "stored" } else { "refused" }
+    pi.obj([("kind", .Str(kind)), ("stored", pi.number(seqs.len())), ("seqs", pi.array(move seqs)), ("refused", .Str(r.refused.clone()))])
+}

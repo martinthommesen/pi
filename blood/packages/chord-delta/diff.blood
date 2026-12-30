@@ -1,0 +1,162 @@
+// Derive ordered edits between JSON values. Arrays preserve matching runs
+// and text windows reuse the longest suffix retained by the new value.
+namespace pi.delta
+
+const MAX_OPS: u64 = 4096
+
+/// Compute an exact batch with a replacement fallback for expensive edits.
+pub fn diff(before: std.json.Value, after: std.json.Value) -> Vec<Op> {
+    let ops = Vec.new<Op>()
+    compare(before, after, [], mut ops)
+    if ops.len() > MAX_OPS { return [replace(after.clone())] }
+    if ops.is_empty() || ops[0].edit is .Replace(_) { return ops }
+    let cost = 0u64
+    for op in ops {
+        cost += op.path.len() * 4 + 8
+        match op.edit {
+            .Set(value) => cost += size(value)
+            .Splice { items, .. } => for item in items { cost += size(item) + 1 }
+            .Move(order) => cost += order.len() * 4
+            .Append(text) => cost += text.len
+            _ => ()
+        }
+    }
+    if cost >= 65536 && cost >= size(after) + 6 { return [replace(after.clone())] }
+    ops
+}
+
+priv fn compare(before: std.json.Value, after: std.json.Value, path: Vec<std.json.Value>, mut ops: Vec<Op>) {
+    if ops.len() > MAX_OPS { return }
+    if path.len() >= 128 {
+        if !pi.schema.equal(before, after) { ops.push(put(path.clone(), after.clone())) }
+        return
+    }
+    if before.is_object() && after.is_object() {
+        for value in [pi.keys(before), pi.keys(after)] {
+            for key in value {
+                if !reserved(key) { continue }
+                if !pi.schema.equal(before, after) { ops.push(put(path.clone(), after.clone())) }
+                return
+            }
+        }
+        for key in pi.keys(after) {
+            if ops.len() > MAX_OPS { return }
+            let next = path.clone()
+            next.push(.Str(key.clone()))
+            let .Some(v) = after.get_view(key) else { continue }
+            if before.get_view(key) is .Some(old) { compare(old, v, next, mut ops) }
+            else { ops.push(put(move next, v.to_owned())) }
+        }
+        for key in pi.keys(before) {
+            if ops.len() > MAX_OPS { return }
+            if pi.has(after, key) { continue }
+            let next = path.clone()
+            next.push(.Str(key.clone()))
+            ops.push(Op { path: next, edit: .Delete })
+        }
+    } else if before.is_array() && after.is_array() {
+        arrays(pi.items(before), pi.items(after), path, mut ops)
+    } else if !path.is_empty() && before.as_str() is .Some(a) && after.as_str() is .Some(b) {
+        if a == b { return }
+        if b.starts_with(a) { ops.push(Op { path: path.clone(), edit: .Append(b[a.len..b.len].clone()) }); return }
+        let shared = overlap(a, b)
+        if shared == 0 { ops.push(put(path.clone(), after.clone())); return }
+        ops.push(Op { path: path.clone(), edit: .Trim(utf16_length(a[0..a.len - shared])) })
+        if shared < b.len { ops.push(Op { path: path.clone(), edit: .Append(b[shared..b.len].clone()) }) }
+    } else if !pi.schema.equal(before, after) { ops.push(put(path.clone(), after.clone())) }
+}
+
+priv fn arrays(a: [std.json.Value], b: [std.json.Value], path: Vec<std.json.Value>, mut ops: Vec<Op>) {
+    let n = pi.min(a.len, b.len)
+    let start = 0u64
+    while start < n && pi.schema.equal(a[start], b[start]) { start += 1 }
+    if start == n && a.len == b.len { return }
+    let tail = 0u64
+    while tail < n - start && pi.schema.equal(a[a.len - tail - 1], b[b.len - tail - 1]) { tail += 1 }
+    if a.len != b.len {
+        let items = std.slice.to_vec<std.json.Value>(b[start..b.len - tail])
+        ops.push(Op { path: path.clone(), edit: .Splice { index: start, remove: a.len - start - tail, items } })
+        return
+    }
+    if start == 0 && tail == 0 {
+        if n <= 128 && reorder(a, b) is .Some(order) { ops.push(Op { path: path.clone(), edit: .Move(move order) }); return }
+        // A sliding window of recent rows can advance without resending its middle.
+        for k in 1..pi.min(33, n) {
+            if run_equal(a[k..n], b[0..n - k]) {
+                ops.push(Op { path: path.clone(), edit: .Splice { index: 0, remove: k, items: [] } })
+                ops.push(Op { path: path.clone(), edit: .Splice { index: n - k, remove: 0, items: std.slice.to_vec<std.json.Value>(b[n - k..n]) } })
+                return
+            }
+            if run_equal(a[0..n - k], b[k..n]) {
+                ops.push(Op { path: path.clone(), edit: .Splice { index: 0, remove: 0, items: std.slice.to_vec<std.json.Value>(b[0..k]) } })
+                ops.push(Op { path: path.clone(), edit: .Splice { index: n, remove: k, items: [] } })
+                return
+            }
+        }
+    }
+    for i in start..n - tail {
+        if ops.len() > MAX_OPS { return }
+        let next = path.clone()
+        next.push(pi.number(i))
+        compare(a[i], b[i], next, mut ops)
+    }
+}
+
+priv fn run_equal(a: [std.json.Value], b: [std.json.Value]) -> bool {
+    for i in 0..a.len { if !pi.schema.equal(a[i], b[i]) { return false } }
+    true
+}
+
+priv fn reorder(a: [std.json.Value], b: [std.json.Value]) -> Option<Vec<u64>> {
+    let order = Vec.new<u64>()
+    let used = Set.new<u64>()
+    for item in b {
+        let i = for j in 0..a.len { if !used.contains(j) && pi.schema.equal(a[j], item) { break j } } else { a.len }
+        if i == a.len { return .None }
+        used.insert(i)
+        order.push(i)
+    }
+    .Some(move order)
+}
+
+priv fn utf16_length(text: str) -> u64 {
+    let i = 0u64
+    let n = 0u64
+    while i < text.len {
+        let len = std.text.scalar_len(text.byte(i))
+        n += if len == 4 { 2u64 } else { 1u64 }
+        i += len
+    }
+    n
+}
+
+priv fn overlap(a: str, b: str) -> u64 {
+    let limit = pi.min(65536, pi.min(a.len, b.len))
+    if limit == 0 { return 0 }
+    let table: Vec<u64> = [0]
+    let k = 0u64
+    for i in 1..limit {
+        while k > 0 && b.byte(k) != b.byte(i) { k = table[k - 1] }
+        if b.byte(k) == b.byte(i) { k += 1 }
+        table.push(k)
+    }
+    k = 0
+    for i in a.len - limit..a.len {
+        while k > 0 && b.byte(k) != a.byte(i) { k = table[k - 1] }
+        if b.byte(k) == a.byte(i) { k += 1 }
+    }
+    k
+}
+
+priv fn size(value: std.json.Value) -> u64 {
+    if value.as_str() is .Some(text) { return text.len + 2 }
+    let n = 2u64
+    if value.is_object() {
+        for key in pi.keys(value) {
+            if value.get_view(key) is .Some(v) { n += key.len + size(v) + 4 }
+        }
+    } else if value.is_array() {
+        for item in pi.items(value) { n += size(item) + 1 }
+    } else { return 5 }
+    n
+}

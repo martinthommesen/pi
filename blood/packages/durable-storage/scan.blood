@@ -1,0 +1,142 @@
+// Direction-aware cursors resume an indexed scan. Entry scans additionally
+// follow each parent segment up to the fork point visible to the child.
+namespace pi.storage
+
+priv struct Scan {
+    table: str,
+    query: std.json.Value,
+    limit: u64,
+    reverse: bool,
+    low: u64 = 0,
+    high: u64 = MAX_ID,
+    at: u64 = CURRENT,
+    rows: Vec<std.json.Value> = [],
+}
+
+priv struct Segment { key: str, cap: u64 }
+
+/// Page through a table in ID order. Only entry history defaults to newest first.
+pub fn Store.scan(s: Store, table: str, query: std.json.Value, limit: u64, cursor: std.json.Value = .Null)
+    -> std.json.Value fails { pi.core.Error }
+{
+    available(s)?
+    if limit == 0 { fail invalid("Expected a positive scan limit") }
+    let fallback = if table == "entry" { "descending" } else { "ascending" }
+    let order = pi.text(query, "order", fallback)
+    let after = 0u64
+    if !cursor.is_null() {
+        order = pi.text(cursor, "order", fallback)
+        after = pi.count(cursor, "after", CURRENT)
+        if after > MAX_ID || (pi.has(query, "order") && pi.text(query, "order") != order) { fail invalid("Invalid storage cursor") }
+    }
+    if order != "ascending" && order != "descending" { fail invalid("Invalid order or storage cursor") }
+    let scan = Scan { table: table.clone(), query: query.clone(), limit, reverse: order == "descending" }
+    if table == "entry" {
+        scan.low = pi.count(query, "minEntryId")
+        scan.high = pi.count(query, "maxEntryId", MAX_ID)
+    }
+    if table == "document" { scan.at = point(pi.field(query, "at"))? }
+    if !cursor.is_null() {
+        if scan.reverse { scan.high = pi.min(scan.high, after - pi.min(after, 1)) }
+        else { scan.low = pi.max(scan.low, after + 1) }
+    }
+    if table == "entry" { entries(s, pi.count(query, "conversationId"), "entries", mut scan)? }
+    else { read_index(s, key_for(table, query)?, scan.high, mut scan) }
+    let next = if scan.rows.len() > limit { pi.count(scan.rows[limit - 1], "id") } else { 0u64 }
+    if next > 0 { let _ = scan.rows.try_remove(limit) }
+    let page = pi.obj([("items", pi.array(scan.rows))])
+    if next == 0 { return page }
+    pi.extend(move page, [("next", pi.obj([("after", pi.number(next)), ("order", .Str(order))]))])
+}
+
+/// Resolve an entry and its commit sequence, optionally limited to a conversation.
+pub fn Store.entry(s: Store, id: u64, conversation: u64 = 0) -> std.json.Value fails { pi.core.Error } {
+    available(s)?
+    if conversation != 0 {
+        let scan = Scan { table: "entry", query: .Null, limit: 0, reverse: true, low: id, high: id }
+        entries(s, conversation, "entries", mut scan)?
+        if scan.rows.is_empty() { return .Null }
+    }
+    if s.records.get_view(id) is .Some(record) && record.table == "entry" {
+        return pi.obj([("entry", record.data.clone()), ("commitSeq", pi.number(record.seq))])
+    }
+    .Null
+}
+
+/// Find the latest marker visible at the inclusive cutoff.
+pub fn Store.head(s: Store, conversation: u64, cutoff: u64 = MAX_ID) -> std.json.Value fails { pi.core.Error } {
+    available(s)?
+    let scan = Scan { table: "entry", query: .Null, limit: 0, reverse: true, high: cutoff }
+    entries(s, conversation, "heads", mut scan)?
+    scan.rows.try_remove(0) ?? .Null
+}
+
+priv fn entries(s: Store, conversation: u64, prefix: str, mut scan: Scan) fails { pi.core.Error } {
+    let current = conversation
+    let cap = scan.high
+    let spans = Vec.new<Segment>()
+    let seen = Set.new<u64>()
+    loop {
+        if seen.contains(current) { fail invalid("Cycle in conversation ancestry") }
+        seen.insert(current)
+        let row = s.lookup("conversation", current)?
+        if row.is_null() { fail invalid("Unknown conversation: $current") }
+        let key = "$prefix/$current"
+        if scan.reverse {
+            read_index(s, key, cap, mut scan)
+            if scan.rows.len() > scan.limit { return }
+        } else { spans.push(Segment { key, cap }) }
+        let .Some(parent) = row.get_view("parent") else { break }
+        current = pi.count(parent, "conversationId")
+        cap = pi.min(cap, pi.count(parent, "at"))
+        if cap < scan.low { break }
+    }
+    spans.reverse()
+    for span in spans {
+        read_index(s, span.key, span.cap, mut scan)
+        if scan.rows.len() > scan.limit { break }
+    }
+}
+
+priv fn key_for(table: str, query: std.json.Value) -> str fails { pi.core.Error } {
+    match table {
+        "conversation" => {
+            if pi.has(query, "ownerTaskId") { return "task-owner/${pi.count(query, "ownerTaskId")}" }
+            if pi.has(query, "ownerConversationId") { return "owner/${pi.count(query, "ownerConversationId")}" }
+            "conversation"
+        }
+        "task" | "submission" => {
+            if pi.has(query, "status") { return "$table-status/${pi.text(query, "status")}" }
+            if pi.has(query, "conversationId") { return "${table}s/${pi.count(query, "conversationId")}" }
+            table.clone()
+        }
+        "document" => "scope/${scope_key(pi.field(query, "scope"))}"
+        _ => fail invalid("Unknown scan $table")
+    }
+}
+
+priv fn read_index(s: Store, key: str, cap: u64, mut scan: Scan) {
+    let .Some(ids) = s.indexes.get_view(key) else { return }
+    let lo = lower(ids, scan.low)
+    let hi = lower(ids, pi.min(cap, MAX_ID) + 1)
+    while lo < hi && scan.rows.len() <= scan.limit {
+        let i = if scan.reverse { hi -= 1; hi } else { lo += 1; lo - 1 }
+        if s.records.get_view(ids[i]) is .Some(row) && accepted(scan, row.data) { scan.rows.push(row.data.clone()) }
+    }
+}
+
+priv fn accepted(scan: Scan, row: std.json.Value) -> bool {
+    let q = scan.query
+    if scan.table == "entry" { return true }
+    if scan.table == "conversation" {
+        let owner = pi.field(row, "owner")
+        if pi.has(q, "ownerConversationId") && pi.count(q, "ownerConversationId") != pi.count(owner, "conversationId") { return false }
+        if pi.has(q, "ownerTaskId") && pi.count(q, "ownerTaskId") != pi.count(owner, "taskId") { return false }
+        return true
+    }
+    if scan.table == "document" && !alive(row, scan.at) { return false }
+    for key in ["conversationId", "kind", "background", "abortRequested"] {
+        if pi.has(q, key) && pi.field(q, key) != pi.field(row, key) { return false }
+    }
+    true
+}

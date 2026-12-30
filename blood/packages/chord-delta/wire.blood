@@ -1,0 +1,91 @@
+// A stream keeps numeric path IDs across batches. Adjacent path omission
+// never crosses the batch boundary, and a base resets both dictionaries.
+namespace pi.delta
+
+pub struct Encoder {
+    priv seen: Set<str> = Set.new<str>(),
+    priv ids: Map<str, u64> = Map.new<str, u64>(),
+}
+
+pub struct Decoder {
+    priv paths: Map<u64, Vec<std.json.Value>> = Map.new<u64, Vec<std.json.Value>>(),
+}
+
+/// Start a sender with an empty path dictionary.
+pub fn Encoder.new() -> Encoder { Encoder {} }
+
+/// Start a receiver with an empty path dictionary.
+pub fn Decoder.new() -> Decoder { Decoder {} }
+
+priv fn path_key(path: Vec<std.json.Value>) -> str {
+    let key = "/"
+    for item in path {
+        if item.as_str() is .Some(value) { key.push("s${value.len}:$value") }
+        else { key.push("i${item.as_u64() ?? 0u64}/") }
+    }
+    key
+}
+
+/// Compress a validated batch for one ordered replica stream.
+pub fn Encoder.encode(mut e: Encoder, ops: Vec<Op>) -> std.json.Value {
+    let out = Vec.new<std.json.Value>()
+    let previous = ""
+    for op in ops {
+        if op.edit is .Replace(_) {
+            out.push(op.tuple())
+            e = Encoder {}
+            previous = ""
+            continue
+        }
+        let key = path_key(op.path)
+        if key == previous { out.push(tuple(op.edit, .Null)); continue }
+        let ref: std.json.Value = if e.ids.lookup(key) is .Some(id) { pi.number(id) }
+        else if e.seen.contains(key) {
+            let id = e.ids.len()
+            e.ids.insert(key.clone(), id)
+            out.push(pi.array([.Str("#"), pi.number(id), pi.array(op.path.clone())]))
+            pi.number(id)
+        } else {
+            e.seen.insert(key.clone())
+            pi.array(op.path.clone())
+        }
+        out.push(tuple(op.edit, move ref))
+        previous = key
+    }
+    pi.array(move out)
+}
+
+/// Decode the next ordered batch. Discard the decoder on failure and resume
+/// at a fresh base.
+pub fn Decoder.decode(mut d: Decoder, wire: std.json.Value) -> Vec<Op> fails { pi.core.Error } {
+    if !wire.is_array() { fail invalid("Expected wire operations") }
+    let previous: Option<Vec<std.json.Value>> = .None
+    let ops = Vec.new<Op>()
+    for item in pi.items(wire) {
+        let row = pi.items(item)
+        let tag = verb(row)?
+        if tag == "#" {
+            if row.len != 3 { fail invalid("Expected path definition") }
+            d.paths.insert(count(row[1])?, path_of(row[2])?)
+            continue
+        }
+        if tag == "r" {
+            if row.len != 2 { fail invalid("Expected replacement") }
+            ops.push(replace(row[1].clone()))
+            d.paths.clear()
+            previous = .None
+            continue
+        }
+        let full = arity(tag)?
+        let at = if row.len + 1 == full { 1u64 } else { 2u64 }
+        if row.len == full {
+            if row[1].as_u64() is .Some(id) {
+                let .Some(path) = d.paths.lookup(id) else { fail invalid("Undefined path reference $id") }
+                previous = .Some(path.clone())
+            } else { previous = .Some(path_of(row[1])?) }
+        } else if at != 1 { fail invalid("Unexpected wire arity") }
+        let .Some(path) = previous else { fail invalid("Missing previous path") }
+        ops.push(operation(tag, path.clone(), row[at..row.len])?)
+    }
+    ops
+}

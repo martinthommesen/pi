@@ -1,0 +1,46 @@
+// Check each operation, dictionary lifetime and atomic validation boundaries.
+namespace pi.delta
+
+test "apply edits to an owned replica and leave the prior revision intact" {
+    let before = std.json.Value.parse(r#"{"title":"a𐐷b","list":[0,null,2],"inner":{"x":0}}"#)?
+    let ops = parse(std.json.Value.parse(r#"[["t",["title"],3],["a",["title"],"ar"],["p",["list"],1,1,[5,6]],["m",["list"],[1,0,3,2]],["s",["list",4],7],["d",["list",1]],["d",["inner","x"]],["s",["inner","a"],true]]"#)?)?
+    let next = apply(before, ops)?
+    assert pi.schema.equal(next, std.json.Value.parse(r#"{"title":"bar","list":[5,2,6,7],"inner":{"a":true}}"#)?)
+    assert pi.text(before, "title") == "a𐐷b"
+    let changes = parse(std.json.Value.parse(r#"[["r",[3]],["p",[],5,0,[4,5]],["m",[],[1,2,0]]]"#)?)?
+    assert apply(.Null, changes)? == std.json.Value.parse("[4,5,3]")?
+    assert tuples([changes[0].at([.Str("child")])]) == std.json.Value.parse(r#"[["s",["child"],[3]]]"#)?
+}
+
+test "the path dictionary outlives a batch but omissions do not, replacement forgets ids" {
+    let encoder = Encoder {}
+    let decoder = Decoder {}
+    let batch = std.json.Value.parse(r#"[["s",["text"],""],["a",["text"],"abc"],["d",["unused"]],["t",["text"],1]]"#)?
+    let wire = encoder.encode(parse(batch)?)
+    assert wire == std.json.Value.parse("[[\"s\",[\"text\"],\"\"],[\"a\",\"abc\"],[\"d\",[\"unused\"]],[\"#\",0,[\"text\"]],[\"t\",0,1]]")?
+    assert tuples(decoder.decode(wire)?) == batch
+    let second = parse(std.json.Value.parse(r#"[["a",["text"],"z"]]"#)?)?
+    let next = encoder.encode(second)
+    assert next == std.json.Value.parse(r#"[["a",0,"z"]]"#)?
+    assert tuples(decoder.decode(next)?) == tuples(second)
+    assert (try decoder.decode(std.json.Value.parse(r#"[["d"]]"#)?)).is_err()
+    let _ = decoder.decode(encoder.encode([replace(.Null)]))?
+    assert (try decoder.decode(next)).is_err()
+}
+
+test "invalid shapes, unsafe paths, sparse indices and malformed permutations fail atomically" {
+    let base = std.json.Value.parse(r#"{"a":[1],"b":"test"}"#)?
+    for row in [
+        r#"[["s",[],0]]"#, r#"[["r"]]"#, r#"[["u",["x"]]]"#, r#"[["d",["constructor"]]]"#, r#"[["t",["b"],-1]]"#,
+        r#"[["p",[],1,0,1]]"#, r#"[["m",["a"],[0,0]]]"#, r#"[["s",["a",true],42]]"#, r#"[["a",["b"],3]]"#,
+    ] {
+        let json = std.json.Value.parse(row)?
+        assert (try parse(json)).is_err()
+        let decoder = Decoder {}
+        assert (try decoder.decode(json)).is_err()
+    }
+    for row in [r#"[["s",["a",4294967290],3]]"#, r#"[["t",["a"],1]]"#, r#"[["d",["a",1]]]"#, r#"[["m",["a"],[]]]"#] {
+        let changes = parse(std.json.Value.parse(row)?)?
+        assert (try apply(base, changes)).is_err()
+    }
+}

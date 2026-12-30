@@ -1,0 +1,148 @@
+// Validate a whole batch against its pre-commit state. Publication has no
+// fallible validation step. Even a refusal leaves earlier group members stored.
+namespace pi.storage
+
+pub struct Commit {
+    seq: u64,
+    writes: Vec<std.json.Value>,
+}
+
+pub struct Receipts {
+    commits: Vec<Commit> = [],
+    refused: str = "",
+}
+
+/// Admit ordered batches until the first refusal. A persistent backend must
+/// finish its physical write (or poison the store) before returning receipts.
+pub fn Store.admit(mut s: Store, batches: std.json.Value) -> Receipts fails { pi.core.Error } {
+    available(s)?
+    if s.read_only { fail invalid("Storage is read-only") }
+    if !batches.is_array() { fail invalid("Expected an array of batches") }
+    let receipts = Receipts {}
+    for batch in pi.items(batches) {
+        match try prepare(s, batch, s.seq + 1) {
+            .Ok(commit) => { install(mut s, commit); receipts.commits.push(commit) }
+            .Err(e) => { receipts.refused = e.message.clone(); break }
+        }
+    }
+    receipts
+}
+
+/// Replay a confirmed marker using the sequence allocated by its writer.
+pub fn Store.replay(mut s: Store, batch: std.json.Value, seq: u64) fails { pi.core.Error } {
+    available(s)?
+    if batch.is_array() && pi.items(batch).is_empty() && seq > s.seq && seq <= MAX_ID {
+        // Recovery can skip earlier records superseded by a confirmed base.
+        s.seq = seq
+        return
+    }
+    let commit = prepare(s, batch, seq)?
+    install(mut s, commit)
+}
+
+priv fn prepare(s: Store, batch: std.json.Value, seq: u64) -> Commit fails { pi.core.Error } {
+    if seq <= s.seq || seq > MAX_ID { fail invalid("Commit sequence $seq does not strictly increase") }
+    if !batch.is_array() || pi.items(batch).is_empty() { fail invalid("Empty storage commit") }
+    let changed = Set.new<u64>()
+    let create = Set.new<u64>()
+    let data = Set.new<u64>()
+    let retiring = Set.new<u64>()
+    for w in pi.items(batch) {
+        let kind = pi.text(w, "type")
+        if !kind.starts_with("document.") { continue }
+        let id = write_id(w)
+        changed.insert(id)
+        if kind == "document.retire" {
+            if retiring.contains(id) { fail invalid("Document $id is retired more than once") }
+            retiring.insert(id)
+        } else {
+            if data.contains(id) { fail invalid("Document $id has more than one content command") }
+            data.insert(id)
+            if kind == "document.create" || kind == "document.copy" { create.insert(id) }
+        }
+    }
+    let writes = Vec.new<std.json.Value>()
+    let claims = Map.new<u64, str>()
+    let added = Set.new<str>()
+    for raw in pi.items(batch) {
+        let w = if pi.text(raw, "type") == "document.copy" { copied(s, raw, changed)? } else { raw.clone() }
+        let kind = pi.text(w, "type")
+        let id = write_id(w)
+        if id == 0 || id > MAX_ID { fail invalid("Invalid record ID $id") }
+        match kind {
+            "conversation" | "entry" | "task" | "submission" => claim(s, mut claims, kind, id)?
+            "document.create" => {
+                claim(s, mut claims, "document", id)?
+                let record = pi.field(w, "record")
+                if !retiring.contains(id) {
+                    let current = s.find(record)?
+                    let key = address(record)
+                    if added.contains(key) || (!current.is_null() && !retiring.contains(pi.count(current, "id"))) {
+                        fail invalid("Document address already has a current incarnation")
+                    }
+                    added.insert(key)
+                }
+                if pi.text(pi.field(w, "content"), "kind") != "base" { fail invalid("Document $id delta has no base") }
+            }
+            "document.change" | "document.retire" => {
+                if !create.contains(id) { validate_change(s, id, w)? }
+            }
+            _ => fail invalid("Unknown storage write: $kind")
+        }
+        writes.push(w)
+    }
+    Commit { seq, writes }
+}
+
+priv fn claim(s: Store, mut claims: Map<u64, str>, table: str, id: u64) fails { pi.core.Error } {
+    let fixed = table != "task" && table != "submission"
+    if s.records.get_view(id) is .Some(old) && (fixed || old.table != table) {
+        fail invalid("ID $id already belongs to ${old.table}")
+    }
+    if claims.lookup(id) is .Some(prev) {
+        if fixed { fail invalid("ID $id is written more than once") }
+        if prev != table { fail invalid("ID $id is written as two record types") }
+    }
+    claims.insert(id, table.clone())
+}
+
+/// Locate the subject of an admitted write regardless of its table.
+pub fn write_id(w: std.json.Value) -> u64 {
+    match pi.text(w, "type") {
+        "document.create" | "document.copy" => pi.count(pi.field(w, "record"), "id")
+        "document.change" | "document.retire" => pi.count(w, "id")
+        _ => pi.count(pi.field(w, "value"), "id")
+    }
+}
+
+priv fn validate_change(s: Store, id: u64, w: std.json.Value) fails { pi.core.Error } {
+    let .Some(old) = s.records.get_view(id) else { fail invalid("Unknown document: $id") }
+    if old.table != "document" { fail invalid("Unknown document: $id") }
+    if pi.has(old.data, "retiredAt") { fail invalid("Document $id is retired") }
+    if pi.text(w, "type") == "document.retire" { return }
+    let content = pi.field(w, "content")
+    if pi.text(content, "kind") == "base" { return }
+    if pi.text(content, "kind") != "delta" { fail invalid("Unknown document content") }
+    if old.revisions.is_empty() { fail invalid("Document $id delta has no base") }
+    let previous = old.revisions[old.revisions.len() - 1].content
+    if pi.count(previous, "version") != pi.count(content, "version") { fail invalid("Document $id version transition requires a base") }
+}
+
+priv fn install(mut s: Store, commit: Commit) {
+    let seq = commit.seq
+    for w in commit.writes {
+        let table = pi.text(w, "type")
+        match table {
+            "document.create" => {
+                let record = pi.extend(pi.field(w, "record"), [("createdAt", pi.number(seq))])
+                store_row(mut s, "document", move record, seq)
+                install_content(mut s, write_id(w), seq, pi.field(w, "content"))
+            }
+            "document.change" => install_content(mut s, write_id(w), seq, pi.field(w, "content"))
+            "document.retire" => ()
+            _ => store_row(mut s, move table, pi.field(w, "value"), seq)
+        }
+    }
+    for w in commit.writes { if pi.text(w, "type") == "document.retire" { retire(mut s, write_id(w), seq) } }
+    s.seq = seq
+}

@@ -1,0 +1,64 @@
+// Prepared states and slow readers must always reproduce an adopted revision.
+namespace pi.delta
+
+test "competing drafts, no-op adoption and foreign generations" {
+    let initial = std.json.Value.parse(r#"{"title":"draft","items":[]}"#)?
+    let tracker = track(initial.clone())
+    let open = tracker.begin()
+    let a = tracker.begin()
+    let b = tracker.begin()
+    let first = tracker.replacement(std.json.Value.parse(r#"{"items":[],"title":"draft"}"#)?)
+    assert first.ops().is_empty()
+    a.update(tracker, parse(std.json.Value.parse(r#"[["a",["title"],"1"]]"#)?)?)?
+    b.update(tracker, parse(std.json.Value.parse(r#"[["a",["title"],"2"]]"#)?)?)?
+    let older = tracker.prepare(move b)?
+    assert pi.text(a.read(tracker)?, "title") == "draft1"
+    let candidate = tracker.prepare(move a)?
+    assert pi.text(candidate.value(), "title") == "draft1"
+    assert pi.text(tracker.value(), "title") == "draft"
+    let other = track(initial.clone())
+    assert (try other.adopt(candidate.clone())).is_err()
+    tracker.adopt(move candidate)?
+    assert (try tracker.adopt(move older)).is_err()
+    assert (try tracker.adopt(move first)).is_err()
+    assert (try open.read(tracker)).is_err()
+    assert tracker.revision == 1
+    let same = tracker.replacement(tracker.value().to_owned())
+    tracker.adopt(move same)?
+    assert tracker.revision == 2
+}
+
+test "slow readers coalesce text, protect structural changes and recover on replacement" {
+    let p = Pending {}
+    let first = parse(std.json.Value.parse(r#"[["s",["x"],""],["s",["n"],1],["a",["x"],"he"]]"#)?)?
+    let second = parse(std.json.Value.parse(r#"[["s",["n"],2],["a",["x"],"y"],["s",["list"],[]],["a",["x"],"!"]]"#)?)?
+    p.push(first)
+    assert p.size() == 3
+    p.push(second)
+    assert p.size() == 4
+    let .Batch(ops) = p.take() else { assert false; return }
+    assert tuples(ops) == std.json.Value.parse(r#"[["s",["x"],"hey"],["s",["n"],2],["s",["list"],[]],["a",["x"],"!"]]"#)?
+    assert p.size() == 0
+    let deletion: Vec<Op> = [Op { path: [.Str("x")], edit: .Delete }]
+    for _ in 0..10001 { p.push(deletion) }
+    assert p.size() == 1 && p.take() is .Replace
+    p.push(first)
+    p.push([replace(.Null)])
+    assert p.size() == 1
+}
+
+test "diff converges across moves, trims, appends, changes of type and reserved keys" {
+    let values = std.json.Value.parse(r#"[{"n":1},{"list":[1,2,3],"x":"a𐐷hello"},{"x":"hello world","list":[3,1,2]},[1,2,3],[3,1,2],null,0,true,[],{"nested":{"prototype":"test"}},{"nested":{"constructor":[]}},{"__proto__":true},{"x":"hello"}]"#)?
+    for a in pi.items(values) {
+        for b in pi.items(values) {
+            let ops = diff(a, b)
+            let encoder = Encoder {}
+            let decoder = Decoder {}
+            let replica = apply(a, decoder.decode(encoder.encode(ops))?)?
+            assert pi.schema.equal(replica, b)
+        }
+    }
+    let a = std.json.Value.parse(r#"{"x":"a𐐷hello"}"#)?
+    let b = std.json.Value.parse(r#"{"x":"hello!"}"#)?
+    assert tuples(diff(a, b)) == std.json.Value.parse(r#"[["t",["x"],3],["a",["x"],"!"]]"#)?
+}

@@ -36,6 +36,7 @@ def main():
     build("pi.transport.main", "pi-fetch")
     pi = build("pi.coding.main", "pi")
     daemon = build("pi.envd.main", "pi-env")
+    build("pi.stored.main", "pi-store")
     with tempfile.TemporaryDirectory() as folder:
         version = subprocess.check_output([pi, "--version"], text=True, cwd=folder, timeout=10)
         if version.strip() != "1.12.0":

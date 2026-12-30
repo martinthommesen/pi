@@ -1,0 +1,111 @@
+// Apply a batch to an owned revision. Only the fully applied value is returned.
+namespace pi.delta
+
+/// Apply ordered edits to a replica without changing the caller's revision.
+pub fn apply(base: std.json.Value, ops: Vec<Op>) -> std.json.Value fails { pi.core.Error } {
+    apply_owned(base.clone(), ops)?
+}
+
+/// Consume an existing replica and reuse its storage for successive batches.
+pub fn apply_owned(move value: std.json.Value, ops: Vec<Op>) -> std.json.Value fails { pi.core.Error } {
+    for op in ops {
+        check_path(op.path)?
+        if op.path.is_empty() {
+            if !(op.edit is .Replace(_) | .Splice { .. } | .Move(_)) { fail invalid("Empty path") }
+        } else if op.edit is .Replace(_) { fail invalid("Only the root can be replaced") }
+        if op.edit is .Move(order) { permutation(order)? }
+        value = change(move value, op, 0)?
+    }
+    value
+}
+
+priv fn mismatch(depth: u64) -> pi.core.Error {
+    pi.core.Error { code: "PathError", message: "Operation does not match its target at depth $depth" }
+}
+
+priv fn change(move value: std.json.Value, op: Op, depth: u64) -> std.json.Value fails { pi.core.Error } {
+    if depth == op.path.len() { return leaf(move value, op.edit, depth)? }
+    let part = op.path[depth]
+    let last = depth + 1 == op.path.len()
+    match move value {
+        .Object { keys, values } => {
+            let names: Vec<str> = Vec { items: keys }
+            let fields: Vec<std.json.Value> = Vec { items: values }
+            let name = part.as_str() ?? "${part.as_u64() ?? 0u64}"
+            let i = for j in 0..names.len() { if names[j] == name { break j } } else { names.len() }
+            if last && op.edit is .Delete {
+                let _ = names.try_remove(i)
+                let _ = fields.try_remove(i)
+            } else if i == names.len() {
+                if !last || !(op.edit is .Set(_)) { fail mismatch(depth) }
+                names.push(name)
+                fields.push(leaf(.Null, op.edit, depth + 1)?)
+            } else {
+                let prior = std.mem.replace(mut fields[i], .Null)
+                fields[i] = change(move prior, op, depth + 1)?
+            }
+            .Object { keys: names.items, values: fields.items }
+        }
+        .List(items) => {
+            let .Some(index) = part.as_u64() else { fail mismatch(depth) }
+            let data: Vec<std.json.Value> = Vec { items }
+            if last && op.edit is .Delete {
+                if data.try_remove(index).is_none() { fail mismatch(depth) }
+            } else if index == data.len() && last && op.edit is .Set(item) { data.push(item.clone()) }
+            else {
+                if index >= data.len() { fail mismatch(depth) }
+                let prior = std.mem.replace(mut data[index], .Null)
+                data[index] = change(move prior, op, depth + 1)?
+            }
+            pi.array(move data)
+        }
+        _ => fail mismatch(depth)
+    }
+}
+
+priv fn leaf(move value: std.json.Value, edit: Edit, depth: u64) -> std.json.Value fails { pi.core.Error } {
+    match edit {
+        .Replace(root) => root.clone()
+        .Set(item) => item.clone()
+        .Delete => fail mismatch(depth)
+        .Append(text) => {
+            let .Str(current) = move value else { fail mismatch(depth) }
+            current.push(text)
+            .Str(current)
+        }
+        .Trim(n) => {
+            let .Str(current) = move value else { fail mismatch(depth) }
+            let offset = 0u64
+            let units = 0u64
+            while units < n && offset < current.len {
+                units += if std.text.scalar_at(current, offset) > 65535 { 2u64 } else { 1u64 }
+                offset += std.text.scalar_len(current.byte(offset))
+            }
+            if units > n { fail invalid("Trim splits a Unicode scalar") }
+            .Str(current[offset..current.len].clone())
+        }
+        .Splice { index, remove, items } => {
+            let .List(raw) = move value else { fail mismatch(depth) }
+            let data: Vec<std.json.Value> = Vec { items: raw }
+            let at = pi.min(index, data.len())
+            let end = at + pi.min(remove, data.len() - at)
+            if at == data.len() { data.append_cloned(items); return pi.array(move data) }
+            let out = Vec.with_capacity<std.json.Value>(data.len() - (end - at) + items.len())
+            let i = 0u64
+            for item in move data {
+                if i == at { out.append_cloned(items) }
+                if i < at || i >= end { out.push(item) }
+                i += 1
+            }
+            pi.array(move out)
+        }
+        .Move(order) => {
+            let .List(raw) = move value else { fail mismatch(depth) }
+            let data: Vec<std.json.Value> = Vec { items: raw }
+            if order.len() != data.len() { fail mismatch(depth) }
+            let out = Vec.with_capacity<std.json.Value>(data.len())
+            for i in order { out.push(std.mem.replace(mut data[i], .Null)) }
+            pi.array(move out)
+        }
+    }
+}

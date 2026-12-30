@@ -1,0 +1,138 @@
+// Durable JSONL v1. Sidecars reach disk before the confirming main records.
+// A failure after admission poisons this handle until recovery reconciles it.
+namespace pi.journal
+
+pub struct Journal {
+    dir: str,
+    fsync: bool = false,
+    read_only: bool = false,
+}
+
+priv struct Output {
+    sidecars: Map<str, str> = Map.new<str, str>(),
+    replacements: Map<str, str> = Map.new<str, str>(),
+    markers: str = "",
+}
+
+/// Store the admitted prefix of a commit group and return its receipts.
+pub fn Journal.commit(j: Journal, mut s: pi.storage.Store, batches: std.json.Value)
+    -> pi.storage.Receipts needs { std.sys.Fs } fails { pi.core.Error }
+{
+    if j.read_only { fail problem("Storage is read-only") }
+    let receipts = s.admit(batches)?
+    if receipts.commits.is_empty() { return receipts }
+    let out = Output {}
+    for batch in receipts.commits { encode(mut out, batch) }
+    for batch in receipts.commits {
+        for w in batch.writes {
+            if pi.text(w, "type") != "document.retire" { continue }
+            let id = pi.count(w, "id")
+            if pi.storage.latest(s.lookup("document", id)?) { out.replacements.insert("doc-$id.jsonl", "") }
+        }
+    }
+    // Replacing a current-only base makes its prefix unnecessary. A rewindable
+    // document always retains every confirmed revision.
+    for key in out.replacements.keys() {
+        if key.starts_with("doc-") {
+            let id = file_id(key)
+            if !pi.storage.latest(s.lookup("document", id)?) { let _ = out.replacements.remove(key) }
+        }
+    }
+    if (try persist(j, out)) is .Err(e) {
+        s.poisoned = true
+        fail pi.env.io_error(e)
+    }
+    receipts
+}
+
+priv fn encode(mut out: Output, batch: pi.storage.Commit) {
+    let main = Vec.new<std.json.Value>()
+    let ordinal = 0u64
+    for w in batch.writes {
+        let kind = pi.text(w, "type")
+        let id = pi.storage.write_id(w)
+        let task = kind == "task"
+        let terminal = task && pi.text(pi.field(pi.field(w, "value"), "state"), "status") == "terminal"
+        if terminal {
+            out.replacements.insert("task-$id.jsonl", "")
+            main.push(w.clone())
+            continue
+        }
+        if !task && kind != "document.create" && kind != "document.change" { main.push(w.clone()); continue }
+        let file = if task { "task-$id.jsonl" } else { "doc-$id.jsonl" }
+        let payload = if task { w.clone() } else {
+            pi.obj([("type", .Str("document")), ("id", pi.number(id)), ("content", pi.field(w, "content"))])
+        }
+        let record = pi.obj([
+            ("format", pi.number(1)), ("type", .Str("record")), ("seq", pi.number(batch.seq)),
+            ("ordinal", pi.number(ordinal)), ("payload", payload),
+        ])
+        let line = "${record.encode()}\n"
+        let pos = out.sidecars.ensure(file.clone(), "")
+        out.sidecars.with_value_mut(pos) { mut text => text.push(line) }
+        if kind == "document.change" && pi.text(pi.field(w, "content"), "kind") == "base" {
+            out.replacements.insert(file.clone(), line.clone())
+        } else if task {
+            // If the last task write is live, earlier live writes remain required.
+            let _ = out.replacements.remove(file)
+        } else if out.replacements.index_of_opt(file) is .Some(at) {
+            out.replacements.with_value_mut(at) { mut text => text.push(line) }
+        }
+        let marker = if task { pi.obj([("type", .Str("task.sidecar")), ("id", pi.number(id))]) }
+            else { pi.without(w, ["content"]) }
+        main.push(pi.extend(move marker, [("ordinal", pi.number(ordinal))]))
+        ordinal += 1
+    }
+    let marker = pi.obj([
+        ("format", pi.number(1)), ("type", .Str("commit")), ("seq", pi.number(batch.seq)), ("writes", pi.array(move main)),
+    ])
+    out.markers.push("${marker.encode()}\n")
+}
+
+priv fn persist(j: Journal, out: Output) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for file in out.sidecars.keys_view() {
+        let path = pi.env.join(j.dir, file)
+        if out.sidecars.get_view(file) is .Some(data) { write(path, data, .Append, j.fsync)? }
+    }
+    if j.fsync && out.sidecars.len() > 0 { sync_directory(j.dir)? }
+    let main = pi.env.join(j.dir, "main.jsonl")
+    write(main, out.markers, .Append, j.fsync)?
+    for name in out.replacements.keys_view() {
+        if out.replacements.get_view(name) is .Some(text) {
+            // Reclamation is optional. A failed replacement leaves an older valid sidecar.
+            if (try reclaim(j, name, text)) is .Err(_) { continue }
+        }
+    }
+}
+
+priv fn reclaim(j: Journal, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = pi.env.join(j.dir, name)
+    if text.is_empty() {
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+        return
+    }
+    let tmp = "$path.reclaim"
+    if std.sys.Fs.exists(tmp)? { std.sys.Fs.remove(tmp)? }
+    write(tmp, text, .CreateNew, j.fsync)?
+    std.sys.Fs.rename(tmp, path)?
+}
+
+priv fn write(path: str, text: str, how: std.sys.OpenHow, sync: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, 0o600)?
+    if (try std.sys.Fs.write_all(fd, text)) is .Err(e) { std.sys.Fs.close_quiet(move fd); fail e }
+    if sync && (try std.sys.Fs.sync(fd, .Stable)) is .Err(e) { std.sys.Fs.close_quiet(move fd); fail e }
+    std.sys.Fs.close(move fd)?
+}
+
+priv fn sync_directory(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))? }
+}
+
+priv fn problem(message: str) -> pi.core.Error { pi.core.Error { code: "JSONL", message: message.clone() } }
+
+priv fn file_id(name: str) -> u64 {
+    if !name.ends_with(".jsonl") { return 0 }
+    let first = if name.starts_with("doc-") { 4u64 } else if name.starts_with("task-") { 5u64 } else { return 0 }
+    if name.len <= first + 6 || name.byte(first) == 48 { return 0 }
+    std.num.parse_u64(name[first..name.len - 6]) ?? 0u64
+}

@@ -1,0 +1,144 @@
+// The physical Durable schema is shared with Pi's SQLite storage. Only an
+// admitted identifier prefix is substituted. Row values are always bound.
+namespace pi.backend
+
+priv fn checked_prefix(options: std.json.Value) -> str fails { pi.core.Error } {
+    if !pi.has(options, "prefix") { return "" }
+    let prefix = pi.text(options, "prefix")
+    if prefix.is_empty() || std.text.ascii_lower_str(prefix).starts_with("sqlite_") { fail error("Invalid SQLite schema prefix") }
+    for i in 0..prefix.len {
+        let c = prefix.byte(i)
+        if c != 95 && !std.text.is_ascii_alpha(c) && !(i != 0 && std.text.is_ascii_digit(c)) { fail error("Invalid SQLite schema prefix") }
+    }
+    prefix
+}
+
+priv fn migrate(mut db: pi.sqlite.Connection, p: str, read_only: bool) needs { std.sys.Fs } fails { pi.core.Error } {
+    if !read_only {
+        db.script("CREATE TABLE IF NOT EXISTS ${p}durable_schema (singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL CHECK(version>=0)) STRICT")?
+        let _ = db.run("INSERT OR IGNORE INTO ${p}durable_schema (singleton, version) VALUES (1,0)")?
+    }
+    let meta = db.rows("SELECT version FROM ${p}durable_schema WHERE singleton=1")?
+    if meta.len() != 1 { fail error("Missing Durable schema version") }
+    let v = pi.count(meta[0], "version", 4)
+    if v > 3 { fail error("SQLite schema version $v is newer than supported version 3") }
+    if v == 3 { return }
+    if read_only { fail error("Open the storage for writing to upgrade its schema") }
+    if v == 0 { db.script(SCHEMA.replace("@", p))? }
+    else {
+        if v == 1 { db.script(SLEEPING.replace("@", p))? }
+        // Older stores used JSON strings for indexed text. Validate before
+        // converting them, as SQLite's json_extract loses embedded NULs.
+        for pair in [("tasks", "kind"), ("submissions", "request_id"), ("documents", "kind"), ("documents", "key_value")] {
+            let table = "$p${pair.0}"
+            let column = pair.1
+            for row in db.rows("SELECT id, $column AS val FROM $table WHERE $column IS NOT NULL")? {
+                let raw = pi.text(row, "val")
+                let .Ok(value) = try std.json.Value.parse(raw) else { fail error("Invalid indexed string in $table") }
+                let .Some(text) = value.as_str() else { fail error("Invalid indexed string in $table") }
+                if text.contains("\x00") { fail error("Invalid indexed string in $table") }
+                let _ = db.run("UPDATE $table SET $column = ? WHERE id = ?", [.Str(text), pi.field(row, "id")])?
+            }
+        }
+    }
+    let _ = db.run("UPDATE ${p}durable_schema SET version=3 WHERE singleton=1")?
+}
+
+const SCHEMA: str = r#"
+CREATE TABLE @durable_metadata (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    next_id TEXT NOT NULL,
+    next_seq INTEGER NOT NULL
+) STRICT;
+INSERT INTO @durable_metadata (singleton, next_id, next_seq) VALUES (1, '2', 1);
+CREATE TABLE @record_ids (
+    id INTEGER PRIMARY KEY,
+    record_type TEXT NOT NULL CHECK (record_type IN ('conversation', 'entry', 'task', 'submission', 'document'))
+) STRICT;
+CREATE TABLE @conversations (
+    id INTEGER PRIMARY KEY,
+    owner_conversation_id INTEGER,
+    owner_task_id INTEGER,
+    record TEXT NOT NULL CHECK (json_valid(record))
+) STRICT;
+CREATE INDEX @conversations_by_owner_conversation ON @conversations (owner_conversation_id, id);
+CREATE INDEX @conversations_by_owner_task ON @conversations (owner_task_id, id);
+CREATE TABLE @entries (
+    id INTEGER PRIMARY KEY,
+    conversation_id INTEGER NOT NULL,
+    head INTEGER,
+    commit_seq INTEGER NOT NULL,
+    record TEXT NOT NULL CHECK (json_valid(record))
+) STRICT;
+CREATE INDEX @entries_by_conversation ON @entries (conversation_id, id DESC);
+CREATE INDEX @entry_heads_by_conversation ON @entries (conversation_id, id DESC) WHERE head IS NOT NULL;
+CREATE TABLE @tasks (
+    id INTEGER PRIMARY KEY,
+    conversation_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'waiting', 'sleeping', 'completing', 'terminal')),
+    abort_requested INTEGER NOT NULL CHECK (abort_requested IN (0, 1)),
+    background INTEGER NOT NULL CHECK (background IN (0, 1)),
+    record TEXT NOT NULL CHECK (json_valid(record))
+) STRICT;
+CREATE INDEX @tasks_by_status ON @tasks (status, id);
+CREATE INDEX @tasks_by_conversation ON @tasks (conversation_id, id);
+CREATE INDEX @tasks_by_kind ON @tasks (kind, id);
+CREATE INDEX @tasks_by_abort_requested ON @tasks (abort_requested, id);
+CREATE INDEX @tasks_by_background ON @tasks (background, id);
+CREATE TABLE @submissions (
+    id INTEGER PRIMARY KEY,
+    conversation_id INTEGER NOT NULL,
+    request_id TEXT,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'placed', 'done', 'unanswered')),
+    record TEXT NOT NULL CHECK (json_valid(record))
+) STRICT;
+CREATE INDEX @submissions_by_request ON @submissions (conversation_id, request_id);
+CREATE INDEX @submissions_by_conversation ON @submissions (conversation_id, id);
+CREATE INDEX @submissions_by_status ON @submissions (status, id);
+CREATE TABLE @documents (
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,
+    family INTEGER NOT NULL CHECK (family IN (0, 1)),
+    key_value TEXT NOT NULL,
+    scope_kind TEXT NOT NULL CHECK (scope_kind IN ('session', 'conversation', 'task')),
+    owner_id INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    retired_at INTEGER,
+    record TEXT NOT NULL CHECK (json_valid(record))
+) STRICT;
+CREATE INDEX @documents_by_address
+    ON @documents (kind, scope_kind, owner_id, family, key_value, created_at DESC, retired_at);
+CREATE INDEX @documents_by_scope ON @documents (scope_kind, owner_id, id);
+CREATE INDEX @documents_by_scope_kind ON @documents (scope_kind, owner_id, kind, id);
+CREATE TABLE @document_revisions (
+    document_id INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('base', 'delta')),
+    version INTEGER NOT NULL,
+    content TEXT NOT NULL CHECK (json_valid(content)),
+    PRIMARY KEY (document_id, seq)
+) STRICT;
+CREATE INDEX @document_revisions_by_kind ON @document_revisions (document_id, kind, seq DESC);
+"#
+
+const SLEEPING: str = r#"
+CREATE TABLE @tasks_v2 (
+    id INTEGER PRIMARY KEY,
+    conversation_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'waiting', 'sleeping', 'completing', 'terminal')),
+    abort_requested INTEGER NOT NULL CHECK (abort_requested IN (0, 1)),
+    background INTEGER NOT NULL CHECK (background IN (0, 1)),
+    record TEXT NOT NULL CHECK (json_valid(record))
+) STRICT;
+INSERT INTO @tasks_v2 (id, conversation_id, kind, status, abort_requested, background, record)
+    SELECT id, conversation_id, kind, status, abort_requested, background, record FROM @tasks;
+DROP TABLE @tasks;
+ALTER TABLE @tasks_v2 RENAME TO @tasks;
+CREATE INDEX @tasks_by_status ON @tasks (status, id);
+CREATE INDEX @tasks_by_conversation ON @tasks (conversation_id, id);
+CREATE INDEX @tasks_by_kind ON @tasks (kind, id);
+CREATE INDEX @tasks_by_abort_requested ON @tasks (abort_requested, id);
+CREATE INDEX @tasks_by_background ON @tasks (background, id);
+"#

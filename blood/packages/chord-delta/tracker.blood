@@ -1,0 +1,80 @@
+// Candidate ownership is explicit. A prepared revision is scoped to one
+// tracker and one generation, including when the candidate is a no-op.
+namespace pi.delta
+
+pub struct Tracker {
+    priv owner: u64,
+    priv current: std.json.Value,
+    revision: u64 = 0,
+}
+
+pub struct Draft {
+    priv owner: u64,
+    priv generation: u64,
+    priv value: std.json.Value,
+}
+
+pub struct Prepared {
+    priv owner: u64,
+    priv generation: u64,
+    priv next: std.json.Value,
+    priv edits: Vec<Op>,
+}
+
+/// Establish revision zero by taking ownership of the initial root.
+pub fn track(move root: std.json.Value) -> Tracker {
+    Tracker { owner: std.sync.next_unique_id(), current: root }
+}
+
+/// Borrow the last adopted revision.
+pub fn Tracker.value(t: Tracker) -> view std.json.Value from { t } { t.current }
+
+/// Open an isolated candidate revision.
+pub fn Tracker.begin(t: Tracker) -> Draft {
+    Draft { owner: t.owner, generation: t.revision, value: t.current.clone() }
+}
+
+/// Stage operations, leaving the draft unchanged on validation failure.
+pub fn Draft.update(mut d: Draft, t: Tracker, ops: Vec<Op>) fails { pi.core.Error } {
+    check_owner(t, d.owner, d.generation)?
+    d.value = apply(d.value, ops)?
+}
+
+/// Read the working value while its generation is current.
+pub fn Draft.read(d: Draft, t: Tracker) -> std.json.Value fails { pi.core.Error } {
+    check_owner(t, d.owner, d.generation)?
+    d.value.clone()
+}
+
+/// Prepare a candidate by comparing revisions, eliminating changes undone in the draft.
+pub fn Tracker.prepare(t: Tracker, move d: Draft) -> Prepared fails { pi.core.Error } {
+    check_owner(t, d.owner, d.generation)?
+    let edits = diff(t.current, d.value)
+    Prepared { owner: t.owner, generation: t.revision, next: d.value, edits }
+}
+
+/// Prepare a whole-value replacement. A deeply equal root retains its original order.
+pub fn Tracker.replacement(t: Tracker, move value: std.json.Value) -> Prepared {
+    let edits = Vec.new<Op>()
+    if !pi.schema.equal(t.current, value) { edits.push(replace(value.clone())) }
+    Prepared { owner: t.owner, generation: t.revision, next: value, edits }
+}
+
+/// Borrow the operations that would be published by this commit.
+pub fn Prepared.ops(p: Prepared) -> view Vec<Op> from { p } { p.edits }
+
+/// Borrow the candidate before persisting and adopting it.
+pub fn Prepared.value(p: Prepared) -> view std.json.Value from { p } { p.next }
+
+/// Publish a previously prepared candidate after the owner has committed it.
+pub fn Tracker.adopt(mut t: Tracker, move candidate: Prepared) fails { pi.core.Error } {
+    check_owner(t, candidate.owner, candidate.generation)?
+    if !candidate.edits.is_empty() { t.current = candidate.next }
+    t.revision += 1
+}
+
+priv fn check_owner(t: Tracker, owner: u64, revision: u64) fails { pi.core.Error } {
+    if owner != t.owner || revision != t.revision {
+        fail pi.core.Error { code: "StaleRevision", message: "Revision belongs to a different tracker or generation" }
+    }
+}

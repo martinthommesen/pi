@@ -40,7 +40,10 @@ def sessions():
 
 
 def main():
+    subprocess.run(["node", ROOT / "node_modules" / "typescript" / "bin" / "tsc", "-p", "test/tsconfig.json"],
+                   cwd=ROOT / "blood", timeout=180, check=True)
     sessions()
+    subprocess.run(["node", VITEST, "--run", "test/storage.test.ts"], cwd=ROOT / "blood", timeout=240, check=True)
     daemon = ROOT / "blood" / "bin" / ("pi-env.exe" if os.name == "nt" else "pi-env")
     if not daemon.is_file():
         raise FileNotFoundError(f"Build {daemon} with scripts/check.py first")

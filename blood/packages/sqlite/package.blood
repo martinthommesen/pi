@@ -1,0 +1,7 @@
+Package {
+    name: "pi.sqlite"
+    deps: [
+        Dep { name: "pi.core" }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

@@ -1,0 +1,102 @@
+// Document metadata is historical. Only a rewindable conversation document
+// keeps its content when a new base supersedes it or it is retired.
+namespace pi.storage
+
+/// Look up an incarnation by exact scope, kind and optional key.
+pub fn Store.find(s: Store, target: std.json.Value, at: u64 = CURRENT) -> std.json.Value fails { pi.core.Error } {
+    available(s)?
+    let .Some(ids) = s.indexes.get_view(address(target)) else { return .Null }
+    let i = ids.len()
+    while i != 0 {
+        i -= 1
+        if s.records.get_view(ids[i]) is .Some(row) && alive(row.data, at) { return row.data.clone() }
+    }
+    .Null
+}
+
+/// Read the nearest preceding base and replay just its tail through the requested sequence.
+pub fn Store.document(s: Store, id: u64, at: u64 = CURRENT) -> std.json.Value fails { pi.core.Error } {
+    available(s)?
+    let .Some(row) = s.records.get_view(id) else { return .Null }
+    if row.table != "document" { return .Null }
+    if at != CURRENT && latest(row.data) { fail invalid("Document $id does not retain historical content") }
+    if !alive(row.data, at) { return .Null }
+    let end = row.revisions.len()
+    if at != CURRENT {
+        let lo = 0u64
+        while lo < end {
+            let mid = lo + (end - lo) / 2
+            if row.revisions[mid].seq <= at { lo = mid + 1 } else { end = mid }
+        }
+    }
+    let start = end
+    while start > 0 {
+        start -= 1
+        if pi.text(row.revisions[start].content, "kind") == "base" { break }
+    }
+    if start >= end || pi.text(row.revisions[start].content, "kind") != "base" {
+        fail invalid("Document $id is missing a required base")
+    }
+    let version = pi.count(row.revisions[start].content, "version")
+    let value = pi.field(row.revisions[start].content, "value")
+    for i in start + 1..end {
+        let content = row.revisions[i].content
+        if pi.count(content, "version") != version { fail invalid("Document $id crosses a stored version boundary without a base") }
+        let ops = pi.delta.parse(pi.field(content, "ops"))?
+        value = pi.delta.apply_owned(move value, ops)?
+    }
+    pi.obj([
+        ("record", row.data.clone()), ("version", pi.number(version)), ("value", value), ("deltasSinceBase", pi.number(end - start - 1)),
+    ])
+}
+
+/// Whether superseded bases may be reclaimed.
+pub fn latest(record: std.json.Value) -> bool {
+    pi.text(pi.field(record, "scope"), "kind") != "conversation" || pi.text(record, "history") == "latest"
+}
+
+priv fn alive(record: std.json.Value, at: u64) -> bool {
+    if at == CURRENT { return !pi.has(record, "retiredAt") }
+    pi.count(record, "createdAt") <= at && at < pi.count(record, "retiredAt", CURRENT)
+}
+
+priv fn point(at: std.json.Value) -> u64 fails { pi.core.Error } {
+    if at.is_null() || at.as_str() == .Some("current") { return CURRENT }
+    if at.as_u64() is .Some(seq) && seq <= MAX_ID { return seq }
+    fail invalid("Expected a sequence or current")
+}
+
+priv fn copied(s: Store, write: std.json.Value, changed: Set<u64>) -> std.json.Value fails { pi.core.Error } {
+    let target = pi.field(write, "record")
+    let source = pi.field(write, "source")
+    let id = pi.count(source, "id")
+    let err = invalid("Document copy ${pi.count(target, "id")} was rejected")
+    if changed.contains(id) { fail err }
+    let .Ok(stored) = try s.document(id, point(pi.field(source, "at"))?) else { fail err }
+    let parent = pi.field(stored, "record")
+    if stored.is_null() || pi.text(pi.field(parent, "scope"), "kind") != "conversation" ||
+        pi.text(pi.field(target, "scope"), "kind") != "conversation" { fail err }
+    for key in ["kind", "key", "history", "fork"] {
+        if pi.field(target, key) != pi.field(parent, key) { fail err }
+    }
+    let content = pi.obj([("kind", .Str("base")), ("version", pi.field(stored, "version")), ("value", pi.field(stored, "value"))])
+    pi.obj([("type", .Str("document.create")), ("record", target), ("content", content)])
+}
+
+priv fn install_content(mut s: Store, id: u64, seq: u64, move content: std.json.Value) {
+    if s.records.index_of_opt(id) is .Some(pos) {
+        s.records.with_value_mut(pos) { mut row =>
+            if latest(row.data) && pi.text(content, "kind") == "base" { row.revisions.clear() }
+            row.revisions.push(Revision { seq, content: content.clone() })
+        }
+    }
+}
+
+priv fn retire(mut s: Store, id: u64, seq: u64) {
+    if s.records.index_of_opt(id) is .Some(pos) {
+        s.records.with_value_mut(pos) { mut row =>
+            row.data = pi.extend(row.data.clone(), [("retiredAt", pi.number(seq))])
+            if latest(row.data) { row.revisions.clear() }
+        }
+    }
+}

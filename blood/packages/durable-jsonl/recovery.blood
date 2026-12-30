@@ -1,0 +1,204 @@
+// Recover a stable main-file prefix before considering any sidecar. Data
+// that was reclaimed must be justified by a later committed record.
+namespace pi.journal
+
+priv struct Recovery {
+    confirmed: Set<str> = Set.new<str>(),
+    records: Map<str, std.json.Value> = Map.new<str, std.json.Value>(),
+    current: Set<u64> = Set.new<u64>(),
+    retired: Set<u64> = Set.new<u64>(),
+    terminal: Set<u64> = Set.new<u64>(),
+    bases: Map<u64, u64> = Map.new<u64, u64>(),
+    cuts: Vec<(str, u64)> = [],
+    debris: Vec<str> = [],
+}
+
+/// Open a writable journal or a read-only point-in-time snapshot. A reader
+/// retries a failed recovery only when the writer advanced the main log.
+pub fn Journal.open(j: Journal) -> pi.storage.Store needs { std.sys.Fs } fails { pi.core.Error } {
+    if !j.read_only {
+        if (try make_directory(j)) is .Err(e) { fail pi.env.io_error(e) }
+    }
+    let main = pi.env.join(j.dir, "main.jsonl")
+    let attempts = 0u64
+    loop {
+        let size = length(main)
+        match try recover(j, main) {
+            .Ok(s) => return s
+            .Err(err) => {
+                attempts += 1
+                if !j.read_only || attempts >= 5 || length(main) == size { fail err }
+            }
+        }
+    }
+}
+
+priv fn make_directory(j: Journal) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let created = Vec.new<str>()
+    let current = j.dir.clone()
+    while !std.sys.Fs.exists(current)? {
+        let parent = pi.env.parent(current)
+        if parent == current || parent.is_empty() { break }
+        created.push(parent.clone())
+        current = parent
+    }
+    pi.env.mkdirs(j.dir)?
+    if j.fsync {
+        created.reverse()
+        for dir in created { sync_directory(dir)? }
+    }
+}
+
+priv fn length(path: str) -> u64 needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(st) { return st.len }
+    0
+}
+
+priv fn recover(j: Journal, main: str) -> pi.storage.Store needs { std.sys.Fs } fails { pi.core.Error } {
+    let r = Recovery {}
+    let markers = read_lines(mut r, main, "main.jsonl")?
+    for marker in markers { confirm(mut r, marker)? }
+    let files = match try std.sys.Fs.list(j.dir) {
+        .Ok(items) => items
+        .Err(e) => fail pi.env.io_error(e)
+    }
+    for f in files {
+        if f.kind != .File { continue }
+        if file_id(f.name) > 0 {
+            let _ = read_lines(mut r, pi.env.join(j.dir, f.name), f.name)?
+        } else if f.name.ends_with(".reclaim") && file_id(f.name[0..f.name.len - 8]) > 0 {
+            r.debris.push(pi.env.join(j.dir, f.name))
+        }
+    }
+    let s = pi.storage.Store.new()
+    for marker in markers {
+        let seq = pi.count(marker, "seq")
+        let writes = Vec.new<std.json.Value>()
+        for w in pi.items(pi.field(marker, "writes")) {
+            let item = restore(r, w, seq)?
+            if !item.is_null() { writes.push(item) }
+        }
+        s.replay(pi.array(move writes), seq)?
+    }
+    s.read_only = j.read_only
+    if !j.read_only && (try repair(j, main, r)) is .Err(e) { fail pi.env.io_error(e) }
+    s
+}
+
+priv fn confirm(mut r: Recovery, marker: std.json.Value) fails { pi.core.Error } {
+    let seq = pi.count(marker, "seq")
+    let writes = pi.field(marker, "writes")
+    if !writes.is_array() { fail problem("Invalid marker in main.jsonl") }
+    for w in pi.items(writes) {
+        let kind = pi.text(w, "type")
+        if kind == "task" {
+            let task = pi.field(w, "value")
+            if pi.text(pi.field(task, "state"), "status") != "terminal" { fail problem("Expected a terminal task in main.jsonl") }
+            r.terminal.insert(pi.count(task, "id"))
+        } else if kind == "document.retire" { r.retired.insert(pi.count(w, "id")) }
+        else if kind == "document.create" || kind == "document.change" || kind == "task.sidecar" {
+            let id = if kind == "document.create" { pi.count(pi.field(w, "record"), "id") } else { pi.count(w, "id") }
+            let ordinal = pi.count(w, "ordinal", pi.storage.CURRENT)
+            if id == 0 || id > pi.storage.MAX_ID || ordinal > pi.storage.MAX_ID { fail problem("Invalid sidecar reference") }
+            let file = if kind == "task.sidecar" { "task-$id.jsonl" } else { "doc-$id.jsonl" }
+            let key = "$file/$seq/$ordinal"
+            if r.confirmed.contains(key) { fail problem("Duplicate sidecar reference") }
+            r.confirmed.insert(key)
+            if kind == "task.sidecar" { let _ = r.terminal.remove(id) }
+            else if kind == "document.create" && pi.storage.latest(pi.field(w, "record")) { r.current.insert(id) }
+        } else if kind != "entry" && kind != "conversation" && kind != "submission" { fail problem("Invalid operation in main.jsonl") }
+    }
+}
+
+priv fn read_lines(mut r: Recovery, path: str, name: str) -> Vec<std.json.Value>
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let bytes = match try std.sys.Fs.read_regular_bounded(path, 1073741824) {
+        .Ok(data) => data
+        .Err(err) => {
+            if err.kind == .NotFound { return [] }
+            fail pi.env.io_error(err)
+        }
+    }
+    let main = name == "main.jsonl"
+    let rows = Vec.new<std.json.Value>()
+    let start = 0u64
+    let cut = bytes.len()
+    let last = 0u64
+    let prior = 0u64
+    while start < bytes.len() {
+        let end = std.bytes.find_byte(bytes.view_of(), start, bytes.len(), 10)
+        if end == bytes.len() { cut = pi.min(cut, start); break }
+        let .Ok(row) = try std.json.Value.parse_bytes(bytes.view_range(start, end)) else { fail problem("Invalid JSON in $name at byte $start") }
+        let seq = pi.count(row, "seq")
+        let ordinal = pi.count(row, "ordinal", pi.storage.CURRENT)
+        if pi.count(row, "format") != 1 || seq == 0 || seq > pi.storage.MAX_ID { fail problem("Invalid record in $name") }
+        if seq < last || (seq == last && (main || ordinal <= prior)) { fail problem("Out-of-order records in $name") }
+        last = seq
+        prior = ordinal
+        if main {
+            if pi.text(row, "type") != "commit" { fail problem("Invalid main marker") }
+            rows.push(row)
+        } else {
+            if pi.text(row, "type") != "record" || ordinal > pi.storage.MAX_ID { fail problem("Invalid sidecar record in $name") }
+            let key = "$name/$seq/$ordinal"
+            let payload = pi.field(row, "payload")
+            if !r.confirmed.contains(key) { cut = pi.min(cut, start) }
+            else {
+                if cut < start { fail problem("Confirmed record after an unconfirmed tail in $name") }
+                let id = file_id(name)
+                if name.starts_with("task-") {
+                    if pi.text(payload, "type") != "task" || pi.storage.write_id(payload) != id { fail problem("Task record mismatch in $name") }
+                } else {
+                    if pi.text(payload, "type") != "document" || pi.count(payload, "id") != id { fail problem("Document record mismatch in $name") }
+                    let content = pi.field(payload, "content")
+                    let kind = pi.text(content, "kind")
+                    if (kind != "base" && kind != "delta") || pi.count(content, "version") == 0 { fail problem("Invalid content in $name") }
+                    if kind == "base" && r.current.contains(id) { r.bases.insert(id, seq) }
+                }
+                r.records.insert(key, payload)
+            }
+        }
+        start = end + 1
+    }
+    if cut < bytes.len() { r.cuts.push((path.clone(), cut)) }
+    rows
+}
+
+priv fn restore(r: Recovery, w: std.json.Value, seq: u64) -> std.json.Value fails { pi.core.Error } {
+    let kind = pi.text(w, "type")
+    let ordinal = pi.count(w, "ordinal")
+    if kind == "task.sidecar" {
+        let id = pi.count(w, "id")
+        if r.terminal.contains(id) { return .Null }
+        if r.records.lookup("task-$id.jsonl/$seq/$ordinal") is .Some(payload) { return payload }
+        fail problem("Missing confirmed task $id at sequence $seq")
+    }
+    if kind != "document.create" && kind != "document.change" { return w.clone() }
+    let id = pi.storage.write_id(w)
+    let needed = !r.current.contains(id) || (!r.retired.contains(id) && seq >= (r.bases.lookup(id) ?? 0u64))
+    let content: std.json.Value = .Null
+    if needed {
+        let .Some(payload) = r.records.get_view("doc-$id.jsonl/$seq/$ordinal") else { fail problem("Missing confirmed document $id at sequence $seq") }
+        content = pi.field(payload, "content")
+    } else if kind == "document.change" { return .Null }
+    else { content = pi.obj([("kind", .Str("base")), ("version", pi.number(1)), ("value", pi.obj([]))]) }
+    pi.extend(pi.without(w, ["ordinal"]), [("content", content)])
+}
+
+priv fn repair(j: Journal, main: str, r: Recovery) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for item in r.cuts {
+        let fd = std.sys.Fs.open(item.0, .WriteOnlyNoFollow)?
+        let result = try std.sys.Fs.truncate(fd, item.1)
+        std.sys.Fs.close(move fd)?
+        if result is .Err(err) { fail err }
+    }
+    for path in r.debris {
+        // Missing temporary files have no bearing on the confirmed prefix.
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    }
+    if j.fsync {
+        write(main, "", .Append, true)?
+        sync_directory(j.dir)?
+    }
+}

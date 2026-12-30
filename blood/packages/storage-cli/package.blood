@@ -1,0 +1,10 @@
+Package {
+    name: "pi.stored"
+    entry: "pi.stored.main"
+    deps: [
+        Dep { name: "pi.core" }
+        Dep { name: "pi.delta" }
+        Dep { name: "pi.storage" }
+        Dep { name: "pi.backend", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Stdio] }
+    ]
+}

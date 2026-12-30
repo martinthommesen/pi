@@ -1,0 +1,164 @@
+// Chord's ordered JSON operations, shared by storage and live documents.
+namespace pi.delta
+
+pub enum Edit {
+    Replace { value: std.json.Value },
+    Set { value: std.json.Value },
+    Delete,
+    Append { text: str },
+    Trim { count: u64 },
+    Splice { index: u64, remove: u64, items: Vec<std.json.Value> },
+    Move { order: Vec<u64> },
+}
+
+pub struct Op {
+    path: Vec<std.json.Value> = [],
+    edit: Edit,
+}
+
+/// Replace a complete revision, starting a new stream base.
+pub fn replace(move value: std.json.Value) -> Op { Op { edit: .Replace(move value) } }
+
+/// Set a member at a nonempty path, or replace the root for an empty path.
+pub fn put(move path: Vec<std.json.Value>, move value: std.json.Value) -> Op {
+    if path.is_empty() { return replace(move value) }
+    Op { path, edit: .Set(move value) }
+}
+
+/// Address a change to an embedded document.
+pub fn Op.at(op: Op, prefix: Vec<std.json.Value>) -> Op {
+    let path = prefix.clone()
+    path.append_cloned(op.path)
+    if op.edit is .Replace(value) { return put(move path, value.clone()) }
+    Op { path, edit: op.edit.clone() }
+}
+
+/// Return the uncompressed tuple for persistence.
+pub fn Op.tuple(op: Op) -> std.json.Value { tuple(op.edit, pi.array(op.path.clone())) }
+
+priv fn tuple(edit: Edit, move path: std.json.Value) -> std.json.Value {
+    if edit is .Replace(value) { return pi.array([.Str("r"), value.clone()]) }
+    let verb = match edit {
+        .Replace(_) => "r"
+        .Set(_) => "s"
+        .Delete => "d"
+        .Append(_) => "a"
+        .Trim(_) => "t"
+        .Splice { .. } => "p"
+        .Move(_) => "m"
+    }
+    let fields: Vec<std.json.Value> = [.Str(verb)]
+    if !path.is_null() { fields.push(path) }
+    match edit {
+        .Set(value) => fields.push(value.clone())
+        .Append(text) => fields.push(.Str(text.clone()))
+        .Trim(count) => fields.push(pi.number(count))
+        .Splice { index, remove, items } => {
+            fields.push(pi.number(index))
+            fields.push(pi.number(remove))
+            fields.push(pi.array(items.clone()))
+        }
+        .Move(order) => {
+            let permutation = Vec.new<std.json.Value>()
+            for index in order { permutation.push(pi.number(index)) }
+            fields.push(pi.array(move permutation))
+        }
+        _ => ()
+    }
+    pi.array(move fields)
+}
+
+/// Encode a batch without sharing a path dictionary.
+pub fn tuples(ops: Vec<Op>) -> std.json.Value {
+    let rows = Vec.with_capacity<std.json.Value>(ops.len())
+    for op in ops { rows.push(op.tuple()) }
+    pi.array(move rows)
+}
+
+/// Parse and validate each persisted operation before replay.
+pub fn parse(rows: std.json.Value) -> Vec<Op> fails { pi.core.Error } {
+    if !rows.is_array() { fail invalid("Expected an array of operations") }
+    let out = Vec.new<Op>()
+    for item in pi.items(rows) {
+        let row = pi.items(item)
+        let tag = verb(row)?
+        if row.len != arity(tag)? { fail invalid("Incorrect number of operands for $tag") }
+        if tag == "r" { out.push(replace(row[1].clone())); continue }
+        out.push(operation(tag, path_of(row[1])?, row[2..row.len])?)
+    }
+    out
+}
+
+priv fn invalid(message: str) -> pi.core.Error { pi.core.Error { code: "InvalidOp", message: message.clone() } }
+
+priv fn verb(row: [std.json.Value]) -> str fails { pi.core.Error } {
+    if !row.is_empty() && row[0].as_str() is .Some(tag) { return tag }
+    fail invalid("Expected a non-empty tuple starting with a verb")
+}
+
+priv fn arity(tag: str) -> u64 fails { pi.core.Error } {
+    match tag {
+        "r" | "d" => 2
+        "s" | "t" | "a" | "m" => 3
+        "p" => 5
+        _ => fail invalid("Unknown operation $tag")
+    }
+}
+
+priv fn reserved(k: str) -> bool { k == "__proto__" || k == "prototype" || k == "constructor" }
+
+priv fn check_path(path: Vec<std.json.Value>) fails { pi.core.Error } {
+    if path.len() > 128 { fail invalid("Document path too deep") }
+    for seg in path {
+        if seg.as_str() is .Some(s) {
+            if !reserved(s) { continue }
+        } else if seg.as_u64().is_some() { continue }
+        fail pi.core.Error { code: "UnsafePath", message: "Unsafe path segment" }
+    }
+}
+
+priv fn path_of(value: std.json.Value) -> Vec<std.json.Value> fails { pi.core.Error } {
+    if !value.is_array() { fail invalid("Expected an array path") }
+    let path = std.slice.to_vec<std.json.Value>(pi.items(value))
+    check_path(path)?
+    path
+}
+
+priv fn count(value: std.json.Value) -> u64 fails { pi.core.Error } {
+    let .Some(n) = value.as_u64() else { fail invalid("Expected a non-negative integer") }
+    n
+}
+
+priv fn operation(tag: str, move path: Vec<std.json.Value>, args: [std.json.Value]) -> Op fails { pi.core.Error } {
+    if path.is_empty() && tag != "p" && tag != "m" { fail invalid("Expected a nonempty path") }
+    let edit: Edit = match tag {
+        "s" => .Set(args[0].clone())
+        "a" => {
+            let .Some(text) = args[0].as_str() else { fail invalid("Expected text to append") }
+            .Append(text)
+        }
+        "d" => .Delete
+        "t" => .Trim(count(args[0])?)
+        "m" => {
+            if !args[0].is_array() { fail invalid("Expected a permutation") }
+            let order = Vec.new<u64>()
+            for n in pi.items(args[0]) { order.push(count(n)?) }
+            permutation(order)?
+            .Move(move order)
+        }
+        "p" => {
+            if !args[2].is_array() { fail invalid("Expected splice items") }
+            .Splice { index: count(args[0])?, remove: count(args[1])?, items: std.slice.to_vec<std.json.Value>(pi.items(args[2])) }
+        }
+        _ => fail invalid("Unknown operation $tag")
+    }
+    Op { path, edit }
+}
+
+priv fn permutation(order: Vec<u64>) fails { pi.core.Error } {
+    let seen = Set.new<u64>()
+    for i in order {
+        if i >= order.len() || seen.contains(i) { fail invalid("Invalid array permutation") }
+        seen.insert(i)
+    }
+}
