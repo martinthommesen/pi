@@ -1,0 +1,38 @@
+namespace pi.worker
+
+pub const DOCS: str = "pi.docs.docs"
+
+pub fn documentation() -> pi.host.Provider fails { pi.core.Error } {
+    pi.host.Provider {
+        plugin: "pi.docs", revision: "1", history: pi.contract.history(pi.manual.contract(DOCS)?), admit: .Some(wait_models),
+    }
+}
+
+pub fn admit_docs(w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context) -> pi.host.Decision fails { pi.core.Error } {
+    let id = pi.text(ctx.principal, "session")
+    if pi.text(ctx.principal, "kind") == "worker" && live(w, db, id)? { return .Allow { ticks: [], data: one("session", id) } }
+    .Deny("Only a session worker may read the manual")
+}
+
+priv fn manual(host: pi.harness.Host, w: pi.things.World, db: pi.store.Store, session: str, method: str, args: std.json.Value)
+    -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let device = w.fixed(db, w.root, pi.things.DEVICE)?
+    let work = !device.is_empty() && w.answer(db, pi.things.agent(session), session, device)?.ticks.contains("work")
+    let loaded = Set.new<str>()
+    for name in ["agent-to-agent", "coding", "context", "docs", "environments", "harness", "markdown-documents", "mentions",
+                 "model-tools", "preferences", "prompt", "providers", "search", "sessions", "subagents", "things", "tools", "transcript"] {
+        loaded.insert("pi.$name")
+    }
+    if host.tools.bin_dir.is_empty() { fail unavailable("Cannot locate the server manual") }
+    let root = pi.env.join(pi.env.join(host.tools.bin_dir, "pi-docs"), "roam")
+    pi.manual.invoke(root, work, loaded, method, args)?
+}
+
+pub fn Pool.docs(pool: Pool, w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context, method: str, args: std.json.Value)
+    -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let .Allow { data, .. } = admit_docs(w, db, ctx)? else { fail denied() }
+    let .Some(host) = pool.base else { fail unavailable("No documentation host") }
+    manual(host, w, db, pi.text(data, "session"), method, args)?
+}

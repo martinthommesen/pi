@@ -1,0 +1,180 @@
+// Documentation is data. The reader only opens a listed file under the packaged manual.
+namespace pi.manual
+
+priv struct Page {
+    id: str,
+    path: str,
+    whole: bool = true,
+    title: str = "",
+    summary: str = "",
+}
+
+priv struct Guide {
+    name: str,
+    title: str,
+    description: str,
+    dir: str,
+    pages: Vec<Page> = [],
+}
+
+priv fn base_pages(root: str) -> Vec<Page> {
+    let entries = Vec.new<Page>()
+    for topic in ["pi-roam", "writing-plugins", "plugins", "recipes", "names", "testing", "data", "harness", "page", "apps",
+        "ui-extension-points", "things", "sessions", "target-api", "blood"] {
+        let whole = topic != "things" && topic != "sessions" && topic != "target-api"
+        entries.push(Page { id: "pi:$topic", whole, path: pi.env.join(root, "$topic.md") })
+    }
+    entries
+}
+
+priv fn named_file(path: str, kind: std.sys.FileKind) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) { return st.kind == kind }
+    false
+}
+
+priv fn guides(folder: str, prefix: str = "") -> Vec<Guide> needs { std.sys.Fs } {
+    let entries = Vec.new<Guide>()
+    if !named_file(folder, .Dir) { return entries }
+    let .Ok(folders) = try std.sys.Fs.list(folder) else { return entries }
+    folders.sort_by_key(|e: std.sys.DirEntry| -> str { e.name.clone() })
+    for f in folders {
+        if f.kind != .Dir || !f.name.starts_with("pi.") || !f.name.starts_with(prefix) { continue }
+        let dir = pi.env.join(folder, f.name)
+        let path = pi.env.join(dir, "guide.json")
+        if !named_file(dir, .Dir) || !named_file(path, .File) { continue }
+        let .Ok(meta) = try pi.env.read_json(path) else { continue }
+        if pi.text(meta, "name") != f.name { continue }
+        let guide = Guide { dir: dir.clone(), name: f.name.clone(), title: pi.text(meta, "title"), description: pi.text(meta, "description") }
+        guide.pages.push(Page { id: f.name.clone(), title: guide.title.clone(), summary: guide.description.clone(), path: pi.env.join(dir, "README.md") })
+        let topics = pi.env.join(dir, "docs")
+        if named_file(topics, .Dir) && (try std.sys.Fs.list(topics)) is .Ok(files) {
+            files.sort_by_key(|e: std.sys.DirEntry| -> str { e.name.clone() })
+            for item in files {
+                if item.kind != .File || item.name.starts_with(".") || !item.name.ends_with(".md") { continue }
+                let topic = item.name[0..item.name.len - 3]
+                guide.pages.push(Page { id: "${f.name}:$topic", path: pi.env.join(topics, item.name) })
+            }
+        }
+        entries.push(move guide)
+    }
+    entries
+}
+
+priv fn head(text: str, fallback: str) -> (str, str) {
+    let value = text[0..pi.min(8192, text.len)]
+    let lines = std.text.from_utf8_lossy(value).replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    let title = fallback.clone()
+    let summary = Vec.new<str>()
+    let first = true
+    for raw in lines {
+        let line = raw.trim()
+        if line.is_empty() {
+            if !summary.is_empty() { break }
+            continue
+        }
+        if first && (line.starts_with("# ") || line.starts_with("#\t")) {
+            let end = line.len
+            while end > 2 && line.byte(end - 1) == 35 { end -= 1 }
+            if end < line.len && line.byte(end - 1) != 32 && line.byte(end - 1) != 9 { end = line.len }
+            let name = line[2..end].trim()
+            if !name.is_empty() { title = name.clone() }
+            first = false
+            continue
+        }
+        first = false
+        if raw.starts_with("    ") || line.starts_with("#") || line.starts_with("- ") || line.starts_with("* ") ||
+            line.starts_with("+ ") || line.starts_with("|") || line.starts_with(">") || line.starts_with("```") ||
+            line.starts_with("~~~") || line.starts_with("<") { break }
+        let n = 0u64
+        while n < line.len && std.text.is_ascii_digit(line.byte(n)) { n += 1 }
+        if n > 0 && n + 1 < line.len && (line.byte(n) == 46 || line.byte(n) == 41) && line.byte(n + 1) == 32 { break }
+        summary.push(line.clone())
+    }
+    (title, cut(std.text.join(summary, " "), 600, true))
+}
+
+priv fn page_text(p: Page) -> str needs { std.sys.Fs } fails { pi.core.Error } {
+    if !named_file(p.path, .File) { fail invalid("Document ${p.id} is unavailable") }
+    let limit = if p.whole { 1048576u64 } else { 16777216u64 }
+    let .Ok(text) = try pi.env.read_text(p.path, limit) else { fail invalid("Cannot read ${p.id} within $limit bytes") }
+    text
+}
+
+priv fn entries(pages: Vec<Page>, work: bool) -> std.json.Value needs { std.sys.Fs } {
+    let result = Vec.new<std.json.Value>()
+    for page in pages {
+        let .Ok(st) = try std.sys.Fs.lstat(page.path) else { continue }
+        if st.kind != .File || (page.whole && st.len > 1048576) {
+            result.push(pi.obj([("kind", .Str("unreadable")), ("doc", .Str(page.id.clone())), ("why", .Str("Not a regular document within the size limit"))]))
+            continue
+        }
+        let words = if !page.title.is_empty() { (page.title.clone(), page.summary.clone()) } else {
+            let .Ok(text) = try page_text(page) else { continue }
+            head(text, page.id)
+        }
+        let row = pi.obj([
+            ("kind", .Str("doc")), ("doc", .Str(page.id.clone())), ("title", .Str(words.0)), ("summary", .Str(words.1)),
+            ("tokens", pi.number((st.len * 2 + 6) / 7)), ("whole", .Bool(page.whole)),
+        ])
+        if work { row = pi.extend(move row, [("path", .Str(page.path.clone()))]) }
+        result.push(move row)
+    }
+    pi.array(move result)
+}
+
+priv fn listing(root: str, prefix: str, work: bool, loaded: Set<str>) -> std.json.Value needs { std.sys.Fs } {
+    let base = entries(base_pages(root), work)
+    let plugins = Vec.new<std.json.Value>()
+    for g in guides(pi.env.join(root, "plugins"), prefix) {
+        let state = if loaded.contains(g.name) { "loaded" } else { "off" }
+        let row = pi.obj([
+            ("plugin", .Str(g.name.clone())), ("title", .Str(g.title.clone())), ("description", .Str(g.description.clone())),
+            ("state", pi.obj([("kind", .Str(state))])), ("docs", entries(g.pages, work)),
+        ])
+        if work { row = pi.extend(move row, [("folder", .Str(g.dir.clone()))]) }
+        plugins.push(move row)
+    }
+    pi.obj([("base", base), ("plugins", pi.array(move plugins))])
+}
+
+priv fn find(root: str, doc: str) -> Page needs { std.sys.Fs } fails { pi.core.Error } {
+    if doc.starts_with("pi:") {
+        for page in base_pages(root) { if page.id == doc { return page.clone() } }
+    } else {
+        let prefix = doc.split(":")[0].clone()
+        for guide in guides(pi.env.join(root, "plugins"), prefix) {
+            for page in guide.pages { if page.id == doc { return page.clone() } }
+        }
+    }
+    fail invalid("Unknown document. Use pi__docs__tools__list to find an id.")
+}
+
+pub fn invoke(root: str, work: bool, loaded: Set<str>, method: str, args: std.json.Value)
+    -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
+{
+    if root.is_empty() || !named_file(root, .Dir) { fail invalid("The Roam manual is not installed") }
+    if method == "list" { return listing(root, pi.text(args, "prefix"), work, loaded) }
+    if method != "outline" && method != "read" { fail invalid("Unknown documentation method") }
+    let doc = pi.text(args, "doc")
+    if doc.is_empty() { fail invalid("Missing document id") }
+    let page = find(root, doc)?
+    let source = page_text(page)?
+    let title = if page.title.is_empty() { head(source, doc).0 } else { page.title.clone() }
+    if method == "outline" || pi.flag(args, "outline") {
+        if pi.has(args, "part") || pi.has(args, "section") { fail invalid("Use an outline page without a section or part") }
+        return outline(doc, title, source, headings(source, page.whole), pi.count(args, "page", 1))?
+    }
+    if pi.has(args, "page") { fail invalid("A page number requires outline: true") }
+    if !page.whole && !pi.has(args, "section") { fail invalid("$doc is read by section. Use outline: true for its keys.") }
+    let span = if pi.has(args, "section") { section(source, headings(source, page.whole), pi.text(args, "section"))? } else { ("", source) }
+    if span.1.len > 1048576 { fail invalid("Section too large") }
+    let number = pi.count(args, "part")
+    let piece = part(span.1, number)?
+    let result = pi.obj([
+        ("kind", .Str("text")), ("title", .Str(title)), ("doc", .Str(doc)),
+        ("part", pi.number(number)), ("parts", pi.number(piece.1)), ("chars", pi.number(pi.utf16_length(span.1))), ("text", .Str(piece.0)),
+    ])
+    if !span.0.is_empty() { result = pi.extend(move result, [("section", .Str(span.0))]) }
+    if work { result = pi.extend(move result, [("path", .Str(page.path.clone()))]) }
+    result
+}

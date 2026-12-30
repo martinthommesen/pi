@@ -1,0 +1,5 @@
+namespace pi.manual
+
+test "contract and storage versions match Roam v1" {
+    assert contract("pi.docs.docs")?.fingerprint == "d6e0aa2c45962e23"
+}

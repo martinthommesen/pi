@@ -1603,3 +1603,41 @@ it("uses typed model tools with Roam switches and per-session image files", { ti
 		},
 	);
 });
+
+it("reads the packaged Roam manual by key, page and section and rejects paths", { timeout: 45000 }, async () => {
+	const code = `
+ const list=await tools.pi__docs__tools__list({prefix:"pi.canvas"})
+ const read=tools.pi__docs__tools__read
+ const outline=await read({doc:"pi:target-api",outline:true})
+ const first=outline.headings.find(row=>row.title==="1. The model in one page")
+ text([list.base[0].doc,list.plugins.length,list.plugins[0].plugin,first.title,outline.pages>1])
+ const section=await read({doc:"pi:target-api",section:first.key,part:1})
+ text([section.section,section.text.startsWith("## 1."),section.chars>100])
+ const plugin=await read({doc:"pi.canvas"})
+ text([plugin.title,plugin.text.startsWith("#"),!!plugin.path])
+ const intro=await read({doc:"pi:blood",section:"Build and verify"})
+ text(intro.text.slice(0,20))
+ for(const doc of ["pi:target-api","pi:../agent/models.json","pi.canvas:../../agent/settings"]){
+   try{await read({doc});text("unexpected success")}
+   catch{ text("refused "+doc) }
+ }`;
+	await scriptedSession(
+		(_request, i) => (i === 0 ? { tool: "codemode", args: { code } } : "manual checked"),
+		async (client, workspace, turns) => {
+			const chat = await mainChat(client, workspace);
+			await chat.submit({ requestId: "manual", parts: ["inspect manual"], whenBusy: "followUp" }, context);
+			await eventually(
+				() => JSON.stringify(chat.view.value).includes("manual checked"),
+				() => chat.view.value,
+			);
+			const answer = JSON.stringify(turns[1]!.messages.at(-1));
+			assert.match(answer, /pi:pi-roam.*pi.canvas.*1. The model in one page/);
+			assert.match(answer, /h\d+.*true,true/);
+			assert.match(answer, /Canvas.*true,true/);
+			assert.match(answer, /## Build and verify/);
+			assert.equal(answer.split("refused ").length - 1, 3);
+			assert.doesNotMatch(answer, /fixture-only|unexpected success/);
+			chat.release();
+		},
+	);
+});

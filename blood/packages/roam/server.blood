@@ -82,6 +82,7 @@ priv fn load(mut host: pi.host.Host, mut db: pi.store.Store) -> pi.things.World
     pi.worker.register_prompts(mut providers)?
     pi.worker.register_search(mut providers)?
     providers.push(pi.worker.provider()?)
+    providers.push(pi.worker.documentation()?)
     providers.push(pi.preferences.provider()?)
     host.load(providers)?
     world
@@ -109,7 +110,7 @@ priv fn initial(mut s: Server, ctx: pi.host.Context) -> std.json.Value needs { s
             let current = s.preferences.read(mut s.db, pi.text(ctx.admitted, "person"), pi.text(ctx.params, "key"))?
             pi.obj([("current", current)])
         }
-        name if pi.worker.search_object(name) => pi.obj([])
+        name if pi.worker.search_object(name) || name == pi.worker.DOCS => pi.obj([])
         name if pi.worker.prompt_object(name) => pi.worker.prompt_list(s.world, s.db, ctx)?
         name if name == pi.worker.MODELS => pi.worker.model_view(s.world)
         name if pi.sessions.worker(name) => s.pool.view_of(s.world, s.db, ctx)?
@@ -181,6 +182,10 @@ priv fn respond(mut s: Server, request: pi.host.Invocation) -> Option<pi.host.Va
     if identity(ctx.principal) != identity(request.principal) { fail pi.host.error("forbidden", "denied") }
     if ctx.name == pi.things.MESSAGES && request.name != "switchTool" {
         let answer = s.pool.broker(s.world, mut s.db, ctx, request.name, request.args.json)?
+        return .Some(pi.host.Value { json: answer })
+    }
+    if ctx.name == pi.worker.DOCS {
+        let answer = s.pool.docs(s.world, s.db, ctx, request.name, request.args.json)?
         return .Some(pi.host.Value { json: answer })
     }
     if pi.worker.search_object(ctx.name) {

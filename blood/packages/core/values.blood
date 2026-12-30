@@ -60,3 +60,15 @@ pub fn uuid() -> str needs { std.sys.Random } fails { pi.core.Error } {
     let .Ok(id) = try std.Uuid.v4() else { fail pi.core.Error { message: "Cannot generate UUID" } }
     id.text()
 }
+
+/// Length used by Pi and Chord string offsets and limits.
+pub fn utf16_length(text: str) -> u64 {
+    let i = 0u64
+    let n = 0u64
+    while i < text.len {
+        let len = std.text.scalar_len(text.byte(i))
+        n += if len == 4 { 2u64 } else { 1u64 }
+        i += len
+    }
+    n
+}

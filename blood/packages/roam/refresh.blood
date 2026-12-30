@@ -13,6 +13,7 @@ priv fn refresh(mut s: Server) needs { std.sys.Fs } fails { pi.core.Error } {
             continue
         }
         let decision = if ctx.name == pi.worker.MODELS { pi.worker.admit_models(s.world, s.db, ctx)? }
+            else if ctx.name == pi.worker.DOCS { pi.worker.admit_docs(s.world, s.db, ctx)? }
             else if pi.worker.search_object(ctx.name) { pi.worker.admit_search(s.world, s.db, ctx)? }
             else if pi.worker.prompt_object(ctx.name) { pi.worker.admit_prompt(s.world, s.db, ctx)? }
             else if pi.sessions.serves(ctx.name) { pi.sessions.decide(s.world, s.db, ctx)? }

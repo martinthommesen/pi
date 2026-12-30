@@ -1,0 +1,138 @@
+// Markdown offsets are byte ranges. Chord reports string lengths in UTF-16 units, as the Roam clients do.
+namespace pi.manual
+
+priv const WINDOW: u64 = 30000
+
+priv struct Heading {
+    at: u64,
+    level: u64,
+    title: str,
+    own: u64 = 0,
+    end: u64 = 0,
+}
+
+priv fn invalid(reason: str) -> pi.core.Error { pi.core.Error { code: "invalid/args", message: "docs: $reason" } }
+
+priv fn headings(source: str, whole: bool) -> Vec<Heading> {
+    let rows = Vec.new<Heading>()
+    let depth = 0u64
+    md.parse_events(source, .Gfm, |batch, mut _| {
+        for i in 0..batch.events.len {
+            match batch.events[i] {
+                .Quote { count } => depth += count
+                .EndQuote { count } => depth -= pi.min(count, depth)
+                .Item { position: .First { .. }, .. } => depth += 1
+                .EndList { count, .. } => depth -= pi.min(count, depth)
+                .Heading { level, text } => {
+                    if depth > 0 { continue }
+                    let at = batch.sources[i].start
+                    // Markdown parsers may consume a heading's leading indentation.
+                    while at > 0 && source.byte(at - 1) != 10 && source.byte(at - 1) != 13 { at -= 1 }
+                    let title = std.text.from_utf8_lossy(text.slice(batch.text))
+                    rows.push(Heading { at, level, title })
+                }
+                _ => ()
+            }
+        }
+    })
+    // Walk backward so an enclosing section skips a complete subtree in one step.
+    let stack = Vec.new<u64>()
+    let index = rows.len()
+    while index != 0 {
+        index -= 1
+        let own = if index + 1 == rows.len() { source.len } else { rows[index + 1].at }
+        while !stack.is_empty() && rows[stack[stack.len() - 1]].level > rows[index].level { let _ = stack.pop() ?? 0 }
+        let end = if stack.is_empty() { source.len } else { rows[stack[stack.len() - 1]].at }
+        rows[index].own = own
+        rows[index].end = if !whole && index == 0 && end == source.len { own } else { end }
+        stack.push(index)
+    }
+    rows
+}
+
+priv fn cut(text: str, limit: u64, word: bool = false) -> str {
+    if text.len <= limit { return text.clone() }
+    let n = 0u64
+    let i = 0u64
+    let last_space = 0u64
+    while i < text.len {
+        let width = std.text.scalar_len(text.byte(i))
+        n += if width == 4 { 2u64 } else { 1u64 }
+        if n >= limit {
+            if i + width == text.len && n == limit { return text.clone() }
+            let end = if word && last_space > 0 { last_space } else { i }
+            return "${text[0..end].trim()}…"
+        }
+        if text.byte(i) == 32 { last_space = i }
+        i += width
+    }
+    text.clone()
+}
+
+priv fn section(text: str, rows: Vec<Heading>, name: str) -> (str, str) fails { pi.core.Error } {
+    let first = if rows.is_empty() { text.len } else { rows[0].at }
+    let number: Option<u64> = if name.starts_with("h") { try std.num.parse_u64(name[1..name.len]) } else { .None }
+    if number == .Some(0) && first > 0 { return ("h0", text[0..first].clone()) }
+    let found: Option<u64> = .None
+    for i in 0..rows.len() {
+        if number is .Some(n) { if i + 1 == n { found = .Some(i); break } }
+        else if rows[i].title == name {
+            if found.is_some() { fail invalid("Multiple headings named '$name'. Use a key from the outline.") }
+            found = .Some(i)
+        }
+    }
+    let .Some(i) = found else { fail invalid("Unknown section '$name'. Inspect the outline for keys.") }
+    ("h${i + 1}", text[rows[i].at..rows[i].end].clone())
+}
+
+priv fn part(text: str, number: u64) -> (str, u64) fails { pi.core.Error } {
+    let start = 0u64
+    let parts = 0u64
+    let copy = ""
+    while start < text.len || parts == 0 {
+        let last = start
+        let stop = start
+        let chars = 0u64
+        while stop < text.len {
+            let width = std.text.scalar_len(text.byte(stop))
+            let units = if width == 4 { 2u64 } else { 1u64 }
+            if chars + units > WINDOW { break }
+            chars += units
+            if text.byte(stop) == 10 { last = stop + 1 }
+            stop += width
+        }
+        if stop < text.len && last > start { stop = last }
+        parts += 1
+        if number == parts { copy = text[start..stop].clone() }
+        start = stop
+    }
+    if number > parts { fail invalid("No part $number. The text has $parts parts.") }
+    (if number == 0 { text.clone() } else { copy }, parts)
+}
+
+priv fn outline(doc: str, title: str, text: str, rows: Vec<Heading>, page: u64) -> std.json.Value fails { pi.core.Error } {
+    let base = pi.obj([
+        ("kind", .Str("outline")), ("doc", .Str(doc.clone())), ("title", .Str(cut(title, 200))),
+        ("page", pi.number(1000000000)), ("pages", pi.number(1000000000)), ("headings", pi.array([])),
+    ])
+    let overhead = pi.utf16_length(base.encode())
+    let used = overhead
+    let pages = 1u64
+    let selected = Vec.new<std.json.Value>()
+    let first = if rows.is_empty() { text.len } else { rows[0].at }
+    for i in 0..rows.len() + 1 {
+        if i == 0 && first == 0 { continue }
+        let h = if i == 0 { Heading { at: 0, level: 0, title: "", own: first, end: first } } else { rows[i - 1].clone() }
+        let row = pi.obj([
+            ("key", .Str("h$i")), ("title", .Str(cut(h.title, 200))), ("level", pi.number(h.level)),
+            ("own", pi.number(pi.utf16_length(text[h.at..h.own]))),
+            ("span", pi.number(pi.utf16_length(text[h.at..h.end]))),
+        ])
+        let cost = pi.utf16_length(row.encode()) + 1
+        if used + cost > WINDOW && used > overhead { pages += 1; used = overhead }
+        used += cost
+        if page == pages { selected.push(move row) }
+    }
+    if page == 0 || page > pages { fail invalid("No page $page. The outline has $pages pages.") }
+    pi.extend(move base, [("page", pi.number(page)), ("pages", pi.number(pages)), ("headings", pi.array(move selected))])
+}

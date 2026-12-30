@@ -61,7 +61,7 @@ priv fn compare(before: std.json.Value, after: std.json.Value, path: Vec<std.jso
         if b.starts_with(a) { ops.push(Op { path: path.clone(), edit: .Append(b[a.len..b.len].clone()) }); return }
         let shared = overlap(a, b)
         if shared == 0 { ops.push(put(path.clone(), after.clone())); return }
-        ops.push(Op { path: path.clone(), edit: .Trim(utf16_length(a[0..a.len - shared])) })
+        ops.push(Op { path: path.clone(), edit: .Trim(pi.utf16_length(a[0..a.len - shared])) })
         if shared < b.len { ops.push(Op { path: path.clone(), edit: .Append(b[shared..b.len].clone()) }) }
     } else if !pi.schema.equal(before, after) { ops.push(put(path.clone(), after.clone())) }
 }
@@ -117,17 +117,6 @@ priv fn reorder(a: [std.json.Value], b: [std.json.Value]) -> Option<Vec<u64>> {
         order.push(i)
     }
     .Some(move order)
-}
-
-priv fn utf16_length(text: str) -> u64 {
-    let i = 0u64
-    let n = 0u64
-    while i < text.len {
-        let len = std.text.scalar_len(text.byte(i))
-        n += if len == 4 { 2u64 } else { 1u64 }
-        i += len
-    }
-    n
 }
 
 priv fn overlap(a: str, b: str) -> u64 {
