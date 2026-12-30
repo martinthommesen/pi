@@ -1,0 +1,139 @@
+// A session's choices and the worker's observations have different writers. Both use the server's Chord transaction.
+namespace pi.agents
+
+priv const AGENTS: str = "pi.sessions.store:pi.sessions.agents"
+priv const SETTINGS: str = "pi.sessions.store:pi.sessions.settings"
+priv const CONVERSATIONS: str = "pi.sessions.store:pi.sessions.conversations"
+priv const RECENT: str = "pi.sessions.store:pi.sessions.recent"
+
+@derive(Copy)
+pub struct Registry {
+    priv agents: u64,
+    priv settings: u64,
+    priv conversations: u64,
+    priv recent: u64,
+}
+
+priv fn invalid(message: str) -> pi.core.Error { pi.core.Error { code: "invalid/args", message: "sessions: $message" } }
+priv fn one(field: str, id: str) -> std.json.Value { pi.obj([(field.clone(), .Str(id.clone()))]) }
+priv fn key(id: str, c: str) -> std.json.Value {
+    pi.obj([("agentThing", .Str(id.clone())), ("conversation", .Str(c.clone()))])
+}
+priv fn bit(b: bool) -> std.json.Value { pi.number(if b { 1 } else { 0 }) }
+priv fn pick(row: std.json.Value, fields: Vec<str>) -> std.json.Value {
+    let result = Vec.new<(str, std.json.Value)>()
+    for name in fields { if pi.has(row, name) { result.push((name.clone(), pi.field(row, name))) } }
+    pi.obj(move result)
+}
+priv fn list(move rows: Vec<std.json.Value>) -> std.json.Value {
+    pi.obj([("rows", pi.array(move rows)), ("moreAfter", .Bool(false))])
+}
+
+pub fn prepare(mut db: pi.store.Store) -> Registry needs { std.sys.Fs } fails { pi.core.Error } {
+    let tables = declarations()?
+    for t in move tables { let _ = db.prepare(move t)? }
+    let agents = db.cache(AGENTS, [
+        pi.store.Index { name: "session", equals: ["session"] },
+        pi.store.Index { name: "pending", equals: ["pending"] },
+    ])?
+    let settings = db.cache(SETTINGS, [
+        pi.store.Index { name: "of", equals: ["agentThing"] },
+        pi.store.Index { name: "name", equals: ["agentThing", "name"] },
+    ])?
+    let conversations = db.cache(CONVERSATIONS, [
+        pi.store.Index { name: "of", equals: ["agentThing"] },
+        pi.store.Index { name: "by_archived", equals: ["agentThing", "archived"], order: ["lastActivityAt", "conversation"], desc: true },
+    ])?
+    let recent = db.cache(RECENT, [
+        pi.store.Index { name: "of", equals: ["person", "machine"], order: ["usedAt", "folder"], desc: true },
+    ])?
+    Registry { agents, settings, conversations, recent }
+}
+
+pub fn Registry.row(r: Registry, db: pi.store.Store, id: str) -> std.json.Value fails { pi.core.Error } {
+    db.cached(r.agents)?.get(one("agentThing", id)) ?? .Null
+}
+
+pub fn Registry.session(r: Registry, db: pi.store.Store, session: str) -> std.json.Value fails { pi.core.Error } {
+    let rows = db.cached(r.agents)?.select("session", [.Str(session.clone())])?
+    if rows.is_empty() { return .Null }
+    rows[0].clone()
+}
+
+pub fn Registry.all(r: Registry, db: pi.store.Store, pending: bool = false) -> Vec<std.json.Value> fails { pi.core.Error } {
+    if pending { return db.cached(r.agents)?.select("pending", [pi.number(1)])? }
+    db.cached(r.agents)?.select()?
+}
+
+pub fn Registry.conversation(r: Registry, db: pi.store.Store, id: str, c: str) -> std.json.Value fails { pi.core.Error } {
+    db.cached(r.conversations)?.get(key(id, c)) ?? .Null
+}
+
+priv fn recent(r: Registry, db: pi.store.Store, person: str, machine: str) -> Vec<std.json.Value> fails { pi.core.Error } {
+    db.cached(r.recent)?.select("of", [.Str(person.clone()), .Str(machine.clone())])?
+}
+
+pub fn Registry.folders(r: Registry, db: pi.store.Store, person: str, machine: str) -> Vec<std.json.Value> fails { pi.core.Error } {
+    let result = Vec.new<std.json.Value>()
+    for row in recent(r, db, person, machine)? { result.push(pi.field(row, "folder")) }
+    result
+}
+
+priv fn remember(r: Registry, db: pi.store.Store, person: str, location: std.json.Value, now: u64,
+    mut writes: Vec<std.json.Value>) fails { pi.core.Error }
+{
+    if person.is_empty() || location.is_null() { return }
+    let folder = pi.text(location, "folder")
+    let rows = recent(r, db, person, pi.text(location, "machine"))?
+    let known = false
+    for row in rows {
+        if pi.text(row, "folder") != folder { continue }
+        if pi.count(row, "usedAt") >= now { return }
+        known = true
+    }
+    if !known && rows.len() >= 5 {
+        let oldest = rows[rows.len() - 1]
+        let at = pi.count(oldest, "usedAt")
+        if now < at || (now == at && folder.cmp(pi.text(oldest, "folder")) != .Greater) { return }
+        writes.push(pi.store.remove(RECENT, pick(oldest, ["person", "machine", "folder"])))
+    }
+    writes.push(pi.store.put(RECENT, pi.extend(location.clone(), [("person", .Str(person.clone())), ("usedAt", pi.number(now))])))
+}
+
+pub fn Registry.insert(r: Registry, db: pi.store.Store, id: str, session: str, data: std.json.Value, person: str, now: u64,
+    mut writes: Vec<std.json.Value>) -> std.json.Value fails { pi.core.Error }
+{
+    let model = pi.field(data, "model")
+    let location = pi.field(pi.field(data, "location"), "location")
+    remember(r, db, person, location, now, mut writes)?
+    let row = pi.obj([
+        ("agentThing", .Str(id.clone())), ("session", .Str(session.clone())), ("createdAt", pi.number(now)),
+        ("machine", .Str(pi.text(location, "machine"))), ("provider", .Str(pi.text(model, "provider"))),
+        ("location", location), ("model", model), ("incarnation", .Str("")), ("seq", pi.number(0)),
+        ("run", one("kind", "idle")), ("busy", pi.number(0)), ("active", pi.number(0)), ("pending", pi.number(0)),
+        ("lastMessageAt", pi.number(0)), ("answeredAt", pi.number(0)), ("wakeAt", pi.number(0)),
+        ("standIn", .Str(pi.text(data, "standIn"))), ("main", .Str("1")),
+    ])
+    writes.push(pi.store.put(AGENTS, row.clone()))
+    row
+}
+
+pub fn remove(mut writes: Vec<std.json.Value>, id: str) {
+    writes.push(pi.store.remove(AGENTS, one("agentThing", id)))
+    for table in [SETTINGS, CONVERSATIONS] {
+        let condition = pi.obj([("eq", pi.strings(["agentThing", id.clone()]))])
+        writes.push(pi.store.delete_where(table, condition))
+    }
+}
+
+pub fn facts(row: std.json.Value) -> std.json.Value {
+    let run = pi.field(row, "run")
+    let kind = pi.text(run, "kind")
+    let attention = if kind == "failed" { "failed" } else if pi.count(row, "busy") > 0 { "working" } else { "none" }
+    let summary = pi.merge(pick(row, ["busy", "answeredAt", "main"]), pick(run, ["reason"]))
+    let message = pi.count(row, "lastMessageAt")
+    pi.obj([
+        ("attention", .Str(attention)), ("summary", pi.extend(move summary, [("run", .Str(kind))])),
+        ("summaryVersion", pi.number(1)), ("touchedAt", if message > 0 { pi.number(message) } else { pi.field(row, "createdAt") }),
+    ])
+}

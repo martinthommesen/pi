@@ -1,0 +1,100 @@
+// Sessions use their original Chord address, including when a local worker shares the server's event loop.
+namespace pi.sessions
+
+pub const PRESENCE: str = "pi.sessions.presence"
+pub const HERE: str = "pi.sessions.here"
+pub const CONVERSATION: str = "pi.sessions.agent-conversation"
+pub const SPEND: str = "pi.sessions.session-spend"
+pub const CONTROL: str = "pi.sessions.control"
+pub const START: str = "pi.sessions.start"
+pub const ACCESS: str = "pi.session-access"
+pub const CHOICE: str = "pi.sessions.conversation-choice"
+pub const RECENT: str = "pi.sessions.recent-folders"
+
+pub fn route() -> pi.contract.HostKind fails { pi.core.Error } {
+    let fields = pi.obj([("session", pi.obj([("type", .Str("string"))]))])
+    pi.contract.host_kind("session", fields)?
+}
+
+priv fn destination(params: std.json.Value) -> str { pi.contract.join(["session", pi.text(params, "session")]) }
+
+pub fn worker(name: str) -> bool { name == CONVERSATION || name == CONTROL || name == SPEND || name == START }
+pub fn serves(name: str) -> bool {
+    worker(name) || name == PRESENCE || name == HERE || name == CHOICE || name == RECENT || name == ACCESS
+}
+
+priv fn waiting(ctx: pi.host.Context) -> pi.host.Decision {
+    .Wait(pi.host.error("unavailable", "Waiting for ${ctx.name} access"))
+}
+
+pub fn register(mut providers: Vec<pi.host.Provider>) fails { pi.core.Error } {
+    for name in [PRESENCE, HERE, CHOICE, RECENT, ACCESS, CONVERSATION, CONTROL, SPEND, START] {
+        let provider = pi.host.Provider {
+            plugin: "pi.sessions", revision: "1", history: pi.contract.history(contract(name)?), admit: .Some(waiting),
+        }
+        if worker(name) { provider.address = .Some(destination) }
+        providers.push(provider)
+    }
+}
+
+pub fn access(w: pi.things.World, db: pi.store.Store, session: str, p: std.json.Value) -> pi.things.Answer fails { pi.core.Error } {
+    let row = w.place(db, session)?
+    if session.is_empty() || pi.text(row, "kind") != pi.things.SESSION || pi.count(row, "archivedAt") != 0 { return pi.things.Answer {} }
+    let id = w.fixed(db, session, pi.things.AGENT)?
+    if id.is_empty() { return pi.things.Answer {} }
+    let who = pi.text(p, "kind")
+    if who == "server" || (who == "worker" && pi.text(p, "session") == session) {
+        return pi.things.Answer { thing: id.clone(), ticks: ["configure", "read", "send", "stop"] }
+    }
+    if who != "person" || w.person(db, pi.text(p, "person"))?.is_null() { return pi.things.Answer {} }
+    w.answer(db, p, session, id)?
+}
+
+priv fn caller(p: std.json.Value) -> str {
+    match pi.text(p, "kind") {
+        "server" => "server"
+        "person" => "person:${pi.text(p, "person")}"
+        "worker" => "worker:${pi.text(p, "session")}"
+        _ => ""
+    }
+}
+
+priv fn allowed(move ticks: Vec<str> = []) -> pi.host.Decision {
+    .Allow { ticks, data: pi.obj([]) }
+}
+
+pub fn decide(w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context) -> pi.host.Decision fails { pi.core.Error } {
+    let p = ctx.principal
+    let kind = pi.text(p, "kind")
+    let session = pi.text(ctx.params, "session")
+    if kind == "person" && w.person(db, pi.text(p, "person"))?.is_null() { return .Deny("denied") }
+    if ctx.name == ACCESS {
+        let key = pi.text(ctx.params, "callerKey")
+        if kind == "server" || (kind == "worker" && pi.text(p, "session") == session) ||
+            (kind == "person" && !key.is_empty() && caller(p) == key) { return .Allow { ticks: [], data: .Null } }
+        return .Deny("denied")
+    }
+    if ctx.name == RECENT {
+        if kind == "person" { return allowed() }
+        return .Deny("denied")
+    }
+    let a = access(w, db, session, p)?
+    if a.ticks.is_empty() { return .Deny("denied") }
+    if ctx.name == CONTROL || ctx.name == START {
+        if kind == "server" { return allowed() }
+        return .Deny("denied")
+    }
+    if ctx.name == CONVERSATION || ctx.name == SPEND {
+        let granted = Vec.new<str>()
+        for t in a.ticks {
+            if t == "read" || (ctx.name == CONVERSATION && (t == "configure" || t == "send" || t == "stop")) {
+                granted.push(t.clone())
+            }
+        }
+        return allowed(move granted)
+    }
+    if (ctx.name == PRESENCE || ctx.name == HERE || ctx.name == CHOICE) && (kind == "person" || kind == "server") {
+        return allowed()
+    }
+    .Deny("denied")
+}

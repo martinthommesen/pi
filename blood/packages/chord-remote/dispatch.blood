@@ -77,7 +77,7 @@ priv fn accept(mut s: Server, mut h: pi.host.Host, mut o: Origin, r: pi.link.Hol
     let ref = h.hold(pi.host.Request {
         name: r.name.clone(), params, principal, incarnation, incoming: true,
         version: r.version, fingerprint: r.fingerprint.clone(), chain,
-        address: if here { s.address.key.clone() } else { "#wrong-host" },
+        address: if here { s.address.key.clone() } else { h.destination(r.address.kind, r.address.params) ?? "#wrong-host" },
     })?
     let follows = if r.follows is .Some(f) { f.clone() } else { pi.link.FollowSet {} }
     o.holds.insert(r.hold, Hold {

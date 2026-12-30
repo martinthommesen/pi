@@ -5,6 +5,7 @@ pub linear struct Server {
     host: pi.host.Host,
     world: pi.things.World,
     priv published: u64 = 0,
+    priv membership_changed: bool = false,
     priv views: Map<u64, std.json.Value> = Map.new<u64, std.json.Value>(),
     db: pi.store.Store,
     preferences: pi.preferences.Settings,
@@ -36,6 +37,7 @@ pub fn open(path: str = ":memory:", scratch: str = "") -> Server needs { std.sys
     let preferences = pi.preferences.builtins()?
     let host = pi.host.create(pi.host.Options {
         address: addr.key.clone(), incarnation: incarnation.clone(),
+        routes: [pi.sessions.route()?],
         principal: pi.obj([("kind", .Str("server"))]), principal_key: identity, revoked_by: .Some(revocations),
     })
     let db = pi.store.open(path)?
@@ -54,6 +56,7 @@ priv fn load(mut host: pi.host.Host, mut db: pi.store.Store) -> pi.things.World
     pi.preferences.prepare(mut db)?
     let world = pi.things.open(mut db, pi.now())?
     let providers = world.providers()?
+    pi.sessions.register(mut providers)?
     providers.push(pi.preferences.provider()?)
     host.load(providers)?
     world
@@ -78,6 +81,19 @@ priv fn initial(mut s: Server, ctx: pi.host.Context) -> std.json.Value needs { s
         name if name == pi.preferences.NAME => {
             let current = s.preferences.read(mut s.db, pi.text(ctx.admitted, "person"), pi.text(ctx.params, "key"))?
             pi.obj([("current", current)])
+        }
+        name if pi.sessions.serves(name) => {
+            let holders = Vec.new<str>()
+            if name == pi.sessions.PRESENCE || name == pi.sessions.HERE {
+                let session = pi.text(ctx.params, "session")
+                for id in s.objects.keys() {
+                    let .Some(other) = s.objects.get_view(id) else { continue }
+                    if other.name == pi.sessions.PRESENCE && pi.text(other.params, "session") == session && s.host.active(id) {
+                        holders.push(pi.text(other.principal, "person"))
+                    }
+                }
+            }
+            pi.sessions.view_of(s.world, s.db, ctx, holders)?
         }
         _ => s.world.view_of(s.db, ctx)?
     }
@@ -132,6 +148,7 @@ pub fn Server.drive(mut s: Server, now: u64) needs { std.sys.Fs, std.sys.Clock, 
                         .Err(why) => s.host.fail_object(object, why, false)?
                         .Ok(state) => {
                             s.host.opened(object, state.clone())?
+                            if request.context.name == pi.sessions.PRESENCE { s.membership_changed = true }
                             s.views.insert(object, state)
                             s.objects.insert(object, request.context.clone())
                         }
@@ -143,10 +160,14 @@ pub fn Server.drive(mut s: Server, now: u64) needs { std.sys.Fs, std.sys.Clock, 
                     let _ = s.host.complete(request.id, move outcome)
                     if s.db.meta.seq != s.published { refresh(mut s)? }
                 }
-                .Close { object, .. } => { let _ = s.objects.remove(object); let _ = s.views.remove(object) }
+                .Close { object, .. } => {
+                    if s.objects.remove(object) is .Some(ctx) && ctx.name == pi.sessions.PRESENCE { s.membership_changed = true }
+                    let _ = s.views.remove(object)
+                }
                 .Live(_) | .Interest { .. } | .Cancel(_) => ()
             }
         }
+        if s.membership_changed { refresh(mut s)? }
     }
     s.host.flush()?
 }

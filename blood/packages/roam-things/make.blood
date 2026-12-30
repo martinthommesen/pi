@@ -80,6 +80,7 @@ priv fn make_workspace(w: World, db: pi.store.Store, p: std.json.Value, parent: 
     let at = pi.text(parent, "workspace")
     let preset = defaults(w, db, at)?
     let model = if pi.has(input, "model") { pi.field(input, "model") } else { pi.field(preset, "model") }
+    check_model(w, model)?
     let row = line(id, parent, kind, name, party(p), w.now, pi.flag(input, "private"))
     if kind == PROJECT {
         let chosen = location(w, db, p, at, pi.text(input, "machine"), pi.text(input, "folder"))?
@@ -94,7 +95,9 @@ priv fn make_workspace(w: World, db: pi.store.Store, p: std.json.Value, parent: 
         let stand_in = if pi.flag(input, "nameFromFirstMessage") { name.clone() } else { "" }
         let data = pi.obj([("location", place), ("model", model), ("standIn", .Str(stand_in))])
         validate_input(w, AGENT, data)?
-        let _ = make_thing(mut writes, id, AGENT, "Agent", data, plugin("pi.sessions"), w.now, true)?
+        let thing = make_thing(mut writes, id, AGENT, "Agent", data, plugin("pi.sessions"), w.now, true)?
+        let agent_row = w.agents.insert(db, thing, id, data, pi.text(p, "person"), w.now, mut writes)?
+        row = pi.merge(move row, pi.agents.facts(agent_row))
         row = pi.extend(move row, [("private", .Bool(!pi.flag(config, "shared", true))), ("view", .Str(pi.text(config, "opensWith")))])
         writes.push(grant(id, agent(id), "editor", system("own-agents")))
     } else { fail invalid("Unknown workspace kind") }

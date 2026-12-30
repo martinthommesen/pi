@@ -4,6 +4,8 @@ namespace pi.host
 pub struct Options {
     incarnation: str,
     address: str = "",
+    // Other, validated host kinds served on this same event loop. Each provider selects one address from its params.
+    routes: Vec<pi.contract.HostKind> = [],
     principal: std.json.Value = .Null,
     principal_key: fn(std.json.Value) -> str = default_key(),
     revoked_by: Option<fn(std.json.Value) -> Vec<std.json.Value>> = .None,

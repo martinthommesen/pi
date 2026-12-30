@@ -1,0 +1,14 @@
+namespace pi.agents
+
+test "storage versions match Roam v1" {
+    for table in declarations()? {
+        let expected = match table.name {
+            "pi.sessions.store:pi.sessions.agents" => "761a8c18dce8985f"
+            "pi.sessions.store:pi.sessions.conversations" => "094e2ed4f66148e9"
+            "pi.sessions.store:pi.sessions.settings" => "adb6bce1d54b1ada"
+            "pi.sessions.store:pi.sessions.recent" => "4ce8b86daef16d7c"
+            _ => ""
+        }
+        assert table.fingerprint == expected
+    }
+}

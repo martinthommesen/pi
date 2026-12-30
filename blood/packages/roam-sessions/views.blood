@@ -1,0 +1,65 @@
+namespace pi.sessions
+
+priv fn list(move rows: Vec<std.json.Value>) -> std.json.Value {
+    pi.obj([("rows", pi.array(move rows)), ("moreAfter", .Bool(false))])
+}
+
+priv fn by_key(key: str) -> std.json.Value {
+    if key == "server" { return pi.obj([("kind", .Str("server"))]) }
+    if key.starts_with("person:") { return pi.things.person(key[7..key.len]) }
+    if key.starts_with("worker:") { return pi.obj([("kind", .Str("worker")), ("session", .Str(key[7..key.len].clone()))]) }
+    .Null
+}
+
+/// People are counted once no matter how many views they hold. Name changes come from the directory.
+priv fn people(w: pi.things.World, db: pi.store.Store, session: str, holders: Vec<str>)
+    -> Vec<std.json.Value> fails { pi.core.Error }
+{
+    let rows = Vec.new<std.json.Value>()
+    let seen = Set.new<str>()
+    for who in holders {
+        if who.is_empty() || seen.contains(who) { continue }
+        seen.insert(who.clone())
+        if access(w, db, session, pi.things.person(who))?.ticks.is_empty() { continue }
+        let row = w.person(db, who)?
+        rows.push(pi.obj([("person", .Str(who.clone())), ("name", pi.field(row, "name"))]))
+    }
+    rows.sort_by { a, b =>
+        let sign = pi.text(a, "name").cmp(pi.text(b, "name"))
+        if sign == .Equal { pi.text(a, "person").cmp(pi.text(b, "person")) } else { sign }
+    }
+    rows
+}
+
+pub fn view_of(w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context, holders: Vec<str> = [])
+    -> std.json.Value fails { pi.core.Error }
+{
+    if !(decide(w, db, ctx)? is .Allow { .. }) { fail pi.host.error("forbidden", "denied") }
+    let session = pi.text(ctx.params, "session")
+    let person = pi.text(ctx.principal, "person")
+    if ctx.name == ACCESS {
+        let a = access(w, db, session, by_key(pi.text(ctx.params, "callerKey")))?
+        let answer: std.json.Value = if a.ticks.is_empty() { .Null } else {
+            pi.obj([("agentThing", .Str(a.thing.clone())), ("ticks", pi.strings(a.ticks))])
+        }
+        return pi.obj([("answer", answer)])
+    }
+    if ctx.name == RECENT {
+        let rows = w.agents.folders(db, person, pi.text(ctx.params, "machine"))?
+        return pi.obj([("folders", list(move rows))])
+    }
+    if ctx.name == CHOICE {
+        let id = w.fixed(db, session, pi.things.AGENT)?
+        return w.agents.choice_of(db, id, pi.text(ctx.params, "conversation"))?
+    }
+    if ctx.name == PRESENCE || ctx.name == HERE {
+        let present = holders.clone()
+        if ctx.name == PRESENCE { present.push(person.clone()) }
+        let rows = people(w, db, session, present)?
+        if ctx.name == HERE { return pi.obj([("list", list(move rows))]) }
+        let first = Vec.new<std.json.Value>()
+        for i in 0..pi.min(rows.len(), 4) { first.push(rows[i].clone()) }
+        return pi.obj([("count", pi.number(rows.len())), ("first", pi.array(move first))])
+    }
+    fail pi.host.error("unavailable", "A worker is required for ${ctx.name}")
+}

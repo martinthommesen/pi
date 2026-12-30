@@ -1,0 +1,11 @@
+Package {
+    name: "pi.sessions"
+    deps: [
+        Dep { name: "pi.core" }
+        Dep { name: "pi.contract" }
+        Dep { name: "pi.host" }
+        Dep { name: "pi.store", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "pi.things", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "pi.agents", caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

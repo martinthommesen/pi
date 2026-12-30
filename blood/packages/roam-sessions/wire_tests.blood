@@ -1,0 +1,15 @@
+namespace pi.sessions
+
+test "contract and storage versions match Roam v1" {
+    assert contract("pi.sessions.agent-conversation")?.fingerprint == "a8c118a26774e39b"
+    assert contract("pi.sessions.control")?.fingerprint == "48ba44ac753bf933"
+    assert contract("pi.sessions.start")?.fingerprint == "8bb05d98ab2db2a9"
+    assert contract("pi.sessions.session-spend")?.fingerprint == "b11e22bf33b0ffde"
+    assert contract("pi.sessions.presence")?.fingerprint == "9b8339684420af2f"
+    assert contract("pi.sessions.here")?.fingerprint == "570e57d465b78741"
+    assert contract("pi.sessions.conversation-choice")?.fingerprint == "8aa44f41c5109d16"
+    assert contract("pi.sessions.recent-folders")?.fingerprint == "dd1d56f0c75c8aa7"
+    assert contract("pi.session-access")?.fingerprint == "6c8251e170aa3468"
+    assert contract("pi.sessions.own-agent")?.fingerprint == "106a956d6e3f9c70"
+    assert contract("pi.sessions.agent-things")?.fingerprint == "0df558246c0422ed"
+}

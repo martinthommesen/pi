@@ -131,6 +131,7 @@ pub fn World.invoke(w: World, mut db: pi.store.Store, ctx: pi.host.Context, meth
         "pi.things.group" => change_group(w, db, p, pi.text(params, "group"), method, args, mut writes)?
         "pi.things.my-marks" => mark(w, db, p, args, mut writes)?
         "pi.things.archived-list" => return .Null
+        "pi.sessions.agent" => result = change_agent(w, db, p, pi.text(params, "thing"), method, args, mut writes)?
         name if w.knows(name) => result = change_setting(w, db, name, pi.text(params, "thing"), method, args, mut writes)?
         _ => fail pi.host.error("unavailable", "No provider for $method")
     }

@@ -1,0 +1,64 @@
+namespace pi.agents
+
+priv fn choice(row: std.json.Value) -> std.json.Value {
+    let result = pick(row, ["conversation", "forkedAt", "reply"])
+    if !pi.text(row, "name").is_empty() { result = pi.extend(move result, [("name", pi.field(row, "name"))]) }
+    for k in ["model", "location", "compaction", "tools"] {
+        let value = pi.field(row, k)
+        if pi.text(value, "kind") == "set" { result = pi.extend(move result, [(k.clone(), pi.field(value, "value"))]) }
+    }
+    result
+}
+
+pub fn Registry.settings(r: Registry, db: pi.store.Store, id: str, c: str) -> std.json.Value fails { pi.core.Error } {
+    choice(db.cached(r.settings)?.get(key(id, c)) ?? .Null)
+}
+
+pub fn Registry.choice_of(r: Registry, db: pi.store.Store, id: str, c: str) -> std.json.Value fails { pi.core.Error } {
+    let mine = r.settings(db, id, c)?
+    let row = r.row(db, id)?
+    let seen = r.conversation(db, id, c)?
+    let model = if pi.has(mine, "model") { pi.field(mine, "model") } else if c == pi.text(row, "main") {
+        pi.field(row, "model")
+    } else { pi.field(seen, "model") }
+    pi.obj([("model", model), ("name", pi.field(mine, "name")), ("archived", .Bool(pi.count(seen, "archived") == 1))])
+}
+
+/// The effective choices for a request. A missing location follows main, and explicit null means nowhere.
+pub fn Registry.desired(r: Registry, db: pi.store.Store, id: str, c: str) -> std.json.Value fails { pi.core.Error } {
+    let row = r.row(db, id)?
+    if row.is_null() { fail invalid("Unknown session") }
+    let main = pi.text(row, "main")
+    let defaults = pick(row, ["model", "location"])
+    if c != main {
+        defaults = pi.merge(move defaults, pick(r.settings(db, id, main)?, ["model", "location"]))
+    }
+    pi.merge(move defaults, r.settings(db, id, c)?)
+}
+
+pub fn Registry.view_of(r: Registry, db: pi.store.Store, id: str) -> std.json.Value fails { pi.core.Error } {
+    let row = r.row(db, id)?
+    if row.is_null() { fail invalid("Unknown agent") }
+    let settings = Vec.new<std.json.Value>()
+    let conversations = Vec.new<std.json.Value>()
+    let current = Vec.new<std.json.Value>()
+    let past = Vec.new<std.json.Value>()
+    for item in db.cached(r.settings)?.select("of", [.Str(id.clone())])? {
+        settings.push(choice(item))
+    }
+    let cache = db.cached(r.conversations)?
+    let rows = cache.select("by_archived", [.Str(id.clone()), pi.number(0)])?
+    rows.append_cloned(cache.select("by_archived", [.Str(id.clone()), pi.number(1)])?)
+    for item in rows {
+        let info = pick(item, ["conversation", "name", "model", "location", "run", "lastActivityAt"])
+        let archived = pi.count(item, "archived") == 1
+        if !archived { conversations.push(info.clone()) }
+        if pi.count(item, "subagent") != 1 { continue }
+        let sub = pi.extend(move info, [("forked", .Bool(pi.count(item, "forked") == 1))])
+        if archived { past.push(move sub) } else { current.push(move sub) }
+    }
+    pi.extend(pick(row, ["main", "model", "location"]), [
+        ("settings", list(move settings)), ("conversations", list(move conversations)),
+        ("subagents", list(move current)), ("archivedSubagents", list(move past)),
+    ])
+}

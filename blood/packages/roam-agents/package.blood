@@ -1,0 +1,8 @@
+Package {
+    name: "pi.agents"
+    deps: [
+        Dep { name: "pi.core" }
+        Dep { name: "pi.store", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "pi.schema" }
+    ]
+}

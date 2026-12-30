@@ -4,18 +4,28 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { it } from "node:test";
 import { Project } from "../../apps/roam/plugins/coding/contract.ts";
 import { DocumentKind } from "../../apps/roam/plugins/markdown-documents/contract.ts";
 import { MyPreferences } from "../../apps/roam/plugins/preferences/contract.ts";
-import { AgentKind, SessionDefaultsKind, SessionWorkspace } from "../../apps/roam/plugins/sessions/contract.ts";
+import {
+	AgentKind,
+	ConversationChoice,
+	ROOT_MAIN,
+	SessionDefaultsKind,
+	SessionHere,
+	SessionPresence,
+	SessionWorkspace,
+} from "../../apps/roam/plugins/sessions/contract.ts";
+import { RecentFolders } from "../../apps/roam/plugins/sessions/own.ts";
 import {
 	Me,
 	NO_KIND,
 	PI_WORKSPACE,
+	sessionOf,
 	type ThingId,
 	ThingsList,
 	Workspace,
@@ -286,6 +296,84 @@ it(
 				assert.equal(opened.client, saved.client);
 				assert.equal(opened.snapshot.text, saved.markdown);
 				doc.release();
+			});
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	},
+);
+
+it(
+	"keeps session choices separate from worker observations and derives presence from live holds",
+	{ timeout: 30000 },
+	async () => {
+		const dir = mkdtempSync(join(tmpdir(), "roam-session-"));
+		const folder = join(dir, "cache");
+		let workspace!: WorkspaceId;
+		let thing!: ThingId;
+		try {
+			await run(dir, async (client) => {
+				const root = withTicks(await client.get(Workspace, { workspace: PI_WORKSPACE }, context), "make");
+				assert.ok(root);
+				const made = await root.makeWorkspace({ kind: SessionWorkspace.name, name: "Local", input: {} }, context);
+				workspace = made.workspace;
+				const session = sessionOf(workspace);
+				const things = await client.get(ThingsList, { workspace, from: "here", kind: AgentKind.name }, context, {
+					follow: "all",
+				});
+				thing = things.list.value.rows[0]!.thing;
+				const a = withTicks(
+					await client.get(AgentKind.contract, { workspace, thing }, context, { follow: "all" }),
+					"read",
+					"configure",
+				);
+				assert.ok(a);
+				assert.equal(a.main.value, ROOT_MAIN);
+				assert.equal(a.conversations.value.rows.length, 0);
+				assert.deepEqual(a.settings.value.rows, []);
+				const present = await client.get(SessionPresence, { session }, context);
+				const here = await client.get(SessionHere, { session }, context, { follow: "all" });
+				assert.equal(present.count.value, 1);
+				assert.deepEqual(
+					here.list.value.rows.map((p) => p.name),
+					["Owner"],
+				);
+				const choice = await client.get(ConversationChoice, { session, conversation: ROOT_MAIN }, context);
+				assert.equal(choice.archived.value, false);
+				assert.equal(choice.model.value, null);
+				const machine = a.location.value!.machine;
+				const recent = await client.get(RecentFolders, { machine }, context, { follow: "all" });
+				mkdirSync(folder, { recursive: true });
+				const location = { folder, machine };
+				assert.deepEqual(await a.moveLocation({ conversation: ROOT_MAIN, location }, context), location);
+				assert.deepEqual(a.location.value, location);
+				assert.equal(recent.folders.value.rows[0], folder);
+				await a.setCompaction({ conversation: ROOT_MAIN, compaction: { enabled: false } }, context);
+				assert.deepEqual(a.settings.value.rows, [
+					{ conversation: ROOT_MAIN, location, compaction: { enabled: false } },
+				]);
+				await assert.rejects(a.moveLocation({ location: { machine, folder: join(dir, "missing") } }, context));
+				assert.deepEqual(a.location.value, location);
+				recent.release();
+				choice.release();
+				here.release();
+				present.release();
+				a.release();
+				things.release();
+				root.release();
+			});
+			await run(dir, async (client) => {
+				const a = withTicks(
+					await client.get(AgentKind.contract, { workspace, thing }, context, { follow: "all" }),
+					"read",
+					"configure",
+				);
+				assert.ok(a);
+				assert.equal(a.location.value?.folder, folder);
+				assert.deepEqual(a.settings.value.rows[0]?.compaction, { enabled: false });
+				assert.equal(await a.moveLocation({ conversation: ROOT_MAIN, location: null }, context), null);
+				assert.deepEqual(a.settings.value.rows, [{ conversation: ROOT_MAIN, compaction: { enabled: false } }]);
+				a.release();
 			});
 		} finally {
 			rmSync(dir, { recursive: true, force: true });

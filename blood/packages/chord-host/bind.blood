@@ -7,6 +7,24 @@ priv struct Selection {
     eager: bool,
 }
 
+/// Resolve only locally served destinations. The link supplies the fields, never an identity key.
+pub fn Host.destination(h: Host, kind: str, params: std.json.Value) -> Option<str> {
+    for route in h.options.routes {
+        if route.name == kind && (try route.address(params)) is .Ok(addr) { return .Some(addr.key.clone()) }
+    }
+    .None
+}
+
+priv fn check_address(h: Host, p: Provider, r: Request) fails { pi.core.Error } {
+    let expected = if p.address is .Some(place) { place(r.params).clone() } else { h.options.address.clone() }
+    if !r.address.is_empty() && r.address != expected { fail error("unavailable", "wrong_host") }
+    if expected == h.options.address { return }
+    for route in h.options.routes {
+        if (try route.restore(expected)).is_ok() { return }
+    }
+    fail error("unavailable", "wrong_host")
+}
+
 priv fn choose(h: Host, r: Request) -> Selection fails { pi.core.Error } {
     let .Some(p) = h.providers.get_view(r.name) else { fail error("unavailable", "not_served") }
     let c = p.history.current()
@@ -20,8 +38,7 @@ priv fn choose(h: Host, r: Request) -> Selection fails { pi.core.Error } {
     let .Ok(key) = try c.params.key(r.params) else { fail error("invalid/args", "Invalid object parameters") }
     let actor: Option<str> = if c.remote {
         if r.principal.is_null() { fail error("forbidden", "principal") }
-        if !r.address.is_empty() && r.address != h.options.address { fail error("unavailable", "wrong_host") }
-        if p.address is .Some(place) && place(r.params) != h.options.address { fail error("unavailable", "wrong_host") }
+        check_address(h, p, r)?
         let identify = h.options.principal_key
         .Some(identify(r.principal).clone())
     } else { .None }

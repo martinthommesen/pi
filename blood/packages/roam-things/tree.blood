@@ -26,7 +26,11 @@ priv fn cut_thing(mut writes: Vec<std.json.Value>, id: str) {
 priv fn cut(w: World, db: pi.store.Store, row: std.json.Value, mut writes: Vec<std.json.Value>) fails { pi.core.Error } {
     for child in by(w, db, "workspaces", "under", pi.text(row, "pathText"))? {
         let id = pi.text(child, "workspace")
-        for item in by(w, db, "places", "workspace", id)? { cut_thing(mut writes, pi.text(item, "thing")) }
+        for item in by(w, db, "places", "workspace", id)? {
+            let target = pi.text(item, "thing")
+            if pi.text(item, "kind") == AGENT { pi.agents.remove(mut writes, target) }
+            cut_thing(mut writes, target)
+        }
         for group in by(w, db, "groups", "managedByKey", "workspace/$id")? {
             remove_group(mut writes, pi.text(group, "group"))
         }

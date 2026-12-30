@@ -44,7 +44,7 @@ pub fn World.view_of(w: World, db: pi.store.Store, ctx: pi.host.Context) -> std.
         _ => {
             let row = w.thing(db, target)?
             if ctx.name == MARKDOWN { return pi.obj([("text", pi.texts.log(w.input(db, target)?)), ("name", pi.field(row, "name"))]) }
-            if ctx.name == AGENT { fail pi.host.error("unavailable", "Kind requires its own provider") }
+            if ctx.name == AGENT { return pi.extend(w.agents.view_of(db, target)?, [("name", pi.field(row, "name"))]) }
             pi.extend(settings(ctx.name, w.input(db, target)?), [("name", pi.field(row, "name"))])
         }
     }

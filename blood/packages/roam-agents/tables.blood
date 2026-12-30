@@ -1,0 +1,95 @@
+// Pi Roam's durable table declarations. Columns with the same JSON shape share a schema index.
+namespace pi.agents
+
+priv const SCHEMAS: str = r#"[
+    {"anyOf":[{"type":"object","properties":{"provider":{"type":"string","maxLength":200},"model":{"type":"string","maxLength":200},"thinking":{"anyOf":[{"type":"string","const":"off"},{"type":"string","const":"minimal"},{"type":"string","const":"low"},{"type":"string","const":"medium"},{"type":"string","const":"high"},{"type":"string","const":"xhigh"},{"type":"string","const":"max"}]}},"required":["provider","model","thinking"],"additionalProperties":false},{"type":"null"}]},
+    {"anyOf":[{"type":"object","properties":{"machine":{"type":"string"},"folder":{"type":"string"}},"required":["machine","folder"],"additionalProperties":false},{"type":"null"}]},
+    {"anyOf":[{"type":"object","properties":{"kind":{"type":"string","const":"busy"},"work":{"type":"object","properties":{"startedAt":{"type":"integer","minimum":0},"rounds":{"type":"integer","minimum":0},"step":{"anyOf":[{"type":"object","properties":{"kind":{"type":"string","const":"thinking"}},"required":["kind"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"tools"},"names":{"type":"array","items":{"type":"string"}}},"required":["kind","names"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"compacting"}},"required":["kind"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"working"}},"required":["kind"],"additionalProperties":false}]}},"required":["startedAt","rounds","step"],"additionalProperties":false}},"required":["kind"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"failed"},"reason":{"type":"string","maxLength":200},"detail":{"type":"string"}},"required":["kind","reason"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"stopped"},"reason":{"type":"string","maxLength":200}},"required":["kind"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"idle"}},"required":["kind"],"additionalProperties":false}]},
+    {"anyOf":[{"type":"object","properties":{"kind":{"type":"string","const":"unset"}},"required":["kind"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"set"},"value":{"anyOf":[{"type":"object","properties":{"provider":{"type":"string","maxLength":200},"model":{"type":"string","maxLength":200},"thinking":{"anyOf":[{"type":"string","const":"off"},{"type":"string","const":"minimal"},{"type":"string","const":"low"},{"type":"string","const":"medium"},{"type":"string","const":"high"},{"type":"string","const":"xhigh"},{"type":"string","const":"max"}]}},"required":["provider","model","thinking"],"additionalProperties":false},{"type":"null"}]}},"required":["kind","value"],"additionalProperties":false}]},
+    {"anyOf":[{"type":"object","properties":{"kind":{"type":"string","const":"unset"}},"required":["kind"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"set"},"value":{"anyOf":[{"type":"object","properties":{"machine":{"type":"string"},"folder":{"type":"string"}},"required":["machine","folder"],"additionalProperties":false},{"type":"null"}]}},"required":["kind","value"],"additionalProperties":false}]},
+    {"anyOf":[{"type":"object","properties":{"kind":{"type":"string","const":"unset"}},"required":["kind"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"set"},"value":{"anyOf":[{"type":"object","properties":{"enabled":{"type":"boolean"},"reserveTokens":{"type":"integer","minimum":0},"keepRecentTokens":{"type":"integer","minimum":0},"backgroundTokens":{"type":"integer","minimum":0},"modelOverrides":{"type":"object","patternProperties":{"^.*$":{"type":"object","properties":{"enabled":{"type":"boolean"},"reserveTokens":{"type":"integer","minimum":0},"keepRecentTokens":{"type":"integer","minimum":0},"backgroundTokens":{"type":"integer","minimum":0}},"additionalProperties":false}}}},"additionalProperties":false},{"type":"null"}]}},"required":["kind","value"],"additionalProperties":false}]},
+    {"anyOf":[{"type":"object","properties":{"kind":{"type":"string","const":"unset"}},"required":["kind"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"set"},"value":{"anyOf":[{"type":"array","items":{"type":"string","minLength":1,"maxLength":200}},{"type":"null"}]}},"required":["kind","value"],"additionalProperties":false}]},
+    {"type":"object","patternProperties":{"^.*$":{}}}
+]"#
+
+priv const TABLES: str = r#"{
+    "pi.sessions.agents":{"version":1,"key":["agentThing"],
+        "columns":{
+            "agentThing":{"type":"str"},
+            "session":{"type":"str"},
+            "createdAt":{"type":"int"},
+            "model":{"type":"json","version":1,"schema":0},
+            "location":{"type":"json","version":1,"schema":1},
+            "machine":{"type":"str"},
+            "provider":{"type":"str"},
+            "incarnation":{"type":"str"},
+            "seq":{"type":"int"},
+            "run":{"type":"json","version":1,"schema":2},
+            "busy":{"type":"int"},
+            "pending":{"type":"int"},
+            "lastMessageAt":{"type":"int"},
+            "answeredAt":{"type":"int"},
+            "wakeAt":{"type":"int"},
+            "standIn":{"type":"str","default":""},
+            "main":{"type":"str","default":"1"},
+            "active":{"type":"int","default":0}
+        },"indexes":{"by_session":["session","agentThing"],"pending":["pending","agentThing"],"by_machine":["machine","session","agentThing"],"by_provider":["provider","session","agentThing"]}},
+    "pi.sessions.conversations":{"version":1,"key":["agentThing","conversation"],
+        "columns":{
+            "agentThing":{"type":"str"},
+            "conversation":{"type":"str"},
+            "name":{"type":"str"},
+            "model":{"type":"json","version":1,"schema":0},
+            "location":{"type":"json","version":1,"schema":1},
+            "run":{"type":"json","version":1,"schema":2},
+            "lastActivityAt":{"type":"int"},
+            "archived":{"type":"int","default":0},
+            "subagent":{"type":"int","default":0},
+            "forked":{"type":"int","default":0}
+        },"indexes":{"by_archived":["agentThing","archived","lastActivityAt","conversation"],"by_subagents":["agentThing","archived","subagent","lastActivityAt","conversation"]}},
+    "pi.sessions.settings":{"version":1,"key":["agentThing","conversation"],
+        "columns":{
+            "agentThing":{"type":"str"},
+            "conversation":{"type":"str"},
+            "session":{"type":"str"},
+            "model":{"type":"json","version":1,"schema":3},
+            "location":{"type":"json","version":1,"schema":4},
+            "compaction":{"type":"json","version":1,"schema":5},
+            "machine":{"type":"str"},
+            "provider":{"type":"str"},
+            "tools":{"type":"json","optional":true,"version":1,"schema":6},
+            "name":{"type":"str","default":""},
+            "forkedAt":{"type":"int","optional":true},
+            "reply":{"type":"json","optional":true,"version":1,"schema":7}
+        },"indexes":{"by_machine":["machine","session","agentThing","conversation"],"by_provider":["provider","session","agentThing","conversation"],"by_name":["agentThing","name","conversation"]}},
+    "pi.sessions.recent":{"version":1,"key":["person","machine","folder"],
+        "columns":{
+            "person":{"type":"str"},
+            "machine":{"type":"str"},
+            "folder":{"type":"str"},
+            "usedAt":{"type":"int"}
+        },"indexes":{"by_used":["person","machine","usedAt","folder"]}}
+}"#
+
+priv fn declarations() -> Vec<pi.store.Table> fails { pi.core.Error } {
+    let .Ok(shapes) = try std.json.Value.parse(SCHEMAS) else { fail invalid("Invalid JSON shapes") }
+    let .Ok(tables) = try std.json.Value.parse(TABLES) else { fail invalid("Invalid tables") }
+    let result = Vec.new<pi.store.Table>()
+    for name in pi.keys(tables) {
+        let def = pi.field(tables, name)
+        let columns = pi.field(def, "columns")
+        let entries = Vec.new<(str, std.json.Value)>()
+        for field in pi.keys(columns) {
+            let c = pi.field(columns, field)
+            if pi.text(c, "type") == "json" {
+                let index = pi.count(c, "schema", std.u64.MAX)
+                if index >= pi.items(shapes).len { fail invalid("Missing schema for $name.$field") }
+                c = pi.extend(move c, [("schema", pi.items(shapes)[index].clone())])
+            }
+            entries.push((field.clone(), c))
+        }
+        let full = pi.extend(move def, [("columns", pi.obj(move entries))])
+        result.push(pi.store.define("pi.sessions.store", name, full)?)
+    }
+    result
+}

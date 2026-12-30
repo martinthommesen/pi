@@ -9,6 +9,7 @@ Package {
         Dep { name: "pi.remote" }
         Dep { name: "pi.schema" }
         Dep { name: "pi.things", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "pi.sessions", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "pi.preferences", caps: [.Clock, .Fs, .Stdio] }
     ]
 }

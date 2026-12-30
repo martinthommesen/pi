@@ -1,0 +1,80 @@
+namespace pi.agents
+
+pub struct Receipt {
+    answer: std.json.Value,
+    row: std.json.Value = .Null,
+}
+
+priv fn fence(row: std.json.Value, source: str, report: std.json.Value, current: bool) -> str {
+    if row.is_null() { return "gone" }
+    if !current { return "stale" }
+    let whole = pi.text(report, "kind") == "whole"
+    if pi.text(row, "incarnation") != source { return if whole { "applied" } else { "sendWhole" } }
+    let last = pi.count(row, "seq")
+    let seq = pi.count(report, "seq")
+    if seq <= last { return "behind" }
+    if whole || seq == last + 1 { "applied" } else { "sendWhole" }
+}
+
+priv fn end(r: Registry, db: pi.store.Store, row: std.json.Value, c: str, mut writes: Vec<std.json.Value>) fails { pi.core.Error } {
+    let id = pi.text(row, "agentThing")
+    if c == pi.text(row, "main") || !pi.text(r.settings(db, id, c)?, "name").is_empty() { return }
+    writes.push(pi.store.remove(CONVERSATIONS, key(id, c)))
+    writes.push(pi.store.remove(SETTINGS, key(id, c)))
+}
+
+priv fn observed(row: std.json.Value, report: std.json.Value, source: str) -> std.json.Value {
+    let next = pi.merge(row.clone(), pick(report, ["run", "busy", "seq"]))
+    let wake = pi.count(if pi.has(report, "wakeAt") { report.clone() } else { row.clone() }, "wakeAt")
+    let active = pi.flag(report, "active", pi.count(row, "active") == 1)
+    let pending = pi.count(next, "busy") > 0 || active || wake > 0
+    pi.extend(move next, [
+        ("incarnation", .Str(source.clone())), ("active", bit(active)), ("pending", bit(pending)), ("wakeAt", pi.number(wake)),
+        ("lastMessageAt", pi.number(pi.max(pi.count(report, "lastMessageAt"), pi.count(row, "lastMessageAt")))),
+        ("answeredAt", pi.number(pi.max(pi.count(report, "answeredAt"), pi.count(row, "answeredAt")))),
+    ])
+}
+
+/// Validate the worker identity and sequence before staging any write. A full snapshot repairs gaps.
+/// The server owns registration, desired choices and archive flags, including changes concurrent with the report.
+pub fn Registry.report(r: Registry, db: pi.store.Store, id: str, source: str, current: bool, report: std.json.Value,
+    mut writes: Vec<std.json.Value>) -> Receipt fails { pi.core.Error }
+{
+    let row = r.row(db, id)?
+    let kind = pi.text(report, "kind")
+    if source.is_empty() || pi.count(report, "seq") == 0 || (kind != "whole" && kind != "changes") {
+        fail invalid("Malformed report")
+    }
+    let verdict = fence(row, source, report, current)
+    let answer = one("kind", verdict)
+    if verdict == "behind" { answer = pi.extend(move answer, [("seq", pi.field(row, "seq"))]) }
+    if verdict != "applied" { return Receipt { answer } }
+    let sent = Map.new<str, bool>()
+    for item in pi.items(pi.field(report, "conversations")) {
+        let c = pi.text(item, "conversation")
+        if c.is_empty() || sent.contains(c) { fail invalid("Invalid conversation key") }
+        sent.insert(c.clone(), true)
+        let prev = r.conversation(db, id, c)?
+        let fields = pick(item, ["model", "location", "run", "lastActivityAt", "name"])
+        let fresh = prev.is_null()
+        if fresh { prev = unreported(id, c, "main", false, false) }
+        let after = pi.merge(prev.clone(), fields)
+        if fresh || !pi.schema.equal(prev, after) {
+            writes.push(pi.store.put(CONVERSATIONS, after))
+        }
+    }
+    if kind == "whole" {
+        for item in db.cached(r.conversations)?.select("of", [.Str(id.clone())])? {
+            let c = pi.text(item, "conversation")
+            if !sent.contains(c) { end(r, db, row, c, mut writes)? }
+        }
+    } else {
+        for c in pi.string_list(pi.field(report, "ended")) {
+            if sent.contains(c) { fail invalid("Conflicting conversation changes") }
+            end(r, db, row, c, mut writes)?
+        }
+    }
+    let next = observed(row, report, source)
+    writes.push(pi.store.put(AGENTS, next.clone()))
+    Receipt { answer, row: next }
+}

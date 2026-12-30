@@ -1,0 +1,106 @@
+namespace pi.things
+
+priv fn agent_ctx(w: World, db: pi.store.Store, s: str, p: std.json.Value) -> pi.host.Context fails { pi.core.Error } {
+    let id = w.fixed(db, s, AGENT)?
+    let params = pi.obj([("workspace", .Str(s.clone())), ("thing", .Str(id))])
+    pi.host.Context { name: AGENT, identity: "", principal: p.clone(), params }
+}
+
+priv fn report(seq: u64, kind: str, busy: bool = false) -> std.json.Value {
+    let run = one("kind", if busy { "busy" } else { "idle" })
+    let first = pi.obj([
+        ("conversation", .Str("1")), ("name", .Str("main")), ("model", .Null), ("location", .Null),
+        ("lastActivityAt", pi.number(120)), ("run", run.clone()),
+    ])
+    pi.obj([
+        ("kind", .Str(kind.clone())), ("seq", pi.number(seq)), ("busy", pi.number(if busy { 1 } else { 0 })),
+        ("conversations", pi.array([first])), ("run", run), ("answeredAt", pi.number(0)), ("lastMessageAt", pi.number(120)),
+        ("wakeAt", .Null), ("active", .Bool(busy)),
+    ])
+}
+
+test "a restarted worker repairs gaps with a whole report and never writes choices" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = open(mut db, 100)?
+        let s = session(w, mut db, "")?
+        let h = agent_ctx(w, db, s, person(w.owner))?
+        let id = pi.text(h.params, "thing")
+        let model = pi.obj([("provider", .Str("mine")), ("model", .Str("demo")), ("thinking", .Str("off"))])
+        let update = pi.obj([("conversation", .Str("1")), ("model", model.clone())])
+        assert (try w.invoke(mut db, h, "setModel", update)).is_err()
+        w.models.insert("mine", ["demo"])
+        let _ = w.invoke(mut db, h, "setModel", update)?
+        let seq = db.meta.seq
+        assert pi.text(w.report(mut db, s, "old", true, report(1, "changes"))?, "kind") == "sendWhole"
+        assert pi.text(w.report(mut db, s, "old", true, report(1, "whole", true))?, "kind") == "applied"
+        let workspace = w.place(db, s)?
+        assert pi.text(workspace, "attention") == "working" && pi.count(workspace, "touchedAt") == 120
+        assert w.agents.all(db, true)?.len() == 1
+        assert pi.text(w.report(mut db, s, "old", true, report(3, "changes"))?, "kind") == "sendWhole"
+        assert pi.count(w.report(mut db, s, "old", true, report(1, "whole"))?, "seq") == 1
+        assert db.meta.seq == seq + 1
+        assert pi.text(w.report(mut db, s, "new", true, report(1, "whole"))?, "kind") == "applied"
+        assert pi.text(w.report(mut db, s, "old", false, report(2, "whole", true))?, "kind") == "stale"
+        assert db.meta.seq == seq + 2 && w.agents.all(db, true)?.is_empty()
+        let value = w.view_of(db, h)?
+        assert pi.schema.equal(pi.field(value, "model"), model)
+        assert pi.schema.equal(pi.field(w.agents.choice_of(db, id, "1")?, "model"), model)
+        assert pi.field(pi.items(pi.field(pi.field(value, "conversations"), "rows"))[0], "model").is_null()
+        assert pi.text(w.place(db, s)?, "attention") == "none"
+    }
+}
+
+test "registered names, ticks, subagent choices and archive flags survive concurrent reports" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = open(mut db, 100)?
+        let s = session(w, mut db, "")?
+        let h = agent_ctx(w, db, s, person(w.owner))?
+        let a = agent_ctx(w, db, s, agent(s))?
+        let id = pi.text(h.params, "thing")
+        let task = pi.obj([("conversation", .Str("2")), ("name", .Str("reader")), ("forkedAt", pi.number(5))])
+        assert (try w.invoke(mut db, h, "addAgent", task)).is_err()
+        let _ = w.invoke(mut db, a, "addAgent", task)?
+        let other = pi.extend(task, [("conversation", .Str("3"))])
+        assert (try w.invoke(mut db, a, "addAgent", other)).is_err()
+        assert (try w.invoke(mut db, h, "setMain", one("conversation", "2"))).is_err()
+        let tools = pi.obj([("conversation", .Str("2")), ("tools", pi.strings(["read"]))])
+        let _ = w.invoke(mut db, a, "setTools", tools)?
+        let archive = pi.obj([("conversation", .Str("2")), ("archived", .Bool(true))])
+        let _ = w.invoke(mut db, h, "archiveAgent", archive)?
+        let _ = w.invoke(mut db, a, "addAgent", other)?
+        let _ = w.report(mut db, s, "new", true, report(1, "whole"))?
+        let view = w.view_of(db, h)?
+        assert pi.items(pi.field(pi.field(view, "subagents"), "rows")).len == 1
+        assert pi.items(pi.field(pi.field(view, "archivedSubagents"), "rows")).len == 1
+        assert (try w.invoke(mut db, h, "archiveAgent", pi.extend(archive, [("archived", .Bool(false))]))).is_err()
+        assert pi.flag(w.agents.choice_of(db, id, "2")?, "archived")
+        assert pi.string_list(pi.field(w.agents.desired(db, id, "2")?, "tools")).contains("read")
+    }
+}
+
+test "opening a legacy database seeds the missing agent once from its original make input" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = open(mut db, 100)?
+        let parent = project(w, mut db)?
+        let s = session(w, mut db, parent)?
+        let id = w.fixed(db, s, AGENT)?
+        let old = w.agents.row(db, id)?
+        let writes = Vec.new<std.json.Value>()
+        pi.agents.remove(mut writes, id)
+        let _ = db.commit(writes)?
+        let again = open(mut db, 200)?
+        assert pi.schema.equal(again.agents.session(db, s)?, old)
+        let seq = db.meta.seq
+        let after = open(mut db, 300)?
+        assert db.meta.seq == seq && after.agents.all(db)?.len() == 1
+        let machine = after.fixed(db, after.root, DEVICE)?
+        let folders = after.agents.folders(db, after.owner, machine)?
+        assert folders.len() == 1 && folders[0].as_str() == .Some("/src/project")
+    }
+}

@@ -110,6 +110,15 @@ pub fn open(mut db: pi.store.Store, now: u64, local: str = "local", name: str = 
         let parts = kind.split(".")
         let _ = make_thing(mut writes, w.root, kind, pi.text(seed, "name"), pi.field(seed, "input"), plugin("pi.${parts[1]}"), now, true)?
     }
+    // Sessions created before the worker store existed still have their checked make input.
+    for item in by(w, db, "places", "kind", AGENT)? {
+        let id = pi.text(item, "thing")
+        if !w.agents.row(db, id)?.is_null() { continue }
+        let session = pi.text(item, "workspace")
+        let created = pi.count(w.place(db, session)?, "madeAt")
+        let row = w.agents.insert(db, id, session, w.input(db, id)?, "", created, mut writes)?
+        writes.push(patch("workspaces", one("workspace", session), pi.agents.facts(row)))
+    }
     if !writes.is_empty() { let _ = db.commit(writes)? }
     w
 }

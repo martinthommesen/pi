@@ -1,0 +1,55 @@
+namespace pi.things
+
+priv fn check_model(w: World, model: std.json.Value) fails { pi.core.Error } {
+    if model.is_null() { return }
+    let .Some(models) = w.models.get_view(pi.text(model, "provider")) else { fail denied() }
+    if !models.contains(pi.text(model, "model")) { fail denied() }
+}
+
+priv fn move_location(w: World, db: pi.store.Store, p: std.json.Value, session: str, at: std.json.Value)
+    -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
+{
+    if at.is_null() { return .Null }
+    let machine = pi.text(at, "machine")
+    if machine.is_empty() || w.fixed(db, w.root, DEVICE)? != machine { fail denied() }
+    let target = location(w, db, p, session, machine, pi.text(at, "folder"))?
+    let _ = location(w, db, agent(session), session, machine, pi.text(target, "folder"))?
+    let path = std.path.OsPath.from_str(pi.text(target, "folder"))
+    let .Ok(stat) = try std.sys.Fs.stat_follow_os(path) else { fail invalid("Folder is missing") }
+    if stat.kind != .Dir { fail invalid("Not a folder") }
+    target
+}
+
+priv fn change_agent(w: World, db: pi.store.Store, p: std.json.Value, id: str, method: str, args: std.json.Value,
+    mut writes: Vec<std.json.Value>) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let session = w.home(db, id)?
+    check_model(w, pi.field(args, "model"))?
+    let data = args.clone()
+    if pi.has(args, "location") {
+        let at = move_location(w, db, p, session, pi.field(args, "location"))?
+        data = pi.extend(move data, [("location", at)])
+    }
+    let row = w.agents.change(db, id, pi.text(p, "person"), method, data, w.now, mut writes)?
+    if method == "setMain" { writes.push(patch("workspaces", one("workspace", session), pi.agents.facts(row))) }
+    if method == "moveLocation" { pi.field(data, "location") } else { .Null }
+}
+
+/// Record a report from the runner and publish the session's facts in the same transaction.
+pub fn World.report(w: World, mut db: pi.store.Store, session: str, source: str, current: bool, report: std.json.Value)
+    -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let workspace = w.place(db, session)?
+    if !live(workspace) || pi.text(workspace, "kind") != SESSION { return one("kind", "gone") }
+    let id = w.fixed(db, session, AGENT)?
+    let writes = Vec.new<std.json.Value>()
+    let receipt = w.agents.report(db, id, source, current, report, mut writes)?
+    if !receipt.row.is_null() {
+        let facts = pi.agents.facts(receipt.row)
+        if !pi.schema.equal(pick(workspace, pi.keys(facts).to_vec()), facts) {
+            writes.push(patch("workspaces", one("workspace", session), facts))
+        }
+        let _ = db.commit(writes)?
+    }
+    receipt.answer.clone()
+}

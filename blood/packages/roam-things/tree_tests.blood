@@ -33,6 +33,7 @@ test "archiving and moving whole subtrees keeps descendants private until restor
         let _ = w.invoke(mut db, ctx(w.owner, other), "removeWorkspace", one("workspace", p))?
         assert w.place(db, s)?.is_null() && w.thing(db, agent)?.is_null()
         assert w.input(db, agent)?.is_null()
+        assert w.agents.row(db, agent)?.is_null()
     }
 }
 

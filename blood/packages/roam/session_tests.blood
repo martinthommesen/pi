@@ -1,0 +1,81 @@
+namespace pi.roam
+
+priv fn room(mut s: Server) -> str needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error } {
+    let args = pi.obj([("kind", .Str(pi.things.SESSION)), ("name", .Str("Review")), ("input", pi.obj([]))])
+    pi.text(s.world.make(mut s.db, pi.things.person("local"), "", args, true)?, "workspace")
+}
+
+priv fn enter(mut s: Server, session: str, who: str, name: str = pi.sessions.PRESENCE) -> u64 fails { pi.core.Error } {
+    s.host.hold(pi.host.Request {
+        name: name.clone(), principal: person(who, "forged"), params: pi.obj([("session", .Str(session.clone()))]),
+    })?
+}
+
+test "a person counts once until the last tab closes or access ends" {
+    provide { std.sys.Host } {
+        let s = open()?
+        defer Server.close(move s)
+        s.world.enroll(mut s.db, "guest", "Ada")?
+        let id = room(mut s)?
+        let admin = hold(mut s, "local", id)?
+        let page = enter(mut s, id, "local")?
+        let first = enter(mut s, id, "guest")?
+        let another = enter(mut s, id, "guest")?
+        let here = enter(mut s, id, "local", pi.sessions.HERE)?
+        s.drive(1)?
+        assert pi.count(s.host.snapshot(page)?.state, "count") == 1
+        let add = s.host.call(admin, "setRole", grant("viewer"))?
+        s.drive(2)?
+        assert s.host.result(add) is .Some(.Ok(_))
+        let state = s.host.snapshot(page)?.state
+        assert pi.count(state, "count") == 2
+        assert pi.text(pi.items(pi.field(state, "first"))[0], "name") == "Ada"
+        s.host.release(first)
+        s.drive(3)?
+        assert pi.count(s.host.snapshot(page)?.state, "count") == 2
+        s.host.release(another)
+        s.drive(4)?
+        assert pi.count(s.host.snapshot(page)?.state, "count") == 1
+        let guest = enter(mut s, id, "guest")?
+        s.drive(5)?
+        assert pi.count(s.host.snapshot(page)?.state, "count") == 2
+        let deny = s.host.call(admin, "setRole", grant("none"))?
+        s.drive(6)?
+        assert s.host.result(deny) is .Some(.Ok(_))
+        assert s.host.status(guest) is .Failed { cause: .Denied, .. }
+        let visible = pi.field(s.host.snapshot(here)?.state, "list")
+        assert pi.items(pi.field(visible, "rows")).len == 1
+        s.host.release(guest)
+        s.host.release(page)
+        s.drive(7)?
+        assert pi.items(pi.field(pi.field(s.host.snapshot(here)?.state, "list"), "rows")).len == 0
+    }
+}
+
+test "a session address cannot stand in for a different session and control is server-only" {
+    provide { std.sys.Host } {
+        let s = open()?
+        defer Server.close(move s)
+        let id = room(mut s)?
+        let params = pi.obj([("session", .Str(id.clone()))])
+        let invalid = pi.obj([("session", .Str(id.clone())), ("extra", .Bool(true))])
+        assert s.host.destination("session", invalid).is_none()
+        let .Some(address) = s.host.destination("session", params) else { fail pi.host.error("invalid", "session address") }
+        let c = s.host.contract(pi.sessions.CONTROL)?
+        let request = pi.host.Request {
+            name: pi.sessions.CONTROL, principal: person("local", "Owner"), params, address, incoming: true,
+            version: c.version, fingerprint: c.fingerprint.clone(),
+        }
+        let person = s.host.hold(request.clone())?
+        request.address = pi.contract.join(["session", room(mut s)?])
+        let other = s.host.hold(request)?
+        let probe = s.host.hold(pi.host.Request {
+            name: pi.sessions.ACCESS, params: pi.obj([("session", .Str(id)), ("callerKey", .Str("person:other"))]),
+            principal: pi.things.person("local"),
+        })?
+        s.drive(1)?
+        assert s.host.status(person) is .Failed { cause: .Denied, .. }
+        assert s.host.status(probe) is .Failed { cause: .Denied, .. }
+        assert s.host.status(other) is .Failed { cause: .Waiting, .. }
+    }
+}
