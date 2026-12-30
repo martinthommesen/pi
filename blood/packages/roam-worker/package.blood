@@ -1,5 +1,6 @@
 Package {
     name: "pi.worker"
+    ffi: Ffi {}
     deps: [
         Dep { name: "pi.core" }
         Dep { name: "pi.canvas" }
@@ -21,5 +22,7 @@ Package {
         Dep { name: "pi.durable", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Stdio] }
         Dep { name: "pi.transcript", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Stdio] }
         Dep { name: "pi.harness", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Stdio, .Process] }
+        Dep { name: "pi.terminals", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Stdio] }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
     ]
 }

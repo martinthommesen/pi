@@ -22,6 +22,7 @@ import { Project } from "../../apps/roam/plugins/coding/contract.ts";
 import { Machines } from "../../apps/roam/plugins/environments/contract.ts";
 import { FileShown, Files, FolderListing } from "../../apps/roam/plugins/files/contract.ts";
 import { FileMention } from "../../apps/roam/plugins/files/file-mention.ts";
+import { Terminals } from "../../apps/roam/plugins/terminals/own.ts";
 import { CodemodeKind } from "../../apps/roam/plugins/harness/codemode-kind.ts";
 import { ShownThings } from "../../apps/roam/plugins/harness/contract.ts";
 import { type FrameId, WidgetFrame, type WidgetId, WidgetKind } from "../../apps/roam/plugins/html-widgets/contract.ts";
@@ -1991,6 +1992,63 @@ it("expands file mentions with send-time permission checks and reads them as too
 			chat.release();
 			place.release();
 			holder.release();
+		},
+	);
+});
+
+
+it("opens, renames and closes a session terminal through the original contract", { timeout: 35000 }, async () => {
+	await scriptedSession(
+		(_request, i) => `Terminal ${i}`,
+		async (client, workspace, _turns, dir) => {
+			const holder = await agentView(client, workspace);
+			const machine = holder.location.value!.machine;
+			const terminals = await client.get(Terminals, { session: sessionOf(workspace) }, context, { follow: "all" });
+			const opened = await terminals.open({ at: { machine, folder: dir }, name: "dev", size: { cols: 80, rows: 24 } }, context);
+			assert.ok(opened.terminal);
+			await eventually(
+				() => terminals.terminals.value?.rows.length === 1,
+				() => terminals.terminals.value,
+			);
+			await terminals.rename({ terminal: opened.terminal, name: "renamed" }, context);
+			assert.equal(terminals.terminals.value?.rows[0]?.name, "renamed");
+			await terminals.resize({ terminal: opened.terminal, cols: 100, rows: 30, by: { kind: "fit" } }, context);
+			const closed = await terminals.close({ terminal: opened.terminal, force: true }, context);
+			assert.deepEqual(closed, { kind: "closed" });
+			await eventually(
+				() => terminals.terminals.value?.rows.length === 0,
+				() => terminals.terminals.value,
+			);
+			terminals.release();
+			holder.release();
+		},
+	);
+});
+
+it("runs terminal tools from PsychoScript in a session worker", { timeout: 45000 }, async () => {
+	const code = `const r = await tools.pi__terminals__tools__open({name:"dev", command:"echo TERM-OK", match:"TERM-OK", timeout:10});
+text(r.output);
+const c = await tools.pi__terminals__tools__capture({window:"dev", scrollback:0});
+text(c.output);
+const l = await tools.pi__terminals__tools__list({});
+text(l.windows.length);
+const x = await tools.pi__terminals__tools__close({window:"dev"});
+text(x.window);`;
+	await scriptedSession(
+		(_request, i) => (i === 0 ? { tool: "codemode", args: { code } } : "terminal checked"),
+		async (client, workspace, turns) => {
+			const chat = await mainChat(client, workspace);
+			await chat.submit({ requestId: "term", parts: ["Run a terminal check"], whenBusy: "followUp" }, context);
+			await eventually(
+				() => JSON.stringify(chat.view.value).includes("terminal checked"),
+				() => ({ chat: chat.view.value, tail: turns.map((t) => t.messages.at(-1)) }),
+			);
+			assert.ok(turns[0]!.tools?.some((t) => t.function.name === "codemode"));
+			const result = JSON.stringify(turns[1]!.messages.find((m) => m.role === "tool"));
+			assert.match(result, /TERM-OK/);
+			assert.match(result, /Script completed/);
+			assert.match(result, /==> text 4\/4 <==/);
+			chat.release();
 		},
 	);
 });

@@ -11,7 +11,7 @@ priv fn grant(role: str) -> pi.host.Value {
 }
 
 test "role changes rebind existing views and revoke a queued write in the same batch" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
         let s = open()?
         defer Server.close(move s)
         s.world.enroll(mut s.db, "guest", "Ada")?

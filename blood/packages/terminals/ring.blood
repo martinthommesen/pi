@@ -1,0 +1,34 @@
+// A bounded byte ring addressed by absolute offsets since the program started.
+namespace pi.terminals
+
+pub struct Ring {
+    priv data: Vec<u8> = Vec.new<u8>(),
+    priv cap: u64 = 262144,
+    start: u64 = 0,
+    end: u64 = 0,
+}
+
+pub fn Ring.append(mut r: Ring, bytes: [u8]) {
+    if bytes.is_empty() { return }
+    let incoming = bytes.len
+    r.end += incoming
+    if incoming >= r.cap {
+        r.data = bytes[incoming - r.cap..incoming].to_vec()
+        r.start = r.end - r.cap
+        return
+    }
+    for i in 0..incoming { r.data.push(bytes[i]) }
+    if r.data.len() > r.cap {
+        let drop = r.data.len() - r.cap
+        r.data = r.data.slice(drop, r.data.len())
+        r.start += drop
+    }
+}
+
+/// The bytes from `from` to the end, and how many before them were already dropped.
+pub fn Ring.since(r: Ring, from: u64) -> (Vec<u8>, u64) {
+    let begin = pi.min(pi.max(from, r.start), r.end)
+    let skipped = if from < r.start { r.start - from } else { 0u64 }
+    let bytes = if begin >= r.end { Vec.new<u8>() } else { r.data.slice(begin - r.start, r.end - r.start) }
+    (bytes, skipped)
+}

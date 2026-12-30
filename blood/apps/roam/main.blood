@@ -2,7 +2,7 @@
 namespace pi.roamd
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
-    provide { std.os.Libc, pi.env.Pipe } {
+    provide { std.os.Libc, pi.env.Pipe, pty.PtySys } {
         try { run(std.os.args())? } catch {
             pi.core.Error { message, .. } => { std.sys.Stdio.eprintln("pi-roam: ${pi.visible(message, true)}"); 1u8 }
             std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("pi-roam: ${pi.visible(path)}: ${kind.message()}"); 1u8 }
@@ -12,7 +12,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cloc
 
 priv fn invalid(message: str) -> pi.core.Error { pi.host.error("invalid/args", message) }
 
-priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process, std.os.Libc, pi.env.Pipe }
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process, std.os.Libc, pi.env.Pipe, pty.PtySys }
     fails { pi.core.Error, std.sys.IoError }
 {
     let dir = ""
@@ -66,7 +66,7 @@ priv fn usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 
 priv fn serve(mut app: pi.roam.Server)
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process, std.os.Libc, pi.env.Pipe } fails { pi.core.Error, std.sys.IoError }
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process, std.os.Libc, pi.env.Pipe, pty.PtySys } fails { pi.core.Error, std.sys.IoError }
 {
     let peer = app.accept(pi.roam.person("local", "Owner"), std.sys.Clock.now() / 1000000)?
     let packets = pi.remote.Packets.new()

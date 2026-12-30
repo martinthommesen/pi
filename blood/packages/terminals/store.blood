@@ -1,0 +1,139 @@
+// Terminal rows and the agents' keyed calls live in the server's Chord store.
+namespace pi.terminals
+
+pub const TERMINALS: str = "pi.terminals.store:pi.terminals.terminals"
+pub const CALLS: str = "pi.terminals.store:pi.terminals.calls"
+priv const DAY_MS: u64 = 86400000
+
+priv fn store_invalid(message: str) -> pi.core.Error { pi.host.error("invalid/args", "terminals: $message") }
+priv fn key(session: str, terminal: str) -> std.json.Value {
+    pi.obj([("session", .Str(session.clone())), ("terminal", .Str(terminal.clone()))])
+}
+
+pub fn prepare(mut db: pi.store.Store) needs { std.sys.Fs } fails { pi.core.Error } {
+    let .Ok(terminals) = try std.json.Value.parse(r#"{
+        "version":1,"key":["session","terminal"],
+        "columns":{
+            "session":{"type":"str"},"terminal":{"type":"str"},"number":{"type":"int"},"name":{"type":"str"},
+            "location":{"type":"json","version":1,"schema":{}},"opener":{"type":"json","version":1,"schema":{}},
+            "openedAt":{"type":"int"},"run":{"type":"json","version":1,"schema":{}},
+            "kept":{"type":"str","default":""},"readAt":{"type":"int","default":0}
+        },"indexes":{"by_opened":["session","openedAt"]}
+    }"#) else { fail store_invalid("Invalid terminal table") }
+    let .Ok(calls) = try std.json.Value.parse(r#"{
+        "version":1,"key":["session","key"],
+        "columns":{
+            "session":{"type":"str"},"key":{"type":"str"},"at":{"type":"int"},
+            "result":{"type":"json","optional":true,"version":1,"schema":{}}
+        },"indexes":{"by_time":["session","at"]}
+    }"#) else { fail store_invalid("Invalid call table") }
+    let _ = db.prepare(pi.store.define("pi.terminals.store", "pi.terminals.terminals", terminals)?)?
+    let _ = db.prepare(pi.store.define("pi.terminals.store", "pi.terminals.calls", calls)?)?
+}
+
+pub fn rows(mut db: pi.store.Store, session: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { pi.core.Error } {
+    let q = pi.store.Query {
+        table: TERMINALS.clone(), filter: pi.obj([("eq", pi.strings(["session", session.clone()]))]),
+        order: ["openedAt", "terminal"], desc: false,
+    }
+    pi.items(pi.field(db.page(q, 1000)?, "items")).to_vec()
+}
+
+pub fn row(mut db: pi.store.Store, session: str, terminal: str) -> Option<std.json.Value>
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    db.get(TERMINALS, key(session, terminal))?
+}
+
+pub fn insert(mut db: pi.store.Store, session: str, terminal: str, name: str, location: std.json.Value,
+    opener: std.json.Value, now: u64) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let existing = rows(mut db, session)?
+    let taken = Set.new<u64>()
+    let newest = 0u64
+    for item in existing {
+        taken.insert(pi.count(item, "number"))
+        newest = pi.max(newest, pi.count(item, "openedAt"))
+    }
+    let number = 1u64
+    while taken.contains(number) { number += 1 }
+    let opened = if now > newest { now } else { newest + 1 }
+    let row = pi.obj([
+        ("session", .Str(session.clone())), ("terminal", .Str(terminal.clone())), ("number", pi.number(number)),
+        ("name", .Str(name.clone())), ("location", location.clone()), ("opener", opener.clone()),
+        ("openedAt", pi.number(opened)), ("run", pi.obj([("kind", .Str("running"))])),
+        ("kept", .Str("")), ("readAt", pi.number(0)),
+    ])
+    let _ = db.commit([pi.store.put(TERMINALS, row.clone())])?
+    row
+}
+
+pub fn set_ended(mut db: pi.store.Store, session: str, terminal: str, at: u64, exit_code: Option<u64>)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let .Some(row) = db.get(TERMINALS, key(session, terminal))? else { return }
+    if pi.text(pi.field(row, "run"), "kind") != "running" { return }
+    let code: std.json.Value = if exit_code is .Some(v) { pi.number(v) } else { .Null }
+    let run = pi.obj([("kind", .Str("ended")), ("at", pi.number(at)), ("exitCode", code)])
+    let _ = db.commit([pi.store.update(TERMINALS, key(session, terminal), pi.obj([("run", run)]))])?
+}
+
+pub fn rename(mut db: pi.store.Store, session: str, terminal: str, name: str) needs { std.sys.Fs } fails { pi.core.Error } {
+    if db.get(TERMINALS, key(session, terminal))?.is_none() { fail store_invalid("No such terminal") }
+    let _ = db.commit([pi.store.update(TERMINALS, key(session, terminal), pi.obj([("name", .Str(name.clone()))]))])?
+}
+
+pub fn set_read_at(mut db: pi.store.Store, session: str, terminal: str, offset: u64)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let .Some(row) = db.get(TERMINALS, key(session, terminal))? else { return }
+    if pi.count(row, "readAt") < offset {
+        let _ = db.commit([pi.store.update(TERMINALS, key(session, terminal), pi.obj([("readAt", pi.number(offset))]))])?
+    }
+}
+
+pub fn remove(mut db: pi.store.Store, session: str, terminal: str) needs { std.sys.Fs } fails { pi.core.Error } {
+    let _ = db.commit([pi.store.remove(TERMINALS, key(session, terminal))])?
+}
+
+pub fn clear(mut db: pi.store.Store, session: str) needs { std.sys.Fs } fails { pi.core.Error } {
+    let filter = pi.obj([("eq", pi.strings(["session", session.clone()]))])
+    let _ = db.commit([
+        pi.store.delete_where(TERMINALS, filter.clone()),
+        pi.store.delete_where(CALLS, filter),
+    ])?
+}
+
+pub fn begin_call(mut db: pi.store.Store, session: str, call_key: str, now: u64) -> std.json.Value
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let at = pi.obj([("session", .Str(session.clone())), ("key", .Str(call_key.clone()))])
+    if db.get(CALLS, at)? is .Some(found) {
+        if pi.has(found, "result") && !pi.field(found, "result").is_null() {
+            return pi.obj([("kind", .Str("done")), ("result", pi.field(found, "result"))])
+        }
+        return pi.obj([("kind", .Str("begun"))])
+    }
+    let old = if now > DAY_MS { now - DAY_MS } else { 0u64 }
+    let stale = pi.obj([("and", pi.array([
+        pi.obj([("eq", pi.strings(["session", session.clone()]))]),
+        pi.obj([("lt", pi.array([.Str("at"), pi.number(old)]))]),
+    ]))])
+    let _ = db.commit([
+        pi.store.delete_where(CALLS, stale),
+        pi.store.put(CALLS, pi.obj([("session", .Str(session.clone())), ("key", .Str(call_key.clone())), ("at", pi.number(now))])),
+    ])?
+    pi.obj([("kind", .Str("new"))])
+}
+
+pub fn end_call(mut db: pi.store.Store, session: str, call_key: str, result: std.json.Value)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let at = pi.obj([("session", .Str(session.clone())), ("key", .Str(call_key.clone()))])
+    let _ = db.commit([pi.store.update(CALLS, at, pi.obj([("result", result.clone())]))])?
+}
+
+pub fn drop_call(mut db: pi.store.Store, session: str, call_key: str) needs { std.sys.Fs } fails { pi.core.Error } {
+    let at = pi.obj([("session", .Str(session.clone())), ("key", .Str(call_key.clone()))])
+    let _ = db.commit([pi.store.remove(CALLS, at)])?
+}

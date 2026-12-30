@@ -3,6 +3,8 @@ namespace pi.worker
 
 priv const WORKSPACE_TOOLS: str = "pi__things__workspace__"
 priv const DOCUMENT_PREFIX: str = "pi__markdown_documents__document__"
+priv const TERMINAL_PREFIX: str = "pi__terminals__tools__"
+priv const TERMINAL_TOOLS: str = r#"[{"name":"pi__terminals__tools__open","description":"Open a new terminal window: a shell in your working directory (or `cwd`, relative to it), with `command` typed into it and Enter. Answers the window, terminal and output.","parameters":{"type":"object","properties":{"name":{"maxLength":60,"minLength":1,"pattern":"^[^\\n\\r]+$","type":"string"},"cwd":{"type":"string","minLength":1,"maxLength":4096},"command":{"type":"string","minLength":1,"maxLength":65536},"wait":{"anyOf":[{"type":"string","const":"quiet"},{"type":"string","const":"exit"},{"type":"string","const":"none"}],"description":"What to wait for: quiet, exit or none."},"match":{"type":"string","minLength":1,"maxLength":1000,"description":"Wait until the new output matches this regular expression."},"ignoreCase":{"type":"boolean","description":"`match` ignores case."},"timeout":{"type":"number","minimum":0,"maximum":120,"description":"Longest wait in seconds."}},"required":[],"additionalProperties":false},"structuredOutputSchema":{"additionalProperties":false,"properties":{"exitCode":{"type":"integer"},"foreground":{"type":"string"},"foregroundUnknown":{"const":true,"type":"boolean"},"output":{"type":"string"},"running":{"type":"boolean"},"screen":{"type":"boolean"},"skipped":{"minimum":0,"type":"integer"},"terminal":{"maxLength":64,"minLength":1,"pattern":"^[A-Za-z0-9_-]+$","type":"string"},"waited":{"anyOf":[{"const":"quiet","type":"string"},{"const":"exit","type":"string"},{"const":"match","type":"string"},{"const":"timeout","type":"string"},{"const":"closed","type":"string"}]},"window":{"minimum":1,"type":"integer"}},"required":["output","running","screen","skipped","terminal","window"],"type":"object"},"replay":"safe"},{"name":"pi__terminals__tools__send","description":"Type into a window. `keys` are tmux key names (Enter, C-c, Escape, Tab, Up, ...) sent as keys, any other element as text.","parameters":{"type":"object","properties":{"window":{"anyOf":[{"minimum":1,"type":"integer"},{"maxLength":60,"minLength":1,"pattern":"^[^\\n\\r]+$","type":"string"}]},"keys":{"type":"array","items":{"type":"string","maxLength":65536},"minItems":1},"wait":{"anyOf":[{"type":"string","const":"quiet"},{"type":"string","const":"exit"},{"type":"string","const":"none"}],"description":"What to wait for: quiet, exit or none."},"match":{"type":"string","minLength":1,"maxLength":1000,"description":"Wait until the new output matches this regular expression."},"ignoreCase":{"type":"boolean","description":"`match` ignores case."},"timeout":{"type":"number","minimum":0,"maximum":120,"description":"Longest wait in seconds."}},"required":["window","keys"],"additionalProperties":false},"structuredOutputSchema":{"additionalProperties":false,"properties":{"exitCode":{"type":"integer"},"foreground":{"type":"string"},"foregroundUnknown":{"const":true,"type":"boolean"},"output":{"type":"string"},"running":{"type":"boolean"},"screen":{"type":"boolean"},"skipped":{"minimum":0,"type":"integer"},"terminal":{"maxLength":64,"minLength":1,"pattern":"^[A-Za-z0-9_-]+$","type":"string"},"waited":{"anyOf":[{"const":"quiet","type":"string"},{"const":"exit","type":"string"},{"const":"match","type":"string"},{"const":"timeout","type":"string"},{"const":"closed","type":"string"}]},"window":{"minimum":1,"type":"integer"}},"required":["output","running","screen","skipped","terminal","window"],"type":"object"},"replay":"safe"},{"name":"pi__terminals__tools__read","description":"A window's output since this session's agents last read it, after an optional wait.","parameters":{"type":"object","properties":{"window":{"anyOf":[{"minimum":1,"type":"integer"},{"maxLength":60,"minLength":1,"pattern":"^[^\\n\\r]+$","type":"string"}]},"wait":{"anyOf":[{"type":"string","const":"quiet"},{"type":"string","const":"exit"},{"type":"string","const":"none"}],"description":"What to wait for: quiet, exit or none."},"match":{"type":"string","minLength":1,"maxLength":1000,"description":"Wait until the new output matches this regular expression."},"ignoreCase":{"type":"boolean","description":"`match` ignores case."},"timeout":{"type":"number","minimum":0,"maximum":120,"description":"Longest wait in seconds."}},"required":["window"],"additionalProperties":false},"structuredOutputSchema":{"additionalProperties":false,"properties":{"exitCode":{"type":"integer"},"foreground":{"type":"string"},"foregroundUnknown":{"const":true,"type":"boolean"},"output":{"type":"string"},"running":{"type":"boolean"},"screen":{"type":"boolean"},"skipped":{"minimum":0,"type":"integer"},"terminal":{"maxLength":64,"minLength":1,"pattern":"^[A-Za-z0-9_-]+$","type":"string"},"waited":{"anyOf":[{"const":"quiet","type":"string"},{"const":"exit","type":"string"},{"const":"match","type":"string"},{"const":"timeout","type":"string"},{"const":"closed","type":"string"}]},"window":{"minimum":1,"type":"integer"}},"required":["output","running","screen","skipped","terminal","window"],"type":"object"},"replay":"safe"},{"name":"pi__terminals__tools__capture","description":"The window's screen as plain text, with up to `scrollback` lines before it.","parameters":{"type":"object","properties":{"window":{"anyOf":[{"minimum":1,"type":"integer"},{"maxLength":60,"minLength":1,"pattern":"^[^\\n\\r]+$","type":"string"}]},"scrollback":{"type":"integer","minimum":0,"maximum":100000}},"required":["window"],"additionalProperties":false},"structuredOutputSchema":{"additionalProperties":false,"properties":{"exitCode":{"type":"integer"},"foreground":{"type":"string"},"foregroundUnknown":{"const":true,"type":"boolean"},"output":{"type":"string"},"running":{"type":"boolean"},"terminal":{"maxLength":64,"minLength":1,"pattern":"^[A-Za-z0-9_-]+$","type":"string"},"window":{"minimum":1,"type":"integer"}},"required":["output","running","terminal","window"],"type":"object"},"replay":"safe"},{"name":"pi__terminals__tools__list","description":"The session's windows, yours and the people's.","parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false},"structuredOutputSchema":{"additionalProperties":false,"properties":{"windows":{"items":{"additionalProperties":false,"properties":{"exitCode":{"type":"integer"},"foreground":{"type":"string"},"foregroundUnknown":{"const":true,"type":"boolean"},"location":{"additionalProperties":false,"properties":{"folder":{"maxLength":4096,"minLength":1,"pattern":"^(?:/|(?:/(?!\\.\\.?(?:/|$))[^/\\x00]+)+)$|^(?:[A-Za-z]:|\\\\\\\\(?!(?:\\.\\.?|\\?)\\\\)[^\\\\/\\x00]+\\\\(?!\\.\\.?\\\\)[^\\\\/\\x00]+)\\\\(?:(?!\\.\\.?(?:\\\\|$))[^\\\\/\\x00]+(?:\\\\(?!\\.\\.?(?:\\\\|$))[^\\\\/\\x00]+)*)?$","type":"string"},"machine":{"maxLength":200,"minLength":1,"type":"string"}},"required":["folder","machine"],"type":"object"},"name":{"type":"string"},"opener":{"anyOf":[{"const":"person","type":"string"},{"const":"agent","type":"string"}]},"running":{"type":"boolean"},"terminal":{"maxLength":64,"minLength":1,"pattern":"^[A-Za-z0-9_-]+$","type":"string"},"window":{"minimum":1,"type":"integer"}},"required":["location","name","opener","running","terminal","window"],"type":"object"},"type":"array"}},"required":["windows"],"type":"object"},"replay":"safe"},{"name":"pi__terminals__tools__close","description":"Close a window, killing what runs in it.","parameters":{"type":"object","properties":{"window":{"anyOf":[{"minimum":1,"type":"integer"},{"maxLength":60,"minLength":1,"pattern":"^[^\\n\\r]+$","type":"string"}]}},"required":["window"],"additionalProperties":false},"structuredOutputSchema":{"additionalProperties":false,"properties":{"terminal":{"maxLength":64,"minLength":1,"pattern":"^[A-Za-z0-9_-]+$","type":"string"},"window":{"minimum":1,"type":"integer"}},"required":["terminal","window"],"type":"object"},"replay":"safe"}]"#
 
 priv struct Group {
     kind: str,
@@ -114,6 +116,11 @@ priv fn groups() -> Vec<Group> {
                 {"name":"pi__html_widgets__widget__run","description":"Runs `code` in one open frame (`frame` from frames) of a widget you may write (`widget` from pi__things__workspace__things or a make's answer), as the body of an async function in the widget, on that person's screen only: read what they see or typed, click, scroll. A frame asleep doesn't answer in time.","parameters":{"type":"object","properties":{"widget":{"type":"string"},"frame":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_-]+$","description":"The open frame to run it in: a row's `frame` from frames."},"code":{"type":"string","minLength":1,"maxLength":262144,"description":"The body of an async function, run in the widget: `return` gives the answer's value (through JSON)."},"waitMs":{"type":"integer","minimum":100,"maximum":60000,"description":"How long to wait for the frame's answer, in milliseconds (default 10000, at most 60000)."}},"required":["widget","frame","code"],"additionalProperties":false},"structuredOutputSchema":{"anyOf":[{"type":"object","properties":{"ok":{"type":"boolean","const":true},"value":{"description":"What the code returned, through JSON."}},"required":["ok","value"],"additionalProperties":false},{"type":"object","properties":{"ok":{"type":"boolean","const":false},"error":{"type":"string","description":"What it threw, or why the frame didn't answer."}},"required":["ok","error"],"additionalProperties":false}]}},
                 {"name":"pi__html_widgets__widget__make","description":"Makes a widget in your session, or in a place (`workspace` from pi__things__workspace__workspaces), its first version `html` (a whole document). For a script that keeps saved, shared state (`pi.state`), sees who has it open (`pi.presence`) or sends you values (`pi.send`), read this namespace's instructions first (`describeNamespace(\"pi__html_widgets__widget\")`). Answers `{ widget, version }`. The person sees nothing until you show it: next, call pi__things__workspace__open({ thing: widget }). You get no role of your own on what you make: your role at its place decides what you may do with it.","parameters":{"type":"object","properties":{"workspace":{"type":"string"},"name":{"type":"string","minLength":1,"maxLength":200},"html":{"type":"string","minLength":1,"maxLength":2097152}},"required":["name","html"],"additionalProperties":false},"structuredOutputSchema":{"type":"object","properties":{"widget":{"type":"string"},"version":{"type":"integer","minimum":1}},"required":["widget","version"],"additionalProperties":false}}
             ]"#,
+        },
+        Group {
+            kind: "pi.terminals.tools", name: "pi__terminals__tools",
+            description: "Terminals people watch in the Terminals pane: drive interactive programs, dev servers, REPLs and editors; never instead of bash.",
+            source: TERMINAL_TOOLS,
         },
     ]
     result.append_cloned(management())
@@ -266,6 +273,88 @@ priv fn document_tool(w: pi.things.World, mut db: pi.store.Store, session: str, 
     if verb == "read" { result } else { pi.obj([]) }
 }
 
+
+priv fn terminal_wait(args: std.json.Value, default_until: str, default_timeout: u64) -> std.json.Value {
+    let timeout_ms = pi.count(args, "timeout", default_timeout) * 1000
+    if pi.has(args, "match") && !pi.text(args, "match").is_empty() {
+        return pi.obj([
+            ("until", .Str("match")), ("pattern", .Str(pi.text(args, "match"))),
+            ("ignoreCase", .Bool(pi.flag(args, "ignoreCase"))), ("timeoutMs", pi.number(timeout_ms)),
+        ])
+    }
+    let until = pi.text(args, "wait", default_until)
+    if until == "none" { return .Null }
+    if until == "quiet" {
+        return pi.obj([("until", .Str("quiet")), ("quietMs", pi.number(500)), ("timeoutMs", pi.number(timeout_ms))])
+    }
+    pi.obj([("until", .Str("exit")), ("timeoutMs", pi.number(timeout_ms))])
+}
+
+priv fn terminal_tool(mut worker: Worker, w: pi.things.World, mut db: pi.store.Store, mut terminals: pi.terminals.Host,
+    call: pi.harness.Call) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, pty.PtySys, std.os.Libc } fails { pi.core.Error }
+{
+    let verb = call.name[TERMINAL_PREFIX.len..call.name.len]
+    let session = worker.session.clone()
+    let principal = pi.obj([("kind", .Str("worker")), ("session", .Str(session.clone()))])
+    let ctx = pi.host.Context {
+        name: pi.terminals.TOOLS, identity: "", params: one("session", session), principal,
+    }
+    let args = call.args
+    let server_args = match verb {
+        "list" => pi.obj([]),
+        "open" => {
+            let desired = w.agents.desired(db, worker.agent, "${call.conversation}")?
+            let location = pi.field(desired, "location")
+            if location.is_null() {
+                fail invalid("terminals: this conversation works on no machine, so a terminal has nowhere to open")
+            }
+            let base = pi.text(location, "folder")
+            let requested = pi.text(args, "cwd")
+            let folder = if requested.is_empty() { base.clone() } else {
+                if requested.starts_with("~") { fail invalid("terminals: `cwd` from a home folder (~) is not known here: give it relative or full") }
+                if std.path.is_abs_in(std.path.host_flavor(), requested) { requested.clone() }
+                else { pi.env.join(base, requested) }
+            }
+            let placed = pi.obj([
+                ("machine", pi.field(location, "machine")),
+                ("folder", .Str(std.path.normalize_in(std.path.host_flavor(), folder))),
+            ])
+            let wait = terminal_wait(args, "quiet", 10)
+            let result = pi.obj([
+                ("key", .Str("${call.id}")), ("location", placed), ("wait", wait),
+            ])
+            if pi.has(args, "name") { result = pi.extend(move result, [("name", pi.field(args, "name"))]) }
+            if pi.has(args, "command") { result = pi.extend(move result, [("command", pi.field(args, "command"))]) }
+            result
+        }
+        "send" => {
+            let wait = terminal_wait(args, "quiet", 5)
+            pi.obj([
+                ("key", .Str("${call.id}")),
+                ("target", pi.obj([("kind", .Str("window")), ("window", pi.field(args, "window"))])),
+                ("keys", pi.field(args, "keys")), ("wait", wait),
+            ])
+        }
+        "read" => {
+            let wait = terminal_wait(args, "none", 10)
+            pi.obj([
+                ("target", pi.obj([("kind", .Str("window")), ("window", pi.field(args, "window"))])), ("wait", wait),
+            ])
+        }
+        "capture" => pi.obj([
+            ("target", pi.obj([("kind", .Str("window")), ("window", pi.field(args, "window"))])),
+            ("scrollback", pi.field(args, "scrollback")),
+        ]),
+        "close" => pi.obj([
+            ("key", .Str("${call.id}")),
+            ("target", pi.obj([("kind", .Str("window")), ("window", pi.field(args, "window"))])),
+        ]),
+        _ => fail invalid("Unknown terminal tool $verb")
+    }
+    pi.terminals.invoke(w, mut db, mut terminals, ctx, verb, server_args)?
+}
+
 priv fn execute(w: pi.things.World, mut db: pi.store.Store, session: str, call: pi.harness.Call)
     -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
 {
@@ -298,8 +387,8 @@ priv fn output(text: str, data: std.json.Value = .Null) -> pi.harness.ToolResult
     pi.harness.ToolResult { output: value, error: data.is_null() }
 }
 
-priv fn handle_call(mut worker: Worker, w: pi.things.World, mut db: pi.store.Store, call: pi.harness.Call, mut index: pi.search.Index)
-    -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+priv fn handle_call(mut worker: Worker, w: pi.things.World, mut db: pi.store.Store, mut terminals: pi.terminals.Host, call: pi.harness.Call, mut index: pi.search.Index)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, pty.PtySys, std.os.Libc } fails { pi.core.Error }
 {
     for group in management() {
         if !call.name.starts_with("${group.name}__") { continue }
@@ -312,6 +401,7 @@ priv fn handle_call(mut worker: Worker, w: pi.things.World, mut db: pi.store.Sto
         let method = if call.name.ends_with("__list") { "list" } else { "read" }
         return manual(worker.h.host, w, db, worker.session, method, call.args)?
     }
+    if call.name.starts_with(TERMINAL_PREFIX) { return terminal_tool(mut worker, w, mut db, mut terminals, call)? }
     if call.name == "pi__context__tools__search" { return history_search(mut index, worker, w, db, call)? }
     if call.name == "pi__context__tools__read" { return pi.transcript.history_read(worker.h.session, call.conversation, call.args)? }
     if call.name.starts_with(SUB_PREFIX) { return subagent_tool(mut worker, w, mut db, call)? }
@@ -324,8 +414,8 @@ priv fn handle_call(mut worker: Worker, w: pi.things.World, mut db: pi.store.Sto
     execute(w, mut db, worker.session, call)?
 }
 
-priv fn dispatch(mut worker: Worker, w: pi.things.World, mut db: pi.store.Store, mut shown: Vec<(str, str)>, mut index: pi.search.Index)
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+priv fn dispatch(mut worker: Worker, w: pi.things.World, mut db: pi.store.Store, mut terminals: pi.terminals.Host, mut shown: Vec<(str, str)>, mut index: pi.search.Index)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, pty.PtySys, std.os.Libc } fails { pi.core.Error }
 {
     for call in worker.h.calls() {
         if call.name.starts_with(WIDGET_PREFIX) || broker_tool(call.name) || typed_call(call.name) || !worker.h.permits(call.id)? { continue }
@@ -343,7 +433,7 @@ priv fn dispatch(mut worker: Worker, w: pi.things.World, mut db: pi.store.Store,
             let _ = worker.h.complete(call.id, result)?
             continue
         }
-        let result = match try handle_call(mut worker, w, mut db, call, mut index) {
+        let result = match try handle_call(mut worker, w, mut db, mut terminals, call, mut index) {
             .Ok(value) => {
                 if value.is_null() && call.name.starts_with(SUB_PREFIX) { continue }
                 if call.name == "${WORKSPACE_TOOLS}open" { shown.push((worker.session.clone(), pi.text(call.args, "thing"))) }

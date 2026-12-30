@@ -1,0 +1,372 @@
+// Roam's terminal objects: a session's Terminals for people and its TerminalTools for its own worker.
+namespace pi.terminals
+
+pub const NAME: str = "pi.terminals.terminals"
+pub const TOOLS: str = "pi.terminals.terminal-tools"
+priv const MAX_AGENT_TERMINALS: u64 = 8
+
+priv fn invalid(message: str) -> pi.core.Error { pi.host.error("invalid/args", message) }
+priv fn denied() -> pi.core.Error { pi.host.error("forbidden", "terminals: no access to this machine") }
+priv fn one(k: str, v: str) -> std.json.Value { pi.obj([(k.clone(), .Str(v.clone()))]) }
+
+priv fn waiting(_ctx: pi.host.Context) -> pi.host.Decision {
+    .Wait(pi.host.error("unavailable", "Waiting for terminals access"))
+}
+
+pub fn providers() -> Vec<pi.host.Provider> fails { pi.core.Error } {
+    let result = Vec.new<pi.host.Provider>()
+    for name in [NAME, TOOLS] {
+        result.push(pi.host.Provider {
+            plugin: "pi.terminals", revision: "1", history: pi.contract.history(contract(name)?), admit: .Some(waiting),
+        })
+    }
+    result
+}
+
+pub fn decide(w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context) -> pi.host.Decision fails { pi.core.Error } {
+    let session = pi.text(ctx.params, "session")
+    let p = ctx.principal
+    let kind = pi.text(p, "kind")
+    if ctx.name == TOOLS {
+        if kind == "worker" && pi.text(p, "session") == session { return .Allow { ticks: [], data: pi.obj([]) } }
+        return .Deny("denied")
+    }
+    if ctx.name != NAME { return .Deny("denied") }
+    if kind == "server" { return .Allow { ticks: [], data: pi.obj([]) } }
+    if kind == "person" {
+        if w.person(db, pi.text(p, "person"))?.is_null() { return .Deny("denied") }
+        if w.role(db, p, session)? > 0 { return .Allow { ticks: [], data: pi.obj([]) } }
+        return .Deny("denied")
+    }
+    if (kind == "agent" || kind == "worker") && pi.text(p, "session") == session {
+        let row = w.place(db, session)?
+        if !row.is_null() && pi.text(row, "kind") == pi.things.SESSION && pi.count(row, "archivedAt") == 0 {
+            return .Allow { ticks: [], data: pi.obj([]) }
+        }
+    }
+    .Deny("denied")
+}
+
+priv fn caller(p: std.json.Value, session: str) -> std.json.Value {
+    match pi.text(p, "kind") {
+        "person" => pi.obj([("kind", .Str("person")), ("person", pi.field(p, "person"))])
+        "agent" | "worker" => pi.obj([("kind", .Str("agent")), ("session", .Str(session.clone()))])
+        _ => pi.obj([("kind", .Str("server"))])
+    }
+}
+
+priv fn machine_mode(w: pi.things.World, db: pi.store.Store, session: str, p: std.json.Value, machine: str)
+    -> str fails { pi.core.Error }
+{
+    if machine.is_empty() || machine != w.fixed(db, w.root, pi.things.DEVICE)? { return "none" }
+    let kind = pi.text(p, "kind")
+    if kind == "server" { return "use" }
+    if kind == "person" {
+        let a = w.answer(db, p, session, machine)?
+        if a.ticks.contains("use") { return "use" }
+        if a.ticks.contains("read") { return "read" }
+        return "none"
+    }
+    let a = w.answer(db, pi.things.agent(session), session, machine)?
+    if a.ticks.contains("work") { return "use" }
+    if a.ticks.contains("read") { return "read" }
+    "none"
+}
+
+priv fn check_use(w: pi.things.World, db: pi.store.Store, session: str, p: std.json.Value, machine: str) fails { pi.core.Error } {
+    if machine_mode(w, db, session, p, machine)? != "use" { fail denied() }
+}
+
+priv fn check_read(w: pi.things.World, db: pi.store.Store, session: str, p: std.json.Value, machine: str) fails { pi.core.Error } {
+    if machine_mode(w, db, session, p, machine)? == "none" { fail denied() }
+}
+
+priv fn find_row(mut db: pi.store.Store, session: str, terminal: str) -> std.json.Value
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let .Some(row) = row(mut db, session, terminal)? else { fail invalid("terminals: no such terminal") }
+    row
+}
+
+priv fn find_target(mut db: pi.store.Store, session: str, target: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    if pi.text(target, "kind") == "terminal" {
+        return find_row(mut db, session, pi.text(target, "terminal"))?
+    }
+    let window = pi.field(target, "window")
+    for item in rows(mut db, session)? {
+        if window.as_i64() is .Some(n) {
+            if pi.count(item, "number") == n.to_u64() { return item.clone() }
+        } else if pi.text(item, "name") == pi.text(target, "window") { return item.clone() }
+    }
+    fail invalid("terminals: no such window")
+}
+
+pub fn initial(host: Host, mut db: pi.store.Store, ctx: pi.host.Context) -> std.json.Value
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    if ctx.name == TOOLS { return pi.obj([]) }
+    let session = pi.text(ctx.params, "session")
+    let list = Vec.new<std.json.Value>()
+    let screens = Vec.new<std.json.Value>()
+    for item in rows(mut db, session)? {
+        let id = pi.text(item, "terminal")
+        let row = pi.obj([
+            ("terminal", .Str(id.clone())), ("number", pi.field(item, "number")), ("name", pi.field(item, "name")),
+            ("location", pi.field(item, "location")), ("opener", pi.field(item, "opener")),
+            ("openedAt", pi.field(item, "openedAt")), ("run", pi.field(item, "run")),
+        ])
+        list.push(move row)
+        screens.push(pi.obj([
+            ("terminal", .Str(id.clone())), ("title", .Str(host.title(id))),
+            ("reachable", .Bool(host.running(id))), ("outputAt", pi.number(host.output_at(id))),
+        ]))
+    }
+    pi.obj([
+        ("terminals", pi.obj([("rows", pi.array(move list)), ("moreAfter", .Bool(false))])),
+        ("screens", pi.obj([("rows", pi.array(move screens)), ("moreAfter", .Bool(false))])),
+    ])
+}
+
+priv fn window_row(host: Host, row: std.json.Value) -> std.json.Value {
+    let id = pi.text(row, "terminal")
+    let running = host.running(id)
+    let result = pi.obj([
+        ("window", pi.field(row, "number")), ("terminal", .Str(id.clone())), ("running", .Bool(running)),
+    ])
+    if !running {
+        if host.exit_code(id) is .Some(code) { return pi.extend(move result, [("exitCode", pi.number(code))]) }
+        let stored = pi.field(pi.field(row, "run"), "exitCode")
+        if !stored.is_null() { result = pi.extend(move result, [("exitCode", stored)]) }
+    }
+    result
+}
+
+priv fn read_result(mut host: Host, mut db: pi.store.Store, session: str, row: std.json.Value, from: u64,
+    wait: std.json.Value) -> std.json.Value needs { std.sys.Fs, pty.PtySys, std.os.Libc, std.sys.Clock } fails { pi.core.Error }
+{
+    let id = pi.text(row, "terminal")
+    if !host.has(id) { fail invalid("terminals: no such terminal") }
+    let waited = if wait.is_null() { "" } else { host.wait(id, from, wait)? }
+    let (output, screen, skipped, end) = host.since(id, from)
+    set_read_at(mut db, session, id, end)?
+    let result = window_row(host, row)
+    result = pi.extend(move result, [
+        ("output", .Str(output)), ("screen", .Bool(screen)), ("skipped", pi.number(skipped)),
+    ])
+    if !waited.is_empty() { result = pi.extend(move result, [("waited", .Str(waited))]) }
+    result
+}
+
+priv fn spawn_row(w: pi.things.World, mut db: pi.store.Store, mut host: Host, session: str, location: std.json.Value,
+    name: str, opener: std.json.Value, cols: u64, rows_count: u64, scheme: str) -> (str, std.json.Value)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, pty.PtySys, std.os.Libc } fails { pi.core.Error }
+{
+    let id = pi.uuid()?
+    let row = insert(mut db, session, id, name, location, opener, pi.now())?
+    match try host.open(id, session, pi.count(row, "number"), name, location, opener, pi.count(row, "openedAt"), cols, rows_count, scheme) {
+        .Err(why) => {
+            remove(mut db, session, id)?
+            fail why
+        }
+        .Ok(_) => ()
+    }
+    (id, row)
+}
+
+pub fn invoke(w: pi.things.World, mut db: pi.store.Store, mut host: Host, ctx: pi.host.Context, method: str,
+    args: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, pty.PtySys, std.os.Libc } fails { pi.core.Error }
+{
+    let c = contract(ctx.name)?
+    let .Some(i) = c.find(method) else { fail invalid("terminals: unknown method") }
+    if !c.members[i].accepts(args) { fail invalid("terminals: invalid $method arguments") }
+    let session = pi.text(ctx.params, "session")
+    let principal = ctx.principal
+    if ctx.name == NAME {
+        let caller_shape = caller(principal, session)
+        match method {
+            "open" => {
+                let at = pi.field(args, "at")
+                let machine = pi.text(at, "machine")
+                check_use(w, db, session, principal, machine)?
+                let folder = pi.text(at, "folder")
+                let chosen = if folder.is_empty() {
+                    if !w.user_home.is_empty() { w.user_home.clone() } else { pi.env.home() }
+                } else { folder.clone() }
+                if !std.path.is_abs_in(std.path.host_flavor(), chosen) { fail invalid("terminals: expected an absolute folder") }
+                let real = match try std.sys.Fs.resolve(chosen) {
+                    .Ok(value) => value
+                    .Err(_) => fail invalid("terminals: folder does not exist")
+                }
+                let location = pi.obj([("machine", .Str(machine.clone())), ("folder", .Str(real))])
+                let size = pi.field(args, "size")
+                let name = pi.text(args, "name", "")
+                let scheme = pi.text(args, "scheme", "dark")
+                let (id, _) = spawn_row(w, mut db, mut host, session, location, name, caller_shape,
+                    pi.count(size, "cols"), pi.count(size, "rows"), scheme)?
+                one("terminal", id)
+            }
+            "attach" => {
+                let row = find_row(mut db, session, pi.text(args, "terminal"))?
+                check_read(w, db, session, principal, pi.text(pi.field(row, "location"), "machine"))?
+                fail pi.host.error("forbidden", "Terminals attach needs a signed-in host")
+            }
+            "close" => {
+                let id = pi.text(args, "terminal")
+                let row = find_row(mut db, session, id)?
+                check_use(w, db, session, principal, pi.text(pi.field(row, "location"), "machine"))?
+                let _ = host.close_terminal(id)
+                remove(mut db, session, id)?
+                pi.obj([("kind", .Str("closed"))])
+            }
+            "rename" => {
+                let id = pi.text(args, "terminal")
+                let row = find_row(mut db, session, id)?
+                check_use(w, db, session, principal, pi.text(pi.field(row, "location"), "machine"))?
+                rename(mut db, session, id, pi.text(args, "name"))?
+                .Null
+            }
+            "resize" => {
+                let id = pi.text(args, "terminal")
+                let row = find_row(mut db, session, id)?
+                check_use(w, db, session, principal, pi.text(pi.field(row, "location"), "machine"))?
+                host.resize(id, pi.count(args, "cols"), pi.count(args, "rows"))?
+                .Null
+            }
+            "theme" => {
+                let id = pi.text(args, "terminal")
+                let row = find_row(mut db, session, id)?
+                check_use(w, db, session, principal, pi.text(pi.field(row, "location"), "machine"))?
+                .Null
+            }
+            _ => fail invalid("terminals: unknown method")
+        }
+    } else {
+        let agent = pi.things.agent(session)
+        match method {
+            "list" => {
+                let windows = Vec.new<std.json.Value>()
+                for row in rows(mut db, session)? {
+                    let item = window_row(host, row)
+                    let opener = pi.field(row, "opener")
+                    let who = if pi.text(opener, "kind") == "agent" { "agent" } else { "person" }
+                    item = pi.extend(move item, [
+                        ("name", pi.field(row, "name")), ("location", pi.field(row, "location")),
+                        ("opener", .Str(who)),
+                    ])
+                    windows.push(move item)
+                }
+                pi.obj([("windows", pi.array(move windows))])
+            }
+            "open" => {
+                let call_key = pi.text(args, "key")
+                let begun = begin_call(mut db, session, call_key, pi.now())?
+                let done = if pi.text(begun, "kind") == "done" {
+                    pi.field(begun, "result")
+                } else {
+                    if pi.text(begun, "kind") == "begun" { fail pi.host.error("unavailable", "terminals: call is still running") }
+                    let location = pi.field(args, "location")
+                    let machine = pi.text(location, "machine")
+                    if machine != w.fixed(db, w.root, pi.things.DEVICE)? { fail invalid("terminals: no conversation of this session works on that machine") }
+                    let a = w.answer(db, agent, session, machine)?
+                    if !a.ticks.contains("work") { fail denied() }
+                    let theirs = 0u64
+                    for item in rows(mut db, session)? {
+                        if pi.text(pi.field(item, "opener"), "kind") == "agent" && host.running(pi.text(item, "terminal")) { theirs += 1 }
+                    }
+                    if theirs >= MAX_AGENT_TERMINALS { fail invalid("terminals: the agents have 8 terminals running in this session already: close one first") }
+                    let folder = pi.text(location, "folder")
+                    if !std.path.is_abs_in(std.path.host_flavor(), folder) { fail invalid("terminals: expected an absolute folder") }
+                    let real = match try std.sys.Fs.resolve(folder) {
+                        .Ok(value) => value
+                        .Err(_) => fail invalid("terminals: folder does not exist")
+                    }
+                    let placed = pi.obj([("machine", .Str(machine.clone())), ("folder", .Str(real))])
+                    let (id, _) = spawn_row(w, mut db, mut host, session, placed, pi.text(args, "name", ""),
+                        pi.obj([("kind", .Str("agent")), ("session", .Str(session.clone()))]), 120, 40, "dark")?
+                    let result = pi.obj([("kind", .Str("opened")), ("terminal", .Str(id.clone()))])
+                    if pi.has(args, "command") && !pi.text(args, "command").is_empty() {
+                        host.shell_ready(id)
+                        host.type_keys(id, ["${pi.text(args, "command")}", "Enter"])?
+                    }
+                    end_call(mut db, session, call_key, result)?
+                    result
+                }
+                let id = pi.text(done, "terminal")
+                let from = if pi.text(done, "kind") == "sent" { pi.count(done, "from") } else { 0u64 }
+                let row = find_row(mut db, session, id)?
+                read_result(mut host, mut db, session, row, from, pi.field(args, "wait"))?
+            }
+            "send" => {
+                let row = find_target(mut db, session, pi.field(args, "target"))?
+                let id = pi.text(row, "terminal")
+                check_use(w, db, session, agent, pi.text(pi.field(row, "location"), "machine"))?
+                let call_key = pi.text(args, "key")
+                let begun = begin_call(mut db, session, call_key, pi.now())?
+                let done = if pi.text(begun, "kind") == "done" {
+                    pi.field(begun, "result")
+                } else {
+                    if pi.text(begun, "kind") == "begun" { fail pi.host.error("unavailable", "terminals: call is still running") }
+                    if !host.running(id) { fail invalid("terminals: the program in this window has ended") }
+                    let sent_at = pi.count(row, "readAt")
+                    host.type_keys(id, pi.string_list(pi.field(args, "keys")))?
+                    let result = pi.obj([
+                        ("kind", .Str("sent")), ("terminal", .Str(id.clone())), ("from", pi.number(sent_at)),
+                    ])
+                    end_call(mut db, session, call_key, result)?
+                    result
+                }
+                let from = if pi.has(args, "from") && !pi.field(args, "from").is_null() {
+                    pi.count(args, "from")
+                } else if pi.text(done, "kind") == "sent" { pi.count(done, "from") } else { pi.count(row, "readAt") }
+                let current = find_row(mut db, session, pi.text(done, "terminal"))?
+                read_result(mut host, mut db, session, current, from, pi.field(args, "wait"))?
+            }
+            "read" => {
+                let row = find_target(mut db, session, pi.field(args, "target"))?
+                check_use(w, db, session, agent, pi.text(pi.field(row, "location"), "machine"))?
+                let from = if pi.has(args, "from") && !pi.field(args, "from").is_null() {
+                    pi.count(args, "from")
+                } else { pi.count(row, "readAt") }
+                read_result(mut host, mut db, session, row, from, pi.field(args, "wait"))?
+            }
+            "cursor" => {
+                let row = find_target(mut db, session, pi.field(args, "target"))?
+                check_use(w, db, session, agent, pi.text(pi.field(row, "location"), "machine"))?
+                pi.obj([
+                    ("terminal", pi.field(row, "terminal")), ("offset", pi.field(row, "readAt")),
+                ])
+            }
+            "capture" => {
+                let row = find_target(mut db, session, pi.field(args, "target"))?
+                check_use(w, db, session, agent, pi.text(pi.field(row, "location"), "machine"))?
+                let id = pi.text(row, "terminal")
+                let result = window_row(host, row)
+                pi.extend(move result, [("output", .Str(host.capture(id, pi.count(args, "scrollback", 0))))])
+            }
+            "close" => {
+                let call_key = pi.text(args, "key")
+                let begun = begin_call(mut db, session, call_key, pi.now())?
+                if pi.text(begun, "kind") == "done" {
+                    let result = pi.field(begun, "result")
+                    return pi.obj([("window", pi.field(result, "window")), ("terminal", pi.field(result, "terminal"))])
+                }
+                if pi.text(begun, "kind") == "begun" { fail pi.host.error("unavailable", "terminals: call is still running") }
+                let row = find_target(mut db, session, pi.field(args, "target"))?
+                let id = pi.text(row, "terminal")
+                check_use(w, db, session, agent, pi.text(pi.field(row, "location"), "machine"))?
+                let number = pi.count(row, "number")
+                let _ = host.close_terminal(id)
+                remove(mut db, session, id)?
+                let result = pi.obj([
+                    ("kind", .Str("closed")), ("window", pi.number(number)), ("terminal", .Str(id)),
+                ])
+                end_call(mut db, session, call_key, result)?
+                pi.obj([("window", pi.number(number)), ("terminal", pi.field(result, "terminal"))])
+            }
+            _ => fail invalid("terminals: unknown method")
+        }
+    }
+}

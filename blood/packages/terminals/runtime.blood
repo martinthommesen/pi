@@ -1,0 +1,291 @@
+// Local terminal programs kept in this process: pty, VT screen and output ring per window.
+namespace pi.terminals
+
+pub const OUTPUT_CHARS: u64 = 16384
+pub const MAX_CAPTURE_SCROLLBACK: u64 = 5000
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000000).to_u64() }
+
+priv fn now_ns() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64() }
+
+priv linear struct Terminal {
+    id: str,
+    session: str,
+    number: u64,
+    name: str,
+    location: std.json.Value,
+    opener: std.json.Value,
+    opened_at: u64,
+    child: pty.Pty,
+    screen: vt.Terminal,
+    ring: Ring,
+    ended: bool = false,
+    ended_at: u64 = 0,
+    exit_code: Option<u64> = .None,
+    output_at: u64 = 0,
+    last_output_ns: u64 = 0,
+}
+
+pub linear struct Host {
+    priv terminals: Vec<Terminal> = Vec.new<Terminal>(),
+}
+
+pub fn Host.new() -> Host { Host {} }
+
+pub fn Host.close(move h: Host) needs { pty.PtySys, std.os.Libc } {
+    let Host { terminals, .. } = move h
+    Vec.drain_with<Terminal>(move terminals) { move t =>
+        let Terminal { child, .. } = move t
+        let _ = child.kill_and_close()
+    }
+}
+
+priv fn shell() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.os.target() is .Windows {
+        for name in ["pwsh.exe", "powershell.exe"] {
+            if std.sys.which(name, .BinaryOnly) is .Some(path) { return [path] }
+        }
+        return [std.sys.Env.var("ComSpec") ?? "cmd.exe"]
+    }
+    let configured = std.sys.Env.var("SHELL") ?? "/bin/sh"
+    [if configured.is_empty() { "/bin/sh" } else { configured.clone() }, "-l"]
+}
+
+pub fn Host.open(mut h: Host, id: str, session: str, number: u64, name: str, location: std.json.Value,
+    opener: std.json.Value, opened_at: u64, cols: u64, rows: u64, scheme: str)
+    needs { std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } fails { pi.core.Error }
+{
+    let folder = pi.text(location, "folder")
+    let st = match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(folder)) {
+        .Ok(s) => s
+        .Err(_) => fail pi.host.error("invalid/args", "terminals: folder does not exist")
+    }
+    if st.kind != .Dir { fail pi.host.error("invalid/args", "terminals: folder is not a directory") }
+    let argv = shell()
+    let env = Vec.new<(str, str)>()
+    env.push(("TERM", "xterm-256color"))
+    env.push(("COLORTERM", "truecolor"))
+    env.push(("COLORFGBG", if scheme == "light" { "0;15" } else { "15;0" }))
+    let options = pty.SpawnOptions {
+        cwd: folder, env: .Overlay { set: env, unset: [] }, size: pty.WinSize.new(rows.to_u16(), cols.to_u16()),
+        raw_win_args: .None,
+    }
+    let child = match try pty.Pty.spawn(argv[0], argv.view_of()[1..argv.len()], options) {
+        .Ok(c) => move c
+        .Err(e) => fail pi.host.error("unavailable", "terminals: cannot start shell: ${e.kind.message()}")
+    }
+    let screen = vt.Terminal.new(rows, cols)
+    h.terminals.push_linear(Terminal {
+        id: id.clone(), session: session.clone(), number, name: name.clone(), location: location.clone(),
+        opener: opener.clone(), opened_at, child: move child, screen,
+        ring: Ring {}, output_at: opened_at,
+    })
+}
+
+priv fn index(h: Host, id: str) -> Option<u64> {
+    for i in 0..h.terminals.len_linear() { if h.terminals[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn Host.has(h: Host, id: str) -> bool { index(h, id).is_some() }
+
+pub fn Host.running(h: Host, id: str) -> bool {
+    let .Some(i) = index(h, id) else { return false }
+    !h.terminals[i].ended
+}
+
+pub fn Host.exit_code(h: Host, id: str) -> Option<u64> {
+    let .Some(i) = index(h, id) else { return .None }
+    h.terminals[i].exit_code
+}
+
+pub fn Host.title(h: Host, id: str) -> str {
+    let .Some(i) = index(h, id) else { return "" }
+    h.terminals[i].screen.title()
+}
+
+pub fn Host.output_at(h: Host, id: str) -> u64 {
+    let .Some(i) = index(h, id) else { return 0 }
+    h.terminals[i].output_at
+}
+
+pub fn Host.session_of(h: Host, id: str) -> str {
+    let .Some(i) = index(h, id) else { return "" }
+    h.terminals[i].session.clone()
+}
+
+pub fn Host.count(h: Host) -> u64 { h.terminals.len_linear() }
+
+pub fn Host.poll(mut h: Host, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
+    for i in 0..h.terminals.len_linear() { pump(mut h.terminals[i], now) }
+}
+
+priv fn pump(mut t: Terminal, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
+    let data = std.bytes.Bytes.new()
+    match try t.child.read_within(mut data, std.time.Duration { ns: 0 }) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+    if !data.is_empty() {
+        let bytes = data.view_of()
+        t.screen.feed(bytes)
+        t.ring.append(bytes)
+        let ns = now_ns()
+        if ns - t.last_output_ns >= 1000000000 {
+            t.output_at = now
+            t.last_output_ns = ns
+        }
+    }
+    if !t.ended {
+        if t.child.try_wait() is .Some(status) {
+            t.ended = true
+            t.ended_at = now
+            if status.code() is .Some(code) { t.exit_code = .Some(code.to_u64()) }
+        }
+    }
+}
+
+pub fn Host.write(mut h: Host, id: str, bytes: [u8]) needs { pty.PtySys, std.os.Libc } fails { pi.core.Error } {
+    let .Some(i) = index(h, id) else { fail pi.host.error("invalid/args", "terminals: no such window") }
+    if h.terminals[i].ended { fail pi.host.error("invalid/args", "terminals: the program in this window has ended") }
+    match try h.terminals[i].child.write_all(bytes) {
+        .Ok(_) => ()
+        .Err(e) => fail pi.host.error("unavailable", "terminals: cannot write: ${e.kind.message()}")
+    }
+}
+
+pub fn Host.resize(mut h: Host, id: str, cols: u64, rows: u64) needs { pty.PtySys, std.os.Libc } fails { pi.core.Error } {
+    let .Some(i) = index(h, id) else { fail pi.host.error("invalid/args", "terminals: no such window") }
+    match try h.terminals[i].child.resize(pty.WinSize.new(rows.to_u16(), cols.to_u16())) {
+        .Ok(_) => ()
+        .Err(e) => fail pi.host.error("unavailable", "terminals: cannot resize: ${e.kind.message()}")
+    }
+    h.terminals[i].screen.resize(rows, cols)
+}
+
+pub fn Host.close_terminal(mut h: Host, id: str) -> bool needs { pty.PtySys, std.os.Libc } {
+    let .Some(i) = index(h, id) else { return false }
+    if move h.terminals.try_remove(i) is .Some(t) {
+        let Terminal { child, .. } = move t
+        let _ = child.kill_and_close()
+        return true
+    }
+    false
+}
+
+pub fn Host.type_keys(mut h: Host, id: str, keys: Vec<str>) needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { pi.core.Error } {
+    let .Some(i) = index(h, id) else { fail pi.host.error("invalid/args", "terminals: no such window") }
+    if h.terminals[i].ended { fail pi.host.error("invalid/args", "terminals: the program in this window has ended") }
+    let pending = std.bytes.Bytes.new()
+    for at in 0..keys.len() {
+        let key = keys[at]
+        if tmux_key(key) is .Some(event) {
+            let encoded = h.terminals[i].screen.encode_key(event, .Both)
+            pending.push_bytes(encoded.view_of())
+            if encoded.len() == 1 && encoded.byte(0) == 27 && at + 1 < keys.len() {
+                if (try h.terminals[i].child.write_all(pending.view_of())).is_err() { fail pi.host.error("unavailable", "terminals: cannot write") }
+                pending.clear()
+                std.sys.Clock.sleep(std.time.millis(100))
+            }
+        } else {
+            pending.push_str(key)
+        }
+    }
+    if !pending.is_empty() {
+        if (try h.terminals[i].child.write_all(pending.view_of())).is_err() { fail pi.host.error("unavailable", "terminals: cannot write") }
+    }
+}
+
+pub fn Host.capture(h: Host, id: str, scrollback: u64) -> str {
+    let .Some(i) = index(h, id) else { return "" }
+    let limit = pi.min(scrollback, MAX_CAPTURE_SCROLLBACK)
+    let text = h.terminals[i].screen.format_plain(limit)
+    let lines = text.split("\n")
+    let keep = lines.len()
+    while keep > 0 && lines[keep - 1].trim().is_empty() { keep -= 1 }
+    let kept = if keep < lines.len() { lines.slice(0, keep) } else { lines }
+    std.text.join(kept, "\n")
+}
+
+/// The plain output from `from`, whether the screen is a full-screen program, skipped bytes, and the end offset.
+pub fn Host.since(h: Host, id: str, from: u64) -> (str, bool, u64, u64) {
+    let .Some(i) = index(h, id) else { return ("", false, 0, 0) }
+    let t = h.terminals[i]
+    let (bytes, skipped) = t.ring.since(from)
+    let plain = plain_text(std.text.from_utf8_lossy(bytes.view_of()))
+    let screen = !t.ended && t.screen.is_alt_screen()
+    let output = if screen { capture(h, id, 0) } else {
+        let text = plain.clone()
+        if text.len > OUTPUT_CHARS { text[text.len - OUTPUT_CHARS..text.len].clone() } else { text }
+    }
+    (output, screen, skipped, t.ring.end)
+}
+
+pub fn Host.wait(mut h: Host, id: str, from: u64, wait: std.json.Value) -> str
+    needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { pi.core.Error }
+{
+    let until = pi.text(wait, "until")
+    let timeout = pi.count(wait, "timeoutMs", 10000)
+    let quiet_ms = pi.count(wait, "quietMs", 500)
+    let pattern: Option<regex.Matcher> = if until == "match" {
+        let source = pi.text(wait, "pattern")
+        let prefix = if pi.flag(wait, "ignoreCase") { "(?i)" } else { "" }
+        match try regex.Matcher.compile("$prefix$source", budget: .Runtime) {
+            .Ok(re) => Option.Some(re)
+            .Err(_) => fail pi.host.error("invalid/args", "terminals: invalid match pattern")
+        }
+    } else { Option.None }
+    let start = now_ms()
+    let deadline = start + timeout
+    let quiet_from = start
+    let last_end = u64.MAX
+    loop {
+        let now = now_ms()
+        h.poll(now)
+        let .Some(i) = index(h, id) else { return "closed" }
+        let t = h.terminals[i]
+        if until == "exit" && t.ended { return "exit" }
+        if t.ended {
+            if pattern is .Some(re) {
+                let (bytes, _) = t.ring.since(from)
+                let text = plain_text(std.text.from_utf8_lossy(bytes.view_of()))
+                if regex.is_match(re, text) { return "match" }
+            }
+            return "exit"
+        }
+        if pattern is .Some(re) {
+            let (bytes, _) = t.ring.since(pi.max(from, if t.ring.end > 65536 { t.ring.end - 65536 } else { 0u64 }))
+            let text = plain_text(std.text.from_utf8_lossy(bytes.view_of()))
+            if regex.is_match(re, text) { return "match" }
+        } else if until == "quiet" {
+            if t.ring.end != last_end {
+                last_end = t.ring.end
+                quiet_from = now
+            }
+            if now - quiet_from >= quiet_ms { return "quiet" }
+        }
+        if now >= deadline { return "timeout" }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+/// Wait until the shell prints its first output and settles, or five seconds pass.
+pub fn Host.shell_ready(mut h: Host, id: str) needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
+    let start = now_ms()
+    let deadline = start + 5000
+    let seen = false
+    let quiet_from = start
+    loop {
+        let now = now_ms()
+        h.poll(now)
+        let .Some(i) = index(h, id) else { return }
+        let t = h.terminals[i]
+        if t.ended { return }
+        if t.ring.end > 0 {
+            if !seen { seen = true; quiet_from = now }
+            if now - quiet_from >= 150 { return }
+        }
+        if now >= deadline { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}

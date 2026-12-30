@@ -1,0 +1,117 @@
+// Raw terminal output as plain text: escape sequences removed, carriage returns and backspaces applied.
+namespace pi.terminals
+
+priv fn erase_line(mut line: Vec<u32>, column: u64, params: str) {
+    if params.is_empty() || params == "0" {
+        if line.len() > column { line = line.slice(0, column) }
+    } else if params == "1" {
+        for at in 0..pi.min(column, line.len()) { line[at] = 32u32 }
+    } else if params == "2" {
+        line.clear()
+        for _ in 0..column { line.push(32u32) }
+    }
+}
+
+priv fn sequence(chars: Vec<u32>, index: u64, kind: u32) -> (u64, u32, str) {
+    if kind == 91u32 {
+        let params = ""
+        let at = index + 1
+        while at < chars.len() {
+            let code = chars[at]
+            if code >= 64u32 && code <= 126u32 { return (at, code, params) }
+            std.text.push_scalar(mut params, code)
+            at += 1
+        }
+        return (if chars.is_empty() { 0 } else { chars.len() - 1 }, 0u32, "")
+    }
+    let at = index + 1
+    while at < chars.len() {
+        let code = chars[at]
+        if code == 156u32 || (kind == 93u32 && code == 7u32) { return (at, 0u32, "") }
+        if code == 27u32 && at + 1 < chars.len() && chars[at + 1] == 92u32 { return (at + 1, 0u32, "") }
+        at += 1
+    }
+    (if chars.is_empty() { 0 } else { chars.len() - 1 }, 0u32, "")
+}
+
+priv fn skip_escape(chars: Vec<u32>, index: u64) -> (u64, u32, str) {
+    if index + 1 >= chars.len() { return (index, 0u32, "") }
+    let kind = chars[index + 1]
+    if kind == 91u32 || kind == 93u32 || kind == 80u32 || kind == 88u32 || kind == 94u32 || kind == 95u32 {
+        return sequence(chars, index + 1, kind)
+    }
+    let at = index + 1
+    while at < chars.len() {
+        let code = chars[at]
+        if code < 0x20u32 || code > 0x2fu32 { break }
+        at += 1
+    }
+    (pi.min(at, chars.len() - 1), 0u32, "")
+}
+
+priv fn line_text(line: Vec<u32>, trim: bool) -> str {
+    let out = ""
+    for code in line {
+        if code != 0u32 { std.text.push_scalar(mut out, code) }
+    }
+    if !trim { return out }
+    while !out.is_empty() {
+        let last = out.byte(out.len - 1)
+        if last == 32 || last == 9 || last == 13 || last == 11 || last == 12 { out = out[0..out.len - 1].clone() } else { break }
+    }
+    out
+}
+
+/// `input` as plain text: escape sequences removed, each finished line's trailing spaces trimmed.
+pub fn plain_text(input: str) -> str {
+    let chars = Vec.new<u32>()
+    let at = 0u64
+    while at < input.len {
+        chars.push(std.text.scalar_at(input, at))
+        at += std.text.scalar_len(input.byte(at))
+    }
+    let lines = Vec.new<str>()
+    let line = Vec.new<u32>()
+    let column = 0u64
+    let index = 0u64
+    while index < chars.len() {
+        let code = chars[index]
+        if code == 27u32 {
+            let (last, final_code, params) = skip_escape(chars, index)
+            if final_code == 75u32 { erase_line(mut line, column, params) }
+            index = last + 1
+            continue
+        }
+        if code == 10u32 {
+            lines.push(line_text(line, true))
+            line.clear()
+            column = 0
+            index += 1
+            continue
+        }
+        if code == 13u32 { column = 0; index += 1; continue }
+        if code == 8u32 { if column > 0 { column -= 1 }; index += 1; continue }
+        if code == 155u32 || code == 157u32 || code == 144u32 || code == 152u32 || code == 158u32 || code == 159u32 {
+            let kind = match code {
+                155u32 => 91u32
+                157u32 => 93u32
+                144u32 => 80u32
+                152u32 => 88u32
+                158u32 => 94u32
+                _ => 95u32
+            }
+            let (last, final_code, params) = sequence(chars, index, kind)
+            if final_code == 75u32 { erase_line(mut line, column, params) }
+            index = last + 1
+            continue
+        }
+        if code == 9u32 || (code >= 0x20u32 && code != 0x7fu32 && (code < 0x80u32 || code >= 0xa0u32)) {
+            if line.len() < column { line.append_cloned(Vec.filled<u32>(column - line.len(), 0u32)) }
+            if column < line.len() { line[column] = code } else { line.push(code) }
+            column += 1
+        }
+        index += 1
+    }
+    lines.push(line_text(line, false))
+    std.text.join(lines, "\n")
+}

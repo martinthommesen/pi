@@ -18,6 +18,7 @@ priv fn refresh(mut s: Server) needs { std.sys.Fs } fails { pi.core.Error } {
             else if pi.worker.search_object(ctx.name) { pi.worker.admit_search(s.world, s.db, ctx)? }
             else if pi.worker.prompt_object(ctx.name) { pi.worker.admit_prompt(s.world, s.db, ctx)? }
             else if pi.sessions.serves(ctx.name) { pi.sessions.decide(s.world, s.db, ctx)? }
+            else if ctx.name == pi.terminals.NAME || ctx.name == pi.terminals.TOOLS { pi.terminals.decide(s.world, s.db, ctx)? }
             else { s.world.decide(s.db, ctx)? }
         s.host.decide(pending.reference, move decision)?
     }

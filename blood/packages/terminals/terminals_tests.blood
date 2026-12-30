@@ -1,0 +1,171 @@
+namespace pi.terminals
+
+priv fn cleanup(path: str) needs { std.sys.Fs } { if (try std.sys.Fs.remove_tree(path)).is_err() { assert false } }
+
+test "contract declarations match Roam v1 fingerprints" {
+    assert contract("pi.terminals.terminals")?.fingerprint == "c80403a6f00180c1"
+    assert contract("pi.terminals.terminal-tools")?.fingerprint == "bca4cea3a5789df6"
+}
+
+test "plain output removes escapes and applies carriage returns, backspaces and erase line" {
+    assert plain_text("one\x1b[31m red\x1b[0m\r\n\x1b[2Ktwo  ") == "one red\ntwo  "
+    assert plain_text("abc\rX") == "Xbc"
+    assert plain_text("ab\x08C") == "aC"
+    assert plain_text("hello\x1b[2K\rnew") == "new  "
+    assert plain_text("a\x07b") == "ab"
+}
+
+test "tmux keys encode in terminal modes" {
+    let screen = vt.Terminal.new(24, 80)
+    let ctrl = screen.encode_key(tmux_key("C-c") ?? vt.KeyEvent { key: .Char(0u32) }, .Both)
+    assert ctrl.len() == 1 && ctrl.byte(0) == 3
+    let enter = screen.encode_key(tmux_key("Enter") ?? vt.KeyEvent { key: .Char(0u32) }, .Both)
+    assert enter.len() == 1 && enter.byte(0) == 13
+    let up = screen.encode_key(tmux_key("Up") ?? vt.KeyEvent { key: .Char(0u32) }, .Both)
+    assert up.len() == 3 && up.byte(0) == 27 && up.byte(1) == 91 && up.byte(2) == 65
+    let alt = screen.encode_key(tmux_key("M-x") ?? vt.KeyEvent { key: .Char(0u32) }, .Both)
+    assert alt.len() == 2 && alt.byte(0) == 27 && alt.byte(1) == 120
+    assert tmux_key("plain").is_none() && tmux_key("x").is_none()
+}
+
+test "a terminal runs a shell, types keys, waits for output, captures and ends" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let dir = pi.env.join(std.sys.Fs.resolve(".")?, ".terminals-${pi.uuid()?}")
+        std.sys.Fs.create_dir(dir)?
+        defer cleanup(dir)
+        let host = Host.new()
+        defer Host.close(move host)
+        let location = pi.obj([("machine", .Str("m")), ("folder", .Str(dir.clone()))])
+        let opener = pi.obj([("kind", .Str("person")), ("person", .Str("local"))])
+        Host.open(mut host, "t1", "s1", 1, "", location, opener, 100, 80, 24, "dark")?
+        assert Host.has(host, "t1") && Host.running(host, "t1") && Host.count(host) == 1
+        Host.shell_ready(mut host, "t1")
+        Host.type_keys(mut host, "t1", ["echo READY-42", "Enter"])?
+        let wait = pi.obj([("until", .Str("match")), ("pattern", .Str("READY-42")), ("ignoreCase", .Bool(false)), ("timeoutMs", pi.number(15000))])
+        assert Host.wait(mut host, "t1", 0, wait)? == "match"
+        let (text, screen, _, end) = Host.since(host, "t1", 0)
+        assert text.contains("READY-42") && !screen
+        assert Host.capture(host, "t1", 0).contains("READY-42")
+        Host.resize(mut host, "t1", 100, 30)?
+        Host.type_keys(mut host, "t1", ["exit", "Enter"])?
+        let done = pi.obj([("until", .Str("exit")), ("timeoutMs", pi.number(15000))])
+        assert Host.wait(mut host, "t1", end, done)? == "exit"
+        assert !Host.running(host, "t1")
+        assert Host.close_terminal(mut host, "t1") && !Host.has(host, "t1")
+    }
+}
+
+priv fn session_fixture(w: pi.things.World, mut db: pi.store.Store) -> str
+    needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let owner = pi.things.person(w.owner)
+    let project = pi.obj([("kind", .Str(pi.things.PROJECT.clone())), ("name", .Str("Project")), ("input", pi.obj([("folder", .Str("/src"))]))])
+    let pr = pi.text(w.make(mut db, owner, w.root, project, true)?, "workspace")
+    let session = pi.obj([("kind", .Str(pi.things.SESSION.clone())), ("name", .Str("Work")), ("input", pi.obj([]))])
+    pi.text(w.make(mut db, owner, pr, session, true)?, "workspace")
+}
+
+test "Terminals opens, lists, resizes, renames and closes with the machine rule" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let dir = pi.env.join(std.sys.Fs.resolve(".")?, ".term-server-${pi.uuid()?}")
+        std.sys.Fs.create_dir(dir)?
+        defer cleanup(dir)
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        prepare(mut db)?
+        let w = pi.things.open(mut db, 100)?
+        let session = session_fixture(w, mut db)?
+        let machine = w.fixed(db, w.root, pi.things.DEVICE)?
+        let host = Host.new()
+        defer Host.close(move host)
+        let owner = pi.things.person(w.owner)
+        let params = pi.obj([("session", .Str(session.clone()))])
+        let ctx = pi.host.Context { name: NAME.clone(), identity: "", params: params.clone(), principal: owner.clone() }
+        let opened = invoke(w, mut db, mut host, ctx, "open", pi.obj([
+            ("at", pi.obj([("machine", .Str(machine.clone())), ("folder", .Str(dir.clone()))])),
+            ("size", pi.obj([("cols", pi.number(80)), ("rows", pi.number(24))])),
+        ]))?
+        let id = pi.text(opened, "terminal")
+        assert !id.is_empty() && host.has(id)
+        let state = initial(host, mut db, ctx)?
+        let rows = pi.items(pi.field(pi.field(state, "terminals"), "rows"))
+        assert rows.len() == 1 && pi.text(rows[0], "terminal") == id && pi.count(rows[0], "number") == 1
+        let screen = pi.items(pi.field(pi.field(state, "screens"), "rows"))[0]
+        assert pi.text(screen, "terminal") == id && pi.flag(screen, "reachable")
+        let _ = invoke(w, mut db, mut host, ctx, "rename", pi.obj([("terminal", .Str(id.clone())), ("name", .Str("dev"))]))?
+        assert pi.text(pi.items(pi.field(pi.field(initial(host, mut db, ctx)?, "terminals"), "rows"))[0], "name") == "dev"
+        let _ = invoke(w, mut db, mut host, ctx, "resize", pi.obj([
+            ("terminal", .Str(id.clone())), ("cols", pi.number(100)), ("rows", pi.number(30)),
+            ("by", pi.obj([("kind", .Str("fit"))])),
+        ]))?
+        let _ = invoke(w, mut db, mut host, ctx, "theme", pi.obj([
+            ("terminal", .Str(id.clone())), ("foreground", pi.number(0)), ("background", pi.number(16777215)),
+        ]))?
+        let closed = invoke(w, mut db, mut host, ctx, "close", pi.obj([("terminal", .Str(id.clone())), ("force", .Bool(true))]))?
+        assert pi.text(closed, "kind") == "closed" && !host.has(id)
+        assert pi.items(pi.field(pi.field(initial(host, mut db, ctx)?, "terminals"), "rows")).is_empty()
+        let guest = pi.obj([("kind", .Str("person")), ("person", .Str("guest"))])
+        let other = pi.host.Context { name: NAME.clone(), identity: "", params, principal: guest }
+        assert (try invoke(w, mut db, mut host, other, "open", pi.obj([
+            ("at", pi.obj([("machine", .Str(machine)), ("folder", .Str(dir.clone()))])),
+            ("size", pi.obj([("cols", pi.number(80)), ("rows", pi.number(24))])),
+        ]))).is_err()
+    }
+}
+
+test "TerminalTools opens a command, reads output, sends keys, captures and closes idempotently" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let dir = pi.env.join(std.sys.Fs.resolve(".")?, ".term-tools-${pi.uuid()?}")
+        std.sys.Fs.create_dir(dir)?
+        defer cleanup(dir)
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        prepare(mut db)?
+        let w = pi.things.open(mut db, 100)?
+        let session = session_fixture(w, mut db)?
+        let machine = w.fixed(db, w.root, pi.things.DEVICE)?
+        let host = Host.new()
+        defer Host.close(move host)
+        let principal = pi.obj([("kind", .Str("worker")), ("session", .Str(session.clone()))])
+        let ctx = pi.host.Context {
+            name: TOOLS.clone(), identity: "", params: pi.obj([("session", .Str(session.clone()))]), principal,
+        }
+        let wait = pi.obj([("until", .Str("match")), ("pattern", .Str("TOOL-OK")), ("ignoreCase", .Bool(false)), ("timeoutMs", pi.number(15000))])
+        let open_args = pi.obj([
+            ("key", .Str("open-1")), ("name", .Str("dev")),
+            ("location", pi.obj([("machine", .Str(machine)), ("folder", .Str(dir.clone()))])),
+            ("command", .Str("echo TOOL-OK")), ("wait", wait),
+        ])
+        let read = invoke(w, mut db, mut host, ctx, "open", open_args)?
+        assert pi.count(read, "window") == 1 && pi.text(read, "waited") == "match"
+        assert pi.text(read, "output").contains("TOOL-OK") && pi.flag(read, "running")
+        let id = pi.text(read, "terminal")
+        let again = invoke(w, mut db, mut host, ctx, "open", open_args)?
+        assert pi.text(again, "terminal") == id
+        let listed = invoke(w, mut db, mut host, ctx, "list", pi.obj([]))?
+        let windows = pi.items(pi.field(listed, "windows"))
+        assert windows.len() == 1 && pi.text(windows[0], "name") == "dev" && pi.text(windows[0], "opener") == "agent"
+        let sent = invoke(w, mut db, mut host, ctx, "send", pi.obj([
+            ("key", .Str("send-1")), ("target", pi.obj([("kind", .Str("window")), ("window", pi.number(1))])),
+            ("keys", pi.strings(["echo SENT-$((1+1))", "Enter"])),
+            ("wait", pi.obj([("until", .Str("match")), ("pattern", .Str("SENT-2")), ("ignoreCase", .Bool(false)), ("timeoutMs", pi.number(15000))])),
+        ]))?
+        assert pi.text(sent, "output").contains("SENT-2")
+        let cursor = invoke(w, mut db, mut host, ctx, "cursor", pi.obj([
+            ("target", pi.obj([("kind", .Str("terminal")), ("terminal", .Str(id.clone()))])),
+        ]))?
+        assert pi.count(cursor, "offset") > 0
+        let capture = invoke(w, mut db, mut host, ctx, "capture", pi.obj([
+            ("target", pi.obj([("kind", .Str("window")), ("window", .Str("dev"))])), ("scrollback", pi.number(10)),
+        ]))?
+        assert pi.text(capture, "output").contains("SENT-2")
+        let close_args = pi.obj([
+            ("key", .Str("close-1")), ("target", pi.obj([("kind", .Str("window")), ("window", pi.number(1))])),
+        ])
+        let closed = invoke(w, mut db, mut host, ctx, "close", close_args)?
+        assert pi.count(closed, "window") == 1 && pi.text(closed, "terminal") == id
+        let closed_again = invoke(w, mut db, mut host, ctx, "close", close_args)?
+        assert pi.count(closed_again, "window") == 1 && pi.text(closed_again, "terminal") == id
+        assert !host.has(id)
+    }
+}
