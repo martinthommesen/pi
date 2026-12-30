@@ -1,0 +1,134 @@
+// The model draws in board coordinates. Stored stroke and line coordinates are fractions of the item's box.
+namespace pi.canvas
+
+@derive(Copy)
+priv struct Rect { x: f64, y: f64, w: f64, h: f64 }
+
+priv fn low(x: f64, y: f64) -> f64 { if x < y { x } else { y } }
+priv fn high(x: f64, y: f64) -> f64 { if x > y { x } else { y } }
+priv fn abs(x: f64) -> f64 { if x < 0.0 { -x } else { x } }
+priv fn round(x: f64, units: f64) -> f64 { std.f64.floor(x * units + 0.5) / units }
+priv fn inside(x: f64) -> f64 { high(-1000000.0, low(1000000.0, x)) }
+
+priv fn box_of(v: std.json.Value) -> Rect {
+    Rect { x: pi.real(v, "x"), y: pi.real(v, "y"), w: pi.real(v, "w"), h: pi.real(v, "h") }
+}
+
+priv fn bounds(item: std.json.Value) -> Rect {
+    let r = box_of(item)
+    let a = pi.real(item, "rotation")
+    if a == 0.0 { return r }
+    let cos = abs(std.f64.cos(a))
+    let sin = abs(std.f64.sin(a))
+    let w = r.w * cos + r.h * sin
+    let h = r.h * cos + r.w * sin
+    Rect { x: r.x + (r.w - w) * 0.5, y: r.y + (r.h - h) * 0.5, w, h }
+}
+
+pub fn meets(item: std.json.Value, area: std.json.Value) -> bool {
+    if area.is_null() { return true }
+    let b = bounds(item)
+    let r = box_of(area)
+    b.x + b.w >= r.x && b.x <= r.x + r.w && b.y + b.h >= r.y && b.y <= r.y + r.h
+}
+
+priv fn rect_json(r: Rect) -> std.json.Value {
+    pi.obj([("x", pi.decimal(r.x)), ("y", pi.decimal(r.y)), ("w", pi.decimal(r.w)), ("h", pi.decimal(r.h))])
+}
+
+priv fn fit(items: Vec<std.json.Value>) -> Rect {
+    if items.is_empty() { return Rect { x: 0.0, y: 0.0, w: 800.0, h: 600.0 } }
+    let r = bounds(items[0])
+    for i in 1..items.len() {
+        let b = bounds(items[i])
+        let x = low(r.x, b.x)
+        let y = low(r.y, b.y)
+        r = Rect { x, y, w: high(r.x + r.w, b.x + b.w) - x, h: high(r.y + r.h, b.y + b.h) - y }
+    }
+    let margin = high(40.0, 0.05 * high(r.w, r.h))
+    let x = inside(r.x - margin)
+    let y = inside(r.y - margin)
+    Rect { x, y, w: inside(r.x + r.w + margin) - x, h: inside(r.y + r.h + margin) - y }
+}
+
+priv fn invalid(message: str) -> pi.core.Error { pi.core.Error { code: "invalid/args", message: "canvas: $message" } }
+
+priv fn number(points: [std.json.Value], at: u64) -> f64 { points[at].as_f64() ?? 0.0 }
+
+priv fn in_box(source: std.json.Value) -> (Rect, std.json.Value) fails { pi.core.Error } {
+    let points = pi.items(source)
+    if points.len < 4 || points.len % 2 != 0 { fail invalid("Points must be x and y pairs") }
+    let left = number(points, 0)
+    let top = number(points, 1)
+    let right = left
+    let bottom = top
+    let at = 2u64
+    while at < points.len {
+        let x = number(points, at)
+        let y = number(points, at + 1)
+        left = low(left, x); top = low(top, y)
+        right = high(right, x); bottom = high(bottom, y)
+        at += 2
+    }
+    let r = Rect { x: left, y: top, w: right - left, h: bottom - top }
+    let normalized = Vec.new<std.json.Value>()
+    for i in 0..points.len {
+        let origin = if i % 2 == 0 { left } else { top }
+        let size = if i % 2 == 0 { r.w } else { r.h }
+        let v = if size == 0.0 { 0.0 } else { round((number(points, i) - origin) / size, 10000.0) }
+        normalized.push(pi.decimal(v))
+    }
+    (r, pi.array(move normalized))
+}
+
+pub fn new_item(input: std.json.Value) -> std.json.Value needs { std.sys.Random } fails { pi.core.Error } {
+    let kind = pi.text(input, "kind")
+    let style = pi.obj([
+        ("color", .Str(pi.text(input, "color", "ink"))), ("stroke", .Str(pi.text(input, "stroke", "medium"))),
+        ("fill", .Str(pi.text(input, "fill", "none"))),
+    ])
+    let body = pi.obj([("kind", .Str(kind.clone()))])
+    let r = box_of(input)
+    let rotation = pi.real(input, "rotation")
+    if kind == "pencil" || kind == "line" {
+        let raw = if kind == "line" { pi.array([
+            pi.field(input, "x1"), pi.field(input, "y1"), pi.field(input, "x2"), pi.field(input, "y2"),
+        ]) } else { pi.field(input, "points") }
+        let (b, points) = in_box(raw)?
+        r = b
+        rotation = 0.0
+        if kind == "pencil" { body = pi.extend(move body, [("points", points)]) }
+        else {
+            let coords = pi.items(points)
+            body = pi.extend(move body, [
+                ("x1", coords[0].clone()), ("y1", coords[1].clone()), ("x2", coords[2].clone()), ("y2", coords[3].clone()),
+                ("arrow", .Str(pi.text(input, "arrow", "none"))),
+            ])
+        }
+    } else if kind == "text" {
+        let text = pi.text(input, "text")
+        let size = pi.real(input, "size", 24.0)
+        r.w = pi.real(input, "width", high(1.0, widest(text) * size / 32.0))
+        let count = if pi.has(input, "width") { wrapped(text, r.w * 32.0 / size).len() } else { text.split("\n").len() }
+        r.h = count.to_f64() * 1.25 * size
+        body = pi.extend(move body, [("text", .Str(text)), ("size", pi.decimal(size))])
+    } else if kind != "rect" && kind != "ellipse" { fail invalid("Unknown item $kind") }
+    pi.extend(rect_json(r), [("id", .Str(pi.uuid()?)), ("rotation", pi.decimal(rotation)), ("body", body), ("style", style)])
+}
+
+/// The agent gets a compact description. Paths are never repeated in full in the text output.
+pub fn shown(item: std.json.Value) -> std.json.Value {
+    let body = pi.field(item, "body")
+    let kind = pi.text(body, "kind")
+    let result = pi.extend(pi.field(item, "style"), [
+        ("id", pi.field(item, "id")), ("kind", .Str(kind.clone())), ("by", pi.field(item, "author")),
+        ("rotation", pi.decimal(round(pi.real(item, "rotation"), 1000.0))),
+    ])
+    for k in ["x", "y", "w", "h"] { result = pi.extend(move result, [(k.clone(), pi.decimal(round(pi.real(item, k), 10.0)))]) }
+    match kind {
+        "text" => pi.extend(move result, [("text", pi.field(body, "text")), ("size", pi.field(body, "size"))])
+        "line" => pi.extend(move result, [("arrow", pi.field(body, "arrow"))])
+        "pencil" => pi.extend(move result, [("points", pi.number(pi.items(pi.field(body, "points")).len / 2))])
+        _ => result
+    }
+}

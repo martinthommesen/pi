@@ -1,0 +1,60 @@
+namespace pi.canvas
+
+priv fn sample(source: str, z: u64) -> std.json.Value needs { std.sys.Random } fails { pi.core.Error } {
+    let .Ok(raw) = try std.json.Value.parse(source) else { fail invalid("bad example") }
+    pi.extend(new_item(raw)?, [("author", .Str("Ada")), ("z", pi.number(z))])
+}
+
+test "pencil and line boxes normalize endpoints including zero-sized axes" {
+    provide { std.sys.Host } {
+        let stroke = sample(r#"{"kind":"pencil","points":[88,5,55,5,22,5]}"#, 1)?
+        assert pi.real(stroke, "x") == 22.0 && pi.real(stroke, "w") == 66.0 && pi.real(stroke, "h") == 0.0
+        let coords = pi.field(pi.field(stroke, "body"), "points")
+        assert number(pi.items(coords), 2) == 0.5 && number(pi.items(coords), 3) == 0.0
+        assert pi.count(shown(stroke), "points") == 3
+        let line = sample(r#"{"kind":"line","x1":2,"y1":3,"x2":2,"y2":-9,"arrow":"both"}"#, 2)?
+        let body = pi.field(line, "body")
+        assert pi.real(body, "x1") == 0.0 && pi.real(body, "y1") == 1.0 && pi.real(body, "y2") == 0.0
+        assert (try sample(r#"{"kind":"pencil","points":[1,2,3]}"#, 3)).is_err()
+    }
+}
+
+test "region, rotation, author and pagination use board coordinates" {
+    provide { std.sys.Host } {
+        let a = sample(r#"{"kind":"rect","x":0,"y":0,"w":80,"h":10,"rotation":1.570796327}"#, 0)?
+        let b = sample(r#"{"kind":"text","x":44,"y":12,"text":"café 猫","size":16}"#, 2)?
+        assert meets(a, std.json.Value.parse(r#"{"x":40,"y":-15,"w":1,"h":1}"#)?)
+        assert !meets(a, std.json.Value.parse(r#"{"x":0,"y":0,"w":10,"h":10}"#)?)
+        assert pi.real(b, "h") == 20.0 && pi.real(b, "w") > 1.0
+        assert advance("e") == advance("é")
+        assert pi.items(pi.field(page([a.clone()], pi.obj([]), false)?, "items")).len == 1
+        let result = page([a, b], pi.obj([("after", pi.number(1))]), false)?
+        let rows = pi.field(result, "items")
+        assert pi.items(rows).len == 1 && pi.text(pi.items(rows)[0], "by") == "Ada"
+        assert !pi.has(result, "image")
+    }
+}
+
+test "Anomaly SVG to PNG preserves board ink, labels, arrows and stroke coordinates" {
+    provide { std.sys.Host } {
+        let a = sample(r#"{"kind":"rect","x":15,"y":15,"w":20,"h":20,"color":"red","fill":"solid"}"#, 1)?
+        let b = sample(r#"{"kind":"ellipse","x":50,"y":50,"w":25,"h":10,"rotation":1,"fill":"tint"}"#, 2)?
+        let c = sample(r#"{"kind":"text","x":40,"y":15,"text":"<Q&>","size":16}"#, 3)?
+        let d = sample(r#"{"kind":"line","x1":4,"y1":45,"x2":44,"y2":45,"arrow":"both"}"#, 4)?
+        let e = sample(r#"{"kind":"pencil","points":[10,64,20,70,30,64],"color":"blue"}"#, 5)?
+        let args = std.json.Value.parse(r#"{"region":{"x":0,"y":0,"w":100,"h":80}}"#)?
+        let p = page([a, b, c, d, e], args, true)?
+        let block = pi.field(p, "image")
+        assert pi.text(block, "mimeType") == "image/png" && pi.count(p, "left") == 0
+        let data = std.enc.base64_decode_vec(pi.text(block, "data"), .Standard)?
+        let im = image.decode(data.view_of(), image.Caps.default())?
+        assert im.w == 200 && im.h == 160
+        let r = 4u64 * (50 * 200 + 50)
+        assert im.pixels[r] == 207 && im.pixels[r+1] == 34 && im.pixels[r+2] == 46 && im.pixels[r+3] == 255
+        let blue = 4u64 * (139 * 200 + 40)
+        assert im.pixels[blue+2] > im.pixels[blue]
+        let dark = 0u64
+        for y in 30u64..62 { for x in 80u64..172 { if im.pixels[4 * (y * 200 + x)] < 96 { dark += 1 } } }
+        assert dark > 50
+    }
+}

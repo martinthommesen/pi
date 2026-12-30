@@ -1,0 +1,152 @@
+// Render only locally generated geometry with Blood's SVG rasterizer and PNG codec.
+namespace pi.canvas
+
+priv fn ink(name: str) -> str {
+    match name {
+        "gray" => "#6e7781"
+        "red" => "#cf222e"
+        "orange" => "#bc4c00"
+        "yellow" => "#bf8700"
+        "green" => "#1a7f37"
+        "blue" => "#0969da"
+        "violet" => "#8250df"
+        _ => "#1f2328"
+    }
+}
+
+priv fn grid(mut doc: str, r: Rect, scale: f64) {
+    let step = 500000.0f64
+    for interval in [10.0f64, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0, 50000.0, 100000.0, 200000.0] {
+        if interval * scale >= 60.0 { step = interval; break }
+    }
+    doc.push("<rect x=\"${r.x}\" y=\"${r.y}\" width=\"${r.w}\" height=\"${r.h}\" fill=\"#fff\"/>")
+    let x = std.f64.ceil(r.x / step) * step
+    let unit = 1.0 / scale
+    let right = r.x + r.w
+    let bottom = r.y + r.h
+    doc.push("<g fill=\"none\" stroke=\"#eaeef2\" stroke-width=\"$unit\">")
+    while x <= right {
+        doc.push("<path d=\"M$x ${r.y}V$bottom\"/>")
+        label(mut doc, "${x.to_i64()}", x + 3.0 * unit, r.y + 4.0 * unit, 11.0 * unit, 120.0 * unit, "#8c959f")
+        x += step
+    }
+    let y = std.f64.ceil(r.y / step) * step
+    while y <= bottom {
+        doc.push("<path d=\"M${r.x} ${y}H$right\"/>")
+        label(mut doc, "${y.to_i64()}", r.x + 4.0 * unit, y + 3.0 * unit, 11.0 * unit, 120.0 * unit, "#8c959f")
+        y += step
+    }
+    doc.push("</g>")
+}
+
+priv fn arrow(mut path: str, x: f64, y: f64, tx: f64, ty: f64, length: f64) {
+    let dx = x - tx
+    let dy = y - ty
+    let magnitude = std.f64.sqrt(dx * dx + dy * dy)
+    if magnitude < 0.0001 { return }
+    let a = low(length, magnitude * 0.6) / magnitude
+    for k in [-0.433883739f64, 0.433883739] {
+        let x1 = tx + a * (0.900968868 * dx - k * dy)
+        let y1 = ty + a * (k * dx + 0.900968868 * dy)
+        path.push("M$tx $ty L$x1 $y1")
+    }
+}
+
+priv fn draw(mut doc: str, item: std.json.Value) {
+    let box = box_of(item)
+    let w = box.w
+    let h = box.h
+    let style = pi.field(item, "style")
+    let color = ink(pi.text(style, "color"))
+    let width: f64 = match pi.text(style, "stroke") { "thin" => 2.0, "thick" => 8.0, _ => 4.0 }
+    let fill = match pi.text(style, "fill") {
+        "solid" => "fill=\"$color\""
+        "tint" => "fill=\"$color\" fill-opacity=\"0.18\""
+        _ => "fill=\"none\""
+    }
+    let a = pi.real(item, "rotation") * 57.29577951308232
+    let cx = w / 2.0
+    let cy = h / 2.0
+    doc.push("<g transform=\"translate(${box.x} ${box.y}) rotate($a $cx $cy)\" stroke=\"$color\" stroke-width=\"$width\" fill=\"none\">")
+    let b = pi.field(item, "body")
+    match pi.text(b, "kind") {
+        "rect" => doc.push("<rect width=\"$w\" height=\"$h\" $fill/>")
+        "ellipse" => doc.push("<ellipse cx=\"$cx\" cy=\"$cy\" rx=\"$cx\" ry=\"$cy\" $fill/>")
+        "text" => label(mut doc, pi.text(b, "text"), 0.0, 0.0, high(4.0, pi.real(b, "size")), w, color)
+        "line" => {
+            let x1 = w * pi.real(b, "x1")
+            let y1 = h * pi.real(b, "y1")
+            let x2 = w * pi.real(b, "x2")
+            let y2 = h * pi.real(b, "y2")
+            let path = "M$x1 $y1 L$x2 $y2"
+            let head = pi.text(b, "arrow")
+            if head == "end" || head == "both" { arrow(mut path, x1, y1, x2, y2, high(12.0, width * 5.0)) }
+            if head == "both" { arrow(mut path, x2, y2, x1, y1, high(12.0, width * 5.0)) }
+            doc.push("<path d=\"$path\"/>")
+        }
+        "pencil" => {
+            let p = pi.field(b, "points")
+            let coords = pi.items(p)
+            let at = 0u64
+            let path = ""
+            while at + 1 < coords.len {
+                let x = number(coords, at) * w
+                let y = number(coords, at + 1) * h
+                if at == 0 { path.push("M$x $y") } else { path.push("L$x $y") }
+                at += 2
+            }
+            doc.push("<path d=\"$path\"/>")
+        }
+        _ => ()
+    }
+    doc.push("</g>")
+}
+
+priv fn raster(items: Vec<std.json.Value>, area: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    let r = if area.is_null() { fit(items) } else { box_of(area) }
+    let frame = rect_json(r)
+    let scale = low(2.0, 1600.0 / high(1.0, high(r.w, r.h)))
+    let w = high(1.0, std.f64.floor(r.w * scale + 0.5)).to_u64()
+    let h = high(1.0, std.f64.floor(r.h * scale + 0.5)).to_u64()
+    let width = w.to_f64() / scale
+    let height = h.to_f64() / scale
+    let doc = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"$w\" height=\"$h\" viewBox=\"${r.x} ${r.y} $width $height\" stroke-linejoin=\"round\" stroke-linecap=\"round\">"
+    grid(mut doc, Rect { x: r.x, y: r.y, w: width, h: height }, scale)
+    let left = 0u64
+    let work = 0.0f64
+    for item in items {
+        if work > 40000000.0 || doc.len > 4194304 { left += 1; continue }
+        if !meets(item, frame) { continue }
+        let extent = bounds(item)
+        work += (high(1.0, low(r.w, extent.w)) * scale + 1.0) * (high(1.0, low(r.h, extent.h)) * scale + 1.0)
+        draw(mut doc, item)
+    }
+    doc.push("</svg>")
+    let .Ok(surface) = try svg.render(doc, w, h) else { fail invalid("Could not render board geometry") }
+    let pixels = image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move surface.pixels }
+    let .Ok(bytes) = try image.png_encode(pixels) else { fail invalid("Could not encode PNG") }
+    let block = pi.obj([("type", .Str("image")), ("mimeType", .Str("image/png")), ("data", .Str(std.enc.base64_str(bytes.view_of(), .Standard)))])
+    pi.obj([("image", block), ("region", frame), ("left", pi.number(left))])
+}
+
+pub fn page(items: Vec<std.json.Value>, args: std.json.Value, picture: bool) -> std.json.Value fails { pi.core.Error } {
+    let area = pi.field(args, "region")
+    let after = pi.count(args, "after")
+    let rows = Vec.new<std.json.Value>()
+    let size = 0u64
+    let more = 0u64
+    let next = after
+    for item in items {
+        if (pi.has(args, "after") && pi.real(args, "after") >= 0.0 && pi.count(item, "z") <= after) || !meets(item, area) { continue }
+        if more > 0 { more += 1; continue }
+        let row = shown(item)
+        size += row.encode().len + 1
+        if size > 51200 && !rows.is_empty() { more += 1; continue }
+        next = pi.count(item, "z")
+        rows.push(move row)
+    }
+    let result = pi.obj([("items", pi.array(move rows)), ("more", pi.number(more))])
+    if more > 0 { result = pi.extend(move result, [("next", pi.number(next))]) }
+    if picture { result = pi.merge(move result, raster(items, area)?) }
+    result
+}

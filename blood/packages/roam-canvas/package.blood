@@ -1,0 +1,8 @@
+Package {
+    name: "pi.canvas"
+    deps: [
+        Dep { name: "svg", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "pi.core" }
+    ]
+}
