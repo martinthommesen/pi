@@ -1,0 +1,184 @@
+// End-to-end bridge checks against an isolated temporary Pi. No user data, no network: the session has no model.
+namespace pi.desktop
+
+priv fn temp_dir(tag: str) -> str needs { std.sys.Env, std.sys.Random, std.sys.Fs } fails { pi.core.Error, std.sys.IoError } {
+    let base = pi.env.variable("TMPDIR", "/tmp")
+    let path = pi.env.join(base, "pi-roam-desktop-$tag-${pi.uuid()?}")
+    pi.env.mkdirs(path)?
+    path
+}
+
+priv fn settle(mut d: Desk, ticks: u64 = 40u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Process, pty.PtySys, std.os.Libc } {
+    for _ in 0..ticks {
+        d.pump()
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    d.pump()
+}
+
+test "a local Pi lists the root, creates a session, sends a message and shows it in the transcript" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let dir = temp_dir("bridge")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let desk = Desk.open(dir, "")?
+        defer Desk.close(move desk)
+        assert desk.failure == ""
+        assert desk.hold_root() is .Ok(_)
+        settle(mut desk)
+        let root = desk.workspace_info() ?? fail pi.host.error("test", "root workspace never loaded")
+        assert root.name == "Root"
+        assert root.children.len() == 0u64
+        assert can_make_session(root)
+        assert desk.owner_name() == "Owner"
+
+        assert desk.create_session("Desktop test") is .Ok(_)
+        let made = ""
+        for _ in 0..40 {
+            settle(mut desk, 2u64)
+            for done in desk.poll_done() {
+                if done.kind == .CreateSession && done.ok { made = done.id.clone() }
+            }
+            if !made.is_empty() { break }
+        }
+        assert !made.is_empty()
+
+        let listed = desk.workspace_info() ?? fail pi.host.error("test", "workspace unloaded")
+        assert listed.children.len() == 1u64
+        assert listed.children[0].name == "Desktop test"
+        assert listed.children[0].kind == SESSION_KIND
+
+        assert desk.open_session(made) is .Ok(_)
+        settle(mut desk, 4u64)
+        let before = desk.session_view() ?? fail pi.host.error("test", "session never loaded")
+        assert before.lines.len() == 0u64
+
+        assert desk.submit("hello from the desktop") is .Ok(_)
+        let sent = false
+        for _ in 0..40 {
+            settle(mut desk, 2u64)
+            for done in desk.poll_done() {
+                if done.kind == .Submit && done.ok { sent = true }
+            }
+            if sent { break }
+        }
+        assert sent
+        settle(mut desk, 8u64)
+        let after = desk.session_view() ?? fail pi.host.error("test", "session unloaded")
+        assert after.lines.len() == 1u64
+        assert after.lines[0].role == "you"
+        assert after.lines[0].author == "Owner"
+        assert after.lines[0].text == "hello from the desktop"
+    }
+}
+
+test "a second Desk on the same Pi is refused while the first holds the store" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let dir = temp_dir("lock")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let first = Desk.open(dir, "")?
+        defer Desk.close(move first)
+        let busy = try {
+            let second = Desk.open(dir, "")?
+            Desk.close(move second)
+            false
+        } catch { e => e.code == "busy" }
+        assert busy
+    }
+}
+
+priv fn write_agent_fixture(dir: str, port: u16) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let agent = pi.env.join(dir, "agent")
+    let base = "http://127.0.0.1:$port/v1"
+    let models = "{\"providers\":{\"fixture\":{\"api\":\"openai-completions\",\"baseUrl\":\"$base\",\"apiKey\":\"fixture-only\",\"models\":[{\"id\":\"echo\"}]}}}"
+    let settings = "{\"defaultProvider\":\"fixture\",\"defaultModel\":\"echo\",\"retry\":{\"maxRetries\":0}}"
+    pi.env.write_file(pi.env.join(agent, "models.json"), models)?
+    pi.env.write_file(pi.env.join(agent, "settings.json"), settings)?
+}
+
+priv fn sse_reply() -> str {
+    let out = "data: {\"id\":\"test\",\"model\":\"echo\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n"
+    out.push("data: {\"id\":\"test\",\"model\":\"echo\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"The answer is 42.\"},\"finish_reason\":null}]}\n\n")
+    out.push("data: {\"id\":\"test\",\"model\":\"echo\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":14,\"completion_tokens\":7,\"total_tokens\":21}}\n\n")
+    out.push("data: [DONE]\n\n")
+    out
+}
+
+priv fn wait_for_reply(mut desk: Desk) -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Process, pty.PtySys, std.os.Libc }
+{
+    for _ in 0..1200 {
+        desk.pump()
+        if desk.session_view() is .Some(view) {
+            for line in view.lines {
+                if line.role == "assistant" && line.text.contains("The answer is 42.") { return true }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+test "a message sent from the desktop receives an offline model's reply into the transcript" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = temp_dir("reply")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let listener = match try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 }) {
+            .Ok(fd) => move fd,
+            .Err(_) => fail pi.host.error("test", "Cannot listen on loopback"),
+        }
+        defer std.sys.Net.close_quiet(move listener)
+        let port = match try std.sys.Net.local_port(listener) {
+            .Ok(value) => value,
+            .Err(_) => fail pi.host.error("test", "Cannot read the fixture port"),
+        }
+        write_agent_fixture(dir, port)?
+        let desk = Desk.open(dir, "")?
+        defer Desk.close(move desk)
+        assert desk.hold_root() is .Ok(_)
+        settle(mut desk)
+        let model = pi.obj([("provider", .Str("fixture")), ("model", .Str("echo")), ("thinking", .Str("off"))])
+        assert desk.create_session_with("Reply test", pi.obj([("model", model)])) is .Ok(_)
+        let made = ""
+        for _ in 0..40 {
+            settle(mut desk, 2u64)
+            for done in desk.poll_done() {
+                if done.kind == .CreateSession && done.ok { made = done.id.clone() }
+            }
+            if !made.is_empty() { break }
+        }
+        assert !made.is_empty()
+        assert desk.open_session(made) is .Ok(_)
+        settle(mut desk, 4u64)
+        assert desk.submit("ping") is .Ok(_)
+        let body = sse_reply()
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n"
+        let raw = listener.borrow().raw_fd()
+        let replied = false
+        scope {
+            let fixture = fork {
+                let fd = std.os.from_raw(raw)
+                defer { let _ = std.os.into_raw(move fd) }
+                let peer = std.sys.Net.accept(fd)?
+                defer std.sys.Net.close_quiet(move peer)
+                let buf = std.bytes.Bytes.new()
+                let _ = std.sys.Net.recv_upto(peer, mut buf, 65536)?
+                std.sys.Net.send(peer, head)?
+                std.sys.Net.send(peer, body)?
+                true
+            }
+            replied = wait_for_reply(mut desk)
+            let served = match std.tasks.Task.join(move fixture) {
+                .Ok(value) => value,
+                .Err(_) => false,
+            }
+            assert served
+        }
+        assert replied
+        let view = desk.session_view() ?? fail pi.host.error("test", "no session view")
+        assert view.lines.len() == 2u64
+        assert view.lines[0].role == "you" && view.lines[0].text == "ping"
+        assert view.lines[1].role == "assistant" && view.lines[1].text == "The answer is 42."
+        let (status, _) = live_status(pi.obj([("entries", pi.array([])), ("docs", pi.obj([("pi.live", pi.obj([]))]))]))
+        assert status == "idle"
+    }
+}

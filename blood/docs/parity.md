@@ -26,8 +26,8 @@ Legend: `[x]` implemented and tested, `[~]` partial, `[ ]` not yet implemented.
 | Original application | Blood equivalent | Status | Verified / remaining |
 | --- | --- | --- | --- |
 | `apps/roam` (Pi Roam server) | `apps/roam`, `packages/roam*` | [~] | Chord stdio server, things/roles/groups/invites/requests, preferences, sessions/workers, transcript/history/search, documents/text merging, boards/canvas, widgets/frame relay, files browsing/search, file mentions, terminals, version control review, manuals, network messages, model tools. Remaining: full sign-in link providers/pages, remote machines, plugins not yet ported (see Roam features). |
-| `apps/roam-mac` (native desktop) | none | [ ] | Native macOS application and its tests remain. |
-| `apps/roam-windows` (native desktop) | none | [ ] | Native Windows application and its tests remain. |
+| `apps/roam-mac` (native desktop) | `apps/roam-desktop` | [~] | One native `pkg/ui` window in Blood: workspace/session rail, transcript, composer, new session, stop, offline tests against a temporary Pi. No WebView or Node; single window, local Pi only, no packaging or updater. |
+| `apps/roam-windows` (native desktop) | `apps/roam-desktop` | [~] | Same Blood app targets Windows through `pkg/ui`; built and exercised on macOS only so far. |
 
 ## Roam plugins and features
 
@@ -51,5 +51,5 @@ Legend: `[x]` implemented and tested, `[~]` partial, `[ ]` not yet implemented.
 - [x] Offline provider fixtures; no paid API calls in tests.
 - [x] Native Blood tests (`blood --frozen test --all-reaching`), lint and check on Linux, macOS and Windows via `.github/workflows/blood.yml`.
 - [~] Authenticated transport, remote connectivity and file transfers: sign-in token authority, loopback HTTP host, signed download/page/upload/attach routes, and an authenticated `/chord` WebSocket link; remaining owner/device link pages, terminal attach socket, remote machines.
-- [ ] Native Roam desktop applications (`apps/roam-mac`, `apps/roam-windows`).
+- [~] Native Roam desktop application: `apps/roam-desktop` covers the core local workflow in Blood; packaging, updater, remote Pis and the original shells' WebView bridge remain.
 - [~] Complete installation and user documentation for every ported component.

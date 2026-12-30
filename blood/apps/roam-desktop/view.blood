@@ -1,0 +1,275 @@
+// The window: a rail of local workspaces and sessions, the open session's transcript, and its composer.
+namespace pi.desktop
+
+pub fn kind_label(kind: str) -> str {
+    if kind == SESSION_KIND { return "Session" }
+    if kind == "pi.coding.project" { return "Project" }
+    if kind == "pi.things.pi" { return "Pi" }
+    if kind.is_empty() { return "Workspace" }
+    "Workspace"
+}
+
+pub fn stage_label(app: App) -> str {
+    match app.stage {
+        .Starting => "Starting Pi…"
+        .Connecting => "Connecting to Pi…"
+        .Ready => if app.owner.is_empty() { "Connected" } else { "Connected as ${app.owner}" }
+        .Stopped => "Pi stopped"
+        .Failed => "Pi unavailable"
+    }
+}
+
+pub fn attention_label(attention: str) -> str {
+    match attention {
+        "working" => "Working"
+        "needs-you" => "Needs you"
+        "failed" => "Failed"
+        _ => ""
+    }
+}
+
+priv fn dot_color(t: ui.Theme, attention: str) -> ui.Color {
+    match attention {
+        "working" => ui.Color.from_rgb(0x38bdf8u32, 1.0),
+        "needs-you" => ui.Color.from_rgb(0xf59e0bu32, 1.0),
+        "failed" => t.accent,
+        _ => t.subtle
+    }
+}
+
+priv fn child_meta(row: ChildRow) -> str {
+    let note = attention_label(row.attention)
+    if !row.summary.is_empty() { return row.summary.clone() }
+    let kind = kind_label(row.kind)
+    if note.is_empty() { kind } else { "$kind · $note" }
+}
+
+priv fn child_item(t: ui.Theme, ix: u64, active: bool, row: ChildRow, mut v: ui.View<Msg>) {
+    let name = row.name.clone()
+    let meta = child_meta(row)
+    let workspace = row.workspace.clone()
+    let is_session = row.kind == SESSION_KIND
+    let bg = if active { ui.Color.over_srgb(t.surface, t.accent, 0.22) } else { t.surface }
+    let row_style = v.style(ui.Style {
+        bg: .Some(bg), hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.08)), radius: 8.0,
+        border_w: if active { 1.0 } else { 0.0 }, border: .Some(t.accent),
+    })
+    let dot = v.style(ui.Style { bg: .Some(dot_color(t, row.attention)), radius: 4.0 })
+    let name_style = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(14.0, ui.FACE_MEDIUM) })
+    let meta_style = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    v.row_ix(ix, ui.Box { gap: 10.0, pad: ui.Insets.xy(10.0, 8.0), style: row_style }) { mut v =>
+        if is_session {
+            v.on_click(Msg.OpenSession { workspace: workspace.clone(), name: name.clone() })
+        } else {
+            v.on_click(Msg.OpenWorkspace { id: workspace.clone(), name: name.clone() })
+        }
+        v.rect("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot })
+        v.col("text", ui.Box { gap: 2.0, w: .Fill }) { mut v =>
+            v.text("name", name, name_style)
+            v.text("meta", meta, meta_style)
+        }
+    }
+}
+
+priv fn notice_card(app: App, t: ui.Theme, mut v: ui.View<Msg>) {
+    let card = v.style(ui.Style {
+        bg: .Some(ui.Color.over_srgb(t.surface, t.accent, 0.18)), radius: 8.0, pad: ui.Insets.xy(12.0, 8.0),
+        border_w: 1.0, border: .Some(t.accent),
+    })
+    let text_style = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let text = app.notice.clone()
+    v.row("notice", ui.Box { gap: 8.0, style: card, align: .Center }) { mut v =>
+        v.text("notice-text", text, text_style)
+        v.space()
+        v.button("notice-close", "Dismiss", Msg.Dismiss)
+    }
+}
+
+priv fn sidebar(app: App, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let title_style = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD) })
+    let muted = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let section = v.style(ui.Style { color: .Some(t.subtle), font: ui.Font.sized(11.0, ui.FACE_MEDIUM) })
+    let crumb_style = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(14.0, ui.FACE_MEDIUM) })
+    v.row("brand", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.text("app", "Pi Roam", title_style)
+        v.space()
+        v.text("stage", stage_label(app), muted)
+    }
+    if !app.notice.is_empty() { notice_card(app, t, mut v) }
+    v.row("nav", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        if app.session_id.is_empty() && app.trail.is_empty() {
+            v.text("place", app.workspace_name, crumb_style)
+        } else {
+            v.button("back", "Back", Msg.Back)
+            v.text("place", if app.session_id.is_empty() { app.workspace_name } else { app.session_name }, crumb_style)
+        }
+    }
+    v.text("section", "WORKSPACES AND SESSIONS", section)
+    let children: Vec<ChildRow> = match app.workspace {
+        .Some(info) => info.children.clone(),
+        .None => Vec.new<ChildRow>(),
+    }
+    let loading = app.workspace.is_none() && app.stage == .Ready
+    v.col("list-wrap", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.scroll("list", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+            if loading { v.text("loading", "Loading…", muted) }
+            else if children.is_empty() {
+                v.text("empty", if app.workspace is .Some(_) { "Nothing here yet." } else { "No Pi is open." }, muted)
+            }
+            for i in 0..children.len() {
+                let row = children[i]
+                child_item(t, i, row.workspace == app.session_id, row, mut v)
+            }
+        }
+    }
+    let make = app.stage == .Ready && !app.creating && match app.workspace {
+        .Some(info) => can_make_session(info),
+        .None => false,
+    }
+    let label = if app.creating { "Creating…" } else { "New session" }
+    ui.kit.button(mut v, "new-session", label, ui.kit.ButtonStyle { kind: .Secondary, fill: true, disabled: !make }, .Dark, Msg.NewSession)
+}
+
+priv fn overview(app: App, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let title_style = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD) })
+    let muted = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+    let count = match app.workspace {
+        .Some(info) => info.children.len(),
+        .None => 0u64,
+    }
+    v.col("overview", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+        v.text("name", app.workspace_name, title_style)
+        let kind = match app.workspace {
+            .Some(info) => kind_label(info.kind),
+            .None => "Workspace",
+        }
+        v.text("kind", "$kind · $count ${if count == 1u64 { "item" } else { "items" }}", muted)
+        v.space()
+        v.text("hint", "Pick a session from the sidebar to read its transcript and talk to Pi, or start a new session here.", muted)
+        v.space()
+    }
+}
+
+priv fn line_card(t: ui.Theme, ix: u64, line: Line, mut v: ui.View<Msg>) {
+    let author = line.author.clone()
+    let text = line.text.clone()
+    let is_you = line.role == "you"
+    let is_notice = line.role == "notice"
+    let bg = if is_you { ui.Color.over_srgb(t.bg, t.accent, 0.16) }
+        else if is_notice { t.bg }
+        else { t.surface }
+    let card = v.style(ui.Style {
+        bg: .Some(bg), radius: 10.0, pad: ui.Insets.xy(14.0, 10.0),
+        border_w: if is_notice { 0.0 } else { 1.0 }, border: .Some(t.border),
+    })
+    let who_style = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
+    let body_style = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+    v.col_ix(ix, ui.Box { w: .Fill, style: card, gap: 4.0 }) { mut v =>
+        if !author.is_empty() { v.text("who", author, who_style) }
+        v.text("body", text, body_style)
+    }
+}
+
+priv fn transcript(app: App, session: SessionView, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let muted = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+    let lines: Vec<Line> = session.lines.clone()
+    v.scroll("transcript", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+        if lines.is_empty() {
+            v.text("no-messages", "No messages yet. Say something to Pi below.", muted)
+        }
+        for i in 0..lines.len() {
+            line_card(t, i, lines[i], mut v)
+        }
+    }
+}
+
+priv fn composer(app: App, session: SessionView, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let field_style = v.style(ui.Style {
+        bg: .Some(t.bg), radius: 8.0, border_w: 1.0, border: .Some(t.border),
+        pad: ui.Insets.xy(10.0, 8.0), color: .Some(t.text),
+    })
+    let draft = app.draft.clone()
+    let blocked = app.draft.trim().is_empty() || app.sending || !session.can_send || app.stage != .Ready
+    let label = if app.sending { "Sending…" } else { "Send" }
+    v.row("composer", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        v.field("draft", "Message Pi", draft, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, style: field_style }, |move text| Msg.Draft { text })
+        ui.kit.button(mut v, "send", label, ui.kit.ButtonStyle { kind: .Primary, disabled: blocked }, .Dark, Msg.Send)
+    }
+}
+
+priv fn session_pane(app: App, session: SessionView, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let title_style = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD) })
+    let muted = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let failed = session.status == "failed"
+    let status = match session.status {
+        "working" => if session.detail.is_empty() { "Working…" } else { "${session.detail}…" }
+        "failed" => if session.detail.is_empty() { "The agent failed" } else { "The agent failed: ${session.detail}" }
+        "stopped" => "Stopped"
+        _ => "Ready"
+    }
+    v.row("head", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+        v.text("title", app.session_name, title_style)
+        v.space()
+        v.text("status", status, muted)
+        ui.kit.button(mut v, "stop", "Stop", ui.kit.ButtonStyle { kind: .Danger, disabled: !session.can_stop }, .Dark, Msg.Stop)
+    }
+    if failed {
+        let hint = if session.detail == "No model is configured for this session" {
+            "Add a provider and model to the Pi's agent settings (settings.json and models.json) or configure the session's model, then send again."
+        } else { "The message is saved in the transcript. Try again or start a new session." }
+        v.text("failure", hint, muted)
+    }
+    transcript(app, session, mut v)
+    composer(app, session, mut v)
+    v.key(ui.KeyIn.Enter, ui.Mods { cmd: true }, Msg.Send)
+    v.key(ui.KeyIn.Enter, ui.Mods { ctrl: true }, Msg.Send)
+}
+
+priv fn blocked_pane(app: App, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let title_style = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD) })
+    let muted = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+    let (title, detail) = match app.stage {
+        .Starting => ("Starting Pi…", if app.stage_detail.is_empty() { "Opening this Pi's store and starting its workers." } else { app.stage_detail.clone() }),
+        .Connecting => ("Connecting to Pi…", app.stage_detail.clone()),
+        .Stopped => ("The Pi stopped", if app.stage_detail.is_empty() { "The Pi closed. Start it again to continue." } else { app.stage_detail.clone() }),
+        .Failed => ("Pi unavailable", if app.stage_detail.is_empty() { "The Pi could not be opened." } else { app.stage_detail.clone() }),
+        .Ready => ("", ""),
+    }
+    v.col("blocked", ui.Box { w: .Fill, h: .Fill, gap: 12.0, justify: .Center }) { mut v =>
+        v.text("title", title, title_style)
+        v.text("detail", detail, muted)
+        if app.stage == .Failed || app.stage == .Stopped {
+            ui.kit.button(mut v, "retry", "Try again", ui.kit.ButtonStyle { kind: .Primary }, .Dark, Msg.Retry)
+        }
+    }
+}
+
+/// Draws the whole window for `app`.
+pub fn draw(app: App, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let page = v.style(ui.Style { bg: .Some(t.bg) })
+    let side = v.style(ui.Style { bg: .Some(t.surface) })
+    v.row("root", ui.Box { h: .Fill, gap: 0.0, style: page }) { mut v =>
+        v.col("sidebar", ui.Box { w: .Fixed { pt: 300.0 }, h: .Fill, gap: 10.0, pad: ui.Insets.all(16.0), style: side }) { mut v =>
+            sidebar(app, mut v)
+        }
+        v.col("main", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets.all(20.0) }) { mut v =>
+            if app.stage != .Ready {
+                blocked_pane(app, mut v)
+            } else if app.session_id.is_empty() {
+                overview(app, mut v)
+            } else if app.session is .Some(view) {
+                session_pane(app, view, mut v)
+            } else {
+                let muted = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+                v.text("loading-session", "Opening the session…", muted)
+            }
+        }
+    }
+}

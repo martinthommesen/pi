@@ -1,0 +1,339 @@
+// The desktop app's Pi: an in-process Roam server that is the data directory's only writer, plus the calls a window makes.
+namespace pi.desktop
+
+/// One finished request the window asked the Pi for.
+pub struct Done {
+    kind: EffectKind,
+    ok: bool,
+    detail: str,
+    id: str,
+}
+
+/// A live Pi owned by this window. The store's exclusive lock keeps a second window or process out.
+pub linear struct Desk {
+    priv server: pi.roam.Server,
+    priv lock: std.sys.Fs.Lock,
+    priv owner: std.json.Value,
+    priv now: u64,
+    priv me: u64,
+    priv workspace: u64,
+    priv conversation: u64,
+    priv making: u64,
+    priv submitting: u64,
+    priv aborting: u64,
+    priv taking: u64,
+    priv done: Vec<Done>,
+    priv dirty: bool,
+    pub failure: str,
+    pub workspace_id: str,
+    pub session_id: str,
+}
+
+priv fn describe(e: pi.core.Error) -> str {
+    if e.message.is_empty() { e.code.clone() } else { e.message.clone() }
+}
+
+priv fn private_dir(root: str) needs { std.sys.Fs, std.os.Libc } fails { pi.core.Error } {
+    let _made = pi.env.mkdirs(root) catch {
+        _ => fail pi.host.error("io", "Cannot create $root")
+    }
+    if std.os.target() is .Windows { return }
+    let .Ok(fd) = try std.os.DirFd.open_dir_nofollow(root) else {
+        fail pi.host.error("io", "Cannot open $root as a private directory")
+    }
+    defer std.os.DirFd.close_quiet(move fd)
+    if (try std.os.fchmod(fd.borrow_dir().raw_fd(), 0o700u32)).is_err() {
+        fail pi.host.error("io", "Cannot make $root private")
+    }
+}
+
+/// Opens the Pi whose data directory is `dir` (with `--agent-dir` when non-empty) and takes its store's writer lock.
+pub fn Desk.open(dir: str, agent_dir: str) -> Desk
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Net, std.os.Libc, pty.PtySys }
+    fails { pi.core.Error }
+{
+    if dir.is_empty() { fail pi.host.error("invalid", "No Pi data directory was named") }
+    let root = pi.env.join(dir, "blood")
+    private_dir(root)?
+    let file = pi.env.join(root, "store.sqlite")
+    let lock = std.sys.Fs.try_lock_path(file) catch {
+        e => fail pi.host.error("io", "Cannot lock the Pi's store: ${e.kind.message()}")
+    }
+    let held = match lock {
+        .Some(value) => value,
+        .None => fail pi.host.error("busy", "This Pi is already open in another window or process"),
+    }
+    let server = pi.roam.open(file, pi.env.join(root, "scratch")) catch {
+        e => { held.release(); fail e }
+    }
+    let sessions = pi.env.join(root, "sessions")
+    let agent = if agent_dir.is_empty() { pi.env.join(dir, "agent") } else { agent_dir.clone() }
+    let _started = server.start(sessions, agent) catch {
+        e => { server.close(); held.release(); fail e }
+    }
+    let now = std.sys.Clock.now() / 1000000
+    let owner = server.local_principal(now) catch {
+        e => { server.close(); held.release(); fail e }
+    }
+    Desk {
+        server, lock: held, owner, now, me: 0u64, workspace: 0u64, conversation: 0u64,
+        making: 0u64, submitting: 0u64, aborting: 0u64, taking: 0u64, done: Vec.new<Done>(),
+        dirty: true, failure: "", workspace_id: "", session_id: "",
+    }
+}
+
+/// Whether new state or a status change arrived since the last call; resets the mark.
+pub fn Desk.take_changed(mut d: Desk) -> bool {
+    let changed = d.dirty
+    d.dirty = false
+    changed
+}
+
+/// The local owner's display name once the identity is held.
+pub fn Desk.owner_name(d: Desk) -> str {
+    if d.me == 0u64 { return "" }
+    if !(d.server.host.status(d.me) is .Live) { return "" }
+    let state = try { d.server.host.snapshot(d.me)?.state } catch { pi.core.Error { .. } => return "" }
+    pi.text(pi.field(state, "me"), "name", "Owner")
+}
+
+priv fn collect(mut d: Desk) {
+    if d.making != 0u64 {
+        if d.server.host.result(d.making) is .Some(result) {
+            let _id = d.making
+            d.making = 0u64
+            match result {
+                .Ok(value) => {
+                    let made = pi.text(value.json, "workspace")
+                    d.done.push(Done { kind: .CreateSession, ok: true, detail: "", id: made })
+                }
+                .Err(e) => { d.done.push(Done { kind: .CreateSession, ok: false, detail: describe(e), id: "" }) }
+            }
+            d.dirty = true
+        }
+    }
+    if d.submitting != 0u64 {
+        if d.server.host.result(d.submitting) is .Some(result) {
+            d.submitting = 0u64
+            match result {
+                .Ok(_) => { d.done.push(Done { kind: .Submit, ok: true, detail: "", id: "" }) }
+                .Err(e) => { d.done.push(Done { kind: .Submit, ok: false, detail: describe(e), id: "" }) }
+            }
+            d.dirty = true
+        }
+    }
+    if d.aborting != 0u64 {
+        if d.server.host.result(d.aborting) is .Some(result) {
+            d.aborting = 0u64
+            match result {
+                .Ok(_) => { d.done.push(Done { kind: .Abort, ok: true, detail: "", id: "" }) }
+                .Err(e) => { d.done.push(Done { kind: .Abort, ok: false, detail: describe(e), id: "" }) }
+            }
+            d.dirty = true
+        }
+    }
+    if d.taking != 0u64 {
+        if d.server.host.result(d.taking) is .Some(result) {
+            d.taking = 0u64
+            match result {
+                .Ok(_) => { d.done.push(Done { kind: .Take, ok: true, detail: "", id: "" }) }
+                .Err(e) => { d.done.push(Done { kind: .Take, ok: false, detail: describe(e), id: "" }) }
+            }
+            d.dirty = true
+        }
+    }
+}
+
+/// Advances the Pi's event loop once and collects finished calls.
+pub fn Desk.pump(mut d: Desk)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Process, pty.PtySys, std.os.Libc }
+{
+    d.now = std.sys.Clock.now() / 1000000
+    let _driven = d.server.drive(d.now) catch {
+        e => { d.failure = describe(e); d.dirty = true; return }
+    }
+    collect(mut d)
+}
+
+/// Releases the window's conversation references on the Pi.
+pub fn Desk.release_session(mut d: Desk) {
+    if d.conversation != 0u64 {
+        d.server.host.release(d.conversation)
+        d.conversation = 0u64
+        d.session_id = ""
+        d.dirty = true
+    }
+}
+
+/// Holds the owner's identity and the root workspace, following the root's children and activity.
+pub fn Desk.hold_root(mut d: Desk) -> Result<(), str> {
+    try {
+        if d.me == 0u64 {
+            let me = d.server.host.hold(pi.host.Request {
+                name: pi.things.contract("pi.things.me")?.name.clone(), principal: d.owner.clone(), params: pi.obj([]),
+            })?
+            d.me = me
+        }
+        if d.workspace == 0u64 { d.show_workspace("")? }
+    } catch {
+        e => return .Err(describe(e))
+    }
+    .Ok(())
+}
+
+/// Holds workspace `id` (`""` is the root) and follows its child list. Releases the previous workspace hold.
+pub fn Desk.show_workspace(mut d: Desk, id: str) -> Result<(), str> {
+    try {
+        if d.workspace != 0u64 { d.server.host.release(d.workspace) }
+        d.workspace = 0u64
+        d.workspace_id = id.clone()
+        let ref = d.server.host.hold(pi.host.Request {
+            name: pi.things.contract("pi.things.workspace")?.name.clone(), principal: d.owner.clone(),
+            params: pi.obj([("workspace", .Str(id.clone()))]),
+        })?
+        d.server.host.follow(ref, ["children", "activity"])?
+        d.workspace = ref
+        d.dirty = true
+    } catch {
+        e => return .Err(describe(e))
+    }
+    .Ok(())
+}
+
+/// Holds session `session`'s main conversation (`1`), following `returned`. Releases the previous conversation hold.
+pub fn Desk.open_session(mut d: Desk, session: str) -> Result<(), str> {
+    try {
+        d.release_session()
+        let params = pi.obj([("session", .Str(session.clone())), ("conversation", .Str(CONVERSATION.clone()))])
+        let ref = d.server.host.hold(pi.host.Request {
+            name: pi.sessions.contract(pi.sessions.CONVERSATION)?.name.clone(), principal: d.owner.clone(), params,
+        })?
+        d.server.host.follow(ref, ["returned"])?
+        d.conversation = ref
+        d.session_id = session.clone()
+        d.dirty = true
+    } catch {
+        e => return .Err(describe(e))
+    }
+    .Ok(())
+}
+
+/// The held workspace's parsed snapshot, or `.None` while it is loading.
+pub fn Desk.workspace_info(d: Desk) -> Option<WorkspaceInfo> {
+    if d.workspace == 0u64 { return .None }
+    if !(d.server.host.status(d.workspace) is .Live) { return .None }
+    let state = try { d.server.host.snapshot(d.workspace)?.state } catch { pi.core.Error { .. } => return .None }
+    .Some(parse_workspace(state))
+}
+
+/// The held conversation's parsed snapshot, or `.None` while it is loading.
+pub fn Desk.session_view(d: Desk) -> Option<SessionView> {
+    if d.conversation == 0u64 { return .None }
+    if !(d.server.host.status(d.conversation) is .Live) { return .None }
+    let state = try { d.server.host.snapshot(d.conversation)?.state } catch { pi.core.Error { .. } => return .None }
+    .Some(session_from(d.session_id, pi.field(state, "view"), pi.field(state, "returned")))
+}
+
+pub fn parse_workspace(state: std.json.Value) -> WorkspaceInfo {
+    let info = pi.field(state, "info")
+    let makes = Vec.new<str>()
+    for kind in pi.string_list(pi.field(state, "makes")) { makes.push(kind.clone()) }
+    let children = Vec.new<ChildRow>()
+    for row in pi.items(pi.field(pi.field(state, "children"), "rows")) {
+        let presence = pi.field(row, "presence")
+        let present = pi.text(presence, "kind") == "present"
+        let summary = ""
+        let s = pi.field(presence, "summary")
+        if s.as_str() is .Some(text) { summary = text.clone() }
+        children.push(ChildRow {
+            workspace: pi.text(row, "workspace"),
+            name: pi.text(row, "name", "Untitled"),
+            kind: pi.text(row, "kind"),
+            attention: if present { pi.text(presence, "attention", "none") } else { "" },
+            summary,
+            present,
+        })
+    }
+    WorkspaceInfo {
+        id: pi.text(info, "workspace"),
+        name: pi.text(info, "name", "Untitled"),
+        kind: pi.text(info, "kind"),
+        parent: pi.text(info, "parent"),
+        makes: move makes,
+        children: move children,
+    }
+}
+
+/// Calls `makeWorkspace` for a new session under the held workspace, with the session's default settings.
+pub fn Desk.create_session(mut d: Desk, name: str) -> Result<(), str> {
+    d.create_session_with(name, pi.obj([]))
+}
+
+/// Calls `makeWorkspace` for a new session with `input` (`{}` or a `model` choice, as `pi.sessions.session` accepts).
+pub fn Desk.create_session_with(mut d: Desk, name: str, input: std.json.Value) -> Result<(), str> {
+    try {
+        if d.workspace == 0u64 { fail pi.host.error("not_ready", "The workspace is still loading") }
+        let args = pi.host.Value { json: pi.obj([
+            ("kind", .Str(SESSION_KIND.clone())), ("name", .Str(name.clone())), ("input", input.clone()),
+        ]) }
+        d.making = d.server.host.call(d.workspace, "makeWorkspace", move args)?
+        d.dirty = true
+    } catch {
+        e => return .Err(describe(e))
+    }
+    .Ok(())
+}
+
+/// Calls `submit` on the held conversation with one text part.
+pub fn Desk.submit(mut d: Desk, text: str) -> Result<(), str> needs { std.sys.Random } {
+    try {
+        if d.conversation == 0u64 { fail pi.host.error("not_ready", "The session is still loading") }
+        let args = pi.host.Value { json: pi.obj([
+            ("parts", pi.strings([text.clone()])),
+            ("requestId", .Str(pi.uuid()?)),
+            ("whenBusy", .Str("followUp")),
+        ]) }
+        d.submitting = d.server.host.call(d.conversation, "submit", move args)?
+        d.dirty = true
+    } catch {
+        e => return .Err(describe(e))
+    }
+    .Ok(())
+}
+
+/// Calls `abort` on the held conversation.
+pub fn Desk.abort(mut d: Desk) -> Result<(), str> {
+    try {
+        if d.conversation == 0u64 { fail pi.host.error("not_ready", "The session is still loading") }
+        d.aborting = d.server.host.call(d.conversation, "abort", pi.host.Value { json: pi.obj([]) })?
+        d.dirty = true
+    } catch {
+        e => return .Err(describe(e))
+    }
+    .Ok(())
+}
+
+/// Calls `take` for one returned draft item.
+pub fn Desk.take_draft(mut d: Desk, item: u64) -> Result<(), str> {
+    try {
+        if d.conversation == 0u64 { fail pi.host.error("not_ready", "The session is still loading") }
+        let args = pi.host.Value { json: pi.obj([("item", pi.number(item))]) }
+        d.taking = d.server.host.call(d.conversation, "take", move args)?
+        d.dirty = true
+    } catch {
+        e => return .Err(describe(e))
+    }
+    .Ok(())
+}
+
+/// Drains the requests that finished since the last call.
+pub fn Desk.poll_done(mut d: Desk) -> Vec<Done> {
+    std.mem.replace(mut d.done, Vec.new<Done>())
+}
+
+/// Closes the Pi's store and releases the writer lock.
+pub fn Desk.close(move d: Desk) needs { std.sys.Fs, std.sys.Net, std.sys.Process, pty.PtySys, std.os.Libc } {
+    let Desk { server, lock, .. } = move d
+    server.close()
+    lock.release()
+}

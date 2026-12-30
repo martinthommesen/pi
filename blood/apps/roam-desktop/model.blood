@@ -1,0 +1,402 @@
+// Pure desktop state: what the window shows, how user actions change it, and the effects the host runs.
+namespace pi.desktop
+
+pub const ROOT_NAME: str = "Root"
+pub const SESSION_KIND: str = "pi.sessions.session"
+pub const CONVERSATION: str = "1"
+
+/// One row in a workspace's child list: a project, a session or another workspace.
+pub struct ChildRow {
+    workspace: str,
+    name: str,
+    kind: str,
+    attention: str,
+    summary: str,
+    present: bool,
+}
+
+/// The workspace currently shown in the sidebar, parsed from `pi.things.workspace`.
+pub struct WorkspaceInfo {
+    id: str,
+    name: str,
+    kind: str,
+    parent: str,
+    makes: Vec<str>,
+    children: Vec<ChildRow>,
+}
+
+/// One rendered transcript row.
+pub struct Line {
+    key: str,
+    role: str,
+    author: str,
+    text: str,
+}
+
+/// The open session's transcript and live status, parsed from `pi.sessions.agent-conversation`.
+pub struct SessionView {
+    session: str,
+    lines: Vec<Line>,
+    status: str,
+    detail: str,
+    can_send: bool,
+    can_stop: bool,
+    returned_item: u64,
+    returned_text: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Stage { Starting, Connecting, Ready, Stopped, Failed }
+
+@derive(Copy, Eq, Show)
+pub enum EffectKind { Refresh, OpenWorkspace, OpenSession, CloseSession, CreateSession, Submit, Abort, Take, Restart }
+
+/// One request from the pure model to the host (the bridge).
+pub struct Effect {
+    kind: EffectKind,
+    id: str,
+    text: str,
+    item: u64,
+}
+
+/// A breadcrumb: the workspace id (`""` is the root) and the name shown for it.
+pub struct Crumb {
+    id: str,
+    name: str,
+}
+
+pub enum Msg {
+    Poll,
+    Owner { name: str },
+    Status { stage: Stage, detail: str },
+    Workspace { info: WorkspaceInfo },
+    Session { view: SessionView },
+    Done { kind: EffectKind, ok: bool, detail: str, id: str },
+    Back,
+    OpenWorkspace { id: str, name: str },
+    OpenSession { workspace: str, name: str },
+    CloseSession,
+    NewSession,
+    Draft { text: str },
+    Send,
+    Stop,
+    Dismiss,
+    Retry,
+}
+
+/// The window's whole state. `outbox` holds effects the host drains after each update.
+pub struct App {
+    stage: Stage = .Starting,
+    stage_detail: str = "",
+    notice: str = "",
+    owner: str = "",
+    trail: Vec<Crumb> = [],
+    workspace_id: str = "",
+    workspace_name: str = ROOT_NAME,
+    workspace: Option<WorkspaceInfo> = .None,
+    workspace_loading: bool = false,
+    session_id: str = "",
+    session_name: str = "",
+    session: Option<SessionView> = .None,
+    session_loading: bool = false,
+    draft: str = "",
+    sending: bool = false,
+    creating: bool = false,
+    outbox: Vec<Effect> = [],
+}
+
+fn ask(mut app: App, kind: EffectKind, id: str, text: str = "", item: u64 = 0u64) {
+    app.outbox.push(Effect { kind, id: id.clone(), text: text.clone(), item })
+}
+
+/// Whether a workspace offers making sessions (`pi.sessions.session` is in its `makes`).
+pub fn can_make_session(info: WorkspaceInfo) -> bool {
+    for kind in info.makes {
+        if kind == SESSION_KIND { return true }
+    }
+    false
+}
+
+/// Applies one message. Pure: every host action goes through `app.outbox`.
+pub fn update(mut app: App, move msg: Msg) {
+    match move msg {
+        .Poll => {}
+        .Owner { name } => { app.owner = move name }
+        .Status { stage, detail } => {
+            app.stage = stage
+            app.stage_detail = move detail
+        }
+        .Workspace { info } => {
+            app.workspace_loading = false
+            app.workspace_id = info.id.clone()
+            app.workspace_name = info.name.clone()
+            app.workspace = .Some(move info)
+        }
+        .Session { view } => {
+            app.session_loading = false
+            let restore = view.returned_item > 0u64 && app.draft.is_empty()
+            let item = view.returned_item
+            let text = view.returned_text.clone()
+            app.session = .Some(move view)
+            if restore {
+                app.draft = move text
+                ask(mut app, .Take, app.session_id.clone(), "", item)
+            }
+        }
+        .Done { kind, ok, detail, id } => {
+            match kind {
+                .CreateSession => {
+                    app.creating = false
+                    if ok {
+                        app.notice = ""
+                        app.session_id = id.clone()
+                        app.session_name = "New session"
+                        app.session = .None
+                        app.session_loading = true
+                        ask(mut app, .OpenSession, id, "New session")
+                    } else {
+                        app.notice = "Could not create a session: $detail"
+                    }
+                }
+                .OpenWorkspace => {
+                    if !ok {
+                        app.workspace_loading = false
+                        app.notice = "Could not open the workspace: $detail"
+                    }
+                }
+                .OpenSession => {
+                    if !ok {
+                        app.session_loading = false
+                        app.notice = "Could not open the session: $detail"
+                    }
+                }
+                .Submit => {
+                    app.sending = false
+                    if !ok { app.notice = "Message not sent: $detail" }
+                }
+                .Abort => {
+                    if !ok { app.notice = "Could not stop the session: $detail" }
+                }
+                .Take | .CloseSession | .Refresh | .Restart => {}
+            }
+        }
+        .Back => {
+            if !app.session_id.is_empty() {
+                app.session_id = ""
+                app.session_name = ""
+                app.session = .None
+                app.session_loading = false
+                ask(mut app, .CloseSession, "")
+            } else if !app.trail.is_empty() {
+                let crumb = app.trail.pop() catch { NotFound {} => { return } }
+                app.workspace_id = crumb.id.clone()
+                app.workspace_name = crumb.name.clone()
+                app.workspace = .None
+                app.workspace_loading = true
+                ask(mut app, .OpenWorkspace, crumb.id, crumb.name)
+            }
+        }
+        .OpenWorkspace { id, name } => {
+            if !app.session_id.is_empty() {
+                app.session_id = ""
+                app.session_name = ""
+                app.session = .None
+                app.session_loading = false
+                ask(mut app, .CloseSession, "")
+            }
+            if id != app.workspace_id || app.workspace.is_none() {
+                app.trail.push(Crumb { id: app.workspace_id.clone(), name: app.workspace_name.clone() })
+                app.workspace_id = id.clone()
+                app.workspace_name = name.clone()
+                app.workspace = .None
+                app.workspace_loading = true
+                ask(mut app, .OpenWorkspace, id, name)
+            }
+        }
+        .OpenSession { workspace, name } => {
+            app.session_id = workspace.clone()
+            app.session_name = name.clone()
+            app.session = .None
+            app.session_loading = true
+            app.notice = ""
+            ask(mut app, .OpenSession, workspace, name)
+        }
+        .CloseSession => {
+            if !app.session_id.is_empty() {
+                app.session_id = ""
+                app.session_name = ""
+                app.session = .None
+                app.session_loading = false
+                ask(mut app, .CloseSession, "")
+            }
+        }
+        .NewSession => {
+            if app.creating || app.stage != .Ready { return }
+            if app.workspace is .Some(info) && !can_make_session(info) {
+                app.notice = "This workspace cannot make sessions"
+                return
+            }
+            app.creating = true
+            app.notice = ""
+            ask(mut app, .CreateSession, app.workspace_id.clone(), "New session")
+        }
+        .Draft { text } => { app.draft = move text }
+        .Send => {
+            let text = app.draft.trim()
+            if text.is_empty() || app.sending || app.session_id.is_empty() { return }
+            app.sending = true
+            app.notice = ""
+            app.draft = ""
+            ask(mut app, .Submit, app.session_id.clone(), text.clone())
+        }
+        .Stop => {
+            if app.session_id.is_empty() { return }
+            ask(mut app, .Abort, app.session_id.clone())
+        }
+        .Dismiss => { app.notice = "" }
+        .Retry => {
+            app.notice = ""
+            app.stage = .Starting
+            app.stage_detail = "Starting the Pi again"
+            ask(mut app, .Restart, "")
+        }
+    }
+}
+
+// ---- transcript projection (pure, from the conversation `view` document) ----
+
+priv fn part_text(content: std.json.Value) -> str {
+    if content.as_str() is .Some(s) { return s.clone() }
+    let out = Vec.new<str>()
+    for part in pi.items(content) {
+        if pi.text(part, "type") == "text" {
+            let text = pi.text(part, "text")
+            if !text.is_empty() { out.push(text.clone()) }
+        }
+    }
+    std.text.join(out, "\n\n")
+}
+
+priv fn mention_blocks(entry: std.json.Value) -> u64 {
+    let n = 0u64
+    for m in pi.items(pi.field(pi.field(entry, "data"), "mentions")) { n += pi.count(m, "blocks") }
+    n
+}
+
+priv fn input_said(content: std.json.Value, entry: std.json.Value) -> str {
+    if content.as_str() is .Some(s) { return s.clone() }
+    let parts = pi.items(content)
+    let from = if pi.has(pi.field(entry, "data"), "chat") { 2u64 } else { 1u64 }
+    let to = parts.len - pi.min(parts.len, mention_blocks(entry))
+    let out = Vec.new<str>()
+    if to > from {
+        for i in from..to {
+            if pi.text(parts[i], "type") == "text" { out.push(pi.text(parts[i], "text")) }
+        }
+    }
+    std.text.join(out, "\n\n")
+}
+
+priv fn assistant_said(content: std.json.Value) -> str {
+    if content.as_str() is .Some(s) { return s.clone() }
+    let out = Vec.new<str>()
+    for part in pi.items(content) {
+        match pi.text(part, "type") {
+            "text" => {
+                let text = pi.text(part, "text")
+                if !text.trim().is_empty() { out.push(text.clone()) }
+            }
+            "toolCall" => { out.push("[tool] ${pi.text(part, "name")}") }
+            _ => {}
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+/// Turns a `pi.sessions.agent-conversation` `view` document into ordered transcript rows.
+pub fn lines_from_view(view: std.json.Value) -> Vec<Line> {
+    let out = Vec.new<Line>()
+    for entry in pi.items(pi.field(view, "entries")) {
+        let key = "e${pi.count(entry, "id")}"
+        let kind = pi.text(entry, "kind")
+        let data = pi.field(entry, "data")
+        let messages = pi.items(pi.field(entry, "model"))
+        if kind == "pi.sessions.chat" {
+            out.push(Line {
+                key, role: "chat", author: pi.text(pi.field(data, "author"), "name", "Someone"),
+                text: pi.text(data, "said"),
+            })
+            continue
+        }
+        if kind == "pi.harness.input" {
+            let author = pi.text(pi.field(data, "author"), "name", "You")
+            let text = if messages.len > 0u64 { input_said(pi.field(messages[0], "content"), entry) } else { "" }
+            if text.is_empty() { text = pi.text(data, "said") }
+            if text.is_empty() { continue }
+            out.push(Line { key, role: "you", author, text })
+            continue
+        }
+        if kind == "pi.compaction" {
+            out.push(Line { key, role: "notice", author: "", text: "Context compacted" })
+            continue
+        }
+        if kind == "pi.reset" {
+            out.push(Line { key, role: "notice", author: "", text: "New context" })
+            continue
+        }
+        if messages.len > 0u64 && pi.text(messages[0], "role") == "assistant" {
+            let text = assistant_said(pi.field(messages[0], "content"))
+            if !text.is_empty() { out.push(Line { key, role: "assistant", author: "Pi", text }) }
+        }
+    }
+    move out
+}
+
+/// The session's live activity from the conversation `docs`: `(status, detail)`.
+pub fn live_status(view: std.json.Value) -> (str, str) {
+    let live = pi.field(pi.field(view, "docs"), "pi.live")
+    if pi.has(live, "run") {
+        for item in pi.items(pi.field(live, "compactions")) {
+            if pi.flag(item, "blocking") { return ("working", "Compacting the context") }
+        }
+        let tools = Vec.new<str>()
+        for item in pi.items(pi.field(live, "tools")) {
+            if pi.text(item, "status") == "running" { tools.push(pi.text(item, "name")) }
+        }
+        if !tools.is_empty() { return ("working", "Running ${std.text.join(tools, ", ")}") }
+        if pi.has(live, "generation") { return ("working", "Thinking") }
+        return ("working", "Working")
+    }
+    let failure = pi.field(live, "runFailure")
+    if !failure.is_null() {
+        let reason = pi.text(failure, "reason")
+        let detail = pi.text(failure, "detail")
+        if reason == "aborted" { return ("stopped", "Stopped") }
+        if reason == "no_model" { return ("failed", "No model is configured for this session") }
+        return ("failed", if detail.is_empty() { reason.clone() } else { "$reason: $detail" })
+    }
+    ("idle", "")
+}
+
+/// Builds a `SessionView` from the conversation `view` and followed `returned` documents.
+pub fn session_from(session: str, view: std.json.Value, returned: std.json.Value) -> SessionView {
+    let (status, detail) = live_status(view)
+    let item = 0u64
+    let text = ""
+    for row in pi.items(returned) {
+        if item == 0u64 {
+            item = pi.count(row, "item")
+            text = pi.text(row, "said")
+        }
+    }
+    SessionView {
+        session: session.clone(),
+        lines: lines_from_view(view),
+        can_send: true,
+        can_stop: status == "working",
+        status,
+        detail,
+        returned_item: item,
+        returned_text: text,
+    }
+}

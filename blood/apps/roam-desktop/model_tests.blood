@@ -1,0 +1,211 @@
+// Pure and FakeShell checks of the desktop model, transcript projection and window.
+namespace pi.desktop
+
+priv fn child(id: str, name: str, kind: str, attention: str = "none") -> ChildRow {
+    ChildRow { workspace: id.clone(), name: name.clone(), kind: kind.clone(), attention: attention.clone(), summary: "", present: true }
+}
+
+priv fn root_info(children: Vec<ChildRow>) -> WorkspaceInfo {
+    WorkspaceInfo {
+        id: "root-1", name: "Root", kind: "pi.things.pi", parent: "",
+        makes: [SESSION_KIND.clone(), "pi.coding.project"], children: children.clone(),
+    }
+}
+
+priv fn project_info() -> WorkspaceInfo {
+    WorkspaceInfo {
+        id: "p1", name: "My project", kind: "pi.coding.project", parent: "root-1",
+        makes: [SESSION_KIND.clone()], children: [child("s1", "Debug", SESSION_KIND, "working")],
+    }
+}
+
+priv fn line_view(text: str) -> SessionView {
+    SessionView {
+        session: "s1", lines: [Line { key: "e1", role: "you", author: "Owner", text: text.clone() }],
+        status: "idle", detail: "", can_send: true, can_stop: false, returned_item: 0u64, returned_text: "",
+    }
+}
+
+priv fn kinds(effects: Vec<Effect>) -> Vec<EffectKind> {
+    let out = Vec.new<EffectKind>()
+    for e in effects { out.push(e.kind) }
+    move out
+}
+
+priv fn on_view(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut app, move msg)
+    move cmds
+}
+
+test "the rail navigates root to a project to a session and Back retraces the trail" {
+    let app = App {}
+    update(mut app, .Status { stage: .Ready, detail: "" })
+    update(mut app, .Workspace { info: root_info([child("p1", "My project", "pi.coding.project"), child("s9", "Loose session", SESSION_KIND)]) })
+    assert app.workspace_name == "Root"
+    assert can_make_session(app.workspace ?? fail pi.host.error("test", "missing workspace"))
+
+    update(mut app, .OpenWorkspace { id: "p1", name: "My project" })
+    assert app.workspace_id == "p1" && app.workspace.is_none() && app.workspace_loading
+    assert app.trail.len() == 1u64 && app.trail[0].id == "root-1" && app.trail[0].name == "Root"
+    let first = std.mem.replace(mut app.outbox, Vec.new<Effect>())
+    assert first.len() == 1u64 && first[0].kind == .OpenWorkspace && first[0].id == "p1"
+
+    update(mut app, .Workspace { info: project_info() })
+    assert !app.workspace_loading && app.workspace_name == "My project"
+
+    update(mut app, .OpenSession { workspace: "s1", name: "Debug" })
+    assert app.session_id == "s1" && app.session_name == "Debug" && app.session.is_none() && app.session_loading
+    let second = std.mem.replace(mut app.outbox, Vec.new<Effect>())
+    assert second.len() == 1u64 && second[0].kind == .OpenSession && second[0].id == "s1"
+
+    update(mut app, .Session { view: line_view("hello") })
+    assert !app.session_loading && app.session is .Some(_)
+    assert app.workspace_id == "p1"
+
+    update(mut app, .Back)
+    assert app.session_id == "" && app.session.is_none() && app.workspace_id == "p1"
+    let closed = std.mem.replace(mut app.outbox, Vec.new<Effect>())
+    assert closed.len() == 1u64 && closed[0].kind == .CloseSession
+
+    update(mut app, .Back)
+    assert app.workspace_id == "root-1" && app.workspace_name == "Root" && app.trail.is_empty() && app.workspace.is_none()
+    let back = std.mem.replace(mut app.outbox, Vec.new<Effect>())
+    assert back.len() == 1u64 && back[0].kind == .OpenWorkspace && back[0].id == "root-1"
+
+    update(mut app, .Back)
+    assert app.outbox.is_empty()
+}
+
+test "the composer ignores blank drafts, sends once, reports failure and restores a returned draft" {
+    let app = App { stage: .Ready, session_id: "s1", session_name: "Debug", session: .Some(line_view("")) }
+    update(mut app, .Draft { text: "   " })
+    update(mut app, .Send)
+    assert app.outbox.is_empty() && !app.sending
+
+    update(mut app, .Draft { text: "hello from the desktop" })
+    update(mut app, .Send)
+    assert app.sending && app.draft == ""
+    let sent = std.mem.replace(mut app.outbox, Vec.new<Effect>())
+    assert sent.len() == 1u64 && sent[0].kind == .Submit && sent[0].id == "s1" && sent[0].text == "hello from the desktop"
+    update(mut app, .Send)
+    assert app.outbox.is_empty()
+
+    update(mut app, .Done { kind: .Submit, ok: false, detail: "forbidden", id: "" })
+    assert !app.sending && app.notice == "Message not sent: forbidden"
+    update(mut app, .Dismiss)
+    assert app.notice == ""
+
+    let returned = SessionView {
+        session: "s1", lines: [], status: "stopped", detail: "Stopped", can_send: true, can_stop: false,
+        returned_item: 7u64, returned_text: "put back",
+    }
+    update(mut app, .Session { view: returned })
+    assert app.draft == "put back"
+    let take = std.mem.replace(mut app.outbox, Vec.new<Effect>())
+    assert take.len() == 1u64 && take[0].kind == .Take && take[0].item == 7u64
+}
+
+test "a finished create opens the new session, and a refused one says why" {
+    let app = App { stage: .Ready, workspace_id: "", workspace_name: "Root", workspace: .Some(root_info([])) }
+    update(mut app, .NewSession)
+    assert app.creating
+    let asked = std.mem.replace(mut app.outbox, Vec.new<Effect>())
+    assert asked.len() == 1u64 && asked[0].kind == .CreateSession && asked[0].id == "" && asked[0].text == "New session"
+
+    update(mut app, .Done { kind: .CreateSession, ok: true, detail: "", id: "s-new" })
+    assert !app.creating && app.session_id == "s-new" && app.session_name == "New session" && app.session_loading
+    let opened = std.mem.replace(mut app.outbox, Vec.new<Effect>())
+    assert opened.len() == 1u64 && opened[0].kind == .OpenSession && opened[0].id == "s-new"
+
+    update(mut app, .CloseSession)
+    let _ = std.mem.replace(mut app.outbox, Vec.new<Effect>())
+    update(mut app, .NewSession)
+    update(mut app, .Done { kind: .CreateSession, ok: false, detail: "denied", id: "" })
+    assert !app.creating && app.notice == "Could not create a session: denied" && app.session_id == ""
+
+    let read_only = App {
+        stage: .Ready, workspace: .Some(WorkspaceInfo {
+            id: "x", name: "Elsewhere", kind: "pi.things.pi", parent: "", makes: [], children: [],
+        }),
+    }
+    update(mut read_only, .NewSession)
+    assert !read_only.creating && read_only.notice == "This workspace cannot make sessions"
+}
+
+test "transcript rows project user, assistant, tool, chat and notice entries with live status" {
+    let doc = std.json.Value.parse(r#"{
+        "entries": [
+            {"id": 1, "kind": "pi.harness.input",
+             "data": {"author": {"kind": "person", "person": "local", "name": "Owner"}},
+             "model": [{"role": "user", "content": [{"type": "text", "text": "<sender/>"}, {"type": "text", "text": "hello Pi"}]}]},
+            {"id": 2, "kind": "pi.sessions.chat", "data": {"author": {"name": "Ada"}, "said": "aside to people"}},
+            {"id": 3, "kind": "pi.assistant",
+             "model": [{"role": "assistant", "content": [{"type": "text", "text": "The answer is 42."}, {"type": "toolCall", "id": "t1", "name": "codemode"}]}]},
+            {"id": 4, "kind": "pi.harness.result", "model": [{"role": "toolResult", "toolCallId": "t1", "content": "ignored"}]},
+            {"id": 5, "kind": "pi.compaction", "model": [{"role": "user", "content": "x"}]}
+        ],
+        "docs": {"pi.live": {"run": {"turns": 1}, "tools": [{"name": "codemode", "status": "running"}]}}
+    }"#)?
+    let lines = lines_from_view(doc)
+    assert lines.len() == 4u64
+    assert lines[0].role == "you" && lines[0].author == "Owner" && lines[0].text == "hello Pi"
+    assert lines[1].role == "chat" && lines[1].author == "Ada" && lines[1].text == "aside to people"
+    assert lines[2].role == "assistant" && lines[2].text == "The answer is 42.\n[tool] codemode"
+    assert lines[3].role == "notice"
+    let (status, detail) = live_status(doc)
+    assert status == "working" && detail == "Running codemode"
+
+    let failed = std.json.Value.parse(r#"{"entries": [], "docs": {"pi.live": {"runFailure": {"reason": "no_model"}}}}"#)?
+    let (bad, why) = live_status(failed)
+    assert bad == "failed" && why == "No model is configured for this session"
+    let stopped = std.json.Value.parse(r#"{"entries": [], "docs": {"pi.live": {"runFailure": {"reason": "aborted"}}}}"#)?
+    let (halted, _) = live_status(stopped)
+    assert halted == "stopped"
+    let idle = std.json.Value.parse(r#"{"entries": [], "docs": {}}"#)?
+    let (resting, _) = live_status(idle)
+    assert resting == "idle"
+}
+
+priv fn click_id(mut w: ui.Scene<Msg>, mut app: App, id: ui.Id, draw_fn: |App, mut ui.View<Msg>| -> (), on_fn: |mut App, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg>) {
+    let .Some(ix) = w.slab.shown.find(id) else { assert false; return }
+    let r = w.slab.shown.presented[ix]
+    assert r.w > 0.0 && r.h > 0.0
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    w.input_with(mut app, .Move { x, y }, draw_fn, on_fn)
+    w.input_with(mut app, .Down { x, y }, draw_fn, on_fn)
+    w.input_with(mut app, .Up { x, y }, draw_fn, on_fn)
+}
+
+test "the window renders the rail, opens a session on click and sends a typed draft" {
+    let app = App {
+        stage: .Ready, owner: "Owner", workspace_id: "", workspace_name: "Root",
+        workspace: .Some(root_info([child("s1", "Debug", SESSION_KIND, "working")])),
+    }
+    let w = ui.Scene.open<Msg>(128, 1080.0, 720.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+
+    let row = ui.key("root").child("sidebar").child("list-wrap").child("list").index(0u64)
+    click_id(mut w, mut app, row, draw, on_view)
+    assert app.session_id == "s1" && app.session_name == "Debug"
+    let effects = std.mem.replace(mut app.outbox, Vec.new<Effect>())
+    assert effects.len() == 1u64 && effects[0].kind == .OpenSession
+
+    update(mut app, .Session { view: line_view("first reply") })
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+    let draft_id = ui.key("root").child("main").child("composer").child("draft")
+    w.input_with(mut app, .Focus { id: draft_id }, draw, on_view)
+    w.input_with(mut app, .Commit { text: "typed by test" }, draw, on_view)
+    assert app.draft == "typed by test"
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+
+    let send = ui.key("root").child("main").child("composer").child("send")
+    click_id(mut w, mut app, send, draw, on_view)
+    assert app.sending && app.draft == ""
+    let sent = std.mem.replace(mut app.outbox, Vec.new<Effect>())
+    assert sent.len() == 1u64 && sent[0].kind == .Submit && sent[0].text == "typed by test"
+}
