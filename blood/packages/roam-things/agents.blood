@@ -36,7 +36,8 @@ priv fn change_agent(w: World, db: pi.store.Store, p: std.json.Value, id: str, m
 }
 
 /// Record a report from the runner and publish the session's facts in the same transaction.
-pub fn World.report(w: World, mut db: pi.store.Store, session: str, source: str, current: bool, report: std.json.Value)
+pub fn World.report(w: World, mut db: pi.store.Store, session: str, source: str, current: bool, report: std.json.Value,
+    suggested: Option<str> = .None)
     -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
 {
     let workspace = w.place(db, session)?
@@ -48,6 +49,14 @@ pub fn World.report(w: World, mut db: pi.store.Store, session: str, source: str,
         let facts = pi.agents.facts(receipt.row)
         if !pi.schema.equal(pick(workspace, pi.keys(facts).to_vec()), facts) {
             writes.push(patch("workspaces", one("workspace", session), facts))
+        }
+        let stand_in = pi.text(receipt.row, "standIn")
+        if !stand_in.is_empty() && suggested is .Some(name) {
+            if !name.is_empty() && pi.text(workspace, "name") == stand_in {
+                let fields = pi.obj([("name", .Str(name.clone())), ("sort", .Str(std.text.ascii_lower_str(name)))])
+                writes.push(patch("workspaces", one("workspace", session), fields))
+            }
+            writes.push(pi.agents.named(id))
         }
         let _ = db.commit(writes)?
     }

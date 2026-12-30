@@ -1,0 +1,83 @@
+// Hand a caller only the model information its role permits. Credentials stay on the worker.
+namespace pi.worker
+
+pub const MODELS: str = "pi.providers.session-models"
+
+priv fn wait_models(_ctx: pi.host.Context) -> pi.host.Decision { .Wait(unavailable("Waiting for model access")) }
+
+pub fn provider() -> pi.host.Provider fails { pi.core.Error } {
+    pi.host.Provider {
+        plugin: "pi.providers", revision: "1", history: pi.contract.history(contract(MODELS)?), admit: .Some(wait_models),
+    }
+}
+
+pub fn admit_models(w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context) -> pi.host.Decision fails { pi.core.Error } {
+    let workspace = pi.text(ctx.params, "workspace")
+    let own = pi.text(ctx.params, "agents") == "own"
+    let p = ctx.principal
+    let kind = pi.text(p, "kind")
+    if kind == "server" || (own && kind == "worker" && pi.text(p, "session") == workspace) {
+        return .Allow { ticks: ["worker"], data: pi.obj([]) }
+    }
+    let visible = if own { !pi.sessions.access(w, db, workspace, p)?.ticks.is_empty() } else { w.role(db, p, workspace)? > 0 }
+    if !visible { return .Deny("denied") }
+    .Allow { ticks: [], data: pi.obj([]) }
+}
+
+pub fn model_view(w: pi.things.World) -> std.json.Value {
+    let providers = w.models.keys()
+    providers.sort()
+    let listed = Vec.new<std.json.Value>()
+    for id in providers {
+        listed.push(pi.obj([("name", .Str(id.clone())), ("at", pi.number(listed.len())), ("provider", .Str(id.clone()))]))
+    }
+    let rows = pi.obj([("rows", pi.array(move listed)), ("moreAfter", .Bool(false))])
+    pi.obj([("complete", .Bool(true)), ("providers", pi.strings(providers)), ("listed", rows)])
+}
+
+priv fn describe(m: pi.ai.Model) -> std.json.Value {
+    let row = pi.obj([("model", .Str(m.id.clone())), ("name", .Str(m.name.clone()))])
+    if m.kind != "chat" {
+        row = pi.extend(move row, [("type", .Str(m.kind.clone())), ("input", pi.field(m.metadata, "input"))])
+        if pi.has(m.metadata, "output") { row = pi.extend(move row, [("output", pi.field(m.metadata, "output"))]) }
+        return row
+    }
+    let cost = pi.field(m.metadata, "cost")
+    let amounts = Vec.new<(str, std.json.Value)>()
+    for k in ["input", "output", "cacheRead", "cacheWrite"] { amounts.push((k.clone(), pi.decimal(pi.real(cost, k)))) }
+    pi.extend(move row, [
+        ("contextWindow", pi.number(m.context_window)), ("reasoning", .Bool(m.reasoning)),
+        ("thinkingLevels", pi.strings(m.levels())), ("cost", pi.obj(move amounts)),
+    ])
+}
+
+pub fn Pool.models(pool: Pool, w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context, method: str, args: std.json.Value)
+    -> std.json.Value needs { std.sys.Env } fails { pi.core.Error }
+{
+    let .Allow { ticks, .. } = admit_models(w, db, ctx)? else { fail denied() }
+    if !ticks.contains("worker") { fail denied() }
+    let .Some(host) = pool.base else { fail unavailable("No providers configured") }
+    let offered = host.catalog.available(host.credentials)
+    if method == "definition" {
+        let id = pi.text(args, "provider")
+        if !offered.contains(id) { fail denied() }
+        let .Some(model) = host.catalog.find(id, pi.text(args, "model")) else { fail invalid("Unknown model") }
+        return model.describe()
+    }
+    let kind = if method == "typed" { pi.text(args, "type") } else { "chat" }
+    let by_provider = Map.new<str, Vec<std.json.Value>>()
+    for i in host.catalog.search(pi.text(args, "query"), offered, kind) {
+        let m = host.catalog.models[i]
+        let index = by_provider.ensure(m.provider.clone(), [])
+        by_provider.with_value_mut(index) { mut rows => rows.push(describe(m)) }
+    }
+    let result = Vec.new<std.json.Value>()
+    for id in by_provider.keys() {
+        let rows = by_provider.remove(id) ?? []
+        result.push(pi.obj([
+            ("name", .Str(id.clone())), ("provider", .Str(id.clone())), ("providerName", .Str(id.clone())),
+            ("models", pi.array(move rows)),
+        ]))
+    }
+    pi.array(move result)
+}

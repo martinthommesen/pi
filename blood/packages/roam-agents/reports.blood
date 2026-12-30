@@ -5,6 +5,10 @@ pub struct Receipt {
     row: std.json.Value = .Null,
 }
 
+pub fn named(id: str) -> std.json.Value {
+    pi.store.update(AGENTS, one("agentThing", id), one("standIn", ""))
+}
+
 priv fn fence(row: std.json.Value, source: str, report: std.json.Value, current: bool) -> str {
     if row.is_null() { return "gone" }
     if !current { return "stale" }

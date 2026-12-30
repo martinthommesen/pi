@@ -1,8 +1,8 @@
 // Pi Roam's trusted local transport. Each process owns one Chord writer for its data directory.
 namespace pi.roamd
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
-    provide { std.os.Libc } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process } {
+    provide { std.os.Libc, pi.env.Pipe } {
         try { run(std.os.args())? } catch {
             pi.core.Error { message, .. } => { std.sys.Stdio.eprintln("pi-roam: ${pi.visible(message, true)}"); 1u8 }
             std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("pi-roam: ${pi.visible(path)}: ${kind.message()}"); 1u8 }
@@ -12,11 +12,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cloc
 
 priv fn invalid(message: str) -> pi.core.Error { pi.host.error("invalid/args", message) }
 
-priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc }
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process, std.os.Libc, pi.env.Pipe }
     fails { pi.core.Error, std.sys.IoError }
 {
     let dir = ""
     let named = ""
+    let agent_dir = ""
     let json = false
     let command = ""
     let stdio = false
@@ -30,6 +31,11 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env
             "--pi" | "--dir" => {
                 if !dir.is_empty() || !named.is_empty() || i == args.len() || args[i].is_empty() { fail invalid("Choose one --pi NAME or --dir PATH") }
                 if flag == "--pi" { named = args[i].clone() } else { dir = args[i].clone() }
+                i += 1
+            }
+            "--agent-dir" => {
+                if !agent_dir.is_empty() || i == args.len() || args[i].is_empty() { fail invalid("Choose one --agent-dir PATH") }
+                agent_dir = std.sys.Fs.resolve(args[i])?
                 i += 1
             }
             "--json" => json = true
@@ -49,16 +55,18 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env
     let file = database(folders)?
     let app = pi.roam.open(file, pi.env.join(pi.env.parent(file), "scratch"))?
     defer pi.roam.Server.close(move app)
+    if agent_dir.is_empty() { agent_dir = pi.env.join(pi.text(folders, "config"), "agent") }
+    app.start(pi.env.join(pi.env.parent(file), "sessions"), agent_dir)?
     serve(mut app)?
     0
 }
 
 priv fn usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("Usage: pi-roam paths [--json] | server --stdio [--pi NAME | --dir PATH]\nRun a local Chord server for a trusted client on stdin and stdout.\n")?
+    std.sys.Stdio.write_out("Usage: pi-roam paths [--json] | server --stdio [--pi NAME | --dir PATH] [--agent-dir PATH]\nRun a local Chord server for a trusted client on stdin and stdout.\n")?
 }
 
 priv fn serve(mut app: pi.roam.Server)
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { pi.core.Error, std.sys.IoError }
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process, std.os.Libc, pi.env.Pipe } fails { pi.core.Error, std.sys.IoError }
 {
     let peer = app.accept(pi.roam.person("local", "Owner"), std.sys.Clock.now() / 1000000)?
     let packets = pi.remote.Packets.new()
@@ -70,6 +78,7 @@ priv fn serve(mut app: pi.roam.Server)
             std.sys.Stdio.write_out(packet.view_of())?
         }
         if packets.next()? is .Some(frame) { peer.receive(mut app.host, move frame, now)?; continue }
+        if !pi.env.input_ready(if app.busy() { 3u32 } else { 30u32 }) { continue }
         let input = std.bytes.Bytes.new()
         if std.sys.Stdio.read_in(mut input)? == 0 { break }
         packets.feed(input.view_of())

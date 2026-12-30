@@ -4,6 +4,7 @@ namespace pi.roam
 pub linear struct Server {
     host: pi.host.Host,
     world: pi.things.World,
+    priv pool: pi.worker.Pool,
     priv published: u64 = 0,
     priv membership_changed: bool = false,
     priv views: Map<u64, std.json.Value> = Map.new<u64, std.json.Value>(),
@@ -47,8 +48,16 @@ pub fn open(path: str = ":memory:", scratch: str = "") -> Server needs { std.sys
     }
     world.scratch = scratch.clone()
     let published = db.meta.seq
-    Server { host, db, world, preferences, address: addr, incarnation, published }
+    Server { host, db, world, pool: pi.worker.empty(), preferences, address: addr, incarnation, published }
 }
+
+pub fn Server.start(mut s: Server, root: str, agent_dir: str)
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { pi.core.Error }
+{
+    s.pool.configure(mut s.world, root, agent_dir)?
+}
+
+pub fn Server.busy(s: Server) -> bool { s.pool.busy() }
 
 priv fn load(mut host: pi.host.Host, mut db: pi.store.Store) -> pi.things.World
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
@@ -57,14 +66,16 @@ priv fn load(mut host: pi.host.Host, mut db: pi.store.Store) -> pi.things.World
     let world = pi.things.open(mut db, pi.now())?
     let providers = world.providers()?
     pi.sessions.register(mut providers)?
+    providers.push(pi.worker.provider()?)
     providers.push(pi.preferences.provider()?)
     host.load(providers)?
     world
 }
 
-pub fn Server.close(move s: Server) needs { std.sys.Fs } {
-    let Server { host, db, .. } = move s
+pub fn Server.close(move s: Server) needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let Server { host, db, pool, .. } = move s
     host.close()
+    pool.close()
     db.close()
 }
 
@@ -82,6 +93,8 @@ priv fn initial(mut s: Server, ctx: pi.host.Context) -> std.json.Value needs { s
             let current = s.preferences.read(mut s.db, pi.text(ctx.admitted, "person"), pi.text(ctx.params, "key"))?
             pi.obj([("current", current)])
         }
+        name if name == pi.worker.MODELS => pi.worker.model_view(s.world)
+        name if pi.sessions.worker(name) => s.pool.view_of(s.world, s.db, ctx)?
         name if pi.sessions.serves(name) => {
             let holders = Vec.new<str>()
             if name == pi.sessions.PRESENCE || name == pi.sessions.HERE {
@@ -131,8 +144,30 @@ priv fn invoke(mut s: Server, request: pi.host.Invocation) -> pi.host.Value need
     }
 }
 
-/// Process local activations and completed writes before flushing links. No user task runs inside a transaction.
-pub fn Server.drive(mut s: Server, now: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { pi.core.Error } {
+priv fn activate(mut s: Server, ctx: pi.host.Context) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi.core.Error }
+{
+    if pi.sessions.worker(ctx.name) { s.pool.begin(s.world, mut s.db, ctx)? }
+    initial(mut s, ctx)?
+}
+
+priv fn respond(mut s: Server, request: pi.host.Invocation) -> Option<pi.host.Value>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env } fails { pi.core.Error }
+{
+    let .Some(ctx) = s.objects.get_view(request.object) else { fail pi.host.error("released", "Object ended") }
+    if identity(ctx.principal) != identity(request.principal) { fail pi.host.error("forbidden", "denied") }
+    if ctx.name == pi.worker.MODELS {
+        let models = s.pool.models(s.world, s.db, ctx, request.name, request.args.json)?
+        return .Some(pi.host.Value { json: models })
+    }
+    if pi.sessions.worker(ctx.name) { return s.pool.invoke(s.world, mut s.db, ctx, request)? }
+    .Some(invoke(mut s, request)?)
+}
+
+/// Dispatch pending cancellations and messages before advancing model and tool work.
+pub fn Server.drive(mut s: Server, now: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Process } fails { pi.core.Error }
+{
     s.world.now = pi.now()
     s.host.tick(now)
     refresh(mut s)?
@@ -144,7 +179,7 @@ pub fn Server.drive(mut s: Server, now: u64) needs { std.sys.Fs, std.sys.Clock, 
                 .Open(request) => {
                     let object = request.id
                     if !s.host.active(object) { continue }
-                    match try initial(mut s, request.context) {
+                    match try activate(mut s, request.context) {
                         .Err(why) => s.host.fail_object(object, why, false)?
                         .Ok(state) => {
                             s.host.opened(object, state.clone())?
@@ -156,9 +191,12 @@ pub fn Server.drive(mut s: Server, now: u64) needs { std.sys.Fs, std.sys.Clock, 
                 }
                 .Invoke(request) => {
                     if !s.host.running(request.id) { continue }
-                    let outcome = try invoke(mut s, request)
-                    let _ = s.host.complete(request.id, move outcome)
-                    if s.db.meta.seq != s.published { refresh(mut s)? }
+                    match try respond(mut s, request) {
+                        .Err(why) => { let _ = s.host.complete(request.id, .Err(why)) }
+                        .Ok(.Some(value)) => { let _ = s.host.complete(request.id, .Ok(value)) }
+                        .Ok(.None) => ()
+                    }
+                    if s.db.meta.seq != s.published || s.pool.changed() { refresh(mut s)? }
                 }
                 .Close { object, .. } => {
                     if s.objects.remove(object) is .Some(ctx) && ctx.name == pi.sessions.PRESENCE { s.membership_changed = true }
@@ -167,7 +205,14 @@ pub fn Server.drive(mut s: Server, now: u64) needs { std.sys.Fs, std.sys.Clock, 
                 .Live(_) | .Interest { .. } | .Cancel(_) => ()
             }
         }
-        if s.membership_changed { refresh(mut s)? }
+        if s.membership_changed || s.db.meta.seq != s.published || s.pool.changed() { refresh(mut s)? }
     }
+    let held = Set.new<str>()
+    for id in s.objects.keys() {
+        let .Some(ctx) = s.objects.get_view(id) else { continue }
+        if pi.sessions.worker(ctx.name) { held.insert(pi.text(ctx.params, "session")) }
+    }
+    s.pool.poll(s.world, mut s.db, mut s.host, held)?
+    if s.db.meta.seq != s.published || s.pool.changed() { refresh(mut s)? }
     s.host.flush()?
 }

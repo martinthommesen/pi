@@ -1,0 +1,173 @@
+// Fold only new entries. A partial model frame can update the conversation view without rewriting the server's row.
+namespace pi.worker
+
+priv struct Activity {
+    through: u64 = 0,
+    touched: u64 = 0,
+    message: u64 = 0,
+    answered: u64 = 0,
+    started: u64 = 0,
+    last: std.json.Value = .Null,
+    title: Option<str> = .None,
+}
+
+priv fn final_answer(message: std.json.Value) -> bool {
+    if pi.text(message, "role") != "assistant" { return false }
+    let words = false
+    for part in pi.items(pi.field(message, "content")) {
+        let kind = pi.text(part, "type")
+        if kind == "toolCall" { return false }
+        if (kind == "text" || kind == "thinking") && !pi.text(part, kind).trim().is_empty() { words = true }
+    }
+    words
+}
+
+priv fn record(mut a: Activity, entry: std.json.Value, c: u64) {
+    a.through = pi.max(a.through, pi.count(entry, "id"))
+    if a.title.is_none() { a.title = pi.transcript.title(entry) }
+    let messages = pi.items(pi.field(entry, "model"))
+    if messages.is_empty() { return }
+    let message = messages[0]
+    let at = pi.count(message, "timestamp")
+    a.touched = pi.max(a.touched, at)
+    if pi.text(entry, "kind") == pi.transcript.INPUT { a.message = pi.max(a.message, at) }
+    if pi.text(entry, "kind") != "pi.assistant" { return }
+    if final_answer(message) {
+        a.message = pi.max(a.message, at)
+        a.answered = pi.max(a.answered, at)
+    }
+    if pi.count(entry, "conversationId") != c { return }
+    let usage = pi.field(message, "usage")
+    if pi.count(usage, "input") + pi.count(usage, "cacheRead") + pi.count(usage, "cacheWrite") != 0 {
+        let total = pi.real(pi.field(usage, "cost"), "total")
+        a.last = pi.obj([("entry", pi.field(entry, "id")), ("cost", pi.decimal(total))])
+    }
+}
+
+priv fn advance(mut a: Activity, s: pi.durable.Session, c: u64) fails { pi.core.Error } {
+    let query = pi.obj([("conversationId", pi.number(c)), ("minEntryId", pi.number(a.through + 1)), ("order", .Str("ascending"))])
+    let cursor = std.json.Value.Null
+    loop {
+        let page = s.db.store.scan("entry", query, 100, cursor)?
+        for entry in pi.items(pi.field(page, "items")) { record(mut a, entry, c) }
+        cursor = pi.field(page, "next")
+        if cursor.is_null() { return }
+    }
+}
+
+priv fn step(live: std.json.Value) -> std.json.Value {
+    for item in pi.items(pi.field(live, "compactions")) {
+        if pi.flag(item, "blocking") { return one("kind", "compacting") }
+    }
+    let tools = Vec.new<str>()
+    for item in pi.items(pi.field(live, "tools")) {
+        if pi.text(item, "status") == "running" { tools.push(pi.text(item, "name")) }
+    }
+    if !tools.is_empty() { return pi.extend(one("kind", "tools"), [("names", pi.strings(tools))]) }
+    one("kind", if pi.has(live, "generation") { "thinking" } else { "working" })
+}
+
+priv fn run_of(mut a: Activity, live: std.json.Value, now: u64) -> std.json.Value {
+    if pi.has(live, "run") {
+        if a.started == 0 { a.started = now }
+        let turns = pi.count(pi.field(live, "run"), "turns")
+        let work = pi.obj([("rounds", pi.number(turns)), ("startedAt", pi.number(a.started)), ("step", step(live))])
+        return pi.extend(one("kind", "busy"), [("work", work)])
+    }
+    a.started = 0
+    let failure = pi.field(live, "runFailure")
+    if failure.is_null() { return one("kind", "idle") }
+    let reason = pi.text(failure, "reason")
+    let kind = if reason == "aborted" { "stopped" } else { "failed" }
+    let result = pi.extend(one("kind", kind), [("reason", .Str(reason.clone()))])
+    if kind == "failed" && pi.has(failure, "detail") { result = pi.extend(move result, [("detail", pi.field(failure, "detail"))]) }
+    result
+}
+
+priv fn costs(usage: std.json.Value) -> std.json.Value {
+    let pairs = Vec.new<(str, std.json.Value)>()
+    for field in ["input", "output", "cacheRead", "cacheWrite", "total"] {
+        let value = 0.0
+        for bucket in ["models", "tools"] {
+            let ledger = pi.field(usage, bucket)
+            for key in pi.keys(ledger) { value += pi.real(pi.field(pi.field(ledger, key), "cost"), field) }
+        }
+        pairs.push((field.clone(), pi.decimal(value)))
+    }
+    pi.obj(move pairs)
+}
+
+priv fn model_of(config: std.json.Value) -> std.json.Value {
+    let model = pi.field(config, "model")
+    if model.is_null() { return .Null }
+    pi.obj([
+        ("model", pi.field(model, "modelId")), ("provider", pi.field(model, "provider")),
+        ("thinking", .Str(pi.text(config, "thinkingLevel", "off"))),
+    ])
+}
+
+priv fn observe(mut worker: Worker, w: pi.things.World, db: pi.store.Store) -> std.json.Value fails { pi.core.Error } {
+    let main = pi.text(w.agents.row(db, worker.agent)?, "main")
+    let newest = 0u64
+    let answered = 0u64
+    let busy = 0u64
+    let run = one("kind", "idle")
+    let reports = Vec.new<std.json.Value>()
+    let spending = Vec.new<std.json.Value>()
+    for row in conversations(worker.h.session)? {
+        let c = pi.count(row, "id")
+        let key = "$c"
+        let a = worker.activity.remove(c) ?? Activity {}
+        advance(mut a, worker.h.session, c)?
+        let live = worker.h.session.snapshot(pi.durable.builtin("pi.live", c))?
+        let config = worker.h.session.snapshot(pi.durable.builtin("pi.agent", c))?
+        let usage = worker.h.session.snapshot(pi.durable.builtin("pi.usage", c))?
+        let state = run_of(mut a, live, w.now)
+        if pi.text(state, "kind") == "busy" { busy += 1 }
+        if main == key { run = state.clone() }
+        if !pi.has(row, "owner") {
+            newest = pi.max(newest, a.message)
+            answered = pi.max(answered, a.answered)
+        }
+        let choices = w.agents.settings(db, worker.agent, key)?
+        let name = pi.text(choices, "name", "main")
+        let place = if pi.has(config, "cwd") {
+            pi.obj([("machine", .Str(w.fixed(db, w.root, pi.things.DEVICE)?)), ("folder", pi.field(config, "cwd"))])
+        } else { std.json.Value.Null }
+        let item = pi.obj([("name", .Str(name)), ("conversation", .Str(key))])
+        reports.push(pi.extend(item.clone(), [
+            ("model", model_of(config)), ("location", place), ("run", state), ("lastActivityAt", pi.number(a.touched)),
+        ]))
+        spending.push(pi.extend(move item, [("costs", costs(usage)), ("last", a.last.clone())]))
+        worker.activity.insert(c, a)
+    }
+    worker.spend = pi.obj([("main", .Str(main)), ("conversations", pi.array(move spending))])
+    let wake: std.json.Value = if worker.h.session.deadline()? is .Some(at) { pi.number(at) } else { .Null }
+    let active = worker.h.busy() || !worker.h.session.ready(w.now)?.is_empty()
+    pi.obj([
+        ("kind", .Str("whole")), ("run", run), ("busy", pi.number(busy)), ("active", .Bool(active)),
+        ("lastMessageAt", pi.number(newest)), ("answeredAt", pi.number(answered)), ("wakeAt", wake),
+        ("conversations", pi.array(move reports)),
+    ])
+}
+
+priv fn publish(mut worker: Worker, w: pi.things.World, mut db: pi.store.Store)
+    -> bool needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let seq = worker.h.session.db.store.seq
+    let changed = seq != worker.seen
+    let active = worker.h.busy()
+    if !changed && active == pi.flag(worker.last, "active") && worker.configured == db.meta.seq { return false }
+    let next = observe(mut worker, w, db)?
+    if !pi.schema.equal(next, worker.last) {
+        let report = pi.extend(next.clone(), [("seq", pi.number(worker.seq + 1))])
+        let main = std.num.parse_u64(pi.text(worker.spend, "main")) ?? 0
+        let title: Option<str> = if worker.activity.get_view(main) is .Some(a) { a.title.clone() } else { .None }
+        let receipt = w.report(mut db, worker.session, worker.source, true, report, title)?
+        if pi.text(receipt, "kind") != "applied" { fail unavailable("Session report rejected") }
+        worker.seq += 1
+        worker.last = next
+    }
+    worker.seen = seq
+    changed
+}

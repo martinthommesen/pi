@@ -1,0 +1,125 @@
+// One local event loop owns every worker and its Durable session. No client-supplied path is used for a database.
+namespace pi.worker
+
+pub linear struct Pool {
+    priv root: str = "",
+    priv base: Option<pi.harness.Host> = .None,
+    priv workers: Vec<Worker> = Vec.new<Worker>(),
+    priv scanned: u64 = pi.storage.CURRENT,
+    priv known: Set<str> = Set.new<str>(),
+    priv waits: Map<u64, Wait> = Map.new<u64, Wait>(),
+    priv busy: bool = false,
+    priv changed: bool = false,
+}
+
+priv linear struct Worker {
+    session: str,
+    agent: str,
+    source: str,
+    h: pi.harness.Harness,
+    seq: u64 = 0,
+    seen: u64 = pi.storage.CURRENT,
+    configured: u64 = pi.storage.CURRENT,
+    last: std.json.Value = .Null,
+    spend: std.json.Value = .Null,
+    activity: Map<u64, Activity> = Map.new<u64, Activity>(),
+    last_used: u64 = 0,
+}
+
+priv fn invalid(message: str) -> pi.core.Error { pi.host.error("invalid/args", "sessions: $message") }
+priv fn denied() -> pi.core.Error { pi.host.error("forbidden", "denied") }
+priv fn unavailable(message: str) -> pi.core.Error { pi.host.error("unavailable", message) }
+priv fn one(k: str, v: str) -> std.json.Value { pi.obj([(k.clone(), .Str(v.clone()))]) }
+
+pub fn empty() -> Pool { Pool {} }
+
+priv fn close_worker(move worker: Worker) needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let Worker { h, .. } = move worker
+    h.close()
+}
+
+pub fn Pool.close(move pool: Pool) needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let Pool { workers, .. } = move pool
+    Vec.drain_with<Worker>(move workers) { move worker => close_worker(move worker) }
+}
+
+priv fn folder(path: str) needs { std.sys.Fs } fails { pi.core.Error } {
+    if (try pi.env.mkdirs(path)).is_err() { fail unavailable("Unable to create the session directory") }
+}
+
+/// Trusted startup configuration, outside the capabilities of every Chord caller.
+pub fn Pool.configure(mut pool: Pool, mut w: pi.things.World, root: str, agent_dir: str)
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { pi.core.Error }
+{
+    if !pool.workers.is_empty_linear() || pool.base.is_some() { fail invalid("Workers already configured") }
+    if root.is_empty() { fail invalid("Missing worker directory") }
+    folder(root)?
+    let settings = pi.env.read_json(pi.env.join(agent_dir, "settings.json"))?
+    let host = pi.harness.local(agent_dir, root, settings)?
+    let available = host.catalog.available(host.credentials)
+    for model in host.catalog.models {
+        if !available.contains(model.provider) || model.kind != "chat" { continue }
+        let i = w.models.ensure(model.provider.clone(), [])
+        w.models.with_value_mut(i) { mut ids => ids.push(model.id.clone()) }
+    }
+    pool.root = root.clone()
+    pool.base = .Some(host)
+}
+
+priv fn backend(root: str, id: str) -> str fails { pi.core.Error } {
+    if id.len != 36 { fail invalid("Invalid session id") }
+    for i in 0..id.len {
+        let c = id.byte(i)
+        if c != 45 && (c < 97 || c > 102) && !std.text.is_ascii_digit(c) { fail invalid("Invalid session id") }
+    }
+    pi.env.join(root, "$id.sqlite")
+}
+
+priv fn find(pool: Pool, session: str) -> Option<u64> {
+    for i in 0..pool.workers.len_linear() { if pool.workers[i].session == session { return .Some(i) } }
+    .None
+}
+
+priv fn memory() -> pi.harness.Host fails { pi.core.Error } {
+    pi.harness.Host {
+        catalog: pi.ai.Catalog {}, credentials: pi.ai.Credentials {}, tools: pi.tools.Settings { cwd: "" },
+        registry: pi.harness.defaults()?,
+    }
+}
+
+priv fn start(mut pool: Pool, w: pi.things.World, db: pi.store.Store, id: str)
+    -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process } fails { pi.core.Error }
+{
+    if find(pool, id) is .Some(i) { return i }
+    let row = w.agents.session(db, id)?
+    let agent = pi.text(row, "agentThing")
+    if agent.is_empty() || !live(w, db, id)? { fail denied() }
+    let source = pi.uuid()?
+    let host = if pool.base is .Some(base) { base.clone() } else { memory()? }
+    let config = configuration(w, db, id, agent, "1")?
+    let path = if pool.root.is_empty() { "" } else { backend(pool.root, id)? }
+    let session = pi.durable.open(if path.is_empty() { "memory" } else { "sqlite" }, path)?
+    let h = pi.harness.open(move session, move host, config)?
+    let i = pool.workers.len_linear()
+    pool.workers.push_linear(Worker {
+        session: id.clone(), agent, source, h: move h, last_used: w.now,
+    })
+    i
+}
+
+priv fn live(w: pi.things.World, db: pi.store.Store, id: str) -> bool fails { pi.core.Error } {
+    let place = w.place(db, id)?
+    pi.text(place, "kind") == pi.things.SESSION && pi.count(place, "archivedAt") == 0
+}
+
+priv fn conversations(s: pi.durable.Session) -> Vec<std.json.Value> fails { pi.core.Error } {
+    pi.items(pi.field(s.db.store.scan("conversation", pi.obj([]), pi.storage.MAX_ID)?, "items")).to_vec()
+}
+
+priv fn conversation(s: pi.durable.Session, value: str) -> u64 fails { pi.core.Error } {
+    let id = std.num.parse_u64(value) ?? 0
+    if id == 0 || id > pi.storage.MAX_ID || "$id" != value || s.db.store.lookup("conversation", id)?.is_null() {
+        fail invalid("Unknown conversation")
+    }
+    id
+}

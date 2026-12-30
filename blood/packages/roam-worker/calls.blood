@@ -1,0 +1,142 @@
+namespace pi.worker
+
+priv struct Wait {
+    session: str,
+    task: u64,
+}
+
+pub fn Pool.begin(mut pool: Pool, w: pi.things.World, mut db: pi.store.Store, ctx: pi.host.Context)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    if !(pi.sessions.decide(w, db, ctx)? is .Allow { .. }) { fail denied() }
+    let session = pi.text(ctx.params, "session")
+    let i = start(mut pool, w, db, session)?
+    configure(mut pool.workers[i], w, db)?
+    if publish(mut pool.workers[i], w, mut db)? { pool.changed = true }
+    pool.workers[i].last_used = w.now
+}
+
+pub fn Pool.view_of(pool: Pool, w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context)
+    -> std.json.Value fails { pi.core.Error }
+{
+    let .Allow { ticks, .. } = pi.sessions.decide(w, db, ctx)? else { fail denied() }
+    let .Some(i) = find(pool, pi.text(ctx.params, "session")) else { fail unavailable("Session ended") }
+    let worker = pool.workers[i]
+    if ctx.name == pi.sessions.SPEND { return pi.obj([("spend", worker.spend.clone())]) }
+    if ctx.name != pi.sessions.CONVERSATION { return pi.obj([]) }
+    let c = conversation(worker.h.session, pi.text(ctx.params, "conversation"))?
+    let visible = pi.transcript.view_of(worker.h.session, c)?
+    let person = pi.text(ctx.principal, "person")
+    let returned = if ticks.contains("send") { pi.transcript.returned(worker.h.session, c, person)? } else { pi.array([]) }
+    pi.obj([("view", visible), ("returned", returned)])
+}
+
+priv fn cancel(mut s: pi.durable.Session, c: u64, id: u64, now: u64) needs { std.sys.Fs } fails { pi.core.Error } {
+    let live = s.snapshot(pi.durable.builtin("pi.live", c))?
+    for item in pi.items(pi.field(live, "compactions")) {
+        if pi.count(item, "taskId") != id { continue }
+        if pi.flag(item, "blocking") { pi.transcript.stop(mut s, c, now)? }
+        else {
+            let tx = s.begin()?
+            let _ = tx.abort_task(s, id, now)?
+            let _ = s.commit(move tx)?
+        }
+        return
+    }
+    fail invalid("No such compaction in this conversation")
+}
+
+priv fn command(mut worker: Worker, w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context, method: str,
+    args: std.json.Value) -> pi.host.Value needs { std.sys.Fs, std.sys.Clock } fails { pi.core.Error }
+{
+    let who = pi.text(ctx.principal, "person")
+    let control = ctx.name == pi.sessions.CONTROL
+    let key = if control {
+        pi.text(args, "conversation", pi.text(w.agents.row(db, worker.agent)?, "main"))
+    } else { pi.text(ctx.params, "conversation") }
+    let c = conversation(worker.h.session, key)?
+    let archive = pi.count(w.agents.conversation(db, worker.agent, key)?, "archived") > 0
+    if archive && (method == "submit" || method == "send" || method == "compact") { fail denied() }
+    let json: std.json.Value = match method {
+        "submit" => {
+            if who.is_empty() { fail denied() }
+            let row = w.person(db, who)?
+            let author = pi.obj([("kind", .Str("person")), ("name", pi.field(row, "name")), ("person", .Str(who.clone()))])
+            let _ = pi.transcript.submit(mut worker.h.session, c, worker.session, author, args, w.now, worker.h.host.settings)?
+            .Null
+        }
+        "entries" => pi.transcript.entries(worker.h.session, c, args)?
+        "image" => {
+            let data = pi.transcript.image_bytes(worker.h.session, c, args)?
+            return pi.host.Value { json: pi.obj([("$$bytes", pi.number(0))]), segments: [data] }
+        }
+        "withdraw" => .Str(pi.transcript.withdraw(mut worker.h.session, c, who, pi.count(args, "item"), w.now)?)
+        "take" => .Bool(pi.transcript.take(mut worker.h.session, c, who, pi.count(args, "item"))?)
+        "abort" => { pi.transcript.stop(mut worker.h.session, c, w.now)?; .Null }
+        "cancelCompaction" => { cancel(mut worker.h.session, c, pi.count(args, "task"), w.now)?; .Null }
+        "send" if control => { let _ = worker.h.submit(c, pi.transcript.control(args))?; .Null }
+        "answer" if control => pi.transcript.answers(worker.h.session, c, pi.count(args, "entries", 1))?
+        "stop" if control => {
+            let live = worker.h.session.snapshot(pi.durable.builtin("pi.live", c))?
+            let busy = pi.has(live, "run")
+            if busy { pi.transcript.stop(mut worker.h.session, c, w.now)? }
+            pi.obj([("stopped", .Bool(busy))])
+        }
+        _ => fail invalid("Unknown conversation command")
+    }
+    pi.host.Value { json }
+}
+
+/// A manual compaction is acknowledged when its task settles. Waiting never blocks other calls or cancellation.
+pub fn Pool.invoke(mut pool: Pool, w: pi.things.World, mut db: pi.store.Store, ctx: pi.host.Context, call: pi.host.Invocation)
+    -> Option<pi.host.Value> needs { std.sys.Fs, std.sys.Clock } fails { pi.core.Error }
+{
+    let .Allow { ticks, .. } = pi.sessions.decide(w, db, ctx)? else { fail denied() }
+    let contract = pi.sessions.contract(ctx.name)?
+    if !contract.bind(ticks)?.methods.contains(call.name) { fail denied() }
+    let session = pi.text(ctx.params, "session")
+    let .Some(i) = find(pool, session) else { fail unavailable("Session ended") }
+    configure(mut pool.workers[i], w, db)?
+    pool.workers[i].last_used = w.now
+    let reply: Option<pi.host.Value> = if call.name == "compact" {
+        let key = pi.text(ctx.params, "conversation")
+        let c = conversation(pool.workers[i].h.session, key)?
+        if pi.count(w.agents.conversation(db, pool.workers[i].agent, key)?, "archived") > 0 { fail denied() }
+        let live = pool.workers[i].h.session.snapshot(pi.durable.builtin("pi.live", c))?
+        for item in pi.items(pi.field(live, "compactions")) {
+            if pi.text(item, "trigger") == "manual" { fail invalid("A compaction is already running") }
+        }
+        let task = pool.workers[i].h.compact_conversation(c, pi.text(call.args.json, "instructions"))?
+        pool.waits.insert(call.id, Wait { session: session.clone(), task })
+        .None
+    } else { .Some(command(mut pool.workers[i], w, db, ctx, call.name, call.args.json)?) }
+    if publish(mut pool.workers[i], w, mut db)? { pool.changed = true }
+    reply
+}
+
+priv fn settled(state: std.json.Value) -> pi.host.Value fails { pi.core.Error } {
+    let outcome = pi.field(state, "outcome")
+    match pi.text(outcome, "status") {
+        "aborted" => pi.host.Value {}
+        "completed" => {
+            let result = pi.field(outcome, "result")
+            if !pi.has(result, "entryId") && !pi.has(result, "submissionId") { fail invalid("Nothing to compact yet") }
+            pi.host.Value {}
+        }
+        _ => fail invalid(pi.text(pi.field(outcome, "error"), "message", pi.text(outcome, "reason", "Compaction failed")))
+    }
+}
+
+priv fn complete(mut pool: Pool, mut host: pi.host.Host) fails { pi.core.Error } {
+    for id in pool.waits.keys() {
+        let .Some(wait) = pool.waits.remove(id) else { continue }
+        if !host.running(id) { continue }
+        let .Some(i) = find(pool, wait.session) else {
+            let _ = host.complete(id, .Err(unavailable("Session ended")))
+            continue
+        }
+        let state = pi.field(pool.workers[i].h.session.db.store.lookup("task", wait.task)?, "state")
+        if pi.text(state, "status") == "terminal" { let _ = host.complete(id, try settled(state)) }
+        else { pool.waits.insert(id, wait) }
+    }
+}

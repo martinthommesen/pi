@@ -1,0 +1,68 @@
+namespace pi.worker
+
+pub fn Pool.busy(pool: Pool) -> bool { pool.busy || !pool.waits.is_empty() }
+pub fn Pool.changed(pool: Pool) -> bool { pool.changed }
+pub fn Pool.acknowledge(mut pool: Pool) { pool.changed = false }
+
+priv fn erase(root: str, id: str) needs { std.sys.Fs } fails { pi.core.Error } {
+    if root.is_empty() { return }
+    let file = backend(root, id)?
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let path = "$file$suffix"
+        if (try std.sys.Fs.exists(path)) is .Ok(true) && (try std.sys.Fs.remove(path)).is_err() {
+            fail unavailable("Could not retire a session database")
+        }
+    }
+}
+
+priv fn revisit(mut pool: Pool, w: pi.things.World, db: pi.store.Store)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi.core.Error }
+{
+    if pool.scanned == db.meta.seq { return }
+    let known = Set.new<str>()
+    for row in w.agents.all(db)? { known.insert(pi.text(row, "session")) }
+    let i = 0u64
+    while i < pool.workers.len_linear() {
+        let id = pool.workers[i].session.clone()
+        if !known.contains(id) || (!pool.root.is_empty() && !live(w, db, id)?) {
+            if move pool.workers.try_remove(i) is .Some(worker) { close_worker(move worker) }
+            continue
+        }
+        i += 1
+    }
+    for id in pool.known.items_view() {
+        if !known.contains(id) { erase(pool.root, id)? }
+    }
+    pool.known = known
+    for row in w.agents.all(db, true)? {
+        let id = pi.text(row, "session")
+        if live(w, db, id)? { let _ = start(mut pool, w, db, id)? }
+    }
+    pool.scanned = db.meta.seq
+}
+
+/// Progress resumable effects independently of incoming Chord traffic. An archived session never executes a tool.
+pub fn Pool.poll(mut pool: Pool, w: pi.things.World, mut db: pi.store.Store, mut host: pi.host.Host, held: Set<str>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random } fails { pi.core.Error }
+{
+    revisit(mut pool, w, db)?
+    pool.busy = false
+    let i = 0u64
+    while i < pool.workers.len_linear() {
+        let id = pool.workers[i].session.clone()
+        if !live(w, db, id)? { i += 1; continue }
+        configure(mut pool.workers[i], w, db)?
+        pool.workers[i].h.poll()?
+        if publish(mut pool.workers[i], w, mut db)? { pool.changed = true }
+        let busy = pool.workers[i].h.busy()
+        if busy { pool.busy = true }
+        if held.contains(id) || busy || pi.has(pi.field(pool.workers[i].last, "run"), "work") || pool.workers[i].h.session.deadline()?.is_some() {
+            pool.workers[i].last_used = w.now
+        } else if !pool.root.is_empty() && w.now > pool.workers[i].last_used + 30000 {
+            if move pool.workers.try_remove(i) is .Some(worker) { close_worker(move worker) }
+            continue
+        }
+        i += 1
+    }
+    complete(mut pool, mut host)?
+}

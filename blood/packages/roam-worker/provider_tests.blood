@@ -1,0 +1,5 @@
+namespace pi.worker
+
+test "contract and storage versions match Roam v1" {
+    assert contract("pi.providers.session-models")?.fingerprint == "3c551ec7fa09e110"
+}

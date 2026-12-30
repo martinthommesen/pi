@@ -1,0 +1,61 @@
+namespace pi.roam
+
+priv fn chat(mut s: Server, session: str, who: str) -> u64 fails { pi.core.Error } {
+    let params = pi.obj([("conversation", .Str("1")), ("session", .Str(session.clone()))])
+    s.host.hold(pi.host.Request { name: pi.sessions.CONVERSATION, params, principal: person(who, "forged") })?
+}
+
+priv fn words(id: str, text: str, to: str = "people") -> pi.host.Value {
+    pi.host.Value { json: pi.obj([
+        ("parts", pi.strings([text.clone()])), ("requestId", .Str(id.clone())),
+        ("whenBusy", .Str("followUp")), ("to", .Str(to.clone())),
+    ]) }
+}
+
+priv fn view(s: Server, ref: u64) -> std.json.Value fails { pi.core.Error } {
+    pi.field(s.host.snapshot(ref)?.state, "view")
+}
+
+test "viewing the header is cheap, a transcript starts the worker, a live downgrade cancels its pending send" {
+    provide { std.sys.Host } {
+        let s = open()?
+        defer Server.close(move s)
+        s.world.enroll(mut s.db, "guest", "Ada")?
+        let id = room(mut s)?
+        let agent = s.world.fixed(s.db, id, pi.things.AGENT)?
+        let admin = hold(mut s, "local", id)?
+        let header = s.host.hold(pi.host.Request {
+            name: pi.things.AGENT, principal: person("local", "Owner"),
+            params: pi.obj([("workspace", .Str(id.clone())), ("thing", .Str(agent.clone()))]),
+        })?
+        s.drive(1)?
+        assert pi.items(pi.field(pi.field(s.host.snapshot(header)?.state, "conversations"), "rows")).len == 0
+        let add = s.host.call(admin, "setRole", grant("participant"))?
+        let first = chat(mut s, id, "local")?
+        let second = chat(mut s, id, "guest")?
+        s.drive(2)?
+        assert s.host.result(add) is .Some(.Ok(_))
+        assert s.host.snapshot(second)?.binding.methods.contains("submit")
+        assert !s.host.snapshot(second)?.binding.methods.contains("compact")
+        assert pi.items(pi.field(pi.field(s.host.snapshot(header)?.state, "conversations"), "rows")).len == 1
+        let sent = s.host.call(second, "submit", words("one", "hello"))?
+        s.drive(3)?
+        assert s.host.result(sent) is .Some(.Ok(_))
+        let entries = pi.items(pi.field(view(s, first)?, "entries"))
+        assert entries.len == 1 && pi.text(pi.field(pi.field(entries[0], "data"), "author"), "name") == "Ada"
+        let remove = s.host.call(admin, "setRole", grant("viewer"))?
+        let blocked = s.host.call(second, "submit", words("two", "not allowed"))?
+        s.drive(4)?
+        assert s.host.result(remove) is .Some(.Ok(_))
+        assert s.host.result(blocked) is .Some(.Err(_))
+        assert !s.host.snapshot(second)?.binding.methods.contains("submit")
+        assert pi.items(pi.field(view(s, second)?, "entries")).len == 1
+        let ask = s.host.call(first, "submit", words("one", "no configured provider", "agent"))?
+        s.drive(5)?
+        assert s.host.result(ask) is .Some(.Ok(_))
+        for tick in 6..12 { s.drive(tick)? }
+        let live = pi.field(pi.field(view(s, first)?, "docs"), "pi.live")
+        assert pi.text(pi.field(live, "runFailure"), "reason") == "no_model"
+        assert pi.text(s.world.place(s.db, id)?, "attention") == "failed"
+    }
+}

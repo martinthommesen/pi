@@ -4,20 +4,25 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { it } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { Project } from "../../apps/roam/plugins/coding/contract.ts";
 import { DocumentKind } from "../../apps/roam/plugins/markdown-documents/contract.ts";
 import { MyPreferences } from "../../apps/roam/plugins/preferences/contract.ts";
+import { SessionModels } from "../../apps/roam/plugins/providers/contract.ts";
 import {
+	AgentConversation,
 	AgentKind,
 	ConversationChoice,
 	ROOT_MAIN,
 	SessionDefaultsKind,
 	SessionHere,
 	SessionPresence,
+	SessionSpend,
 	SessionWorkspace,
 } from "../../apps/roam/plugins/sessions/contract.ts";
 import { RecentFolders } from "../../apps/roam/plugins/sessions/own.ts";
@@ -376,6 +381,189 @@ it(
 				a.release();
 			});
 		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	},
+);
+
+async function eventually(ready: () => boolean, state: () => unknown) {
+	const deadline = Date.now() + 12000;
+	while (!ready()) {
+		if (Date.now() > deadline)
+			assert.fail(`Expected live worker state, received ${JSON.stringify(state()).slice(-2500)}`);
+		await delay(20);
+	}
+}
+
+it(
+	"runs PsychoScript in a Blood Roam worker, stops an in-flight stream and restores the transcript",
+	{ timeout: 50000 },
+	async () => {
+		const dir = mkdtempSync(join(tmpdir(), "roam worker-"));
+		const requests: { messages: { role: string; content: unknown }[]; tools?: { function: { name: string } }[] }[] =
+			[];
+		function event(delta: object, finish: string | null = null, usage?: object) {
+			return (
+				"data: " +
+				JSON.stringify({
+					id: "test",
+					model: "echo",
+					object: "chat.completion.chunk",
+					choices: [{ index: 0, delta, finish_reason: finish }],
+					usage,
+				}) +
+				"\n\n"
+			);
+		}
+		const server = createServer(async (req, res) => {
+			let body = "";
+			req.setEncoding("utf8");
+			for await (const chunk of req) body += chunk;
+			requests.push(JSON.parse(body));
+			res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+			res.write(event({ role: "assistant" }));
+			if (requests.length === 1) {
+				const code =
+					'const file=await tools.read({path:"sample.txt"});text(file);store("answer", 6*7);return load("answer")';
+				res.write(
+					event({
+						tool_calls: [
+							{
+								id: "t1",
+								index: 0,
+								type: "function",
+								function: { name: "codemode", arguments: JSON.stringify({ code }) },
+							},
+						],
+					}),
+				);
+				res.write(event({}, "tool_calls"));
+			} else if (requests.length === 2) {
+				res.write(event({ content: "The answer is 42." }));
+				res.write(event({}, "stop", { prompt_tokens: 42, completion_tokens: 4, total_tokens: 46 }));
+			} else {
+				res.write(event({ content: "stream is open" }));
+				return;
+			}
+			res.end("data: [DONE]\n\n");
+		});
+		let workspace!: WorkspaceId;
+		const input = { parts: ["read sample"], whenBusy: "followUp", requestId: "question" } as const;
+		try {
+			server.listen(0, "127.0.0.1");
+			await once(server, "listening");
+			const address = server.address();
+			assert.ok(address && typeof address === "object");
+			mkdirSync(join(dir, "agent"));
+			const fixture = {
+				api: "openai-completions",
+				apiKey: "fixture-only",
+				baseUrl: `http://127.0.0.1:${address.port}/v1`,
+				models: [{ id: "echo" }],
+			};
+			writeFileSync(join(dir, "agent", "models.json"), JSON.stringify({ providers: { fixture } }));
+			writeFileSync(join(dir, "sample.txt"), "unique-local-file");
+			await run(dir, async (client) => {
+				const root = withTicks(await client.get(Workspace, { workspace: PI_WORKSPACE }, context), "make");
+				assert.ok(root);
+				const project = await root.makeWorkspace(
+					{ kind: Project.name, name: "Demo", input: { folder: dir } },
+					context,
+				);
+				const here = withTicks(await client.get(Workspace, project, context, { follow: "all" }), "make", "present");
+				assert.ok(here);
+				const offers = await client.get(SessionModels, { workspace: project.workspace, agents: "new" }, context, {
+					follow: "all",
+				});
+				assert.equal(offers.complete.value, true);
+				assert.ok(offers.listed.value.rows.some((row) => row.name === "fixture"));
+				assert.equal(offers.granted.has("worker"), false);
+				offers.release();
+				const made = await here.makeWorkspace(
+					{
+						kind: SessionWorkspace.name,
+						name: "A",
+						input: { nameFromFirstMessage: true, model: { provider: "fixture", model: "echo", thinking: "off" } },
+					},
+					context,
+				);
+				workspace = made.workspace;
+				const session = sessionOf(workspace);
+				const chat = withTicks(
+					await client.get(AgentConversation, { session, conversation: ROOT_MAIN }, context, { follow: "all" }),
+					"send",
+					"read",
+					"stop",
+					"configure",
+				);
+				assert.ok(chat);
+				const spending = withTicks(await client.get(SessionSpend, { session }, context), "read");
+				assert.ok(spending);
+				await chat.submit(
+					{ parts: ["old discussion"], whenBusy: "followUp", to: "people", requestId: "aside" },
+					context,
+				);
+				assert.equal(requests.length, 0);
+				assert.equal(here.children.value.rows[0]?.name, "A");
+				await chat.submit({ ...input, parts: [...input.parts] }, context);
+				await eventually(
+					() => JSON.stringify(chat.view.value).includes("The answer is 42."),
+					() => chat.view.value,
+				);
+				assert.equal(requests.length, 2);
+				assert.equal(here.children.value.rows[0]?.name, "read sample");
+				assert.match(JSON.stringify(requests[0]?.messages), /old discussion/);
+				assert.ok(requests[0]?.tools?.some((t) => t.function.name === "codemode"));
+				const result = requests[1]?.messages.find((m) => m.role === "tool");
+				assert.match(JSON.stringify(result), /unique-local-file/);
+				assert.match(JSON.stringify(result), /42/);
+				const page = await chat.entries({ limit: 2 }, context);
+				assert.equal(page.more, true);
+				assert.equal(page.items.length, 2);
+				assert.match(JSON.stringify(page.items.at(-1)), /The answer is 42/);
+				await eventually(
+					() => !!spending.spend.value?.conversations[0]?.last,
+					() => spending.spend.value,
+				);
+				await chat.submit({ parts: ["wait"], whenBusy: "followUp", requestId: "next" }, context);
+				await eventually(
+					() => requests.length >= 3,
+					() => chat.view.value,
+				);
+				await chat.submit({ parts: ["put back"], whenBusy: "followUp", requestId: "queued" }, context);
+				await chat.abort(context);
+				await eventually(
+					() => chat.returned.value.length === 1,
+					() => chat.view.value,
+				);
+				assert.equal(chat.returned.value[0]?.said, "put back");
+				assert.equal(here.children.value.rows.length, 1);
+				spending.release();
+				chat.release();
+				here.release();
+				root.release();
+			});
+			await run(dir, async (client) => {
+				const session = sessionOf(workspace);
+				const chat = withTicks(
+					await client.get(AgentConversation, { session, conversation: ROOT_MAIN }, context, { follow: "all" }),
+					"send",
+					"read",
+				);
+				assert.ok(chat);
+				assert.match(JSON.stringify(chat.view.value), /The answer is 42/);
+				const item = chat.returned.value[0]!.item;
+				assert.equal(await chat.take({ item }, context), true);
+				assert.equal(await chat.take({ item }, context), false);
+				await chat.submit({ ...input, parts: [...input.parts] }, context);
+				const page = await chat.entries({ limit: 100 }, context);
+				assert.equal(page.items.filter((e) => JSON.stringify(e).includes("read sample")).length, 1);
+				assert.equal(requests.length, 3);
+				chat.release();
+			});
+		} finally {
+			server.closeAllConnections();
+			server.close();
 			rmSync(dir, { recursive: true, force: true });
 		}
 	},

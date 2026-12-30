@@ -104,3 +104,19 @@ test "opening a legacy database seeds the missing agent once from its original m
         assert folders.len() == 1 && folders[0].as_str() == .Some("/src/project")
     }
 }
+
+test "a person's name survives a delayed first-message suggestion" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = open(mut db, 100)?
+        let input = pi.obj([("nameFromFirstMessage", .Bool(true))])
+        let args = pi.obj([("kind", .Str(SESSION)), ("name", .Str("Waiting")), ("input", input)])
+        let s = pi.text(w.make(mut db, person(w.owner), "", args, true)?, "workspace")
+        assert pi.text(w.agents.session(db, s)?, "standIn") == "Waiting"
+        let _ = w.invoke(mut db, ctx(w.owner, s), "setName", one("name", "Chosen"))?
+        let _ = w.report(mut db, s, "one", true, report(1, "whole"), .Some("From message"))?
+        assert pi.text(w.place(db, s)?, "name") == "Chosen"
+        assert pi.text(w.agents.session(db, s)?, "standIn").is_empty()
+    }
+}

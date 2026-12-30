@@ -1,0 +1,107 @@
+namespace pi.worker
+
+priv fn enabled(w: pi.things.World, db: pi.store.Store, session: str, kind: str) -> std.json.Value fails { pi.core.Error } {
+    let id = w.effective(db, session, kind)?
+    if id.is_empty() || !w.answer(db, pi.things.agent(session), session, id)?.ticks.contains("use") { return .Null }
+    w.setting(db, session, kind)?
+}
+
+priv fn toolbox(w: pi.things.World, db: pi.store.Store, session: str, requested: std.json.Value, located: bool)
+    -> std.json.Value fails { pi.core.Error }
+{
+    let tools = Vec.new<str>()
+    let allow = pi.string_list(requested)
+    let config = enabled(w, db, session, "pi.tools.coding")?
+    if !config.is_null() && located {
+        let off = pi.string_list(pi.field(config, "disabled"))
+        for tool in pi.tools.builtins() {
+            let name = pi.text(tool, "name")
+            if off.contains(name) || (requested.is_array() && !allow.contains(name)) { continue }
+            if name == "powershell" && !(std.os.target() is .Windows) { continue }
+            tools.push(name)
+        }
+    }
+    let mode = enabled(w, db, session, "pi.harness.codemode")?
+    if !mode.is_null() && pi.flag(mode, "enabled") && (!requested.is_array() || allow.contains("codemode")) {
+        tools.push("codemode")
+    }
+    pi.strings(tools)
+}
+
+priv fn prompt(w: pi.things.World, db: pi.store.Store, session: str) -> str fails { pi.core.Error } {
+    let p = pi.things.agent(session)
+    let lines: Vec<str> = [
+        "You are Pi, the agent in this Roam session.",
+        "Messages begin with a sender tag. A chat block contains earlier messages between people. Answer the following request.",
+    ]
+    for item in w.items(db, p, session, "pi.prompt.instructions")? {
+        if !pi.string_list(pi.field(item, "ticks")).contains("read") { continue }
+        let text = pi.text(w.input(db, pi.text(item, "thing"))?, "text")
+        if !text.trim().is_empty() { lines.push(text) }
+    }
+    std.text.join(lines, "\n\n")
+}
+
+priv fn location(w: pi.things.World, db: pi.store.Store, session: str, choice: std.json.Value)
+    -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
+{
+    if choice.is_null() { return .Null }
+    let machine = pi.text(choice, "machine")
+    let path = pi.text(choice, "folder")
+    if path.is_empty() || machine.is_empty() || w.fixed(db, w.root, pi.things.DEVICE)? != machine { return .Null }
+    if !w.answer(db, pi.things.agent(session), session, machine)?.ticks.contains("work") { return .Null }
+    if !w.scratch.is_empty() && path == pi.env.join(w.scratch, session) { folder(path)? }
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(st) && st.kind == .Dir { return choice.clone() }
+    .Null
+}
+
+priv fn configuration(w: pi.things.World, db: pi.store.Store, session: str, id: str, c: str)
+    -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let choice = w.agents.desired(db, id, c)?
+    let place = location(w, db, session, pi.field(choice, "location"))?
+    let tools = toolbox(w, db, session, pi.field(choice, "tools"), !place.is_null())?
+    let config = pi.obj([("tools", tools), ("instructions", .Str(prompt(w, db, session)?))])
+    if !place.is_null() { config = pi.extend(move config, [("cwd", pi.field(place, "folder"))]) }
+    let model = pi.field(choice, "model")
+    let provider = pi.text(model, "provider")
+    if w.models.get_view(provider) is .Some(models) && models.contains(pi.text(model, "model")) {
+        let reference = pi.obj([("provider", .Str(provider.clone())), ("modelId", pi.field(model, "model"))])
+        config = pi.extend(move config, [("model", reference), ("thinkingLevel", pi.field(model, "thinking"))])
+    }
+    if !pi.field(choice, "compaction").is_null() { config = pi.extend(move config, [("compaction", pi.field(choice, "compaction"))]) }
+    pi.harness.check_agent(config)?
+    config
+}
+
+priv fn configure(mut worker: Worker, w: pi.things.World, db: pi.store.Store)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    if worker.configured == db.meta.seq { return }
+    for row in conversations(worker.h.session)? {
+        let c = pi.count(row, "id")
+        let config = configuration(w, db, worker.session, worker.agent, "$c")?
+        let doc = pi.durable.builtin("pi.agent", c)
+        let current = worker.h.session.snapshot(doc)?
+        let keep = pi.without(current, ["cwd", "tools", "instructions", "model", "thinkingLevel", "compaction"])
+        let next = pi.merge(move keep, config)
+        if !pi.schema.equal(next, current) {
+            let tx = worker.h.session.begin()?
+            tx.set_doc(mut worker.h.session, doc, move next)?
+            let _ = worker.h.session.commit(move tx)?
+        }
+        let observed = w.agents.conversation(db, worker.agent, "$c")?
+        if pi.count(observed, "archived") == 1 {
+            let live = worker.h.session.snapshot(pi.durable.builtin("pi.live", c))?
+            if pi.has(live, "run") && !pi.has(live, "aborting") {
+                let task = worker.h.session.db.store.lookup("task", pi.count(pi.field(live, "run"), "taskId"))?
+                if !pi.flag(task, "abortRequested") { pi.transcript.stop(mut worker.h.session, c, w.now)? }
+            }
+            let box = worker.h.session.snapshot(pi.durable.builtin("pi.inbox", c))?
+            for item in pi.items(pi.field(box, "items")) {
+                if pi.text(item, "mode") != "write" { let _ = worker.h.session.withdraw(pi.count(item, "id"), w.now)? }
+            }
+        }
+    }
+    worker.configured = db.meta.seq
+}

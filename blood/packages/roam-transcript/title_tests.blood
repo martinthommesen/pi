@@ -1,0 +1,15 @@
+namespace pi.transcript
+
+test "first input titles are scalar-safe, control-free, and skip chat" {
+    let a = human("ada")
+    let words = "  Line\n two\x00  done "
+    let draft = input(a, Message { said: words, mentions: [], to_agent: true }, .Null, "followUp")
+    let msg = pi.obj([("content", pi.field(draft, "content"))])
+    let e = pi.extend(pi.field(draft, "entry"), [("model", pi.array([msg]))])
+    assert title(e) == .Some("Line two done")
+    assert title(one("kind", CHAT)).is_none()
+    let long = std.text.repeat("a", 99)
+    let content = pi.array([text_part("sender"), text_part("${long}🙂")])
+    let last = pi.obj([("content", content)])
+    assert title(pi.extend(e, [("model", pi.array([last]))])) == .Some(long)
+}

@@ -1,0 +1,20 @@
+Package {
+    name: "pi.worker"
+    deps: [
+        Dep { name: "pi.core" }
+        Dep { name: "pi.schema" }
+        Dep { name: "pi.host" }
+        Dep { name: "pi.contract" }
+        Dep { name: "pi.store", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "pi.things", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "pi.agents", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "pi.sessions", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "pi.ai", allow_ffi: true, caps: [.Env, .Fs] }
+        Dep { name: "pi.env", allow_ffi: true, caps: [.Env, .Fs] }
+        Dep { name: "pi.tools", allow_ffi: true, caps: [.Env, .Fs] }
+        Dep { name: "pi.storage" }
+        Dep { name: "pi.durable", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Stdio] }
+        Dep { name: "pi.transcript", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Stdio] }
+        Dep { name: "pi.harness", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Stdio, .Process] }
+    ]
+}

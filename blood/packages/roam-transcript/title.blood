@@ -1,0 +1,29 @@
+namespace pi.transcript
+
+/// Collapse controls and whitespace, then keep at most 100 UTF-16 units, without splitting a scalar.
+pub fn title(entry: std.json.Value) -> Option<str> {
+    if author(entry).is_null() { return .None }
+    let messages = pi.items(pi.field(entry, "model"))
+    if messages.is_empty() { return .Some("") }
+    let words = said(pi.field(messages[0], "content"), entry)
+    let out = ""
+    let count = 0u64
+    let gap = false
+    let i = 0u64
+    while i < words.len {
+        let c = std.text.scalar_at(words, i)
+        let at = i
+        i += std.text.scalar_len(words.byte(at))
+        if c <= 32 || (c >= 127 && c <= 159) || c == 65279 || std.text.is_whitespace(std.text.Char(c)) {
+            gap = count != 0
+            continue
+        }
+        let width = if c > 65535 { 2u64 } else { 1u64 }
+        if gap { count += 1 }
+        if count + width > 100 { break }
+        if gap { out.push(" "); gap = false }
+        out.push(words[at..i])
+        count += width
+    }
+    .Some(out)
+}

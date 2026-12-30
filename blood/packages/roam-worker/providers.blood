@@ -1,0 +1,27 @@
+// Wire shapes from Pi Roam’s v1 declarations. The Blood contract reader validates and fingerprints each shape.
+namespace pi.worker
+
+pub fn contract(name: str) -> pi.contract.Contract fails { pi.core.Error } {
+    let text = match name {
+        "pi.providers.session-models" => r#"{
+            "version":2,
+            "params":{"workspace":{"type":"string"},"agents":{"anyOf":[{"const":"own","type":"string"},{"const":"new","type":"string"}]}},
+            "admission":{"additionalProperties":false,"properties":{},"type":"object"},
+            "state":{
+                "complete":{"type":"boolean"},
+                "providers":{"items":{"type":"string"},"type":"array"},
+                "listed":{"additionalProperties":false,"properties":{"moreAfter":{"type":"boolean"},"rows":{"items":{"additionalProperties":false,"properties":{"at":{"type":"integer"},"name":{"type":"string"},"provider":{"type":"string"}},"required":["at","name","provider"],"type":"object"},"type":"array"}},"required":["moreAfter","rows"],"type":"object"}
+            },
+            "followed":["listed"],
+            "methods":{
+                "definition":{"args":{"additionalProperties":false,"properties":{"model":{"type":"string"},"provider":{"type":"string"}},"required":["model","provider"],"type":"object"},"result":{}},
+                "list":{"args":{"additionalProperties":false,"properties":{"query":{"maxLength":200,"type":"string"}},"type":"object"},"result":{"items":{"additionalProperties":false,"properties":{"models":{"items":{"additionalProperties":false,"properties":{"contextWindow":{"type":"number"},"cost":{"additionalProperties":false,"properties":{"cacheRead":{"type":"number"},"cacheWrite":{"type":"number"},"input":{"type":"number"},"output":{"type":"number"}},"required":["cacheRead","cacheWrite","input","output"],"type":"object"},"model":{"type":"string"},"name":{"type":"string"},"reasoning":{"type":"boolean"},"thinkingLevels":{"items":{"anyOf":[{"const":"off","type":"string"},{"const":"minimal","type":"string"},{"const":"low","type":"string"},{"const":"medium","type":"string"},{"const":"high","type":"string"},{"const":"xhigh","type":"string"},{"const":"max","type":"string"}]},"type":"array"}},"required":["contextWindow","cost","model","name","reasoning","thinkingLevels"],"type":"object"},"type":"array"},"name":{"type":"string"},"provider":{"type":"string"},"providerName":{"type":"string"}},"required":["models","name","provider","providerName"],"type":"object"},"type":"array"}},
+                "typed":{"args":{"additionalProperties":false,"properties":{"query":{"maxLength":200,"type":"string"},"type":{"anyOf":[{"const":"image","type":"string"},{"const":"classifier","type":"string"}]}},"required":["type"],"type":"object"},"result":{"items":{"additionalProperties":false,"properties":{"models":{"items":{"additionalProperties":false,"properties":{"input":{"items":{"type":"string"},"type":"array"},"model":{"type":"string"},"name":{"type":"string"},"output":{"items":{"type":"string"},"type":"array"},"type":{"anyOf":[{"const":"image","type":"string"},{"const":"classifier","type":"string"}]}},"required":["input","model","name","type"],"type":"object"},"type":"array"},"name":{"type":"string"},"provider":{"type":"string"},"providerName":{"type":"string"}},"required":["models","name","provider","providerName"],"type":"object"},"type":"array"}}
+            },
+            "ticks":{"worker":{"gives":["definition","list","typed"]}}
+        }"#
+        _ => fail pi.core.Error { code: "unavailable", message: "No contract for $name" }
+    }
+    let .Ok(shape) = try std.json.Value.parse(text) else { fail pi.core.Error { message: "Invalid contract $name" } }
+    pi.contract.declare(name, shape)?
+}
