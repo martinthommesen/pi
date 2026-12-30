@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { registerEnvConformance } from "@earendil-works/pi-durable/testing";
@@ -19,12 +19,12 @@ registerEnvConformance(
 	{ describe, expect, it },
 	"RemoteExecutionEnv over a pipe",
 	async (use) => {
-		const cwd = mkdtempSync(join(tmpdir(), "pi-env-conformance-"));
+		const cwd = await mkdtemp(join(tmpdir(), "pi-env-conformance-"));
 		try {
 			await use(new RemoteExecutionEnv({ connection, id: "pi-env:test", cwd, watch: { pollIntervalMs: 100 } }));
 		} finally {
-			// On Windows a killed command's processes can hold the directory for a moment.
-			rmSync(cwd, { recursive: true, force: true, maxRetries: 50, retryDelay: 100 });
+			// Git Bash descendants can outlive their parent on Windows. Let cleanup retry EBUSY asynchronously.
+			await rm(cwd, { recursive: true, force: true, maxRetries: 50, retryDelay: 100 });
 		}
 	},
 	// Git Bash's `ln -s` copies instead of linking unless native symlinks are enabled.
@@ -35,11 +35,11 @@ registerEnvConformance(
 	{ describe, expect, it },
 	"LocalExecutionEnv",
 	async (use) => {
-		const cwd = mkdtempSync(join(tmpdir(), "pi-env-local-conformance-"));
+		const cwd = await mkdtemp(join(tmpdir(), "pi-env-local-conformance-"));
 		try {
 			await use(new LocalExecutionEnv({ connection, cwd, watch: { pollIntervalMs: 100 } }));
 		} finally {
-			rmSync(cwd, { recursive: true, force: true, maxRetries: 50, retryDelay: 100 });
+			await rm(cwd, { recursive: true, force: true, maxRetries: 50, retryDelay: 100 });
 		}
 	},
 	windows ? { shell: [gitBash, "-c"], symlinks: false, listFiles: true } : { listFiles: true },
@@ -49,11 +49,11 @@ registerEnvConformance(
 	{ describe, expect, it },
 	"DaemonCommandsExecutionEnv",
 	async (use) => {
-		const cwd = mkdtempSync(join(tmpdir(), "pi-env-local-commands-conformance-"));
+		const cwd = await mkdtemp(join(tmpdir(), "pi-env-local-commands-conformance-"));
 		try {
 			await use(new DaemonCommandsExecutionEnv({ connection, cwd, watch: { pollIntervalMs: 100 } }));
 		} finally {
-			rmSync(cwd, { recursive: true, force: true, maxRetries: 50, retryDelay: 100 });
+			await rm(cwd, { recursive: true, force: true, maxRetries: 50, retryDelay: 100 });
 		}
 	},
 	windows ? { shell: [gitBash, "-c"], symlinks: false, listFiles: true } : { listFiles: true },

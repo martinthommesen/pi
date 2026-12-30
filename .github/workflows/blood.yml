@@ -4,10 +4,12 @@ on:
   push:
     paths:
       - "blood/**"
+      - "packages/env/test/conformance.test.ts"
       - ".github/workflows/blood.yml"
   pull_request:
     paths:
       - "blood/**"
+      - "packages/env/test/conformance.test.ts"
       - ".github/workflows/blood.yml"
   workflow_dispatch:
 
