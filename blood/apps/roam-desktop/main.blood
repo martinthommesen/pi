@@ -92,8 +92,25 @@ priv fn apply_effect(mut desk: Desk, effect: Effect) -> Option<Done> needs { std
         }
         .CloseSession => { desk.release_session() }
         .CreateSession => {
-            if desk.create_session(effect.text) is .Err(why) {
+            let created = if effect.model.is_empty() {
+                desk.create_session(effect.text)
+            } else {
+                let input = pi.obj([("model", pi.obj([
+                    ("provider", .Str(effect.provider.clone())), ("model", .Str(effect.model.clone())),
+                    ("thinking", .Str(effect.thinking.clone())),
+                ]))])
+                desk.create_session_with(effect.text, input)
+            }
+            if created is .Err(why) {
                 return .Some(Done { kind: .CreateSession, ok: false, detail: why, id: "", item: 0u64 })
+            }
+        }
+        .SetModel => {
+            let choice = ModelChoice {
+                provider: effect.provider.clone(), model: effect.model.clone(), thinking: effect.thinking.clone(),
+            }
+            if desk.set_model(effect.id, choice) is .Err(why) {
+                return .Some(Done { kind: .SetModel, ok: false, detail: why, id: effect.id.clone(), item: 0u64 })
             }
         }
         .Submit => {
@@ -134,9 +151,11 @@ priv fn drain(mut app: App, mut desk: Desk, mut r: ui.app.Runner<ui.app.Main, Ms
 priv fn sync(mut app: App, mut desk: Desk, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
     if app.stage != .Ready { return }
     let changed = desk.take_changed()
+    let models_changed = desk.take_models_changed()
+    let choice_changed = desk.take_choice_changed()
     let waiting = app.workspace_loading || app.session_loading || app.workspace.is_none()
         || (!app.session_id.is_empty() && app.session.is_none())
-    if !changed && !waiting { return }
+    if !changed && !models_changed && !choice_changed && !waiting { return }
     let owner = desk.owner_name()
     if !owner.is_empty() && owner != app.owner {
         let _ = r.send(mut app, ui.app.MAIN, .Owner { name: owner }, on_msg)
@@ -149,6 +168,28 @@ priv fn sync(mut app: App, mut desk: Desk, mut r: ui.app.Runner<ui.app.Main, Msg
     if !app.session_id.is_empty() {
         if desk.session_view() is .Some(view) {
             let _ = r.send(mut app, ui.app.MAIN, .Session { view }, on_msg)
+        }
+    }
+    let need_choice = match app.choice {
+        .None => true,
+        .Some(view) => view.session != app.session_id,
+    }
+    if !app.session_id.is_empty() && (choice_changed || need_choice) {
+        if desk.choice_view() is .Some(view) {
+            let _ = r.send(mut app, ui.app.MAIN, .Choice { view }, on_msg)
+        }
+    }
+    let need_models = match app.models {
+        .None => true,
+        .Some(view) => if app.session_id.is_empty() {
+            view.agents != AGENTS_NEW || (!app.workspace_id.is_empty() && view.workspace != app.workspace_id)
+        } else {
+            view.agents != AGENTS_OWN || view.workspace != app.session_id
+        },
+    }
+    if models_changed || need_models {
+        if desk.models_view() is .Some(view) {
+            let _ = r.send(mut app, ui.app.MAIN, .Models { view }, on_msg)
         }
     }
 }

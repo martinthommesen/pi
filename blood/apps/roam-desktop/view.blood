@@ -128,6 +128,97 @@ priv fn sidebar(app: App, mut v: ui.View<Msg>) {
     ui.kit.button(mut v, "new-session", label, ui.kit.ButtonStyle { kind: .Secondary, fill: true, disabled: !make }, .Dark, Msg.NewSession)
 }
 
+priv fn model_controls(app: App, choice: Option<ModelChoice>, editable: bool, key: str, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let muted = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let saving = app.model_saving
+    if !editable {
+        let label = match (app.models, choice) {
+            (.Some(models), .Some(chosen)) => if models.status == "ready" { model_label(models, chosen) } else { chosen.model.clone() },
+            (.Some(_), .None) => "No model chosen",
+            (.None, .Some(chosen)) => chosen.model.clone(),
+            (.None, .None) => "No model chosen",
+        }
+        let line = label
+        if choice is .Some(chosen) && thinking_shown(app.models, chosen) {
+            line = "$line · thinking ${shown_thinking(app.models, chosen)}"
+        }
+        v.text("${key}-read", line, muted)
+        return
+    }
+    let .Some(models) = app.models else { return }
+    if models.status == "loading" {
+        v.text("${key}-loading", "Loading models…", muted)
+        return
+    }
+    if models.status != "ready" { return }
+    if models.rows.is_empty() {
+        v.text("${key}-empty", "No models available", muted)
+        return
+    }
+    let labels = models.labels.slice(0, models.labels.len())
+    let selected: Option<u64> = match choice {
+        .Some(chosen) => find_model_index(models, chosen),
+        .None => Option.None,
+    }
+    let placeholder = if saving { "Saving…" } else { "Choose a model" }
+    ui.kit.select(
+        mut v, "${key}-model", placeholder, labels, selected, app.model_menu_open && !saving, .Dark,
+        Msg.ToggleModelMenu, |i| Msg.PickModel { index: i },
+    )
+    if choice is .Some(chosen) && thinking_shown(app.models, chosen) {
+        let levels = levels_for(models, chosen)
+        if !levels.is_empty() {
+            let shown = shown_thinking(app.models, chosen)
+            let selected_level: Option<u64> = Option.None
+            for i in 0..levels.len() {
+                if levels[i] == shown { selected_level = .Some(i) }
+            }
+            ui.kit.select(
+                mut v, "${key}-thinking", "Thinking", levels.slice(0, levels.len()), selected_level,
+                app.thinking_menu_open && !saving, .Dark, Msg.ToggleThinkingMenu, |i| Msg.PickThinking { index: i },
+            )
+        }
+    }
+}
+
+priv fn model_warning(text: str, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let style = v.style(ui.Style { color: .Some(t.accent), font: ui.Font.sized(13.0, ui.FACE_MEDIUM) })
+    v.text("model-notice", text, style)
+}
+
+priv fn session_models(app: App, choice: ChoiceView, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let muted = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    if choice.status == "loading" {
+        v.text("model-loading", "Loading model choice…", muted)
+        return
+    }
+    let notice = session_model_notice(app)
+    if choice.status != "ready" {
+        if !notice.is_empty() { model_warning(notice, mut v) }
+        return
+    }
+    let shown: Option<ModelChoice> = match app.pending_choice {
+        .Some(pending) => Option.Some(pending.clone()),
+        .None => choice.model.clone(),
+    }
+    let editable = choice.can_configure
+    v.row("model-bar", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        model_controls(app, shown, editable, "session-model", mut v)
+    }
+    if !notice.is_empty() { model_warning(notice, mut v) }
+}
+
+priv fn new_session_models(app: App, mut v: ui.View<Msg>) {
+    v.row("new-model-bar", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        model_controls(app, app.new_choice, true, "new-model", mut v)
+    }
+    let notice = new_model_notice(app)
+    if !notice.is_empty() { model_warning(notice, mut v) }
+}
+
 priv fn overview(app: App, mut v: ui.View<Msg>) {
     let t = ui.Theme.dark()
     let title_style = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD) })
@@ -143,6 +234,14 @@ priv fn overview(app: App, mut v: ui.View<Msg>) {
             .None => "Workspace",
         }
         v.text("kind", "$kind · $count ${if count == 1u64 { "item" } else { "items" }}", muted)
+        let can_make = match app.workspace {
+            .Some(info) => can_make_session(info),
+            .None => false,
+        }
+        if can_make {
+            v.text("new-model-title", "New session model", muted)
+            new_session_models(app, mut v)
+        }
         v.space()
         v.text("hint", "Pick a session from the sidebar to read its transcript and talk to Pi, or start a new session here.", muted)
         v.space()
@@ -212,6 +311,11 @@ priv fn session_pane(app: App, session: SessionView, mut v: ui.View<Msg>) {
         v.text("status", status, muted)
         ui.kit.button(mut v, "stop", "Stop", ui.kit.ButtonStyle { kind: .Danger, disabled: !session.can_stop }, .Dark, Msg.Stop)
     }
+    if app.choice is .Some(choice) {
+        session_models(app, choice, mut v)
+    } else {
+        v.text("model-loading", "Loading model choice…", muted)
+    }
     if failed {
         let hint = if session.detail == "No model is configured for this session" {
             "Add a provider and model to the Pi's agent settings (settings.json and models.json) or configure the session's model, then send again."
@@ -267,5 +371,6 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
                 v.text("loading-session", "Opening the session…", muted)
             }
         }
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.CloseMenus)
     }
 }
