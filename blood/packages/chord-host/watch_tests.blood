@@ -1,0 +1,86 @@
+namespace pi.host
+
+test "first and last demand, failed member recovery, event pressure, linger reuse and expiry" {
+    let h = test_host()
+    let p = notes()?
+    h.load([p.clone()])?
+    let x = h.hold(incoming(p, "owner"))?
+    let y = h.hold(incoming(p, "owner"))?
+    let id = opening(mut h)?.id
+    let life = h.watch(x)?
+    let title_watch = h.watch(x, "title")?
+    let content = h.watch(x, "content")?
+    assert h.next_call(content)?.is_none()
+    h.opened(id, initial())?
+    assert h.next_call(content)? is .Some(.Initial(value)) && value.as_str() == .Some("hello")
+    assert h.next_call(life)? is .Some(.Initial(phase)) && pi.text(phase, "kind") == "loading"
+    assert h.next_call(life)? is .Some(.Value { value, .. }) && pi.text(value, "kind") == "live"
+    let work = h.take()
+    assert work.len() == 2 && work[1] is .Interest { active: true, .. }
+    h.follow(y, ["content"])?
+    h.stop(content)
+    assert h.take().is_empty()
+    h.follow(y, [])?
+    assert h.take()[0] is .Interest { active: false, .. }
+    assert h.next_call(title_watch)? is .Some(.Initial(_))
+    h.fail_member(id, "title", error("broken", "database error"))?
+    h.publish(id, pi.obj([("content", .Str("B"))]))?
+    assert h.next_call(title_watch)? is .Some(.Failed(_))
+    assert h.next_call(title_watch)?.is_none()
+    h.publish(id, title("restored"))?
+    assert h.next_call(title_watch)? is .Some(.Value { value, .. }) && value.as_str() == .Some("restored")
+    h.listen(x, ["changed"])?
+    for n in 0u64..4 { h.emit(id, "changed", .Str("$n"), 40 + n)? }
+    let (events, dropped) = h.events(x)
+    assert dropped == 2 && events.len() == 2 && events[1].at == 41 && h.events(y).0.is_empty()
+    h.set_jobs(id, 1)?
+    assert pi.count(h.activity(), "jobs") == 1
+    h.release(x)
+    assert h.next_call(title_watch)? is .Some(.End)
+    assert h.next_call(life)? is .Some(.End)
+    let call = h.call(y, "get")?
+    h.release(y)
+    assert h.result(call) is .Some(.Err(e)) && e.code == "released"
+    assert h.active(id) && pi.count(h.activity(), "lingering") == 1 && h.deadline() == .Some(1000)
+    h.tick(999)
+    let z = h.hold(incoming(p, "owner"))?
+    assert h.deadline().is_none() && h.snapshot(z)?.object == id
+    h.tick(2000)
+    h.release(z)
+    h.tick(3000)
+    assert !h.active(id) && pi.count(h.activity(), "jobs") == 0
+    h.close()
+}
+
+test "admission value changes restart only affected objects, denial heals, revocation ends even an unbound hold" {
+    let h = test_host()
+    let p = notes()?
+    let ref = h.hold(incoming(p, "guest"))?
+    h.revoke(.Str("guest"))
+    h.load([p.clone()])?
+    assert h.status(ref) is .Ended(_) && h.take().is_empty()
+    let x = h.hold(incoming(p, "owner"))?
+    let a = opening(mut h)?
+    h.opened(a.id, initial())?
+    let first = h.call(x, "get")?
+    h.decide(x, .Allow { ticks: ["write"], data: .Null })?
+    assert h.running(first)
+    h.decide(x, .Allow { ticks: [], data: .Str("read only") })?
+    assert !h.active(a.id) && h.result(first) is .Some(.Err(e)) && e.code == "unavailable"
+    let b = opening(mut h)?
+    assert b.context.admitted.as_str() == .Some("read only")
+    h.opened(b.id, title("test"))?
+    assert !h.snapshot(x)?.binding.methods.contains("save")
+    let pending = h.call(x, "get")?
+    h.decide(x, .Deny("access_removed"))?
+    assert h.result(pending) is .Some(.Err(e)) && e.code == "forbidden"
+    assert pi.items(h.references("notes")).len == 0 && h.status(x) is .Failed { cause: .Denied, .. }
+    h.decide(x, .Allow { ticks: [], data: .Null })?
+    let c = opening(mut h)?
+    h.opened(c.id, title("updated"))?
+    assert h.status(x) is .Live && pi.items(h.references("notes")).len == 1
+    h.release(x)
+    h.revoke(.Str("owner"))
+    assert !h.active(c.id)
+    h.close()
+}

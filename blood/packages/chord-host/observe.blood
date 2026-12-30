@@ -1,0 +1,118 @@
+namespace pi.host
+
+pub fn Host.references(h: Host, name: str) -> std.json.Value {
+    let out = Vec.new<std.json.Value>()
+    let .Some(p) = h.providers.get_view(name) else { return pi.array([]) }
+    let ids = h.references.keys()
+    ids.sort()
+    for id in ids {
+        let .Some(r) = h.references.get_view(id) else { continue }
+        if r.request.name != name { continue }
+        let .Some(o) = h.objects.get_view(r.identity) else { continue }
+        if p.admit.is_some() && !o.admitted { continue }
+        if (try projection(h, r, o)).is_err() { continue }
+        let item = pi.obj([("params", r.request.params.clone()), ("incarnation", .Str(r.request.incarnation.clone()))])
+        if p.history.current().remote { item = pi.extend(move item, [("principal", r.request.principal.clone())]) }
+        out.push(item)
+    }
+    pi.array(move out)
+}
+
+pub fn Host.set_jobs(mut h: Host, object: u64, jobs: u64) fails { pi.core.Error } {
+    if !h.active(object) { fail released() }
+    h.jobs.insert(object, jobs)
+}
+
+pub fn Host.activity(h: Host) -> std.json.Value {
+    let references = 0u64
+    let jobs = 0u64
+    let lingering = 0u64
+    for id in h.references.keys() {
+        if h.references.get_view(id) is .Some(r) && r.request.incoming && !(r.pending is .Ended(_)) { references += 1 }
+    }
+    for key in h.objects.keys() {
+        let .Some(o) = h.objects.get_view(key) else { continue }
+        if o.expires != 0 { lingering += 1 }
+        if h.jobs.lookup(o.id) is .Some(n) { jobs += n }
+    }
+    pi.obj([
+        ("references", pi.number(references)), ("jobs", pi.number(jobs)),
+        ("calls", pi.number(h.calls.len())), ("lingering", pi.number(lingering)),
+    ])
+}
+
+priv fn read_watch(h: Host, watch: Watch) -> Option<pi.state.Write> {
+    let source = watch.source
+    if h.closed { return .None }
+    if watch.reference == 0 {
+        let value = if watch.presence { h.references(watch.name) } else { h.activity() }
+        return .Some(pi.state.set(source, move value))
+    }
+    if !h.references.contains(watch.reference) { return .None }
+    let status = h.status(watch.reference)
+    if watch.name.is_empty() { return .Some(pi.state.set(source, status.value())) }
+    if status is .Ended(_) { return .None }
+    let snapshot = match try h.snapshot(watch.reference) {
+        .Ok(s) => s
+        .Err(why) => return .Some(pi.state.failed(source, why))
+    }
+    if !snapshot.binding.state.contains(watch.name) { return .Some(pi.state.failed(source, error("forbidden", "not_granted"))) }
+    if snapshot.failures.lookup(watch.name) is .Some(why) { return .Some(pi.state.failed(source, why)) }
+    .Some(pi.state.set(source, pi.field(snapshot.state, watch.name)))
+}
+
+priv fn observe(mut h: Host, reference_id: u64, name: str, presence: bool) -> u64 fails { pi.core.Error } {
+    if h.closed || (reference_id != 0 && !h.references.contains(reference_id)) { fail released() }
+    let source = h.graph.replica()
+    let watch = Watch { source, reference: reference_id, name: name.clone(), presence }
+    if read_watch(h, watch) is .Some(write) { h.graph.commit([write])? }
+    let key = h.graph.watch(source)?
+    h.readers.insert(key, watch)
+    demand_change(mut h, reference_id)
+    key
+}
+
+priv fn demand_change(mut h: Host, id: u64) {
+    let .Some(r) = h.references.get_view(id) else { return }
+    let key = r.identity.clone()
+    if h.objects.remove(key) is .Some(o) {
+        interests(mut h, mut o)
+        h.objects.insert(key, o)
+    }
+}
+
+/// An empty member watches the reference's lifecycle. Member watches wait for a readable base.
+pub fn Host.watch(mut h: Host, id: u64, member: str = "") -> u64 fails { pi.core.Error } {
+    if id == 0 { fail released() }
+    observe(mut h, id, member, false)?
+}
+
+pub fn Host.watch_activity(mut h: Host) -> u64 fails { pi.core.Error } { observe(mut h, 0, "", false)? }
+pub fn Host.watch_references(mut h: Host, name: str) -> u64 fails { pi.core.Error } { observe(mut h, 0, name, true)? }
+
+/// Explicit flushes delimit batches. Slow clients coalesce values in their own graph reader.
+pub fn Host.flush(mut h: Host) fails { pi.core.Error } {
+    let writes = Vec.new<pi.state.Write>()
+    for key in h.readers.keys() {
+        let .Some(w) = h.readers.get_view(key) else { continue }
+        if read_watch(h, w) is .Some(change) { writes.push(change) }
+        else {
+            h.graph.release(w.source)
+            let _ = h.readers.remove(key)
+        }
+    }
+    h.graph.commit(move writes)?
+}
+
+pub fn Host.next_call(mut h: Host, key: u64) -> Option<pi.state.Delivery> fails { pi.core.Error } {
+    h.flush()?
+    h.graph.next_call(key)?
+}
+
+pub fn Host.stop(mut h: Host, key: u64) {
+    h.graph.stop(key)
+    if h.readers.remove(key) is .Some(watch) {
+        h.graph.release(watch.source)
+        demand_change(mut h, watch.reference)
+    }
+}

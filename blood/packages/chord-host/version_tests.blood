@@ -1,0 +1,32 @@
+namespace pi.host
+
+priv fn legacy(v: std.json.Value) -> std.json.Value { .Str(v.encode()) }
+
+test "version, fingerprint and per-reference adapters remain isolated on one live object" {
+    let h = test_host()
+    let p = notes()?
+    let caller = incoming(p, "owner")
+    let bad = caller.clone()
+    bad.fingerprint = "not-the-declared-fingerprint"
+    let id = h.hold(caller.clone())?
+    let mismatch_ref = h.hold(bad.clone())?
+    p.history.evolve([.Result { name: "get", schema: pi.obj([("type", .Str("string"))]) }])?
+    p.accepts = [pi.contract.Adapters { version: 1, mappings: [
+        pi.contract.Mapping { name: "get", via: .Method { args: .None, result: .Some(legacy) } },
+    ] }]
+    h.load([p.clone()])?
+    let request = incoming(p, "owner")
+    request.version = 2
+    let fresh = h.hold(request.clone())?
+    let a = opening(mut h)?
+    h.opened(a.id, initial())?
+    assert h.status(mismatch_ref) is .Failed { cause: .Waiting, .. }
+    assert h.snapshot(id)?.object == h.snapshot(fresh)?.object
+    let one = h.call(id, "get")?
+    let two = h.call(fresh, "get")?
+    for call in [one, two] { assert h.complete(call, .Ok(Value { json: .Str("test") })) }
+    assert h.result(one) is .Some(.Ok(result)) && result.json.as_str() == .Some("\"test\"")
+    assert h.result(two) is .Some(.Ok(result)) && result.json.as_str() == .Some("test")
+    h.close()
+    assert canonical(pi.obj([("b", .Null), ("a", pi.array([.Bool(false)]))])) == r#"{"a":[false],"b":null}"#
+}

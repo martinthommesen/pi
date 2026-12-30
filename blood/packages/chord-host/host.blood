@@ -1,0 +1,118 @@
+namespace pi.host
+
+pub struct Host {
+    priv options: Options,
+    priv providers: Map<str, Provider> = Map.new<str, Provider>(),
+    priv references: Map<u64, Reference> = Map.new<u64, Reference>(),
+    priv objects: Map<str, Object> = Map.new<str, Object>(),
+    priv identities: Map<u64, str> = Map.new<u64, str>(),
+    priv cooldowns: Map<str, Cooldown> = Map.new<str, Cooldown>(),
+    priv retired: Map<u64, Provider> = Map.new<u64, Provider>(),
+    priv calls: Map<u64, Pending> = Map.new<u64, Pending>(),
+    priv results: Map<u64, Result<Value, pi.core.Error>> = Map.new<u64, Result<Value, pi.core.Error>>(),
+    priv work: Vec<Work> = [],
+    priv next: u64 = 1,
+    priv loaded: bool = false,
+    priv closed: bool = false,
+    priv now: u64 = 0,
+    priv graph: pi.state.Graph = pi.state.Graph.new(),
+    priv readers: Map<u64, Watch> = Map.new<u64, Watch>(),
+    priv jobs: Map<u64, u64> = Map.new<u64, u64>(),
+}
+
+priv struct Reference {
+    request: Request,
+    identity: str = "",
+    owner: u64 = 0,
+    adapter: pi.contract.Adapters = pi.contract.Adapters { version: 0 },
+    pending: Status = .Loading,
+    follows: Vec<str> = [],
+    listeners: Vec<str> = [],
+    events: Vec<Event> = [],
+    drops: u64 = 0,
+}
+
+priv struct Pending {
+    object: u64,
+    reference: u64,
+    name: str,
+    adapter: pi.contract.Adapters,
+}
+
+priv struct Watch {
+    reference: u64,
+    source: u64,
+    name: str,
+    presence: bool = false,
+}
+
+@derive(Copy)
+priv struct Cooldown { next: u64, delay: u64 }
+
+priv struct Object {
+    id: u64,
+    ctx: Context,
+    binding: pi.contract.Binding = pi.contract.Binding {},
+    status: Status = .Loading,
+    revision: u64 = 0,
+    values: std.json.Value = .Null,
+    failures: Map<str, pi.core.Error> = Map.new<str, pi.core.Error>(),
+    chain: Vec<str> = [],
+    holders: Vec<u64> = [],
+    dependencies: Vec<u64> = [],
+    demand: Vec<str> = [],
+    admitted: bool = false,
+    eager: bool = false,
+    staged: bool = false,
+    opening: bool = false,
+    ready_deadline: u64 = 0,
+    expires: u64 = 0,
+    draining: u64 = 0,
+}
+
+pub fn create(move options: Options) -> Host { Host { options } }
+
+priv fn mint(mut h: Host) -> u64 {
+    let id = h.next
+    h.next += 1
+    id
+}
+
+pub fn Host.address(h: Host) -> str { h.options.address.clone() }
+
+pub fn Host.status(h: Host, id: u64) -> Status {
+    let .Some(r) = h.references.get_view(id) else { return .Ended(released()) }
+    if r.identity.is_empty() { return r.pending.clone() }
+    let .Some(o) = h.objects.get_view(r.identity) else { return .Ended(released()) }
+    if o.status is .Live && (try projection(h, r, o)) is .Err(e) { return failed(.Waiting, e) }
+    o.status.clone()
+}
+
+priv fn reference(h: Host, id: u64) -> view Reference from { h } fails { pi.core.Error } {
+    let .Some(r) = h.references.get_view(id) else { fail released() }
+    r
+}
+
+priv fn live(h: Host, id: u64) -> view Object from { h } fails { pi.core.Error } {
+    let r = reference(h, id)?
+    if h.objects.get_view(r.identity) is .Some(o) && o.status is .Live { return o }
+    match h.status(id) {
+        .Failed { error: why, .. } | .Ended(why) => fail why
+        _ => fail error("not_ready", "Waiting for activation")
+    }
+}
+
+pub fn Host.take(mut h: Host) -> Vec<Work> { std.mem.replace(mut h.work, Vec.new<Work>()) }
+
+/// Whether a driver's asynchronous activation, call or routine still belongs to the current attempt.
+pub fn Host.active(h: Host, object: u64) -> bool {
+    let .Some(key) = h.identities.get_view(object) else { return false }
+    let .Some(o) = h.objects.get_view(key) else { return false }
+    o.id == object && (o.opening || o.status is .Live)
+}
+
+pub fn Host.contract(h: Host, name: str, version: u64 = 0) -> view pi.contract.Contract from { h } fails { pi.core.Error } {
+    let .Some(p) = h.providers.get_view(name) else { fail error("unavailable", "not_served") }
+    if version == 0 { return p.history.current() }
+    p.history.at(version)?
+}

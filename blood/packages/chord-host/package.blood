@@ -1,0 +1,9 @@
+Package {
+    name: "pi.host"
+    deps: [
+        Dep { name: "pi.core" }
+        Dep { name: "pi.contract" }
+        Dep { name: "pi.state" }
+        Dep { name: "pi.schema" }
+    ]
+}

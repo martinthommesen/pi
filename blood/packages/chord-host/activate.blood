@@ -1,0 +1,174 @@
+namespace pi.host
+
+priv fn decide(p: Provider, ctx: Context) -> Decision {
+    if p.admit is .Some(check) { return check(ctx).clone() }
+    .Allow { ticks: [], data: .Null }
+}
+
+priv fn admit(mut o: Object, p: Provider, move d: Decision) -> bool {
+    o.admitted = false
+    match d {
+        .Wait(e) => o.status = failed(.Waiting, e)
+        .Deny(why) => o.status = failed(.Denied, error("forbidden", why))
+        .Allow { ticks, data } => {
+            match try p.history.current().bind(ticks) {
+                .Err(why) => o.status = failed(.Broken, why)
+                .Ok(binding) => {
+                    o.binding = binding
+                    o.ctx.admitted = data.clone()
+                    o.admitted = true
+                    o.status = .Loading
+                }
+            }
+        }
+    }
+    o.admitted
+}
+
+priv fn stage(mut h: Host, mut o: Object) {
+    o.staged = true
+    let .Some(p) = h.providers.get_view(o.ctx.name) else { return }
+    if !o.admitted {
+        let decision = decide(p, o.ctx)
+        if !admit(mut o, p, move decision) { return }
+    }
+    let .Some(deps) = p.needs_objects else { return }
+    let requests = deps(o.ctx).clone()
+    for request in requests {
+        let r = request.clone()
+        r.chain = o.chain.clone()
+        r.chain.push(o.ctx.identity.clone())
+        r.principal = o.ctx.principal.clone()
+        r.incoming = false
+        o.dependencies.push(acquire(mut h, move r, o.id))
+    }
+}
+
+// Two roots can already have been allocated before either declares its requests. Their initial chains are empty.
+priv fn cycle(h: Host, o: Object) -> bool {
+    let queue = o.dependencies.clone()
+    let seen = Set.new<str>()
+    let i = 0u64
+    while i < queue.len() {
+        let id = queue[i]
+        i += 1
+        let .Some(r) = h.references.get_view(id) else { continue }
+        if r.identity == o.ctx.identity { return true }
+        if seen.contains(r.identity) { continue }
+        seen.insert(r.identity.clone())
+        if h.objects.get_view(r.identity) is .Some(other) && !(other.status is .Live) { queue.append_cloned(other.dependencies) }
+    }
+    false
+}
+
+priv fn parked(h: Host, o: Object) -> Option<Status> {
+    if cycle(h, o) { return .Some(failed(.Broken, error("cycle", "Cyclic dependency involving ${o.ctx.name}"))) }
+    let state: Option<Status> = .None
+    for id in o.dependencies {
+        match h.status(id) {
+            .Live => ()
+            .Loading => { if state.is_none() { state = .Some(.Loading) } }
+            .Ended(why) => return .Some(failed(.Broken, why))
+            .Failed { cause, error: why, .. } => {
+                if cause == .Denied { return .Some(failed(.Denied, why)) }
+                if why.code == "cycle" || why.code == "forbidden" { return .Some(failed(.Broken, why)) }
+                let name = if h.references.get_view(id) is .Some(r) { r.request.name.clone() } else { "object" }
+                return .Some(failed(.Waiting, error("unavailable", "waiting for $name: ${why.message}")))
+            }
+        }
+    }
+    state
+}
+
+// Each pass either stages an attempt or propagates one edge's changed outcome. No async callback re-enters the host.
+priv fn pump(mut h: Host) {
+    if !h.loaded || h.closed { return }
+    loop {
+        let changed = false
+        for key in h.objects.keys() {
+            let .Some(o) = h.objects.remove(key) else { continue }
+            if !o.staged {
+                stage(mut h, mut o)
+                changed = true
+            }
+            let waiting = o.status is .Loading || o.status is .Failed { cause: .Waiting, .. } || o.status is .Failed { cause: .Denied, .. }
+            if o.admitted && !o.opening && waiting {
+                if parked(h, o) is .Some(status) {
+                    if !pi.schema.equal(o.status.value(), status.value()) { changed = true }
+                    o.status = status
+                } else if h.providers.get_view(o.ctx.name) is .Some(p) {
+                    o.opening = true
+                    o.ready_deadline = h.now + h.options.ready_ms
+                    o.status = .Loading
+                    h.work.push(.Open(Activation {
+                        id: o.id, context: o.ctx.clone(), plugin: p.plugin.clone(), revision: p.revision.clone(),
+                        dependencies: o.dependencies.clone(), binding: o.binding.clone(),
+                    }))
+                    changed = true
+                }
+            }
+            h.objects.insert(key.clone(), o)
+        }
+        if !changed { break }
+    }
+}
+
+priv fn verify_state(c: pi.contract.Contract, state: std.json.Value, binding: pi.contract.Binding, full: bool)
+    fails { pi.core.Error }
+{
+    if !state.is_object() { fail error("invalid/state", "Expected a state map") }
+    for name in pi.keys(state) {
+        let .Some(i) = c.find(name) else { fail error("invalid/member", name) }
+        if c.members[i].kind != .State { fail error("invalid/member", name) }
+    }
+    if full {
+        for name in binding.state {
+            if !pi.has(state, name) { fail error("invalid/state", "Missing $name") }
+        }
+    }
+}
+
+/// Resolve an activation exactly once. The driver's token fences old work after restart, timeout or release.
+pub fn Host.opened(mut h: Host, object: u64, move initial: std.json.Value) fails { pi.core.Error } {
+    let .Some(key) = h.identities.lookup(object) else { fail released() }
+    let .Some(item) = h.objects.get_view(key) else { fail released() }
+    if item.id != object || !item.opening { fail released() }
+    if (try verify_state(h.contract(item.ctx.name)?, initial, item.binding, true)) is .Err(why) {
+        h.fail_object(object, why.clone(), false)?
+        fail why
+    }
+    let .Some(o) = h.objects.remove(key) else { fail released() }
+    o.status = .Live
+    o.values = initial
+    o.opening = false
+    o.revision = 1
+    o.ready_deadline = 0
+    let _ = h.cooldowns.remove(key)
+    h.work.push(.Live(object))
+    interests(mut h, mut o)
+    h.objects.insert(key, o)
+    pump(mut h)
+}
+
+pub fn Host.publish(mut h: Host, object: u64, fields: std.json.Value) fails { pi.core.Error } {
+    let .Some(key) = h.identities.lookup(object) else { fail released() }
+    let .Some(item) = h.objects.get_view(key) else { fail released() }
+    if item.id != object || !(item.status is .Live) { fail released() }
+    verify_state(h.contract(item.ctx.name)?, fields, item.binding, false)?
+    let .Some(o) = h.objects.remove(key) else { fail released() }
+    for name in pi.keys(fields) { let _ = o.failures.remove(name) }
+    o.values = pi.merge(o.values.clone(), fields)
+    o.revision += 1
+    h.objects.insert(key, o)
+}
+
+/// A failed member preserves the last usable value. An unrelated commit cannot clear its failure.
+pub fn Host.fail_member(mut h: Host, object: u64, name: str, move why: pi.core.Error) fails { pi.core.Error } {
+    let .Some(key) = h.identities.lookup(object) else { fail released() }
+    let .Some(item) = h.objects.get_view(key) else { fail released() }
+    if !(item.status is .Live) || !item.binding.state.contains(name) { fail error("invalid/member", name) }
+    let .Some(o) = h.objects.remove(key) else { fail released() }
+    o.failures.insert(name.clone(), why)
+    o.revision += 1
+    h.objects.insert(key, o)
+}

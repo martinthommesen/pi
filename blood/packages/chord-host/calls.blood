@@ -1,0 +1,77 @@
+namespace pi.host
+
+priv fn allowed(c: pi.contract.Contract, b: pi.contract.Binding, name: str) -> u64 fails { pi.core.Error } {
+    let .Some(i) = c.find(name) else { fail error("invalid/member", name) }
+    if c.members[i].kind != .Method { fail error("invalid/member", name) }
+    if !b.methods.contains(name) { fail error("forbidden", "not_granted") }
+    i
+}
+
+priv fn check_method(c: pi.contract.Contract, b: pi.contract.Binding, name: str, args: Value) fails { pi.core.Error } {
+    let i = allowed(c, b, name)?
+    let field = c.members[i]
+    let lengths = Vec.new<u64>()
+    for segment in args.segments { lengths.push(segment.len()) }
+    let bytes: Option<Vec<u64>> = if field.args_bytes || !lengths.is_empty() { .Some(lengths) } else { .None }
+    if !field.accepts(args.json, bytes) { fail error("invalid/args", name) }
+}
+
+pub fn Host.call(mut h: Host, id: u64, name: str, move args: Value = Value {}) -> u64 fails { pi.core.Error } {
+    let r = reference(h, id)?
+    let o = live(h, id)?
+    if o.draining != 0 { fail error("unavailable", "Reload in progress") }
+    let c = h.contract(o.ctx.name, r.adapter.version)?
+    let binding = projection(h, r, o)?
+    check_method(c, binding, name, args)?
+    let dispatch = r.adapter.invoke(name, args.json, visible(o))?
+    let current = h.contract(o.ctx.name)?
+    let call = h.next
+    match dispatch {
+        .Answer(answer) => {
+            let _ = mint(mut h)
+            h.results.insert(call, .Ok(Value { json: answer }))
+        }
+        .Invoke { method, args: body } => {
+            args.json = body.clone()
+            check_method(current, o.binding, method, args)?
+            let pending = Pending { reference: id, object: o.id, adapter: r.adapter.clone(), name: name.clone() }
+            let invocation = Invocation {
+                id: call, object: o.id, reference: id, name: method.clone(), args,
+                principal: r.request.principal.clone(), incarnation: r.request.incarnation.clone(),
+            }
+            let _ = mint(mut h)
+            h.calls.insert(call, pending)
+            h.work.push(.Invoke(invocation))
+        }
+    }
+    call
+}
+
+/// Use before committing a handler's side effects. Late replies from a cancelled call are ignored.
+pub fn Host.running(h: Host, call: u64) -> bool { h.calls.contains(call) }
+
+pub fn Host.complete(mut h: Host, call: u64, move result: Result<Value, pi.core.Error>) -> bool {
+    let .Some(p) = h.calls.remove(call) else { return false }
+    let response: Result<Value, pi.core.Error> = match result {
+        .Err(why) => .Err(why)
+        .Ok(value) => {
+            match try p.adapter.result(p.name, value.json) {
+                .Ok(json) => .Ok(Value { json, segments: value.segments.clone() })
+                .Err(why) => .Err(why)
+            }
+        }
+    }
+    h.results.insert(call, response)
+    drain(mut h)
+    true
+}
+
+pub fn Host.abort(mut h: Host, call: u64) {
+    if h.calls.remove(call).is_some() {
+        h.results.insert(call, .Err(error("aborted", "Call aborted")))
+        h.work.push(.Cancel(call))
+        drain(mut h)
+    }
+}
+
+pub fn Host.result(mut h: Host, call: u64) -> Option<Result<Value, pi.core.Error>> { h.results.remove(call) }

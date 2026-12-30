@@ -1,0 +1,90 @@
+namespace pi.host
+
+priv fn interests(mut h: Host, mut o: Object) {
+    if !(o.status is .Live) { return }
+    let names = Vec.new<str>()
+    for id in o.holders {
+        let .Some(r) = h.references.get_view(id) else { continue }
+        if !(r.pending is .Loading) { continue }
+        for name in r.follows {
+            if !names.contains(name) && o.binding.state.contains(name) { names.push(name.clone()) }
+        }
+    }
+    for key in h.readers.keys() {
+        let .Some(w) = h.readers.get_view(key) else { continue }
+        if !o.holders.contains(w.reference) || !o.binding.state.contains(w.name) || names.contains(w.name) { continue }
+        let .Ok(c) = try h.contract(o.ctx.name) else { continue }
+        if c.find(w.name) is .Some(i) && c.members[i].followed { names.push(w.name.clone()) }
+    }
+    for name in o.demand {
+        if !names.contains(name) { h.work.push(.Interest { object: o.id, name: name.clone(), active: false }) }
+    }
+    for name in names {
+        if !o.demand.contains(name) { h.work.push(.Interest { object: o.id, name: name.clone(), active: true }) }
+    }
+    o.demand = names
+}
+
+/// Replace the entire followed set. Only first and last demand reach the driver.
+pub fn Host.follow(mut h: Host, id: u64, move names: Vec<str>) fails { pi.core.Error } {
+    let item = reference(h, id)?
+    let key = item.identity.clone()
+    let c = h.contract(item.request.name, item.adapter.version)?
+    let seen = Set.new<str>()
+    for name in names {
+        let .Some(i) = c.find(name) else { fail error("invalid/member", name) }
+        if !c.members[i].followed || seen.contains(name) { fail error("invalid/member", name) }
+        seen.insert(name.clone())
+    }
+    let .Some(r) = h.references.remove(id) else { fail released() }
+    r.follows = names
+    h.references.insert(id, r)
+    if h.objects.remove(key) is .Some(o) {
+        interests(mut h, mut o)
+        h.objects.insert(key, o)
+    }
+}
+
+pub fn Host.listen(mut h: Host, id: u64, move names: Vec<str>) fails { pi.core.Error } {
+    let r = reference(h, id)?
+    let c = h.contract(r.request.name, r.adapter.version)?
+    for name in names {
+        let .Some(i) = c.find(name) else { fail error("invalid/member", name) }
+        if c.members[i].kind != .Event { fail error("invalid/member", name) }
+    }
+    let .Some(updated) = h.references.remove(id) else { fail released() }
+    updated.listeners = names
+    h.references.insert(id, updated)
+}
+
+pub fn Host.emit(mut h: Host, object: u64, name: str, value: std.json.Value, at: u64) fails { pi.core.Error } {
+    let .Some(key) = h.identities.get_view(object) else { fail released() }
+    let .Some(o) = h.objects.get_view(key) else { fail released() }
+    if !(o.status is .Live) { fail released() }
+    if !o.binding.events.contains(name) { fail error("invalid/member", name) }
+    let pending = Vec.new<(u64, Event)>()
+    for id in o.holders {
+        let .Some(r) = h.references.get_view(id) else { continue }
+        if !r.listeners.contains(name) { continue }
+        let .Ok(binding) = try projection(h, r, o) else { continue }
+        if binding.events.contains(name) {
+            pending.push((id, Event { name: name.clone(), value: r.adapter.value(name, value)?, at }))
+        }
+    }
+    for pair in move pending {
+        let .Some(r) = h.references.remove(pair.0) else { continue }
+        if r.events.len() >= h.options.events { r.drops += 1 }
+        else { r.events.push(pair.1.clone()) }
+        h.references.insert(pair.0, r)
+    }
+}
+
+/// Events are ephemeral and lossy. Each consumer receives its own dropped count.
+pub fn Host.events(mut h: Host, id: u64) -> (Vec<Event>, u64) {
+    let .Some(r) = h.references.remove(id) else { return ([], 0) }
+    let values = std.mem.replace(mut r.events, Vec.new<Event>())
+    let drops = r.drops
+    r.drops = 0
+    h.references.insert(id, r)
+    (values, drops)
+}

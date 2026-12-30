@@ -1,0 +1,157 @@
+namespace pi.host
+
+pub struct Report {
+    added: Vec<str> = [],
+    changed: Vec<str> = [],
+    removed: Vec<str> = [],
+    refused: Map<str, pi.core.Error> = Map.new<str, pi.core.Error>(),
+}
+
+priv fn validate_provider(h: Host, p: Provider) fails { pi.core.Error } {
+    let c = p.history.current()
+    if !pi.contract.valid_name(p.plugin) || p.revision.is_empty() { fail error("invalid", "Missing plugin or revision") }
+    if c.remote && (h.options.address.is_empty() || h.options.principal.is_null()) {
+        fail error("invalid", "Serving a remote type needs an address and a principal")
+    }
+    if !c.remote && (p.admit.is_some() || p.address.is_some()) { fail error("invalid", "Remote options on a local type") }
+    if !c.admission.is_empty() && p.admit.is_none() { fail error("invalid", "Missing admission function") }
+    let _ = p.history.accepts(p.accepts)?
+}
+
+priv fn stage_set(h: Host, providers: Vec<Provider>, mut report: Report) -> Map<str, Provider> {
+    let owners = Map.new<str, str>()
+    let versions = Map.new<str, str>()
+    for p in providers {
+        let name = p.history.current().name.clone()
+        if (try validate_provider(h, p)) is .Err(e) { report.refused.insert(p.plugin.clone(), e) }
+        if versions.get_view(p.plugin) is .Some(v) && v != p.revision {
+            report.refused.insert(p.plugin.clone(), error("invalid", "Inconsistent revision"))
+        }
+        versions.insert(p.plugin.clone(), p.revision.clone())
+        if h.providers.get_view(name) is .Some(old) && old.plugin != p.plugin {
+            report.refused.insert(p.plugin.clone(), error("invalid", "Another plugin serves $name"))
+        }
+        if owners.get_view(name) is .Some(other) {
+            let duplicate = error("invalid", "Duplicate provider for $name")
+            if !h.providers.contains(name) { report.refused.insert(other.to_owned(), duplicate.clone()) }
+            if !(h.providers.get_view(name) is .Some(loaded) && loaded.plugin == p.plugin && other != p.plugin) {
+                report.refused.insert(p.plugin.clone(), duplicate)
+            }
+        }
+        owners.insert(name, p.plugin.clone())
+    }
+    loop {
+        let before = report.refused.len()
+        let staged = Map.new<str, Provider>()
+        for p in providers {
+            if !report.refused.contains(p.plugin) { staged.insert(p.history.current().name.clone(), p.clone()) }
+        }
+        for name in h.providers.keys() {
+            let .Some(old) = h.providers.get_view(name) else { continue }
+            if report.refused.contains(old.plugin) { staged.insert(name.clone(), old.to_owned()) }
+        }
+        for p in providers {
+            if report.refused.contains(p.plugin) { continue }
+            for dep in p.dependencies {
+                if !staged.contains(dep) || (owners.get_view(dep) is .Some(owner) && report.refused.contains(owner)) {
+                    report.refused.insert(p.plugin.clone(), error("unavailable", "Cannot bind $dep"))
+                    break
+                }
+            }
+        }
+        if before == report.refused.len() { return staged }
+    }
+}
+
+pub fn Host.load(mut h: Host, move providers: Vec<Provider>) fails { pi.core.Error } {
+    if h.loaded || h.closed { fail error("invalid", "Host already loaded or closed") }
+    let report = Report {}
+    let staged = stage_set(h, providers, mut report)
+    for name in report.refused.keys() {
+        if report.refused.lookup(name) is .Some(why) { fail why }
+    }
+    h.providers = staged
+    h.loaded = true
+    rebind(mut h)
+}
+
+priv fn versions(providers: Map<str, Provider>) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    for name in providers.keys() {
+        if providers.get_view(name) is .Some(p) { out.insert(p.plugin.clone(), p.revision.clone()) }
+    }
+    out
+}
+
+priv fn inflight(h: Host, object: u64) -> bool {
+    for call in h.calls.keys() {
+        if h.calls.get_view(call) is .Some(c) && c.object == object { return true }
+    }
+    false
+}
+
+priv fn remove_attempt(mut h: Host, mut o: Object) {
+    for id in o.holders {
+        if h.references.remove(id) is .Some(r) {
+            r.identity = ""
+            r.pending = .Loading
+            r.events = []
+            h.references.insert(id, r)
+        }
+    }
+    teardown(mut h, mut o, "reload", released())
+}
+
+priv fn drain(mut h: Host) {
+    if h.retired.len() == 0 { return }
+    let changed = false
+    for object in h.retired.keys() {
+        let .Some(key) = h.identities.lookup(object) else { continue }
+        let .Some(o) = h.objects.remove(key) else { continue }
+        if o.draining <= h.now || !inflight(h, object) {
+            remove_attempt(mut h, mut o)
+            changed = true
+        } else { h.objects.insert(key, o) }
+    }
+    if changed { rebind(mut h) }
+}
+
+/// Stage a complete plugin set, retaining the last good version of failed plugins and their changed dependents.
+pub fn Host.reload(mut h: Host, providers: Vec<Provider>, move refused: Vec<str> = []) -> Report fails { pi.core.Error } {
+    if h.closed || !h.loaded { fail released() }
+    if h.retired.len() > 0 { fail error("unavailable", "Reload still draining") }
+    let report = Report {}
+    for plugin in refused { report.refused.insert(plugin.clone(), error("invalid", "Plugin build failed")) }
+    let staged = stage_set(h, providers, mut report)
+    let old = versions(h.providers)
+    let next = versions(staged)
+    for plugin in old.keys() {
+        let .Some(revision) = next.lookup(plugin) else { report.removed.push(plugin.clone()); continue }
+        if old.lookup(plugin) != .Some(revision) { report.changed.push(plugin.clone()) }
+    }
+    for plugin in next.keys() { if !old.contains(plugin) { report.added.push(plugin.clone()) } }
+    for key in h.objects.keys() {
+        let .Some(o) = h.objects.remove(key) else { continue }
+        let .Some(p) = h.providers.get_view(o.ctx.name) else { continue }
+        if !staged.contains(o.ctx.name) {
+            remove_attempt(mut h, mut o)
+            continue
+        }
+        if report.changed.contains(p.plugin) {
+            let wait = pi.min(h.options.drain_ms, h.options.close_ms)
+            if wait == 0 || !inflight(h, o.id) {
+                remove_attempt(mut h, mut o)
+                continue
+            }
+            o.draining = h.now + wait
+            h.retired.insert(o.id, p.to_owned())
+        }
+        h.objects.insert(key.clone(), o)
+    }
+    h.providers = staged
+    rebind(mut h)
+    report.added.sort()
+    report.changed.sort()
+    report.removed.sort()
+    report
+}

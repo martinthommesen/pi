@@ -1,0 +1,98 @@
+namespace pi.host
+
+priv fn identify(actor: std.json.Value) -> str { pi.strings([pi.text(actor, "kind"), pi.text(actor, "id")]).encode() }
+priv fn by_grant(actor: std.json.Value) -> Vec<std.json.Value> { [pi.field(actor, "id")] }
+priv fn actor(id: str, label: str = "old") -> std.json.Value {
+    pi.obj([("kind", .Str("user")), ("id", .Str(id.clone())), ("label", .Str(label.clone()))])
+}
+
+priv fn test_host() -> Host {
+    create(Options {
+        address: "server", incarnation: "server.1", principal: actor("owner"),
+        principal_key: identify, revoked_by: .Some(by_grant), events: 2, ready_ms: 100,
+    })
+}
+
+priv fn check_user(ctx: Context) -> Decision {
+    match pi.text(ctx.principal, "id") {
+        "denied" => .Deny("revoked")
+        "owner" => .Allow { ticks: ["write"], data: .Null }
+        _ => .Allow { ticks: [], data: .Null }
+    }
+}
+
+priv fn notes() -> Provider fails { pi.core.Error } {
+    let .Ok(shape) = try std.json.Value.parse(r#"{
+        "version":1,"params":{},"state":{"title":{"type":"string"},"content":{"type":"string"}},"followed":["content"],
+        "events":{"changed":{"type":"string"}},"methods":{"save":{"args":{"type":"string"}},"get":{}},
+        "ticks":{"write":{"gives":["save","content","changed"]}}
+    }"#) else { fail released() }
+    let c = pi.contract.declare("notes", shape)?
+    Provider { plugin: "notes", revision: "a", history: pi.contract.history(move c), admit: .Some(check_user), linger_ms: 1000 }
+}
+
+priv fn incoming(p: Provider, id: str, viewer: str = "tab") -> Request {
+    Request {
+        name: p.history.current().name.clone(), fingerprint: p.history.current().fingerprint.clone(),
+        version: 1, params: pi.obj([]), principal: actor(id), address: "server", incoming: true,
+        incarnation: viewer.clone(),
+    }
+}
+
+priv fn opening(mut h: Host) -> Activation fails { pi.core.Error } {
+    for item in move h.take() { if item is .Open(request) { return request.clone() } }
+    fail error("test", "No activation")
+}
+
+priv fn title(text: str) -> std.json.Value { pi.obj([("title", .Str(text.clone()))]) }
+priv fn initial() -> std.json.Value { pi.extend(title("notes"), [("content", .Str("hello"))]) }
+
+test "prepublication presence, principal isolation, trust boundaries and revocation fence outstanding calls" {
+    let h = test_host()
+    let p = notes()?
+    let all = h.watch_references("notes")?
+    let activity = h.watch_activity()?
+    let owner = h.hold(incoming(p, "owner"))?
+    assert h.status(owner) is .Loading && pi.count(h.activity(), "references") == 1
+    assert pi.items(h.references("notes")).len == 0
+    h.load([p.clone()])?
+    let a = opening(mut h)?
+    let tab2 = h.hold(incoming(p, "owner", "tab2"))?
+    assert h.take().is_empty()
+    h.opened(a.id, initial())?
+    assert h.active(a.id) && h.snapshot(tab2)?.object == a.id
+    let guest = h.hold(incoming(p, "guest"))?
+    let g = opening(mut h)?
+    assert g.id != a.id
+    h.opened(g.id, initial())?
+    let forbidden = h.hold(incoming(p, "denied"))?
+    assert h.status(forbidden) is .Failed { cause: .Denied, .. }
+    assert pi.items(h.references("notes")).len == 3 && pi.count(h.activity(), "references") == 4
+    assert h.next_call(all)? is .Some(.Initial(_)) && h.next_call(all)? is .Some(.Value { .. })
+    assert h.next_call(activity)? is .Some(.Initial(_)) && h.next_call(activity)? is .Some(.Value { .. })
+    assert !pi.has(h.snapshot(guest)?.state, "content")
+    assert (try h.call(guest, "save")) is .Err(e) && e.code == "forbidden"
+    assert (try h.call(owner, "save")) is .Err(e) && e.code == "invalid/args"
+    let first = h.call(owner, "save", Value { json: .Str("a") })?
+    assert (try h.update_principal([owner, guest], actor("owner", "hijack"))).is_err()
+    let second = h.call(owner, "get")?
+    h.update_principal([owner], actor("owner", "new"))?
+    let third = h.call(owner, "get")?
+    let labels = Vec.new<str>()
+    for work in h.take() {
+        if work is .Invoke(request) { labels.push(pi.text(request.principal, "label")) }
+    }
+    assert labels == ["old", "old", "new"]
+    h.abort(second)
+    assert h.result(second) is .Some(.Err(e)) && e.code == "aborted"
+    assert h.complete(third, .Ok(Value {})) && h.result(third) is .Some(.Ok(_))
+    h.revoke(.Str("owner"))
+    assert !h.running(first) && !h.complete(first, .Ok(Value {}))
+    assert h.result(first) is .Some(.Err(e)) && e.code == "forbidden"
+    assert h.status(owner) is .Ended(e) && e.message == "revoked"
+    assert h.status(tab2) is .Ended(_) && !h.active(a.id)
+    assert (try h.publish(a.id, title("late"))).is_err()
+    assert h.status(guest) is .Live && pi.items(h.references("notes")).len == 1
+    h.close()
+    assert h.next_call(all)? is .Some(.End)
+}

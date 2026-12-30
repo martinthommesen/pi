@@ -1,0 +1,138 @@
+namespace pi.host
+
+priv struct Selection {
+    identity: str,
+    ctx: Context,
+    adapter: pi.contract.Adapters,
+    eager: bool,
+}
+
+priv fn choose(h: Host, r: Request) -> Selection fails { pi.core.Error } {
+    let .Some(p) = h.providers.get_view(r.name) else { fail error("unavailable", "not_served") }
+    let c = p.history.current()
+    if r.incoming && !c.remote { fail error("unavailable", "not_served") }
+    let v = if r.version == 0 { c.version } else { r.version }
+    let .Ok(wanted) = try p.history.at(v) else { fail mismatch() }
+    if !r.fingerprint.is_empty() && r.fingerprint != wanted.fingerprint { fail mismatch() }
+    let adapter = if v == c.version { pi.contract.Adapters { version: v } } else {
+        for a in p.accepts { if a.version == v { break a.clone() } } else { fail mismatch() }
+    }
+    let .Ok(key) = try c.params.key(r.params) else { fail error("invalid/args", "Invalid object parameters") }
+    let actor: Option<str> = if c.remote {
+        if r.principal.is_null() { fail error("forbidden", "principal") }
+        if !r.address.is_empty() && r.address != h.options.address { fail error("unavailable", "wrong_host") }
+        if p.address is .Some(place) && place(r.params) != h.options.address { fail error("unavailable", "wrong_host") }
+        let identify = h.options.principal_key
+        .Some(identify(r.principal).clone())
+    } else { .None }
+    let identity = pi.contract.identity(c.name, key, actor)
+    if r.chain.contains(identity) || r.chain.len() >= 256 { fail error("cycle", "Activation cycle through ${c.name}") }
+    let ctx = Context {
+        identity: identity.clone(), name: c.name.clone(), params: r.params.clone(),
+        principal: if c.remote { r.principal.clone() } else { h.options.principal.clone() },
+    }
+    Selection { identity, ctx, adapter, eager: !c.remote && c.params.fields.is_empty() }
+}
+
+priv fn bind(mut h: Host, id: u64, mut ref: Reference) {
+    match try choose(h, ref.request) {
+        .Err(e) => {
+            let cause: Cause = match e.code {
+                "cycle" | "forbidden" | "invalid/args" => .Broken
+                _ => .Waiting
+            }
+            ref.pending = failed(cause, e)
+        }
+        .Ok(found) => {
+            ref.pending = .Loading
+            ref.adapter = found.adapter.clone()
+            ref.identity = found.identity.clone()
+            let key = found.identity.clone()
+            let o = if h.objects.remove(key) is .Some(existing) { existing } else {
+                let attempt = mint(mut h)
+                h.identities.insert(attempt, key.clone())
+                let created = Object { id: attempt, ctx: found.ctx.clone(), eager: found.eager, chain: ref.request.chain.clone() }
+                if h.cooldowns.get_view(key) is .Some(backoff) && backoff.next > h.now {
+                    created.status = failed(.Transient, error("unavailable", "Retry pending"), backoff.next)
+                    created.staged = true
+                }
+                created
+            }
+            o.expires = 0
+            o.holders.push(id)
+            h.objects.insert(key, o)
+        }
+    }
+}
+
+priv fn acquire(mut h: Host, move r: Request, owner: u64) -> u64 {
+    if r.principal.is_null() && !r.incoming { r.principal = h.options.principal.clone() }
+    if r.incarnation.is_empty() { r.incarnation = h.options.incarnation.clone() }
+    if r.params.is_null() && !r.incoming { r.params = pi.obj([]) }
+    let id = mint(mut h)
+    let ref = Reference { request: r, owner }
+    if h.loaded { bind(mut h, id, mut ref) }
+    h.references.insert(id, ref)
+    id
+}
+
+/// Holds may arrive before publication. Such holds stay pending and count as activity.
+pub fn Host.hold(mut h: Host, move r: Request) -> u64 fails { pi.core.Error } {
+    if h.closed { fail released() }
+    if r.incoming && (r.principal.is_null() || r.version == 0 || r.fingerprint.is_empty() || r.address.is_empty()) {
+        fail error("invalid/args", "Incomplete incoming hold")
+    }
+    let id = acquire(mut h, move r, 0)
+    pump(mut h)
+    id
+}
+
+priv fn rebind(mut h: Host) {
+    for id in h.references.keys() {
+        let .Some(r) = h.references.remove(id) else { continue }
+        if r.identity.is_empty() && !(r.pending is .Ended(_)) { bind(mut h, id, mut r) }
+        h.references.insert(id, r)
+    }
+    // A host-lifetime local has no synthetic presence entry.
+    for name in h.providers.keys() {
+        let .Some(p) = h.providers.get_view(name) else { continue }
+        if p.history.current().remote || !p.history.current().params.fields.is_empty() { continue }
+        let .Ok(s) = try choose(h, Request { name: name.clone(), params: pi.obj([]) }) else { continue }
+        if h.objects.contains(s.identity) { continue }
+        let attempt = mint(mut h)
+        h.identities.insert(attempt, s.identity.clone())
+        h.objects.insert(s.identity.clone(), Object { id: attempt, ctx: s.ctx.clone(), eager: true })
+    }
+    pump(mut h)
+}
+
+priv fn projection(h: Host, r: Reference, o: Object) -> pi.contract.Binding fails { pi.core.Error } {
+    let out = if h.retired.get_view(o.id) is .Some(prev) {
+        prev.history.project(r.adapter.version, o.binding)?
+    } else {
+        let .Some(p) = h.providers.get_view(r.request.name) else { fail released() }
+        p.history.project(r.adapter.version, o.binding)?
+    }
+    if !r.adapter.supports(out) { fail mismatch() }
+    out
+}
+
+priv fn visible(o: Object) -> std.json.Value {
+    let fields = Vec.new<(str, std.json.Value)>()
+    for name in o.binding.state { fields.push((name.clone(), pi.field(o.values, name))) }
+    pi.obj(move fields)
+}
+
+pub fn Host.snapshot(h: Host, id: u64) -> Snapshot fails { pi.core.Error } {
+    let o = live(h, id)?
+    let r = reference(h, id)?
+    let binding = projection(h, r, o)?
+    let current = visible(o)
+    let fields = Vec.new<(str, std.json.Value)>()
+    let failures = Map.new<str, pi.core.Error>()
+    for name in binding.state {
+        if o.failures.get_view(name) is .Some(why) { failures.insert(name.clone(), why.to_owned()) }
+        fields.push((name.clone(), r.adapter.value(name, current, true)?))
+    }
+    Snapshot { object: o.id, revision: o.revision, binding, state: pi.obj(move fields), failures }
+}

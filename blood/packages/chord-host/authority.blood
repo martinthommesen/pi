@@ -1,0 +1,82 @@
+namespace pi.host
+
+pub fn Host.principal_key(h: Host, principal: std.json.Value) -> str {
+    let key = h.options.principal_key
+    key(principal).clone()
+}
+
+/// Check the whole update before touching any hold. Already issued calls keep their principal snapshot.
+pub fn Host.update_principal(mut h: Host, ids: Vec<u64>, principal: std.json.Value) fails { pi.core.Error } {
+    if h.closed || principal.is_null() { fail error("invalid/args", "Missing principal") }
+    let key = h.principal_key(principal)
+    for id in ids {
+        let .Some(r) = h.references.get_view(id) else { continue }
+        let prev = r.request.principal
+        if !r.request.incoming || pi.text(prev, "kind") != pi.text(principal, "kind") || key != h.principal_key(prev) {
+            fail error("invalid/args", "A principal update cannot change identity")
+        }
+    }
+    for id in ids {
+        let .Some(r) = h.references.remove(id) else { continue }
+        r.request.principal = principal.clone()
+        h.references.insert(id, r)
+    }
+}
+
+pub fn Host.revoked(h: Host, principal: std.json.Value, revocation: std.json.Value) -> bool {
+    let .Some(keys) = h.options.revoked_by else { return false }
+    if principal.is_null() { return false }
+    for k in keys(principal) { if pi.schema.equal(k, revocation) { return true } }
+    false
+}
+
+/// End revocable remote objects, including lingering ones and references still waiting for publication.
+pub fn Host.revoke(mut h: Host, revocation: std.json.Value) {
+    let targets = Vec.new<u64>()
+    let objects = Vec.new<str>()
+    for id in h.references.keys() {
+        let .Some(r) = h.references.get_view(id) else { continue }
+        if !r.request.incoming && h.providers.get_view(r.request.name) is .Some(p) && !p.history.current().remote { continue }
+        if h.revoked(r.request.principal, revocation) { targets.push(id) }
+    }
+    for key in h.objects.keys() {
+        let .Some(item) = h.objects.get_view(key) else { continue }
+        let .Some(p) = h.providers.get_view(item.ctx.name) else { continue }
+        if p.history.current().remote && h.revoked(item.ctx.principal, revocation) {
+            objects.push(key.clone())
+            targets.append_cloned(item.holders)
+        }
+    }
+    for id in targets { detach(mut h, id, denied(), true) }
+    for key in objects {
+        if h.objects.remove(key) is .Some(o) { teardown(mut h, mut o, "end", denied()) }
+    }
+    pump(mut h)
+}
+
+/// Re-evaluate an existing admission when a registry, query or document changes.
+pub fn Host.decide(mut h: Host, id: u64, move decision: Decision) fails { pi.core.Error } {
+    let key = reference(h, id)?.identity.clone()
+    let .Some(o) = h.objects.get_view(key) else { fail released() }
+    let .Some(p) = h.providers.get_view(o.ctx.name) else { fail released() }
+    if p.admit.is_none() { fail error("invalid", "This provider has no admission") }
+    let next = Object { id: 0, ctx: o.ctx.clone() }
+    let allowed = admit(mut next, p, move decision)
+    if allowed && o.admitted && next.binding.indexes == o.binding.indexes && pi.schema.equal(o.ctx.admitted, next.ctx.admitted) { return }
+    if !allowed && !o.admitted && pi.schema.equal(o.status.value(), next.status.value()) { return }
+    let .Some(item) = h.objects.remove(key) else { fail released() }
+    let reason = if next.status is .Failed { cause: .Denied, .. } { denied() } else { error("unavailable", "Admission changed") }
+    reset(mut h, mut item, "end", reason)
+    item.ctx = next.ctx.clone()
+    item.binding = next.binding.clone()
+    item.admitted = allowed
+    item.status = next.status.clone()
+    item.staged = !allowed
+    for holder in item.holders {
+        if h.references.index_of_opt(holder) is .Some(i) {
+            h.references.with_value_mut(i) { mut r => r.events = [] }
+        }
+    }
+    h.objects.insert(key, item)
+    pump(mut h)
+}

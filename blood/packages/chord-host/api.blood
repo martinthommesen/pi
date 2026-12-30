@@ -1,0 +1,152 @@
+// Host work is explicit. A driver can serve a call now or complete it later on this host's event loop.
+namespace pi.host
+
+pub struct Options {
+    incarnation: str,
+    address: str = "",
+    principal: std.json.Value = .Null,
+    principal_key: fn(std.json.Value) -> str = default_key(),
+    revoked_by: Option<fn(std.json.Value) -> Vec<std.json.Value>> = .None,
+    ready_ms: u64 = 60000,
+    drain_ms: u64 = 5000,
+    close_ms: u64 = 30000,
+    events: u64 = 1024,
+}
+
+pub struct Provider {
+    plugin: str,
+    revision: str,
+    history: pi.contract.History,
+    accepts: Vec<pi.contract.Adapters> = [],
+    admit: Option<fn(Context) -> Decision> = .None,
+    address: Option<fn(std.json.Value) -> str> = .None,
+    needs_objects: Option<fn(Context) -> Vec<Request>> = .None,
+    dependencies: Vec<str> = [],
+    linger_ms: u64 = 0,
+}
+
+pub enum Decision {
+    Allow { ticks: Vec<str>, data: std.json.Value },
+    Deny { reason: str },
+    Wait { error: pi.core.Error },
+}
+
+pub struct Request {
+    name: str,
+    params: std.json.Value = .Null,
+    principal: std.json.Value = .Null,
+    incarnation: str = "",
+    address: str = "",
+    incoming: bool = false,
+    version: u64 = 0,
+    fingerprint: str = "",
+    chain: Vec<str> = [],
+}
+
+pub struct Context {
+    identity: str,
+    name: str,
+    params: std.json.Value,
+    principal: std.json.Value,
+    admitted: std.json.Value = .Null,
+}
+
+pub struct Activation {
+    id: u64,
+    context: Context,
+    plugin: str,
+    revision: str,
+    dependencies: Vec<u64>,
+    binding: pi.contract.Binding,
+}
+
+pub struct Value {
+    json: std.json.Value = .Null,
+    segments: Vec<Vec<u8>> = [],
+}
+
+pub struct Invocation {
+    id: u64,
+    object: u64,
+    reference: u64,
+    name: str,
+    args: Value,
+    principal: std.json.Value,
+    incarnation: str,
+}
+
+pub struct Event {
+    name: str,
+    value: std.json.Value,
+    at: u64,
+}
+
+pub enum Work {
+    Open { request: Activation },
+    Live { object: u64 },
+    Close { object: u64, reason: str },
+    Invoke { request: Invocation },
+    Cancel { call: u64 },
+    Interest { object: u64, name: str, active: bool },
+}
+
+@derive(Copy, Eq)
+pub enum Cause { Transient, Broken, Waiting, Denied }
+
+pub enum Status {
+    Loading,
+    Live,
+    Failed { cause: Cause, error: pi.core.Error, retry_at: u64 },
+    Ended { error: pi.core.Error },
+}
+
+pub struct Snapshot {
+    object: u64,
+    revision: u64,
+    binding: pi.contract.Binding,
+    state: std.json.Value,
+    failures: Map<str, pi.core.Error>,
+}
+
+pub fn error(code: str, message: str) -> pi.core.Error {
+    pi.core.Error { code: code.clone(), message: message.clone() }
+}
+
+priv fn released() -> pi.core.Error { error("released", "Reference released") }
+priv fn mismatch() -> pi.core.Error { error("contract_mismatch", "No compatible contract") }
+priv fn denied() -> pi.core.Error { error("forbidden", "revoked") }
+priv fn failed(cause: Cause, move why: pi.core.Error, at: u64 = 0) -> Status {
+    .Failed { cause, error: why, retry_at: at }
+}
+
+priv fn default_key() -> fn(std.json.Value) -> str { canonical }
+
+/// The default principal identity uses the full value. Applications may override it for mutable display names.
+pub fn canonical(value: std.json.Value) -> str {
+    if value.is_array() {
+        let parts = Vec.new<str>()
+        for item in pi.items(value) { parts.push(canonical(item)) }
+        return "[${std.text.join(parts, ",")}]"
+    }
+    if !value.is_object() { return value.encode() }
+    let keys = pi.keys(value).to_vec()
+    keys.sort()
+    let parts = Vec.new<str>()
+    for k in keys { parts.push("${std.json.Value.Str(k.clone()).encode()}:${canonical(pi.field(value, k))}") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+pub fn Status.value(s: Status) -> std.json.Value {
+    match s {
+        .Loading => pi.obj([("kind", .Str("loading"))])
+        .Live => pi.obj([("kind", .Str("live"))])
+        .Ended(e) => pi.obj([("kind", .Str("ended")), ("code", .Str(e.code.clone())), ("message", .Str(e.message.clone()))])
+        .Failed { cause, error: why, retry_at } => {
+            let tag = match cause { .Broken => "broken", .Transient => "transient", .Waiting => "waiting", .Denied => "denied" }
+            pi.obj([
+                ("kind", .Str("failed")), ("cause", .Str(tag)), ("code", .Str(why.code.clone())),
+                ("message", .Str(why.message.clone())), ("retryAt", pi.number(retry_at)),
+            ])
+        }
+    }
+}

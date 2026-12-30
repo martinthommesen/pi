@@ -1,0 +1,119 @@
+namespace pi.host
+
+priv fn local(name: str, deps: Option<fn(Context) -> Vec<Request>> = .None) -> Provider fails { pi.core.Error } {
+    let c = pi.contract.declare(name, pi.obj([("version", pi.number(1)), ("params", pi.obj([]))]), false)?
+    Provider { plugin: name.clone(), revision: "a", history: pi.contract.history(move c), needs_objects: deps }
+}
+
+priv fn needs_storage(_: Context) -> Vec<Request> { [Request { name: "db" }] }
+priv fn needs_notes(_: Context) -> Vec<Request> { [Request { name: "notes" }] }
+
+test "activation parks before opening, waits through a timeout and a retry and heals a diamond without repeating setup" {
+    let h = test_host()
+    h.load([local("notes", .Some(needs_storage))?, local("viewer", .Some(needs_storage))?, local("db")?])?
+    let notes_ref = h.hold(Request { name: "notes" })?
+    let viewer = h.hold(Request { name: "viewer" })?
+    let db = opening(mut h)?
+    assert db.context.name == "db" && h.deadline() == .Some(100)
+    assert pi.items(h.references("db")).len == 2 && h.status(viewer) is .Loading
+    h.tick(100)
+    assert h.status(notes_ref) is .Failed { cause: .Waiting, .. }
+    assert h.deadline() == .Some(1100)
+    assert (try h.opened(db.id, pi.obj([]))).is_err()
+    h.tick(1100)
+    let next = opening(mut h)?
+    assert next.context.name == "db" && next.id != db.id
+    h.fail_object(next.id, error("offline", "busy"))?
+    assert h.deadline() == .Some(3100)
+    h.retry(notes_ref)
+    let third = opening(mut h)?
+    h.fail_object(third.id, error("bad_config", "broken"), false)?
+    assert h.deadline().is_none() && h.status(notes_ref) is .Failed { cause: .Waiting, .. }
+    h.retry(viewer)
+    let last = opening(mut h)?
+    h.opened(last.id, pi.obj([]))?
+    let work = h.take()
+    assert work.len() == 3
+    for item in work {
+        if item is .Open(request) {
+            assert request.dependencies.len() == 1 && h.snapshot(request.dependencies[0])?.object == last.id
+            h.opened(request.id, pi.obj([]))?
+        }
+    }
+    assert h.status(notes_ref) is .Live && h.status(viewer) is .Live && h.deadline().is_none()
+    h.release(notes_ref)
+    h.release(viewer)
+    assert h.active(last.id)
+    h.close()
+    assert !h.active(last.id) && (try h.hold(Request { name: "db" })).is_err()
+}
+
+test "two simultaneous host-lifetime requests cannot park forever on each other" {
+    let h = test_host()
+    h.load([local("db", .Some(needs_notes))?, local("notes", .Some(needs_storage))?])?
+    for name in ["notes", "db"] {
+        let id = h.hold(Request { name: name.clone() })?
+        assert h.status(id) is .Failed { cause: .Broken, error: e, .. } && e.code == "cycle"
+    }
+    assert h.take().is_empty()
+    h.close()
+}
+
+test "remove and restore a provider, drain calls against the old instance and fence an expired drain" {
+    let h = test_host()
+    let p = notes()?
+    h.load([p.clone()])?
+    let id = h.hold(incoming(p, "owner"))?
+    let first = opening(mut h)?
+    h.opened(first.id, initial())?
+    let old = h.call(id, "get")?
+    p.revision = "b"
+    let report = h.reload([p.clone()])?
+    assert report.changed == ["notes"] && h.running(old)
+    assert h.snapshot(id)?.object == first.id && (try h.call(id, "get")).is_err()
+    assert h.complete(old, .Ok(Value {}))
+    let new = opening(mut h)?
+    assert new.id != first.id && new.revision == "b"
+    h.opened(new.id, initial())?
+    assert h.result(old) is .Some(.Ok(_))
+    let overdue = h.call(id, "get")?
+    p.revision = "c"
+    let _ = h.reload([p.clone()])?
+    h.tick(4999)
+    assert h.running(overdue)
+    h.tick(5000)
+    assert h.result(overdue) is .Some(.Err(why)) && why.code == "released"
+    let latest = opening(mut h)?
+    assert latest.revision == "c"
+    h.opened(latest.id, initial())?
+    assert h.reload([])?.removed == ["notes"]
+    assert h.status(id) is .Failed { cause: .Waiting, .. }
+    assert h.reload([p.clone()])?.added == ["notes"]
+    let restored = opening(mut h)?
+    assert restored.id != latest.id
+    h.opened(restored.id, initial())?
+    assert h.status(id) is .Live
+    h.close()
+}
+
+test "bad revisions and dependent plugins stay on their last published revision, other changes commit" {
+    let h = test_host()
+    let consumer = local("consumer")?
+    consumer.dependencies = ["notes"]
+    let p = notes()?
+    assert (try h.load([consumer.clone()])).is_err()
+    h.load([p.clone(), consumer.clone()])?
+    let first = opening(mut h)?
+    h.opened(first.id, pi.obj([]))?
+    let x = h.hold(incoming(p, "owner"))?
+    let a = opening(mut h)?
+    h.opened(a.id, initial())?
+    p.revision = ""
+    consumer.revision = "b"
+    let independent = local("search")?
+    let report = h.reload([consumer.clone(), p.clone(), independent.clone()])?
+    assert report.refused.contains("notes") && report.refused.contains("consumer")
+    assert h.snapshot(x)?.object == a.id && report.added == ["search"] && report.changed.is_empty()
+    assert opening(mut h)?.context.name == "search"
+    h.close()
+}

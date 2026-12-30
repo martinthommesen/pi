@@ -1,0 +1,153 @@
+namespace pi.host
+
+priv fn cancel(mut h: Host, object: u64, reference_id: u64, why: pi.core.Error) {
+    for call in h.calls.keys() {
+        let .Some(pending) = h.calls.get_view(call) else { continue }
+        if (object != 0 && pending.object == object) || (reference_id != 0 && pending.reference == reference_id) {
+            let _ = h.calls.remove(call)
+            h.results.insert(call, .Err(why.clone()))
+            h.work.push(.Cancel(call))
+        }
+    }
+}
+
+priv fn teardown(mut h: Host, mut o: Object, reason: str, why: pi.core.Error) {
+    cancel(mut h, o.id, 0, why)
+    let _ = h.identities.remove(o.id)
+    let _ = h.jobs.remove(o.id)
+    let _ = h.retired.remove(o.id)
+    if o.opening || o.status is .Live { h.work.push(.Close { object: o.id, reason: reason.clone() }) }
+    o.opening = false
+    o.ready_deadline = 0
+    o.demand = []
+    let refs = std.mem.replace(mut o.dependencies, Vec.new<u64>())
+    for id in refs { detach(mut h, id, released(), false) }
+}
+
+priv fn detach(mut h: Host, id: u64, why: pi.core.Error, keep: bool) {
+    let .Some(r) = h.references.remove(id) else { return }
+    cancel(mut h, 0, id, why)
+    if h.objects.remove(r.identity) is .Some(o) {
+        o.holders.retain(|v: u64| -> bool { v != id })
+        let linger = if h.providers.get_view(o.ctx.name) is .Some(p) { p.linger_ms } else { 0 }
+        if !o.eager && o.holders.is_empty() && !(o.status is .Live && linger > 0 && !keep && !h.closed) {
+            teardown(mut h, mut o, "end", why)
+        } else {
+            if !o.eager && o.holders.is_empty() { o.expires = h.now + linger }
+            interests(mut h, mut o)
+            h.objects.insert(r.identity.clone(), o)
+        }
+    }
+    if keep {
+        r.identity = ""
+        r.pending = .Ended(why.clone())
+        r.events = []
+        h.references.insert(id, r)
+    }
+}
+
+pub fn Host.release(mut h: Host, id: u64) { detach(mut h, id, released(), false) }
+
+pub fn Host.close(mut h: Host) {
+    if h.closed { return }
+    h.closed = true
+    for key in h.objects.keys() {
+        let .Some(o) = h.objects.remove(key) else { continue }
+        teardown(mut h, mut o, "close", released())
+    }
+    h.references = Map.new<u64, Reference>()
+    h.providers = Map.new<str, Provider>()
+    h.cooldowns = Map.new<str, Cooldown>()
+    for item in h.readers.keys() {
+        if h.readers.remove(item) is .Some(w) { h.graph.release(w.source) }
+    }
+}
+
+priv fn reset(mut h: Host, mut o: Object, reason: str, why: pi.core.Error) {
+    teardown(mut h, mut o, reason, why)
+    o.id = mint(mut h)
+    o.staged = false
+    o.admitted = false
+    o.draining = 0
+    o.status = .Loading
+    o.values = .Null
+    o.failures = Map.new<str, pi.core.Error>()
+    h.identities.insert(o.id, o.ctx.identity.clone())
+}
+
+pub fn Host.fail_object(mut h: Host, object: u64, move why: pi.core.Error, transient: bool = true) fails { pi.core.Error } {
+    let .Some(key) = h.identities.lookup(object) else { fail released() }
+    let .Some(o) = h.objects.remove(key) else { fail released() }
+    reject(mut h, move o, move why, transient)
+    pump(mut h)
+}
+
+priv fn reject(mut h: Host, move o: Object, move why: pi.core.Error, transient: bool) {
+    let key = o.ctx.identity.clone()
+    teardown(mut h, mut o, "end", why)
+    if transient {
+        let delay = if h.cooldowns.get_view(key) is .Some(prev) { pi.min(60000, prev.delay * 2) } else { 1000 }
+        let until = delay + h.now
+        h.cooldowns.insert(key.clone(), Cooldown { delay, next: until })
+        o.status = failed(.Transient, move why, until)
+    } else {
+        o.status = failed(.Broken, move why)
+    }
+    o.staged = true
+    if o.expires == 0 { h.objects.insert(key, o) }
+}
+
+/// Retry a whole failed dependency diamond once, without rebuilding its parked parents.
+pub fn Host.retry(mut h: Host, id: u64) {
+    let ids: Vec<u64> = [id]
+    let seen = Set.new<str>()
+    let i = 0u64
+    while i < ids.len() {
+        let current = ids[i]
+        i += 1
+        let .Some(r) = h.references.get_view(current) else { continue }
+        let key = r.identity.clone()
+        if seen.contains(key) { continue }
+        seen.insert(key.clone())
+        let .Some(o) = h.objects.remove(key) else { continue }
+        if o.status is .Failed { cause, .. } {
+            if cause == .Waiting && !o.dependencies.is_empty() { ids.append_cloned(o.dependencies) }
+            else if cause != .Denied { reset(mut h, mut o, "end", released()) }
+        }
+        h.objects.insert(key, o)
+    }
+    pump(mut h)
+}
+
+pub fn Host.tick(mut h: Host, now: u64) {
+    h.now = pi.max(h.now, now)
+    for key in h.objects.keys() {
+        let .Some(o) = h.objects.remove(key) else { continue }
+        if o.expires != 0 && o.expires <= h.now {
+            teardown(mut h, mut o, "end", released())
+            continue
+        }
+        if o.opening && o.ready_deadline <= h.now {
+            reject(mut h, move o, error("timeout", "Activation timed out"), true)
+            continue
+        }
+        if o.status is .Failed { cause: .Transient, retry_at, .. } && retry_at <= h.now {
+            reset(mut h, mut o, "end", released())
+        }
+        h.objects.insert(key.clone(), o)
+    }
+    drain(mut h)
+    pump(mut h)
+}
+
+pub fn Host.deadline(h: Host) -> Option<u64> {
+    let next = 0u64
+    for key in h.objects.keys() {
+        let .Some(o) = h.objects.get_view(key) else { continue }
+        let retry = if o.status is .Failed { cause: .Transient, retry_at, .. } { retry_at } else { 0 }
+        for d in [retry, o.expires, o.ready_deadline, o.draining] {
+            if d != 0 && (next == 0 || d < next) { next = d }
+        }
+    }
+    if next == 0 { .None } else { .Some(next) }
+}
