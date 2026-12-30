@@ -1,0 +1,215 @@
+namespace pi.roam
+
+priv fn signin_issue_for(mut db: pi.store.Store, person: str, provider: str, label: str, now: u64) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    pi.signin.issue(mut db, pi.signin.NewSignIn {
+        person: person.clone(), name: person.clone(), provider: provider.clone(), subject: "subject",
+        label: label.clone(), kind: "browser",
+    }, now)?
+}
+
+priv fn signin_hold(mut s: Server, name: str, principal: std.json.Value) -> u64 fails { pi.core.Error } {
+    s.host.hold(pi.host.Request { name: name.clone(), principal: principal.clone(), params: pi.obj([]) })?
+}
+
+priv fn signin_cleanup(path: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.remove_tree(path)).is_err() { assert false }
+}
+
+priv fn signin_ok(call: Option<Result<pi.host.Value, pi.core.Error>>) -> std.json.Value fails { pi.core.Error } {
+    match call {
+        .Some(.Ok(value)) => value.json.clone(),
+        _ => fail pi.host.error("invalid", "Expected a successful call")
+    }
+}
+
+test "the server hosts MySignIns and PeopleSignIns with live state and owner/person authorization" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let s = open()?
+        defer Server.close(move s)
+        s.world.enroll(mut s.db, "ada", "Ada", false)?
+        s.world.enroll(mut s.db, "pat", "Pat", false)?
+        let now = pi.now()
+        let laptop = signin_issue_for(mut s.db, "local", "owner", "laptop", now)?
+        let phone = signin_issue_for(mut s.db, "ada", "test", "phone", now)?
+        let local = person("local", "Owner")
+        let ada = person("ada", "Ada")
+        let mine = signin_hold(mut s, pi.signin.MINE, local)?
+        let adas = signin_hold(mut s, pi.signin.MINE, ada)?
+        let people = signin_hold(mut s, pi.signin.PEOPLE, local)?
+        let denied = signin_hold(mut s, pi.signin.PEOPLE, ada)?
+        let worker = s.host.hold(pi.host.Request {
+            name: pi.signin.MINE.clone(), params: pi.obj([]),
+            principal: pi.obj([("kind", .Str("worker")), ("session", .Str("s1"))]),
+        })?
+        s.drive(1)?
+        assert s.host.contract(pi.signin.MINE)?.fingerprint == "cdbbfa5fdff15ae8"
+        assert s.host.contract(pi.signin.PEOPLE)?.fingerprint == "37a777e289781fb5"
+        assert s.host.status(mine) is .Live
+        assert s.host.status(adas) is .Live
+        assert s.host.status(people) is .Live
+        assert s.host.status(denied) is .Failed { cause: .Denied, .. }
+        assert s.host.status(worker) is .Failed { cause: .Denied, .. }
+        let mine_rows = pi.items(pi.field(pi.field(s.host.snapshot(mine)?.state, "list"), "rows"))
+        assert mine_rows.len() == 1 && pi.text(mine_rows[0], "label") == "laptop"
+        let ada_rows = pi.items(pi.field(pi.field(s.host.snapshot(adas)?.state, "list"), "rows"))
+        assert ada_rows.len() == 1 && pi.text(ada_rows[0], "label") == "phone"
+        let people_rows = pi.items(pi.field(pi.field(s.host.snapshot(people)?.state, "people"), "rows"))
+        assert people_rows.len() == 2 && pi.text(people_rows[0], "person") == "ada" && pi.text(people_rows[1], "person") == "local"
+        let wrong = s.host.call(mine, "revoke", pi.host.Value { json: pi.obj([("signIn", pi.field(phone, "signIn"))]) })?
+        let own = s.host.call(mine, "revoke", pi.host.Value { json: pi.obj([("signIn", pi.field(laptop, "signIn"))]) })?
+        s.drive(2)?
+        assert signin_ok(s.host.result(wrong))? is .Bool(false)
+        assert signin_ok(s.host.result(own))? is .Bool(true)
+        assert Server.take_revoked_sign_ins(mut s) == [pi.text(laptop, "signIn")]
+        assert pi.items(pi.field(pi.field(s.host.snapshot(mine)?.state, "list"), "rows")).len == 0
+        assert pi.signin.verify(mut s.db, pi.text(laptop, "token"), now)?.is_none()
+        let fresh = signin_issue_for(mut s.db, "ada", "test", "tablet", now)?
+        s.drive(3)?
+        assert pi.items(pi.field(pi.field(s.host.snapshot(adas)?.state, "list"), "rows")).len == 2
+        let owner_end = s.host.call(people, "endSignIns", pi.host.Value { json: pi.obj([("person", .Str("local"))]) })?
+        let end = s.host.call(people, "endSignIns", pi.host.Value { json: pi.obj([("person", .Str("ada"))]) })?
+        s.drive(4)?
+        assert s.host.result(owner_end) is .Some(.Err(why)) && why.code == "invalid/args" &&
+            why.message == "Owners can't be signed out here."
+        assert signin_ok(s.host.result(end))? is .Null
+        let gone = Server.take_revoked_sign_ins(mut s)
+        assert gone.contains(pi.text(phone, "signIn")) && gone.contains(pi.text(fresh, "signIn"))
+        let left = pi.items(pi.field(pi.field(s.host.snapshot(people)?.state, "people"), "rows"))
+        assert left.is_empty()
+        for i in 0..52 {
+            let _ = signin_issue_for(mut s.db, "pat", "test", "p$i", now)?
+        }
+        let pats = signin_hold(mut s, pi.signin.MINE.clone(), person("pat", "Pat"))?
+        s.drive(5)?
+        let first = pi.field(s.host.snapshot(pats)?.state, "list")
+        assert pi.items(pi.field(first, "rows")).len == 50 && pi.flag(first, "moreAfter")
+        let more = s.host.call(pats, "more", pi.host.Value { json: .Null })?
+        s.drive(6)?
+        assert signin_ok(s.host.result(more))? is .Null
+        let all = pi.field(s.host.snapshot(pats)?.state, "list")
+        assert pi.items(pi.field(all, "rows")).len == 52 && !pi.flag(all, "moreAfter")
+        s.host.release(mine)
+        s.host.release(adas)
+        s.host.release(people)
+        s.host.release(pats)
+        s.drive(7)?
+    }
+}
+
+test "server startup and drive retire idle sign-ins and queue their ids" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let base = pi.env.join(std.sys.temp_dir(), "pi-signins-startup-${pi.uuid()?}")
+        std.sys.Fs.create_dir(base)?
+        defer signin_cleanup(base)
+        let path = pi.env.join(base, "store.sqlite")
+        let stale_token = {
+            let first = open(path, "")?
+            defer Server.close(move first)
+            let stale = signin_issue_for(mut first.db, "local", "owner", "stale", pi.now() - pi.signin.IDLE_MS - 1000)?
+            pi.text(stale, "token")
+        }
+        let s = open()?
+        defer Server.close(move s)
+        let now = pi.now()
+        let expired = signin_issue_for(mut s.db, "local", "owner", "expired", now - pi.signin.IDLE_MS - 1000)?
+        let live = signin_issue_for(mut s.db, "local", "owner", "live", now)?
+        s.drive(1)?
+        let gone = Server.take_revoked_sign_ins(mut s)
+        assert gone == [pi.text(expired, "signIn")]
+        assert pi.signin.verify(mut s.db, pi.text(expired, "token"), now)?.is_none()
+        assert pi.signin.verify(mut s.db, pi.text(live, "token"), now)?.is_some()
+        let reopened = open(path, "")?
+        defer Server.close(move reopened)
+        let left = pi.items(pi.field(pi.signin.rows(mut reopened.db, "all", pi.obj([]), 10)?, "items"))
+        assert left.is_empty() && pi.signin.verify(mut reopened.db, stale_token, pi.now())?.is_none()
+    }
+}
+
+test "the server configures device-link origins, renews owner links and forgets removed people's links" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let s = open()?
+        defer Server.close(move s)
+        s.world.enroll(mut s.db, "ada", "Ada", false)?
+        let now = pi.now()
+        let ada = person("ada", "Ada")
+        let mine = signin_hold(mut s, pi.signin.MINE, ada)?
+        s.drive(1)?
+        let first_call = s.host.call(mine, "linkDevice", pi.host.Value {
+            json: pi.obj([("origin", .Str("http://127.0.0.1:4242"))]),
+        })?
+        s.drive(2)?
+        let local = signin_ok(s.host.result(first_call))?
+        assert pi.text(local, "url").starts_with("http://127.0.0.1:4242/_pi-roam/sign-in/link/#")
+        Server.set_signin_origins(mut s, ["pi.example.com", "other.example.com"], "https://pi.example.com")
+        let relay_call = s.host.call(mine, "linkDevice", pi.host.Value {
+            json: pi.obj([("origin", .Str("https://relay.example.net"))]),
+        })?
+        s.drive(3)?
+        let relayed = signin_ok(s.host.result(relay_call))?
+        assert pi.text(relayed, "url").starts_with("https://pi.example.com/_pi-roam/sign-in/link/#")
+        let own_call = s.host.call(mine, "linkDevice", pi.host.Value {
+            json: pi.obj([("origin", .Str("https://other.example.com"))]),
+        })?
+        s.drive(4)?
+        let own = signin_ok(s.host.result(own_call))?
+        assert pi.text(own, "url").starts_with("https://other.example.com/_pi-roam/sign-in/link/#")
+        let url = Server.owner_link(mut s, "http://127.0.0.1:4242", now)?
+        assert url.starts_with("http://127.0.0.1:4242/_pi-roam/sign-in/owner/#")
+        let minted = pi.signin.device_mint(mut s.db, "ada", now)?
+        let _ = Server.remove_sign_ins(mut s, ["ada"])?
+        assert pi.signin.device_redeem(mut s.db, pi.text(minted, "token"), now)?.is_none()
+        let renamed = signin_issue_for(mut s.db, "ada", "test", "ada", now)?
+        Server.name_sign_ins(mut s, [("ada", "Ada L.")])?
+        assert pi.text(pi.signin.verify(mut s.db, pi.text(renamed, "token"), now)? ?? pi.obj([]), "name") == "Ada L."
+        s.host.release(mine)
+        s.drive(5)?
+    }
+}
+
+test "the server keeps a refused device link and serves link pages from its store" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let s = open()?
+        defer Server.close(move s)
+        s.world.enroll(mut s.db, "ada", "Ada", false)?
+        let ada = person("ada", "Ada")
+        let mine = signin_hold(mut s, pi.signin.MINE, ada)?
+        s.drive(1)?
+        let first_call = s.host.call(mine, "linkDevice", pi.host.Value {
+            json: pi.obj([("origin", .Str("http://127.0.0.1:4242"))]),
+        })?
+        s.drive(2)?
+        let first = signin_ok(s.host.result(first_call))?
+        let url = pi.text(first, "url")
+        let refused_call = s.host.call(mine, "linkDevice", pi.host.Value {
+            json: pi.obj([("origin", .Str("https://relay.example.net"))]),
+        })?
+        s.drive(3)?
+        let refused = match s.host.result(refused_call) {
+            .Some(.Err(why)) => why.message.clone(),
+            _ => ""
+        }
+        assert refused == pi.signin.LINK_NO_ADDRESS
+        let host = pi.signin.Host.new()
+        let page = pi.signin.public_http(mut host, mut s.db, s.world, "GET", pi.signin.LINK_BARE_PATH, [], "", Option.None, pi.now())? ?? []
+        let raw = std.text.from_utf8_lossy(page.view_of())
+        let lower = std.text.ascii_lower_str(raw)
+        assert lower.contains("200 ok") && lower.contains("connect-src 'self'") && lower.contains("frame-ancestors 'none'")
+        let token = url[(url.rfind("#") ?? url.len) + 1..url.len].clone()
+        let body = std.bytes.of_str(pi.obj([("token", .Str(token))]).encode())
+        let signed = pi.signin.public_http(mut host, mut s.db, s.world, "POST", pi.signin.LINK_BARE_PATH, body, "", Option.None, pi.now())? ?? []
+        let signed_raw = std.text.from_utf8_lossy(signed.view_of())
+        assert std.text.ascii_lower_str(signed_raw).contains("200 ok")
+        let answer = signed_raw[signed_raw.find("\r\n\r\n")? + 4..signed_raw.len].clone()
+        let parsed = std.json.Value.parse(answer) ?? .Null
+        let principal = pi.signin.verify(mut s.db, pi.text(parsed, "token"), pi.now())? ?? pi.obj([])
+        assert pi.text(principal, "person") == "ada" && pi.text(principal, "name") == "Ada"
+        let refused_answer = pi.signin.public_http(mut host, mut s.db, s.world, "POST", pi.signin.LINK_PATH,
+            std.bytes.of_str("{\"token\":\"wrong\"}"), "", .Some(ada), pi.now())? ?? []
+        let refused_text = std.text.from_utf8_lossy(refused_answer.view_of())
+        assert refused_text.contains("403") && refused_text.contains("\"signedIn\":\"Ada\"")
+        s.host.release(mine)
+        s.drive(4)?
+    }
+}

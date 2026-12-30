@@ -6,6 +6,8 @@ pub linear struct Server {
     world: pi.things.World,
     priv pool: pi.worker.Pool,
     priv terminals: pi.terminals.Host = pi.terminals.Host.new(),
+    priv signins: pi.signin.Host = pi.signin.Host.new(),
+    priv revoked_sign_ins: Vec<str> = Vec.new<str>(),
     priv tokens: pi.signin.Tokens = pi.signin.Tokens.new(),
     priv slots: pi.files.AttachSlots = pi.files.AttachSlots.new(),
     priv boards: Boards = Boards {},
@@ -55,6 +57,10 @@ pub fn open(path: str = ":memory:", scratch: str = "") -> Server needs { std.sys
         .Ok(value) => value.clone()
     }
     world.scratch = scratch.clone()
+    let _ = match try pi.signin.retire_idle(mut db, pi.now()) {
+        .Ok(gone) => gone,
+        .Err(why) => { db.close(); fail why }
+    }
     let published = db.meta.seq
     let name = std.path.file_name_in(std.path.host_flavor(), path) ?? ""
     let file = if path == ":memory:" { ":memory:" } else if name == "store.sqlite" {
@@ -96,6 +102,7 @@ priv fn load(mut host: pi.host.Host, mut db: pi.store.Store) -> pi.things.World
     providers.append_cloned(pi.terminals.providers()?)
     providers.append_cloned(pi.vcs.providers()?)
     providers.append_cloned(pi.onboarding.providers()?)
+    providers.append_cloned(pi.signin.providers()?)
     host.load(providers)?
     world
 }
@@ -112,6 +119,42 @@ pub fn Server.close(move s: Server) needs { std.sys.Fs, std.sys.Net, std.sys.Pro
 /// Accept a local client. The transport and the client never supply the principal on the wire.
 pub fn Server.local_principal(mut s: Server, now: u64) -> std.json.Value needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error } {
     pi.signin.local(mut s.db, "local", "Owner", now)?
+}
+
+/// Configure the host names and public origin that new device links may open at.
+pub fn Server.set_signin_origins(mut s: Server, hosts: Vec<str>, hosted: str) {
+    s.signins.hosts = hosts.clone()
+    s.signins.hosted = hosted.clone()
+}
+
+/// Renew the owner link at the server's origin, invalidating any previous one.
+pub fn Server.owner_link(mut s: Server, origin: str, now: u64) -> str
+    needs { std.sys.Random } fails { pi.core.Error }
+{
+    pi.signin.owner_link(mut s.signins, origin, now)?
+}
+
+/// Take the sign-in ids whose rows ended since the last call so the transport can close their open links.
+pub fn Server.take_revoked_sign_ins(mut s: Server) -> Vec<str> {
+    let gone = s.revoked_sign_ins.clone()
+    s.revoked_sign_ins = Vec.new<str>()
+    gone
+}
+
+/// End sign-ins and unused device links of removed persons, returning the sign-in ids whose links must close.
+pub fn Server.remove_sign_ins(mut s: Server, persons: Vec<str>) -> Vec<str>
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let gone = pi.signin.removed(mut s.db, persons)?
+    s.revoked_sign_ins.append_cloned(gone.clone())
+    gone
+}
+
+/// Update stored sign-in names after people are renamed.
+pub fn Server.name_sign_ins(mut s: Server, persons: Vec<(str, str)>)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    pi.signin.named(mut s.db, persons)?
 }
 
 pub fn Server.accept(s: Server, move principal: std.json.Value, now: u64) -> pi.remote.Endpoint fails { pi.core.Error } {
@@ -154,6 +197,7 @@ priv fn initial(mut s: Server, ctx: pi.host.Context) -> std.json.Value needs { s
         name if name == pi.terminals.NAME || name == pi.terminals.TOOLS => pi.terminals.initial(s.terminals, mut s.db, ctx)?
         name if name == pi.vcs.NAME => pi.vcs.initial(mut s.db, ctx)?
         name if name == pi.onboarding.NAME => pi.onboarding.initial(mut s.db, ctx)?
+        name if name == pi.signin.MINE || name == pi.signin.PEOPLE => pi.signin.initial(mut s.signins, s.world, mut s.db, ctx)?
         _ => s.world.view_of(s.db, ctx)?
     }
 }
@@ -225,6 +269,16 @@ priv fn respond(mut s: Server, request: pi.host.Invocation) -> Option<pi.host.Va
     }
     if ctx.name == pi.onboarding.NAME {
         let json = pi.onboarding.invoke(s.world, mut s.db, ctx, request.name, request.args.json)?
+        return .Some(pi.host.Value { json })
+    }
+    if ctx.name == pi.signin.MINE || ctx.name == pi.signin.PEOPLE {
+        let json = pi.signin.invoke(mut s.signins, s.world, mut s.db, ctx, request.name, request.args.json)?
+        s.revoked_sign_ins.append_cloned(pi.signin.take_revoked(mut s.signins))
+        if ctx.name == pi.signin.MINE && request.name == "more" {
+            let state = pi.signin.initial(mut s.signins, s.world, mut s.db, ctx)?
+            s.host.publish(request.object, state)?
+            s.views.insert(request.object, state.clone())
+        }
         return .Some(pi.host.Value { json })
     }
     if pi.files.serves(ctx.name) {
@@ -299,6 +353,8 @@ pub fn Server.drive(mut s: Server, now: u64)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Process, pty.PtySys, std.os.Libc } fails { pi.core.Error }
 {
     s.world.now = pi.now()
+    let retired = pi.signin.retire_idle(mut s.db, s.world.now)?
+    s.revoked_sign_ins.append_cloned(retired)
     s.terminals.poll(s.world.now)
     s.host.tick(now)
     refresh(mut s)?
@@ -337,6 +393,7 @@ pub fn Server.drive(mut s: Server, now: u64)
                             let _ = s.boards.looks.remove(object)
                             s.membership_changed = true
                         }
+                        if ctx.name == pi.signin.MINE { pi.signin.Host.release(mut s.signins, ctx.identity) }
                         if paged(ctx.name) || pi.files.serves(ctx.name) { let _ = s.pages.remove(ctx.identity) }
                     }
                     let _ = s.views.remove(object)
