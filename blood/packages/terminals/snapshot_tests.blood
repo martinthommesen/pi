@@ -1,0 +1,148 @@
+// Replay tests for terminal snapshots: each snapshot is fed into a fresh terminal of the same size and compared
+// cell by cell with the original, plus modes, scrollback, cursor, links and key encoding.
+namespace pi.terminals
+
+priv fn assert_same(a: vt.Terminal, b: vt.Terminal) {
+    let rows = a.rows()
+    let cols = a.cols()
+    assert rows == b.rows() && cols == b.cols()
+    assert a.is_alt_screen() == b.is_alt_screen()
+    assert a.modes() == b.modes()
+    assert a.kitty_flags() == b.kitty_flags()
+    assert a.cwd() == b.cwd()
+    let sb = a.scrollback_len()
+    assert sb == b.scrollback_len()
+    for r in 0..sb {
+        assert a.scrollback_row_text(r) == b.scrollback_row_text(r)
+    }
+    for r in 0..rows {
+        assert a.row_text(r) == b.row_text(r)
+        assert a.row_wrapped(r) == b.row_wrapped(r)
+        for c in 0..cols {
+            assert a.style_at(r, c) == b.style_at(r, c)
+            assert a.hyperlink_at(r, c) == b.hyperlink_at(r, c)
+            assert a.grapheme_at(r, c) == b.grapheme_at(r, c)
+        }
+    }
+    let ca = a.cursor()
+    let cb = b.cursor()
+    assert ca.row == cb.row && ca.col == cb.col
+    assert ca.shape == cb.shape && ca.blink == cb.blink && ca.visible == cb.visible
+    assert ca.pending_wrap == cb.pending_wrap
+}
+
+priv fn replay_of(orig: vt.Terminal) -> vt.Terminal {
+    let bytes = snapshot(orig)
+    let replay = vt.Terminal.new(orig.rows(), orig.cols())
+    replay.feed(bytes)
+    assert_same(orig, replay)
+    replay
+}
+
+priv fn assert_same_keys(a: vt.Terminal, b: vt.Terminal) {
+    for name in ["Up", "Down", "Left", "Right", "Home", "End", "F1", "Enter", "Tab", "C-c", "M-x"] {
+        let ev = tmux_key(name) ?? vt.KeyEvent { key: .Char(0u32) }
+        let ea = a.encode_key(ev, .Both)
+        let eb = b.encode_key(ev, .Both)
+        assert std.bytes.eq(ea.view_of(), eb.view_of())
+    }
+}
+
+test "snapshot replays scrollback, colors, styles, links and cursor into a fresh terminal" {
+    let t = vt.Terminal.with_config(vt.Config {
+        size: vt.GridSize { rows: 3u64, cols: 16u64 },
+        scrollback: .Lines(100u64),
+        color_scheme: .Dark,
+    })
+    t.feed_str("\x1b[1;3;4;31;44mred\x1b[0m\r\nL1\r\nL2\r\n\x1b[38;2;1;2;3;48;5;42;58;2;4;5;6;4:3mtrue\x1b[0m\r\nL4\r\n")
+    t.feed_str("\x1b]8;id=one;https://a.example\x07link\x1b]8;;\x07 \x1b[7;9;53minv\x1b[0m")
+    t.feed_str("\x1b[2;5H\x1b[4 q\x1b[?25l")
+    assert t.scrollback_len() == 3u64
+    let r = replay_of(t)
+    assert r.scrollback_len() == 3u64
+    assert r.scrollback_row_text(0u64) == "red"
+    assert r.style_at(0u64, 0u64).fg() == vt.Color.Rgb { r: 1u8, g: 2u8, b: 3u8 }
+    assert r.style_at(0u64, 0u64).bg() == vt.Color.Indexed(42u8)
+    if r.hyperlink_at(2u64, 0u64) is .Some(link) {
+        assert link.id == "one" && link.uri == "https://a.example"
+    } else {
+        assert false
+    }
+    assert r.cursor().row == 1u64 && r.cursor().col == 4u64
+    assert r.cursor().shape == vt.CursorShape.Underline && !r.cursor().blink && !r.cursor().visible
+}
+
+test "snapshot replays UTF-8 wide, combining and emoji cells" {
+    let t = vt.Terminal.new(3u64, 12u64)
+    t.feed_str("中文 e\u{0301} \u{1F600} ok\r\n\x1b[32m\u{2764}\u{FE0F}\x1b[0m é")
+    let r = replay_of(t)
+    assert r.row_text(0u64) == "中文 e\u{0301} \u{1F600} ok"
+    assert r.row_text(1u64) == "\u{2764}\u{FE0F} é"
+}
+
+test "snapshot replays soft wraps, BCE fills, margins and origin mode" {
+    let t = vt.Terminal.with_config(vt.Config {
+        size: vt.GridSize { rows: 4u64, cols: 6u64 },
+        scrollback: .Lines(10u64),
+        color_scheme: .Dark,
+    })
+    t.feed_str("abcdefghij\r\n\x1b[41m\x1b[K\x1b[0m\x1b[2;2Hxy")
+    t.feed_str("\x1b[?69h\x1b[3;5s\x1b[2;4r\x1b[?6h\x1b[1;1HZ")
+    let r = replay_of(t)
+    assert r.row_wrapped(0u64)
+    assert r.style_at(2u64, 0u64).bg() == vt.Color.Indexed(1u8)
+    assert r.modes().origin && r.modes().left_right_margin
+}
+
+test "snapshot replays modes and keeps key encoding the same" {
+    let t = vt.Terminal.new(5u64, 24u64)
+    t.feed_str("\x1b[?1h\x1b=\x1b[?1002h\x1b[?1006h\x1b[?1004h\x1b[?2004h\x1b[?5h\x1b[?1007l")
+    t.feed_str("\x1b[?80h\x1b[?2026h\x1b[?2031h\x1b[>4;2m\x1b[>5u\x1b]7;file://host/a%20b\x07")
+    t.feed_str("\x1b[4h\x1b[20h\x1b[8lhello")
+    let r = replay_of(t)
+    assert r.modes().app_cursor && r.modes().app_keypad && r.modes().insert_mode
+    assert r.modes().bracketed_paste && r.modes().focus_events && r.modes().reverse_video
+    assert !r.modes().alt_scroll && r.modes().sixel_display && r.modes().sync_output
+    assert r.modes().color_scheme_reports && !r.modes().bidi_implicit && r.modes().newline_mode
+    assert r.kitty_flags().bits() == 5u8
+    assert r.cwd() == "file://host/a%20b"
+    assert r.row_text(0u64) == "hello"
+    assert_same_keys(t, r)
+}
+
+test "snapshot replays every mouse mode, in-band resize and win32 input" {
+    let t = vt.Terminal.new(4u64, 12u64)
+    t.feed_str("\x1b[?9h\x1b[?1000h\x1b[?1003h\x1b[?1005h\x1b[?1015h\x1b[?1016h")
+    t.feed_str("\x1b[?2048h\x1b[?9001h\x1b[>4;1mX")
+    let r = replay_of(t)
+    assert r.modes().has_mouse_tracking_bit(9u64) && r.modes().has_mouse_tracking_bit(1000u64)
+    assert r.modes().has_mouse_tracking_bit(1003u64)
+    assert r.modes().has_mouse_encoding_bit(1005u64) && r.modes().has_mouse_encoding_bit(1015u64)
+    assert r.modes().has_mouse_encoding_bit(1016u64)
+    assert r.modes().in_band_resize && r.modes().win32_input
+    assert r.row_text(0u64) == "X"
+    assert_same_keys(t, r)
+}
+
+test "snapshot of the alternate screen replays onto the alternate screen" {
+    let t = vt.Terminal.new(4u64, 12u64)
+    t.feed_str("PRIMARY\r\nLINES\r\nMORE\r\nEND")
+    t.feed_str("\x1b[?1049h\x1b[1;1H\x1b[1;33;44mALT\x1b[2;3H\x1b[5 q")
+    assert t.is_alt_screen()
+    let r = replay_of(t)
+    assert r.is_alt_screen()
+    assert r.row_text(0u64) == "ALT"
+    assert r.row_text(1u64).is_empty()
+    assert r.style_at(0u64, 0u64).fg() == vt.Color.Indexed(3u8)
+    assert r.style_at(0u64, 0u64).bg() == vt.Color.Indexed(4u8)
+    assert r.cursor().row == 1u64 && r.cursor().col == 2u64
+    assert r.cursor().shape == vt.CursorShape.Bar && r.cursor().blink
+    assert r.scrollback_len() == 0u64
+}
+
+test "snapshot of an empty terminal replays to an empty terminal" {
+    let t = vt.Terminal.new(3u64, 8u64)
+    let r = replay_of(t)
+    assert r.row_text(0u64).is_empty() && r.row_text(2u64).is_empty()
+    assert r.cursor().row == 0u64 && r.cursor().col == 0u64 && r.cursor().visible
+}
