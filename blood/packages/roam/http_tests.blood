@@ -2,6 +2,8 @@ namespace pi.roam
 
 priv fn cleanup(path: str) needs { std.sys.Fs } { if (try std.sys.Fs.remove_tree(path)).is_err() { assert false } }
 
+priv fn pause() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(5)) }
+
 priv fn send(mut s: Server, method: str, target: str, extra: str, body: str, now: u64) -> (u64, str)
     needs { std.sys.Fs, std.sys.Random }
 {
@@ -176,5 +178,85 @@ test "HTTP download and page routes authenticate, range, type and sandbox files"
             ("folder", .Str(dir.clone())), ("name", .Str("denied.txt")),
         ]), mut s.tokens, mut s.slots)
         assert outside.is_err()
+    }
+}
+
+test "WebSocket /chord authenticates a sign-in, greets and answers ping frames" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let s = open()?
+        defer Server.close(move s)
+        let now = pi.now()
+        let made = pi.signin.issue(mut s.db, pi.signin.NewSignIn {
+            person: "local", name: "Owner", provider: "owner", subject: "local", label: "Local", kind: "device",
+        }, now)?
+        let token = pi.text(made, "token")
+        let host = HttpHost.open(0)?
+        defer HttpHost.close(move host)
+        let port = HttpHost.port(host)
+        let client = match try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) {
+            .Ok(fd) => move fd
+            .Err(_) => fail pi.host.error("unavailable", "connect failed")
+        }
+        defer std.sys.Net.close_quiet(move client)
+        let _ = try std.sys.Net.set_nonblocking(client, true)
+        let key = "dGhlIHNhbXBsZSBub25jZQ=="
+        let req = "GET /chord HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: pi-roam, pi.token.$token\r\n\r\n"
+        let _ = try std.sys.Net.send(client, req)
+        let _ = HttpHost.poll(mut host, mut s, now)
+        let response = std.bytes.Bytes.new()
+        let headed = false
+        let deadline = std.sys.Clock.now() + 5000000000
+        while !headed && std.sys.Clock.now() < deadline {
+            let _ = HttpHost.poll(mut host, mut s, now)
+            match try std.sys.Net.recv_upto(client, mut response, 65536) {
+                .Ok(_) => ()
+                .Err(e) => if e.kind != .WouldBlock && e.kind != .TimedOut { break }
+            }
+            let text = std.text.from_utf8_lossy(response.view_of())
+            match try std.text.find(text, "\r\n\r\n") {
+                .Ok(_) => headed = true,
+                .Err(_) => ()
+            }
+            if !headed { pause() }
+        }
+        assert headed
+        let text = std.text.from_utf8_lossy(response.view_of())
+        assert text.starts_with("HTTP/1.1 101 Switching Protocols")
+        assert text.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+        assert text.contains("Sec-WebSocket-Protocol: pi-roam")
+        let ping: Vec<u8> = [0x89u8, 0x82u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x68u8, 0x69u8]
+        let _ = try std.sys.Net.send(client, ping.view_of())
+        let _ = HttpHost.poll(mut host, mut s, now)
+        let pong = std.bytes.Bytes.new()
+        let got_pong = false
+        let pong_deadline = std.sys.Clock.now() + 5000000000
+        while !got_pong && std.sys.Clock.now() < pong_deadline {
+            let _ = HttpHost.poll(mut host, mut s, now)
+            match try std.sys.Net.recv_upto(client, mut pong, 65536) {
+                .Ok(_) => ()
+                .Err(e) => if e.kind != .WouldBlock && e.kind != .TimedOut { break }
+            }
+            if std.text.from_utf8_lossy(pong.view_of()).contains("hi") { got_pong = true }
+            if !got_pong { pause() }
+        }
+        assert got_pong
+        let anonymous = match try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) {
+            .Ok(fd) => move fd
+            .Err(_) => fail pi.host.error("unavailable", "connect failed")
+        }
+        defer std.sys.Net.close_quiet(move anonymous)
+        let _ = try std.sys.Net.set_nonblocking(anonymous, true)
+        let _ = try std.sys.Net.send(anonymous, "GET /chord HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n")
+        let denied = std.bytes.Bytes.new()
+        let denied_deadline = std.sys.Clock.now() + 5000000000
+        while std.sys.Clock.now() < denied_deadline && denied.len() == 0 {
+            let _ = HttpHost.poll(mut host, mut s, now)
+            match try std.sys.Net.recv_upto(anonymous, mut denied, 65536) {
+                .Ok(_) => ()
+                .Err(e) => if e.kind != .WouldBlock && e.kind != .TimedOut { break }
+            }
+            if denied.len() == 0 { pause() }
+        }
+        assert std.text.from_utf8_lossy(denied.view_of()).starts_with("HTTP/1.1 401")
     }
 }

@@ -6,6 +6,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { it } from "node:test";
@@ -2293,6 +2294,24 @@ it("serves signed file downloads, ranges and sandboxed pages over the HTTP host"
 			const attached = await fetch(base + att.url, { method: "PUT", body: "pixels" });
 			assert.equal(attached.status, 200);
 			assert.equal(readFileSync(att.path, "utf8"), "pixels");
+			const denied = await new Promise<string>((resolve, reject) => {
+				const socket = createConnection(port, "127.0.0.1", () => {
+					socket.write(
+						"GET /chord HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+					);
+				});
+				let data = "";
+				socket.setEncoding("utf8");
+				socket.on("data", (chunk) => {
+					data += chunk;
+					if (data.includes("\r\n\r\n")) {
+						socket.end();
+						resolve(data);
+					}
+				});
+				socket.on("error", reject);
+			});
+			assert.match(denied, /^HTTP\/1\.1 401/);
 			files.release();
 			devices.release();
 			root.release();

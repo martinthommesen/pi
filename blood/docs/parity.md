@@ -25,7 +25,7 @@ Legend: `[x]` implemented and tested, `[~]` partial, `[ ]` not yet implemented.
 
 | Original application | Blood equivalent | Status | Verified / remaining |
 | --- | --- | --- | --- |
-| `apps/roam` (Pi Roam server) | `apps/roam`, `packages/roam*` | [~] | Chord stdio server, things/roles/groups/invites/requests, preferences, sessions/workers, transcript/history/search, documents/text merging, boards/canvas, widgets/frame relay, files browsing/search, file mentions, terminals, version control review, manuals, network messages, model tools. Remaining: authenticated transport/sign-in, remote machines and file transfers, plugins not yet ported (see Roam features). |
+| `apps/roam` (Pi Roam server) | `apps/roam`, `packages/roam*` | [~] | Chord stdio server, things/roles/groups/invites/requests, preferences, sessions/workers, transcript/history/search, documents/text merging, boards/canvas, widgets/frame relay, files browsing/search, file mentions, terminals, version control review, manuals, network messages, model tools. Remaining: full sign-in link providers/pages, remote machines, plugins not yet ported (see Roam features). |
 | `apps/roam-mac` (native desktop) | none | [ ] | Native macOS application and its tests remain. |
 | `apps/roam-windows` (native desktop) | none | [ ] | Native Windows application and its tests remain. |
 
@@ -50,6 +50,6 @@ Legend: `[x]` implemented and tested, `[~]` partial, `[ ]` not yet implemented.
 - [x] Standalone runtime isolation check (`blood/scripts/standalone.py`) keeps the native programs independent of Node and OpenCode.
 - [x] Offline provider fixtures; no paid API calls in tests.
 - [x] Native Blood tests (`blood --frozen test --all-reaching`), lint and check on Linux, macOS and Windows via `.github/workflows/blood.yml`.
-- [~] Authenticated transport, remote connectivity and file transfers: sign-in token authority, loopback HTTP host, signed download/page routes; remaining upload/attach, WebSocket links, remote machines.
+- [~] Authenticated transport, remote connectivity and file transfers: sign-in token authority, loopback HTTP host, signed download/page/upload/attach routes, and an authenticated `/chord` WebSocket link; remaining owner/device link pages, terminal attach socket, remote machines.
 - [ ] Native Roam desktop applications (`apps/roam-mac`, `apps/roam-windows`).
 - [~] Complete installation and user documentation for every ported component.

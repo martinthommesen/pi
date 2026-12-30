@@ -299,9 +299,94 @@ pub fn handle_http(mut s: Server, raw: [u8], now: u64) -> Vec<u8>
     out.view_of().to_vec()
 }
 
+priv struct WsFrame {
+    fin: bool,
+    opcode: u8,
+    payload: Vec<u8>,
+    used: u64,
+}
+
+priv enum WsParse {
+    Incomplete,
+    Frame(WsFrame),
+    Invalid,
+}
+
+priv const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+priv fn ws_accept_key(key: str) -> str {
+    let joined = "${key}${WS_GUID}"
+    let bytes = std.bytes.of_str(joined)
+    let digest = std.crypto.sha1(bytes.view_of())
+    std.enc.base64_str(digest, .Standard)
+}
+
+priv fn ws_encode(opcode: u8, payload: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(payload.len + 10)
+    out.push_byte(0x80u8 | (opcode & 0x0f))
+    let n = payload.len
+    if n < 126 {
+        out.push_byte(n.to_u8())
+    } else if n <= 65535 {
+        out.push_byte(126u8)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(127u8)
+        out.push_u64_be(n)
+    }
+    out.push_bytes(payload)
+    out
+}
+
+priv fn ws_parse(data: [u8]) -> WsParse {
+    if data.len < 2 { return .Incomplete }
+    let b0 = data[0]
+    let b1 = data[1]
+    if (b0 & 0x70) != 0 { return .Invalid }
+    let fin = (b0 & 0x80) != 0
+    let opcode = b0 & 0x0f
+    if opcode > 0x0a || (opcode >= 0x03 && opcode <= 0x07) { return .Invalid }
+    let masked = (b1 & 0x80) != 0
+    if !masked { return .Invalid }
+    let len7 = b1 & 0x7f
+    let at = 2u64
+    let length = 0u64
+    if len7 < 126 {
+        length = len7.to_u64()
+    } else if len7 == 126 {
+        if data.len < 4 { return .Incomplete }
+        at = 4
+        length = (data[2].to_u64() << 8) | data[3].to_u64()
+    } else {
+        if data.len < 10 { return .Incomplete }
+        length = std.bytes.load_u64_be(data, 2u64)
+        at = 10
+    }
+    if opcode >= 8 && (!fin || length > 125) { return .Invalid }
+    if length > 67108864u64 { return .Invalid }
+    if data.len < at + 4 + length { return .Incomplete }
+    let key = [data[at], data[at + 1], data[at + 2], data[at + 3]]
+    at += 4
+    let payload = Vec.new<u8>()
+    let i = 0u64
+    while i < length {
+        payload.push(data[at + i] ^ key[i & 3])
+        i += 1
+    }
+    .Frame(WsFrame { fin, opcode, payload, used: at + length })
+}
+
+priv struct WsSocket {
+    raw: i32,
+    endpoint: pi.remote.Endpoint,
+    buffer: std.bytes.Bytes = std.bytes.Bytes.new(),
+    closed: bool = false,
+}
+
 pub linear struct HttpHost {
     priv listener: std.os.Fd,
     port: u16,
+    priv sockets: Vec<WsSocket> = Vec.new<WsSocket>(),
 }
 
 pub fn HttpHost.open(port: u16) -> HttpHost needs { std.sys.Net } fails { pi.core.Error } {
@@ -326,7 +411,10 @@ pub fn HttpHost.open(port: u16) -> HttpHost needs { std.sys.Net } fails { pi.cor
 pub fn HttpHost.port(h: HttpHost) -> u16 { h.port }
 
 pub fn HttpHost.close(move h: HttpHost) needs { std.sys.Net } {
-    let HttpHost { listener, .. } = move h
+    let HttpHost { listener, sockets, .. } = move h
+    for socket in sockets {
+        std.sys.Net.close_quiet(std.os.from_raw(socket.raw))
+    }
     std.sys.Net.close_quiet(move listener)
 }
 
@@ -388,22 +476,179 @@ priv fn write_all(mut client: std.os.Fd, bytes: std.bytes.Bytes) needs { std.sys
     }
 }
 
+priv fn has_token(value: str, token: str) -> bool {
+    for part in value.split(",") {
+        if lower(part.trim()) == token { return true }
+    }
+    false
+}
+
+priv fn upgrade(mut s: Server, req: HttpRequest, now: u64) -> Result<(pi.remote.Endpoint, str), u16>
+    needs { std.sys.Fs }
+{
+    if req.path != "/chord" { return .Err(404) }
+    let principal = match authenticate(mut s, req, now) {
+        .Some(p) => p,
+        .None => return .Err(401)
+    }
+    if pi.text(principal, "kind") != "person" || pi.text(principal, "signIn").is_empty() { return .Err(403) }
+    if req.method != "GET" || !has_token(find_header(req.headers, "connection"), "upgrade") ||
+        lower(find_header(req.headers, "upgrade")) != "websocket" {
+        return .Err(400)
+    }
+    let key = find_header(req.headers, "sec-websocket-key")
+    if key.is_empty() { return .Err(400) }
+    if find_header(req.headers, "sec-websocket-version") != "13" { return .Err(426) }
+    let accept = ws_accept_key(key)
+    if accept.is_empty() { return .Err(400) }
+    let endpoint = match try s.accept(principal, now) {
+        .Ok(value) => value,
+        .Err(_) => return .Err(403)
+    }
+    .Ok((endpoint, accept))
+}
+
+priv fn write_raw(raw: i32, bytes: std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd); }
+    let sent = 0u64
+    let start = std.sys.Clock.now()
+    while sent < bytes.len() && std.sys.Clock.now() - start < 5000000000 {
+        match try std.sys.Net.send_from(fd, bytes, sent) {
+            .Ok(n) => sent += n,
+            .Err(e) => {
+                if e.kind != .WouldBlock && e.kind != .TimedOut { break }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+    }
+}
+
+priv fn read_raw(raw: i32, mut buffer: std.bytes.Bytes) -> i64 needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd); }
+    match try std.sys.Net.recv_upto(fd, mut buffer, 65536) {
+        .Ok(0) => -1i64,
+        .Ok(n) => n.to_i64(),
+        .Err(e) => if e.kind == .WouldBlock || e.kind == .TimedOut { 0i64 } else { -1i64 }
+    }
+}
+
+priv fn service_sockets(mut h: HttpHost, mut s: Server, now: u64) needs { std.sys.Net, std.sys.Clock } {
+    for i in 0..h.sockets.len() {
+        if h.sockets[i].closed { continue }
+        let reading = true
+        while reading {
+            let n = read_raw(h.sockets[i].raw, mut h.sockets[i].buffer)
+            if n < 0 { h.sockets[i].closed = true; break }
+            if n == 0 { break }
+        }
+        if !h.sockets[i].closed {
+            let parsing = true
+            while parsing {
+                let data = h.sockets[i].buffer.view_of()
+                match ws_parse(data) {
+                    .Incomplete => break,
+                    .Invalid => { h.sockets[i].closed = true; break }
+                    .Frame(frame) => {
+                        h.sockets[i].buffer.consume(frame.used)
+                        if frame.opcode == 9 {
+                            let pong = ws_encode(10u8, frame.payload.view_of())
+                            write_raw(h.sockets[i].raw, pong)
+                        } else if frame.opcode == 8 {
+                            let close = ws_encode(8u8, frame.payload.view_of())
+                            write_raw(h.sockets[i].raw, close)
+                            h.sockets[i].closed = true
+                            break
+                        } else if frame.opcode == 1 || frame.opcode == 2 {
+                            match try h.sockets[i].endpoint.receive(mut s.host, frame.payload, now) {
+                                .Ok(_) => ()
+                                .Err(_) => { h.sockets[i].closed = true; break }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !h.sockets[i].closed {
+            match try h.sockets[i].endpoint.flush(mut s.host, now) {
+                .Ok(frames) => {
+                    for frame in frames {
+                        let encoded = ws_encode(2u8, frame.view_of())
+                        write_raw(h.sockets[i].raw, encoded)
+                    }
+                }
+                .Err(_) => h.sockets[i].closed = true
+            }
+            if pi.remote.Endpoint.closed(h.sockets[i].endpoint) { h.sockets[i].closed = true }
+        }
+        if h.sockets[i].closed {
+            h.sockets[i].endpoint.close(mut s.host)
+            std.sys.Net.close_quiet(std.os.from_raw(h.sockets[i].raw))
+        }
+    }
+    let i = h.sockets.len()
+    while i > 0 {
+        i -= 1
+        if h.sockets[i].closed { let _ = h.sockets.try_remove(i) }
+    }
+}
+
 pub fn HttpHost.poll(mut h: HttpHost, mut s: Server, now: u64) -> bool
-    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, pty.PtySys, std.os.Libc }
 {
     let served = false
     for _ in 0..16 {
         let .Some(client) = accept_client(h) else { break }
         let client_fd = client
-        let response = match read_request(mut client_fd) {
-            .Some(raw) => handle_http(mut s, raw, now),
-            .None => error_response(400, "Bad Request")
+        let raw = match read_request(mut client_fd) {
+            .Some(data) => data,
+            .None => {
+                let out = std.bytes.Bytes.new()
+                out.push_bytes(error_response(400, "Bad Request").view_of())
+                write_all(mut client_fd, out)
+                std.sys.Net.close_quiet(move client_fd)
+                continue
+            }
         }
+        let .Some(req) = parse_request(raw) else {
+            let out = std.bytes.Bytes.new()
+            out.push_bytes(error_response(400, "Bad Request").view_of())
+            write_all(mut client_fd, out)
+            std.sys.Net.close_quiet(move client_fd)
+            continue
+        }
+        if req.path == "/chord" {
+            match upgrade(mut s, req, now) {
+                .Ok(pair) => {
+                    let offered = find_header(req.headers, "sec-websocket-protocol")
+                    let response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${pair.1}\r\n${if offered.contains("pi-roam") { "Sec-WebSocket-Protocol: pi-roam\r\n" } else { "" }}\r\n"
+                    let out = std.bytes.Bytes.new()
+                    out.push_str(response)
+                    write_all(mut client_fd, out)
+                    let raw_fd = std.os.into_raw(move client_fd)
+                    h.sockets.push(WsSocket { raw: raw_fd, endpoint: pair.0 })
+                    served = true
+                    continue
+                }
+                .Err(status) => {
+                    let reason = if status == 401 { "Unauthorized" } else if status == 403 { "Forbidden" } else if status == 426 { "Upgrade Required" } else if status == 404 { "Not Found" } else { "Bad Request" }
+                    let out = std.bytes.Bytes.new()
+                    out.push_bytes(error_response(status, reason).view_of())
+                    write_all(mut client_fd, out)
+                    std.sys.Net.close_quiet(move client_fd)
+                    served = true
+                    continue
+                }
+            }
+        }
+        let response = handle_http(mut s, raw, now)
         let out = std.bytes.Bytes.new()
         out.push_bytes(response.view_of())
         write_all(mut client_fd, out)
         std.sys.Net.close_quiet(move client_fd)
         served = true
     }
+    service_sockets(mut h, mut s, now)
     served
 }
