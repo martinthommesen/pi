@@ -1,0 +1,64 @@
+namespace pi.texts
+
+priv fn ops(lineage: str, seq: u64, edits: str) -> std.json.Value fails { pi.core.Error } {
+    let .Ok(mutations) = try std.json.Value.parse(edits) else { fail invalid("Malformed test batch") }
+    pi.obj([("client", pi.number(1)), ("seq", pi.number(seq)), ("mutations", mutations), ("lineage", .Str(lineage.clone()))])
+}
+
+test "client receipts survive reload and one caller cannot reuse another's ids" {
+    provide { std.sys.Host } {
+        let seed = start("abc")?
+        let joined = update(seed, "person:one", "textOpen", pi.obj([]))?
+        let data = joined.next.clone()
+        let lineage = pi.text(log(data), "lineage")
+        let args = ops(lineage, 1, r#"[[2,"0.0",0,"1.0",0,"q"],[0,"1.0",0,"z"]]"#)?
+        let e = update(data, "person:one", "textEdit", args)?
+        assert read(e.next) == "aqzbc"
+        let again = update(e.next, "person:one", "textEdit", args)?
+        assert again.next.is_null() && pi.text(again.result, "kind") == "applied"
+        assert pi.text(update(e.next, "person:two", "textEdit", args)?.result, "kind") == "resync"
+        let foreign = ops(lineage, 2, r#"[[2,null,0,"2.0",0,"x"]]"#)?
+        assert (try update(e.next, "person:one", "textEdit", foreign)).is_err()
+        let resume = pi.obj([("client", pi.number(1))])
+        let renewed = update(e.next, "person:one", "textOpen", resume)?
+        assert pi.count(renewed.result, "taken") == 1 && renewed.next.is_null()
+        let other = update(e.next, "person:two", "textOpen", resume)?
+        assert pi.count(other.result, "client") == 2 && pi.count(other.result, "taken") == 0
+        let left = update(other.next, "person:one", "textSelect", pi.extend(resume, [("selection", .Null), ("lineage", .Str(lineage))]))?
+        assert left.cursor && pi.text(update(left.next, "person:one", "textEdit", args)?.result, "kind") == "resync"
+    }
+}
+
+test "UTF-16 ids reject partial surrogate edits and deleted ids remain usable except within a word" {
+    provide { std.sys.Host } {
+        let d = update(start("a𐐀bc")?, "person:p", "textOpen", pi.obj([]))?.next.clone()
+        let lineage = pi.text(log(d), "lineage")
+        let same = ops(lineage, 1, r#"[[2,"0.0",1,"1.0",0,"x"],[4,"0.0",1,"0.0",1,1]]"#)?
+        let dropped = update(d, "person:p", "textEdit", same)?
+        assert read(dropped.next) == "a𐐀bc"
+        let next = ops(lineage, 2, r#"[[4,"0.0",1,"0.0",2,2],[3,"0.0",1,"1.0",0,"x"],[2,"0.0",2,"1.1",0,"y"]]"#)?
+        let trimmed = update(dropped.next, "person:p", "textEdit", next)?
+        assert read(trimmed.next) == "aybc"
+        let replace = pi.obj([("markdown", .Str("a𐐀可𐐁bc"))])
+        let written = update(trimmed.next, "person:p", "writeText", replace)?
+        assert read(written.next) == "a𐐀可𐐁bc"
+        let invalid = ops(lineage, 3, r#"[[2,"0.0",3,"1.4",1,"!"]]"#)?
+        let made = update(written.next, "person:p", "textEdit", invalid)?
+        assert read(made.next) == "a𐐀可𐐁b!c"
+    }
+}
+
+test "server replacements are sequential, unique even for overlapping matches, and atomic" {
+    provide { std.sys.Host } {
+        let d = start("aaa")?
+        let ambiguous = pi.obj([("old", .Str("aa")), ("new", .Str("b"))])
+        let first = pi.obj([("old", .Str("aaa")), ("new", .Str("abc"))])
+        let last = pi.obj([("old", .Str("bc")), ("new", .Str("é"))])
+        assert (try update(d, "server", "edit", pi.obj([("edits", pi.array([ambiguous.clone()]))]))).is_err()
+        assert (try update(d, "server", "edit", pi.obj([("edits", pi.array([first.clone(), ambiguous]))]))).is_err()
+        let out = update(d, "server", "edit", pi.obj([("edits", pi.array([first, last]))]))?
+        assert read(out.next) == "aé"
+        assert pi.items(pi.field(log(out.next), "rows")).len == 2
+        assert read(d) == "aaa"
+    }
+}

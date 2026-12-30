@@ -1,0 +1,32 @@
+// Chord exposes only the edit log to document readers. Text ownership and replay receipts stay in the store.
+namespace pi.things
+
+pub struct DocumentChange {
+    reply: std.json.Value,
+    cursor: std.json.Value = .Null,
+}
+
+pub fn World.document(w: World, mut db: pi.store.Store, ctx: pi.host.Context, method: str, args: std.json.Value)
+    -> DocumentChange needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    if ctx.name != MARKDOWN { fail denied() }
+    w.authorize(db, ctx, method, args)?
+    let id = pi.text(ctx.params, "thing")
+    let p = ctx.principal
+    let who = pi.text(p, "person")
+    let session = pi.text(p, "session")
+    let owner = if !who.is_empty() { "person:$who" } else { "worker:$session" }
+    let data = w.input(db, id)?
+    let updated = pi.texts.update(data, owner, method, args)?
+    if !updated.next.is_null() {
+        let _ = db.commit([input_row(id, updated.next)])?
+    }
+    let result = DocumentChange { reply: updated.result.clone() }
+    if updated.cursor {
+        let visible = if who.is_empty() { agent(session) } else {
+            pi.obj([("kind", .Str("person")), ("name", pi.field(w.person(db, who)?, "name"))])
+        }
+        result.cursor = pi.merge(visible, args)
+    }
+    result
+}

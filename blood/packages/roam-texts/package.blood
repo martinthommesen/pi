@@ -1,0 +1,6 @@
+Package {
+    name: "pi.texts"
+    deps: [
+        Dep { name: "pi.core" }
+    ]
+}

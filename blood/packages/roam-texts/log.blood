@@ -1,0 +1,137 @@
+// Readers keep a rolling log. A joining or lagging client gets a compact snapshot, never the private membership map.
+namespace pi.texts
+
+priv struct Member {
+    mark: str,
+    seq: u64 = 0,
+    seen: u64,
+}
+
+priv struct Document {
+    content: Content,
+    lineage: str,
+    counter: u64 = 0,
+    clients: u64 = 0,
+    members: Map<u64, Member> = Map.new<u64, Member>(),
+    first: u64 = 0,
+    rows: Vec<std.json.Value> = [],
+    weight: u64 = 0,
+    since: u64 = 0,
+}
+
+priv fn snapshot(d: Document) -> std.json.Value {
+    pi.obj([
+        ("lineage", .Str(d.lineage.clone())), ("counter", pi.number(d.counter)), ("clients", pi.number(d.clients)),
+        ("text", .Str(d.content.text.clone())), ("ids", save(d.content.runs)),
+    ])
+}
+
+priv fn store(d: Document) -> std.json.Value {
+    let members = Vec.new<std.json.Value>()
+    for client in d.members.keys() {
+        let .Some(m) = d.members.get_view(client) else { continue }
+        members.push(pi.array([pi.number(client), .Str(m.mark.clone()), pi.number(m.seq), pi.number(m.seen)]))
+    }
+    let saved = pi.extend(snapshot(d), [("members", pi.array(move members))])
+    let log = pi.obj([("first", pi.number(d.first)), ("rows", pi.array(d.rows.clone())), ("lineage", .Str(d.lineage.clone()))])
+    pi.obj([("log", log), ("snapshot", saved), ("weight", pi.number(d.weight)), ("since", pi.number(d.since))])
+}
+
+priv fn load(data: std.json.Value) -> Document fails { pi.core.Error } {
+    let state = pi.field(data, "snapshot")
+    let log = pi.field(data, "log")
+    let text = pi.text(state, "text")
+    let lineage = pi.text(state, "lineage")
+    let counter = pi.count(state, "counter")
+    let clients = pi.count(state, "clients")
+    let first = pi.count(log, "first")
+    let rows = pi.items(pi.field(log, "rows")).to_vec()
+    if lineage.is_empty() || lineage != pi.text(log, "lineage") || first > counter ||
+        counter > MAX || clients > counter || rows.len() != counter - first { fail invalid("Invalid text history") }
+    let runs = load_ids(pi.field(state, "ids"), units(text))?
+    let members = Map.new<u64, Member>()
+    for t in pi.items(pi.field(state, "members")) {
+        let fields = pi.items(t)
+        if fields.len != 4 { fail invalid("Invalid text member") }
+        let id = fields[0].as_u64() ?? 0
+        let mark = fields[1].as_str() ?? ""
+        if id == 0 || id > clients || mark.is_empty() || members.contains(id) { fail invalid("Invalid client number") }
+        members.insert(id, Member { mark, seq: fields[2].as_u64() ?? 0, seen: fields[3].as_u64() ?? 0 })
+    }
+    Document { content: Content { text, runs }, lineage, first, counter, clients, members, rows,
+        weight: pi.count(data, "weight"), since: pi.count(data, "since") }
+}
+
+priv fn weight(row: std.json.Value) -> u64 {
+    let v = pi.items(row)
+    let code = if v.len == 0 { 4u64 } else { v[0].as_u64() ?? 4 }
+    if code == 1 && v.len == 4 { return 16 + units(v[3].as_str() ?? "") }
+    let result = 16u64
+    if code == 0 && v.len == 5 {
+        for m in pi.items(v[4]) {
+            let op = pi.items(m)
+            result += 24
+            if op.len > 0 { result += units(op[op.len - 1].as_str() ?? "") }
+        }
+    }
+    result
+}
+
+priv fn record(mut d: Document, move row: std.json.Value, fold: bool = false) {
+    d.counter += 1
+    d.weight += weight(row)
+    d.rows.push(row)
+    if !fold && (d.weight < 65536 || d.weight < units(d.content.text)) { return }
+    let kept = 0u64
+    let i = d.rows.len()
+    while i > 0 {
+        let n = weight(d.rows[i - 1])
+        if kept + n > 16384 { break }
+        i -= 1
+        kept += n
+    }
+    d.weight = kept
+    d.first += i
+    d.rows = d.rows[i..d.rows.len()].to_vec()
+}
+
+priv fn fold(mut d: Document, changes: u64) needs { std.sys.Random } fails { pi.core.Error } {
+    d.since += changes
+    if d.since < pi.max(256, d.content.runs.len() / 8) { return }
+    d.since = 0
+    let gone = 0u64
+    for item in d.content.runs { if item.deleted { gone += 1 } }
+    if gone * 2 <= d.content.runs.len() && save(d.content.runs).encode().len <= units(d.content.text) / 4 + 16384 { return }
+    d.lineage = pi.uuid()?
+    d.content.runs = seed(d.content.text)
+    let row = pi.array([pi.number(2), pi.number(d.counter + 1), .Str(d.lineage.clone())])
+    record(mut d, move row, true)
+}
+
+priv fn admit(mut d: Document, mark: str) -> u64 {
+    d.clients += 1
+    let id = d.clients
+    let row = pi.array([pi.number(1), pi.number(d.counter + 1), pi.number(id), .Str(mark.clone())])
+    record(mut d, move row)
+    if !mark.is_empty() {
+        if d.members.len() >= 1024 {
+            let oldest = id
+            let seen = d.counter
+            for key in d.members.keys() {
+                if d.members.get_view(key) is .Some(m) && m.seen < seen { seen = m.seen; oldest = key }
+            }
+            let _ = d.members.remove(oldest)
+        }
+        d.members.insert(id, Member { mark: mark.clone(), seen: d.counter })
+    }
+    id
+}
+
+/// The stored value joins the public log and a resumable owner snapshot.
+pub fn start(text: str) -> std.json.Value needs { std.sys.Random } fails { pi.core.Error } {
+    if text.len > LIMIT { fail invalid("Markdown exceeds $LIMIT bytes") }
+    store(Document { content: Content { text: text.clone(), runs: seed(text) }, lineage: pi.uuid()? })
+}
+
+pub fn read(data: std.json.Value) -> str { pi.text(pi.field(data, "snapshot"), "text") }
+pub fn log(data: std.json.Value) -> std.json.Value { pi.field(data, "log") }

@@ -1,0 +1,132 @@
+// A delete can still name ids which have themselves been deleted. Only the visible part between its ends is erased.
+namespace pi.texts
+
+priv struct Content {
+    text: str,
+    runs: Vec<Run>,
+}
+
+priv fn insert(mut doc: Content, after: Option<Id>, id: Id, text: str, word: bool) -> bool {
+    let n = units(text)
+    if n == 0 || n > LIMIT || id.number > MAX - n || id.bunch.is_empty() { return false }
+    for r in doc.runs {
+        if r.bunch == id.bunch && id.number < r.start + r.count && r.start < id.number + n { return false }
+    }
+    let anchor = if after is .Some(key) {
+        let .Some(found) = locate(doc.runs, key) else { return false }
+        if found.deleted && word { return false }
+        found
+    } else { Position { run: 0, index: 0, offset: 0, deleted: false } }
+    let at = if after.is_some() && !anchor.deleted { anchor.index + 1 } else { anchor.index }
+    let .Some(b) = byte_at(doc.text, at) else { return false }
+    let next = Vec.new<Run>()
+    let added = Run { bunch: id.bunch.clone(), start: id.number, count: n }
+    if after.is_none() { append(mut next, added, 0, n, false) }
+    for i in 0..doc.runs.len() {
+        let r = doc.runs[i]
+        if after.is_some() && anchor.run == i {
+            let cut = anchor.offset + 1
+            append(mut next, r, 0, cut, r.deleted)
+            append(mut next, added, 0, n, false)
+            append(mut next, r, cut, r.count - cut, r.deleted)
+        } else { append(mut next, r, 0, r.count, r.deleted) }
+    }
+    doc.runs = next
+    doc.text = "${doc.text[0..b]}$text${doc.text[b..doc.text.len]}"
+    true
+}
+
+priv fn erase(mut doc: Content, start: Id, end: Id, length: u64) -> bool {
+    let .Some(left) = locate(doc.runs, start) else { return false }
+    let .Some(right) = locate(doc.runs, end) else { return false }
+    let from = left.index
+    let to = if right.deleted { right.index } else { right.index + 1 }
+    if to <= from || length == 0 || length > MAX || to - from > length + 10 { return false }
+    let .Some(a) = byte_at(doc.text, from) else { return false }
+    let .Some(b) = byte_at(doc.text, to) else { return false }
+    let next = Vec.new<Run>()
+    let i = 0u64
+    for r in doc.runs {
+        if r.deleted { append(mut next, r, 0, r.count, true); continue }
+        let stop = i + r.count
+        if i < to && stop > from {
+            let keep = pi.max(from, i) - i
+            let cut = pi.min(stop, to) - i
+            append(mut next, r, 0, keep, false)
+            append(mut next, r, keep, cut - keep, true)
+            append(mut next, r, cut, r.count - cut, false)
+        } else { append(mut next, r, 0, r.count, false) }
+        i = stop
+    }
+    doc.runs = next
+    doc.text = "${doc.text[0..a]}${doc.text[b..doc.text.len]}"
+    true
+}
+
+priv fn mutate(mut doc: Content, op: std.json.Value) -> bool {
+    let v = pi.items(op)
+    if v.len < 4 { return false }
+    let initial = Id { bunch: v[1].as_str() ?? "", number: v[2].as_u64() ?? MAX }
+    let code = v[0].as_u64() ?? 5
+    if code <= 1 && v.len == 4 && initial.number < MAX {
+        let id = Id { bunch: initial.bunch.clone(), number: initial.number + 1 }
+        return insert(mut doc, .Some(initial), id, v[3].as_str() ?? "", code == 1)
+    }
+    if v.len != 6 { return false }
+    let id = Id { bunch: v[3].as_str() ?? "", number: v[4].as_u64() ?? MAX }
+    if code == 4 { return erase(mut doc, initial, id, v[5].as_u64() ?? 0) }
+    if code != 2 && code != 3 { return false }
+    let after: Option<Id> = if v[1].is_null() { .None } else { .Some(initial) }
+    insert(mut doc, after, id, v[5].as_str() ?? "", code == 3)
+}
+
+// The edit owner uses the same tuples as a remote client. A copy following the log sees the same changes.
+priv fn splice(mut doc: Content, from: u64, to: u64, inserted: str, bunch: str, mut out: Vec<std.json.Value>) fails { pi.core.Error } {
+    let previous: std.json.Value = .Null
+    let index = 0u64
+    if from > 0 {
+        let left = id_at(doc.runs, from - 1)?
+        previous = .Str(left.bunch.clone())
+        index = left.number
+    }
+    if to > from {
+        let first = id_at(doc.runs, from)?
+        let last = id_at(doc.runs, to - 1)?
+        let op = pi.array([
+            pi.number(4), .Str(first.bunch.clone()), pi.number(first.number),
+            .Str(last.bunch.clone()), pi.number(last.number), pi.number(to - from),
+        ])
+        if !mutate(mut doc, op) { fail invalid("Cannot delete text range") }
+        out.push(op)
+    }
+    if !inserted.is_empty() {
+        let op = pi.array([pi.number(2), previous, pi.number(index), .Str(bunch.clone()), pi.number(0), .Str(inserted.clone())])
+        if !mutate(mut doc, op) { fail invalid("Cannot insert text range") }
+        out.push(op)
+    }
+}
+
+priv fn rewrite(mut doc: Content, next: str, bunch: str, mut out: Vec<std.json.Value>) fails { pi.core.Error } {
+    let old = doc.text
+    if old == next { return }
+    let prefix = 0u64
+    let size = pi.min(old.len, next.len)
+    while prefix < size && old.byte(prefix) == next.byte(prefix) { prefix += 1 }
+    while prefix > 0 && prefix < old.len && (old.byte(prefix) & 192) == 128 { prefix -= 1 }
+    let suffix = 0u64
+    while suffix < size - prefix && old.byte(old.len - 1 - suffix) == next.byte(next.len - 1 - suffix) { suffix += 1 }
+    while suffix > 0 && (old.byte(old.len - suffix) & 192) == 128 { suffix -= 1 }
+    let from = units(old[0..prefix])
+    let to = from + units(old[prefix..old.len - suffix])
+    splice(mut doc, from, to, next[prefix..next.len - suffix], bunch, mut out)?
+}
+
+priv fn replace(mut doc: Content, edit: std.json.Value, bunch: str, mut out: Vec<std.json.Value>) fails { pi.core.Error } {
+    let old = pi.text(edit, "old")
+    if old.is_empty() { fail invalid("Expected text to replace") }
+    let .Ok(index) = try std.text.find(doc.text, old) else { fail invalid("Text not found") }
+    let start = index + std.text.scalar_len(old.byte(0))
+    if doc.text[start..doc.text.len].contains(old) { fail invalid("Old text must occur exactly once") }
+    let from = units(doc.text[0..index])
+    splice(mut doc, from, from + units(old), pi.text(edit, "new"), bunch, mut out)?
+}

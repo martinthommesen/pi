@@ -96,6 +96,19 @@ priv fn invoke(mut s: Server, request: pi.host.Invocation) -> pi.host.Value need
         }
         _ => {
             if identity(ctx.principal) != identity(request.principal) { fail pi.host.error("forbidden", "denied") }
+            if ctx.name == pi.things.MARKDOWN {
+                let id = pi.text(ctx.params, "thing")
+                let response = s.world.document(mut s.db, ctx, request.name, request.args.json)?
+                if !response.cursor.is_null() {
+                    for target in s.objects.keys() {
+                        let .Some(other) = s.objects.get_view(target) else { continue }
+                        if other.name == pi.things.MARKDOWN && pi.text(other.params, "thing") == id && s.host.active(target) {
+                            s.host.emit(target, "textCursors", response.cursor, s.world.now)?
+                        }
+                    }
+                }
+                return pi.host.Value { json: response.reply.clone() }
+            }
             let answer = s.world.invoke(mut s.db, ctx, request.name, request.args.json)?
             pi.host.Value { json: answer }
         }

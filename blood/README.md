@@ -42,6 +42,8 @@ Start `bin/pi-roam server --stdio --dir PATH` from a trusted local client. The c
 
 The [server](packages/roam/server.blood) hosts workspaces, people and groups, sharing, personal marks and settings. A new project comes with session defaults. A new session inherits the project's folder and gets an agent with its own role. The [role tests](packages/roam-things/roles_tests.blood) cover inheritance, overrides and private places. A permission change can revoke an open view and cancel a queued call before it writes. The transport remains local. A process embedding the server should authenticate each client before assigning its identity.
 
+The [document store](packages/roam-texts) merges edits by character ID. It saves the text, edit history, and per-author receipts together. The live cursor stream is ephemeral. The [client test](test/roam.test.ts) also drives two of Pi's original text clients through concurrent edits, retries and a server restart.
+
 The [wire declarations](packages/roam-things/shapes.blood), [plugin declarations](packages/roam-things/kind_shapes.blood), and [table schemas](packages/roam-things/tables.blood) capture data from Pi’s v1 contracts. Blood checks their fingerprints at test time. A matching fingerprint checks the shape of a contract. The [client test](test/roam.test.ts) separately checks the order of subscriptions and replies for workspace and session creation, rename, archive, and restore.
 
 ## Durable sessions

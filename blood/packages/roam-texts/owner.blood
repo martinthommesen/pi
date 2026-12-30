@@ -1,0 +1,123 @@
+namespace pi.texts
+
+pub struct Change {
+    result: std.json.Value = .Null,
+    next: std.json.Value = .Null,
+    cursor: bool = false,
+}
+
+priv fn base36(n: u64) -> str {
+    let chars = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let i = n
+    let result = ""
+    loop {
+        let at = i % 36
+        result = "${chars[at..at + 1]}$result"
+        i /= 36
+        if i == 0 { break }
+    }
+    result
+}
+
+priv fn digest(caller: str) -> str {
+    let hash = std.crypto.sha256(caller)
+    std.enc.base64_str(hash[0..16], .UrlNoPad)
+}
+
+priv fn edited(kind: str) -> std.json.Value { pi.obj([("kind", .Str(kind.clone()))]) }
+
+priv fn check_ids(ops: std.json.Value, client: u64) fails { pi.core.Error } {
+    let prefix = "${base36(client)}."
+    for op in pi.items(ops) {
+        let parts = pi.items(op)
+        if parts.len != 4 && parts.len != 6 { fail invalid("Invalid text mutation") }
+        let tag = parts[0].as_u64() ?? 5
+        if tag == 4 { continue }
+        let id = if tag <= 1 { parts[1].as_str() ?? "" } else { parts[3].as_str() ?? "" }
+        if tag > 4 || !id.starts_with(prefix) || id.len > 32 { fail invalid("Mutation creates ids outside the client's bunches") }
+    }
+}
+
+priv fn batch(mut d: Document, client: u64, seq: u64, move takes: Vec<std.json.Value>)
+    needs { std.sys.Random } fails { pi.core.Error }
+{
+    let n = takes.len()
+    let row = pi.array([pi.number(0), pi.number(d.counter + 1), pi.number(client), pi.number(seq), pi.array(move takes)])
+    record(mut d, move row)
+    if d.members.remove(client) is .Some(m) {
+        m.seq = seq
+        m.seen = d.counter
+        d.members.insert(client, m)
+    }
+    fold(mut d, n)?
+}
+
+priv fn apply(mut d: Document, mark: str, args: std.json.Value) -> std.json.Value needs { std.sys.Random } fails { pi.core.Error } {
+    let client = pi.count(args, "client")
+    let seq = pi.count(args, "seq")
+    let ops = pi.field(args, "mutations")
+    check_ids(ops, client)?
+    let .Some(member) = d.members.get_view(client) else { return edited("resync") }
+    if member.mark != mark || d.lineage != pi.text(args, "lineage") { return edited("resync") }
+    if seq <= member.seq { return edited("applied") }
+    let taken = Vec.new<std.json.Value>()
+    for op in pi.items(ops) {
+        if mutate(mut d.content, op) { taken.push(op.clone()) }
+    }
+    if units(d.content.text) > LIMIT { fail invalid("Document is too long") }
+    batch(mut d, client, seq, move taken)?
+    edited("applied")
+}
+
+priv fn exact(mut d: Document, method: str, args: std.json.Value) needs { std.sys.Random } fails { pi.core.Error } {
+    let client = admit(mut d, "")
+    let ops = Vec.new<std.json.Value>()
+    let prefix = base36(client)
+    if method == "writeText" {
+        rewrite(mut d.content, pi.text(args, "markdown"), "$prefix.0", mut ops)?
+    } else {
+        let n = 0u64
+        for edit in pi.items(pi.field(args, "edits")) {
+            replace(mut d.content, edit, "$prefix.${base36(n)}", mut ops)?
+            n += 1
+        }
+    }
+    if d.content.text.len > LIMIT { fail invalid("Markdown exceeds $LIMIT bytes") }
+    batch(mut d, client, 1, move ops)?
+}
+
+/// Validate and stage one operation. Only a successful step supplies next, which the caller commits atomically.
+pub fn update(data: std.json.Value, caller: str, method: str, args: std.json.Value)
+    -> Change needs { std.sys.Random } fails { pi.core.Error }
+{
+    if method == "readText" { return Change { result: pi.obj([("markdown", .Str(read(data)))]) } }
+    let d = load(data)?
+    let before = d.counter
+    if before >= MAX - 3 { fail invalid("Text counters exhausted") }
+    let client = pi.count(args, "client")
+    let mark = digest(caller)
+    let change = Change {}
+    match method {
+        "textOpen" => {
+            let seq = 0u64
+            if d.members.get_view(client) is .Some(m) && m.mark == mark { seq = m.seq }
+            else { client = admit(mut d, mark) }
+            change.result = pi.obj([("client", pi.number(client)), ("taken", pi.number(seq)), ("snapshot", snapshot(d))])
+        }
+        "textEdit" => change.result = apply(mut d, mark, args)?
+        "textSelect" => {
+            if d.members.get_view(client) is .Some(m) && m.mark == mark {
+                if pi.field(args, "selection").is_null() {
+                    let _ = d.members.remove(client)
+                    let row = pi.array([pi.number(3), pi.number(d.counter + 1), pi.number(client)])
+                    record(mut d, move row)
+                    change.cursor = true
+                } else { change.cursor = pi.text(args, "lineage") == d.lineage }
+            }
+        }
+        "writeText" | "edit" => exact(mut d, method, args)?
+        _ => fail invalid("Unknown text method")
+    }
+    if d.counter != before { change.next = store(d) }
+    change
+}

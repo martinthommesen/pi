@@ -9,9 +9,21 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { it } from "node:test";
 import { Project } from "../../apps/roam/plugins/coding/contract.ts";
+import { DocumentKind } from "../../apps/roam/plugins/markdown-documents/contract.ts";
 import { MyPreferences } from "../../apps/roam/plugins/preferences/contract.ts";
 import { AgentKind, SessionDefaultsKind, SessionWorkspace } from "../../apps/roam/plugins/sessions/contract.ts";
-import { Me, NO_KIND, PI_WORKSPACE, ThingsList, Workspace, withTicks } from "../../apps/roam/src/api/v1/index.ts";
+import {
+	Me,
+	NO_KIND,
+	PI_WORKSPACE,
+	type ThingId,
+	ThingsList,
+	Workspace,
+	type WorkspaceId,
+	withTicks,
+} from "../../apps/roam/src/api/v1/index.ts";
+import { TextClient } from "../../apps/roam/src/things/text-client.ts";
+import { changeOf } from "../../apps/roam/src/things/text-mutations.ts";
 import { BACKGROUND_CONTEXT as context } from "../../packages/chord/src/context/index.ts";
 import { createHost, type Host } from "../../packages/chord/src/host/index.ts";
 import { LinkEnd } from "../../packages/chord/src/link/link.ts";
@@ -190,6 +202,90 @@ it(
 				assert.equal(root.children.value.rows[0]?.name, "Renamed");
 				root.release();
 				me.release();
+			});
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	},
+);
+
+it(
+	"merges two live Pi TextClients and preserves their batch receipts across a process restart",
+	{ timeout: 30000 },
+	async () => {
+		const dir = mkdtempSync(join(tmpdir(), "roam-text-"));
+		try {
+			let saved: { workspace: WorkspaceId; thing: ThingId; client: number; markdown: string } | undefined;
+			await run(dir, async (client) => {
+				const root = withTicks(await client.get(Workspace, { workspace: PI_WORKSPACE }, context), "make");
+				assert.ok(root);
+				const workspace = root.info.value.workspace;
+				const initial = "Body 𐐀 text";
+				const { thing } = await root.makeThing(
+					{ kind: DocumentKind.name, name: "Draft", input: { markdown: initial } },
+					context,
+				);
+				const doc = withTicks(await client.get(DocumentKind.contract, { workspace, thing }, context), "write");
+				assert.ok(doc);
+				const a = new TextClient(await doc.textOpen({}, context));
+				const b = new TextClient(await doc.textOpen({}, context));
+				a.edit(changeOf(initial, `Title\n${initial}`));
+				b.edit(changeOf(initial, `${initial} and more`));
+				const first = a.send();
+				const second = b.send();
+				assert.ok(first && second);
+				assert.deepEqual(await doc.textEdit(first, context), { kind: "applied" });
+				assert.deepEqual(await doc.textEdit(first, context), { kind: "applied" });
+				assert.deepEqual(await doc.textEdit(second, context), { kind: "applied" });
+				a.answered(first.seq);
+				b.answered(second.seq);
+				for (const viewer of [a, b]) {
+					assert.equal(viewer.receive(doc.text.value).kind, "changes");
+					assert.equal(viewer.text.toString(), `Title\n${initial} and more`);
+					assert.equal(viewer.pending, false);
+				}
+				await doc.edit(
+					{
+						edits: [
+							{ old: "Body", new: "Editing" },
+							{ old: "more", new: "notes" },
+						],
+					},
+					context,
+				);
+				await assert.rejects(
+					doc.edit(
+						{
+							edits: [
+								{ old: "Editing", new: "Lost" },
+								{ old: "missing", new: "x" },
+							],
+						},
+						context,
+					),
+				);
+				assert.equal(a.receive(doc.text.value).kind, "changes");
+				const markdown = a.text.toString();
+				assert.equal(markdown, "Title\nEditing 𐐀 text and notes");
+				assert.deepEqual(await doc.readText({}, context), { markdown });
+				const snap = await doc.textOpen({ client: a.client }, context);
+				assert.deepEqual(new TextClient(snap).ids.saveCompact(), a.ids.saveCompact());
+				saved = { workspace, thing, client: a.client, markdown };
+				doc.release();
+				root.release();
+			});
+			await run(dir, async (client) => {
+				assert.ok(saved);
+				const doc = withTicks(
+					await client.get(DocumentKind.contract, { workspace: saved.workspace, thing: saved.thing }, context),
+					"read",
+				);
+				assert.ok(doc);
+				const opened = await doc.textOpen({ client: saved.client }, context);
+				assert.equal(opened.taken, 1);
+				assert.equal(opened.client, saved.client);
+				assert.equal(opened.snapshot.text, saved.markdown);
+				doc.release();
 			});
 		} finally {
 			rmSync(dir, { recursive: true, force: true });

@@ -1,0 +1,150 @@
+// Stable ranges of Roam character ids. Counters and visible positions are UTF-16 code units.
+namespace pi.texts
+
+pub const LIMIT: u64 = 2097152
+priv const MAX: u64 = 9007199254740991
+
+priv struct Id {
+    bunch: str,
+    number: u64,
+}
+
+priv struct Run {
+    bunch: str,
+    start: u64,
+    count: u64,
+    deleted: bool = false,
+}
+
+@derive(Copy)
+priv struct Position {
+    run: u64,
+    offset: u64,
+    index: u64,
+    deleted: bool,
+}
+
+priv fn invalid(message: str) -> pi.core.Error { pi.core.Error { code: "invalid/args", message: message.clone() } }
+
+priv fn units(text: str) -> u64 {
+    let i = 0u64
+    let n = 0u64
+    while i < text.len {
+        let width = std.text.scalar_len(text.byte(i))
+        n += if width == 4 { 2u64 } else { 1u64 }
+        i += width
+    }
+    n
+}
+
+// An index inside a surrogate pair has no UTF-8 byte position.
+priv fn byte_at(text: str, index: u64) -> Option<u64> {
+    let i = 0u64
+    let n = 0u64
+    while n < index && i < text.len {
+        let width = std.text.scalar_len(text.byte(i))
+        n += if width == 4 { 2u64 } else { 1u64 }
+        i += width
+    }
+    if n == index { .Some(i) } else { .None }
+}
+
+priv fn seed(text: str) -> Vec<Run> {
+    if text.is_empty() { return [] }
+    [Run { bunch: "0.0", start: 0, count: units(text) }]
+}
+
+priv fn save(runs: Vec<Run>) -> std.json.Value {
+    let next = Map.new<str, u64>()
+    let bunches = Vec.new<str>()
+    let signed = Vec.new<std.json.Value>()
+    let deltas = Vec.new<std.json.Value>()
+    let values = Vec.new<std.json.Value>()
+    let prev = 0u64
+    for i in 0..runs.len() {
+        let r = runs[i]
+        bunches.push(r.bunch.clone())
+        let count = r.count.to_i64()
+        signed.push(std.json.Value.from_i64(if r.deleted { -count } else { count }))
+        if (next.lookup(r.bunch) ?? 0) != r.start {
+            deltas.push(pi.number(i - prev))
+            values.push(pi.number(r.start))
+            prev = i
+        }
+        next.insert(r.bunch.clone(), r.start + r.count)
+    }
+    pi.obj([
+        ("bunchIds", pi.strings(bunches)), ("signedCounts", pi.array(move signed)),
+        ("startCounterDeltas", pi.array(move deltas)), ("startCounterValues", pi.array(move values)),
+    ])
+}
+
+priv fn load_ids(saved: std.json.Value, length: u64) -> Vec<Run> fails { pi.core.Error } {
+    let names = pi.string_list(pi.field(saved, "bunchIds"))
+    let counts = pi.items(pi.field(saved, "signedCounts"))
+    let deltas = pi.items(pi.field(saved, "startCounterDeltas"))
+    let values = pi.items(pi.field(saved, "startCounterValues"))
+    if counts.len != names.len() || deltas.len != values.len { fail invalid("Malformed text runs") }
+    let inferred = Map.new<str, u64>()
+    let runs = Vec.new<Run>()
+    let offset = 0u64
+    let prev = 0u64
+    let visible = 0u64
+    for i in 0..names.len() {
+        let n = counts[i].as_i64() ?? 0
+        if n == 0 || n < -9007199254740991 || n > 9007199254740991 { fail invalid("Invalid run length") }
+        let size = if n < 0 { (-n).to_u64() } else { n.to_u64() }
+        let start = inferred.lookup(names[i]) ?? 0
+        if offset < deltas.len && deltas[offset].as_u64() == .Some(i - prev) {
+            start = values[offset].as_u64() ?? std.u64.MAX
+            prev = i
+            offset += 1
+        }
+        if start > MAX - size { fail invalid("Invalid text id") }
+        if n > 0 {
+            if size > length - visible { fail invalid("Invalid visible text length") }
+            visible += size
+        }
+        inferred.insert(names[i].clone(), start + size)
+        runs.push(Run { bunch: names[i].clone(), start, count: size, deleted: n < 0 })
+    }
+    if visible != length || offset != values.len { fail invalid("Inconsistent text snapshot") }
+    runs
+}
+
+priv fn locate(runs: Vec<Run>, id: Id) -> Option<Position> {
+    let index = 0u64
+    for i in 0..runs.len() {
+        let r = runs[i]
+        if r.bunch == id.bunch && id.number >= r.start && id.number - r.start < r.count {
+            let offset = id.number - r.start
+            if !r.deleted { index += offset }
+            return .Some(Position { run: i, offset, index, deleted: r.deleted })
+        }
+        if !r.deleted { index += r.count }
+    }
+    .None
+}
+
+priv fn id_at(runs: Vec<Run>, index: u64) -> Id fails { pi.core.Error } {
+    let i = index
+    for r in runs {
+        if r.deleted { continue }
+        if i < r.count { return Id { bunch: r.bunch.clone(), number: r.start + i } }
+        i -= r.count
+    }
+    fail invalid("Text id out of range")
+}
+
+priv fn append(mut runs: Vec<Run>, r: Run, start: u64, length: u64, deleted: bool) {
+    if length == 0 { return }
+    let next = r.start + start
+    if !runs.is_empty() {
+        let i = runs.len() - 1
+        if runs[i].bunch == r.bunch && runs[i].deleted == deleted && runs[i].start + runs[i].count == next {
+            runs[i].count += length
+            return
+        }
+    }
+    runs.push(Run { bunch: r.bunch.clone(), start: next, count: length, deleted })
+}
