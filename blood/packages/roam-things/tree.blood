@@ -1,0 +1,137 @@
+// Tree changes stage all affected rows together. A disappearing subtree cannot leave a grant or a visible orphan.
+namespace pi.things
+
+priv fn test_eq(field: str, value: str) -> std.json.Value { pi.obj([("eq", pi.strings([field.clone(), value.clone()]))]) }
+priv fn clear(table_name: str, field: str, value: str) -> std.json.Value {
+    pi.store.delete_where(table(table_name), test_eq(field, value))
+}
+priv fn change(table_name: str, field: str, value: str, move vars: std.json.Value) -> std.json.Value {
+    pi.store.update_where(table(table_name), test_eq(field, value), move vars)
+}
+
+priv fn prune(mut writes: Vec<std.json.Value>, id: str) {
+    writes.push(clear("marks", "row", id))
+    writes.push(clear("roles", "at", id))
+    writes.push(clear("elevations", "at", id))
+    writes.push(pi.store.remove(SETUP, one("id", id)))
+}
+
+priv fn cut_thing(mut writes: Vec<std.json.Value>, id: str) {
+    prune(mut writes, id)
+    writes.push(drop("things", one("thing", id)))
+    writes.push(drop("places", one("thing", id)))
+    writes.push(clear("switches", "itemKey", "thing/$id"))
+}
+
+priv fn cut(w: World, db: pi.store.Store, row: std.json.Value, mut writes: Vec<std.json.Value>) fails { pi.core.Error } {
+    for child in by(w, db, "workspaces", "under", pi.text(row, "pathText"))? {
+        let id = pi.text(child, "workspace")
+        for item in by(w, db, "places", "workspace", id)? { cut_thing(mut writes, pi.text(item, "thing")) }
+        for group in by(w, db, "groups", "managedByKey", "workspace/$id")? {
+            remove_group(mut writes, pi.text(group, "group"))
+        }
+        for request in by(w, db, "requests", "workspace", id)? {
+            let key = pi.text(request, "request")
+            writes.push(clear("request-addressees", "request", key))
+            writes.push(drop("requests", one("request", key)))
+        }
+        prune(mut writes, id)
+        writes.push(clear("roles", "partyKey", "agent/$id"))
+        writes.push(clear("elevations", "partyKey", "agent/$id"))
+        writes.push(clear("switches", "workspace", id))
+        writes.push(clear("invites", "workspace", id))
+        writes.push(drop("workspaces", one("workspace", id)))
+    }
+}
+
+priv fn stamp(mut writes: Vec<std.json.Value>, id: str, fields: std.json.Value) {
+    for t in ["roles", "elevations"] { writes.push(change(t, "at", id, fields.clone())) }
+    writes.push(change("marks", "row", id, fields.clone()))
+}
+
+priv fn archive(w: World, db: pi.store.Store, row: std.json.Value, archive: bool, mut writes: Vec<std.json.Value>) fails { pi.core.Error } {
+    let root = pi.text(row, "workspace")
+    if pi.flag(row, "archived") == archive { return }
+    let value = if archive { pi.max(1, w.now) } else { 0u64 }
+    let fields = pi.obj([("archivedAt", pi.number(value))])
+    let hidden = Vec.new<str>()
+    let rows = by(w, db, "workspaces", "under", pi.text(row, "pathText"))?
+    for child in rows {
+        if pi.flag(child, "archived") && pi.text(child, "workspace") != root { hidden.push(pi.text(child, "pathText")) }
+    }
+    for child in rows {
+        let id = pi.text(child, "workspace")
+        let path = pi.text(child, "pathText")
+        let skip = for prefix in hidden { if path.starts_with(prefix) { break true } } else { false }
+        if skip { continue }
+        let values = if id == root { pi.extend(fields.clone(), [("archived", .Bool(archive))]) } else { fields.clone() }
+        writes.push(patch("workspaces", one("workspace", id), move values))
+        stamp(mut writes, id, fields)
+        writes.push(change("switches", "workspace", id, fields.clone()))
+        writes.push(change("places", "workspace", id, fields.clone()))
+        for item in by(w, db, "places", "workspace", id)? {
+            let thing = pi.text(item, "thing")
+            writes.push(patch("things", one("thing", thing), fields.clone()))
+            stamp(mut writes, thing, fields)
+        }
+    }
+}
+
+priv fn reparent(w: World, db: pi.store.Store, p: std.json.Value, row: std.json.Value, to: str, mut writes: Vec<std.json.Value>)
+    -> std.json.Value fails { pi.core.Error }
+{
+    let id = pi.text(row, "workspace")
+    let target = w.place(db, to)?
+    if !live(row) || w.role(db, p, id)? < ADMIN || w.role(db, p, to)? < EDITOR { fail denied() }
+    if pi.flag(pi.field(w.kinds, pi.text(target, "kind")), "leaf") { fail invalid("A session has no children") }
+    let before = pi.text(row, "pathText")
+    let prefix = pi.text(target, "pathText")
+    if prefix.starts_with(before) { fail invalid("A workspace cannot contain itself") }
+    let after = "$prefix$id/"
+    let roles = 0u64
+    let invites = 0u64
+    for child in by(w, db, "workspaces", "under", before)? {
+        let target_id = pi.text(child, "workspace")
+        let path = pi.text(child, "pathText")
+        let changed = "$after${path[before.len..path.len]}"
+        let patch_row = one("pathText", changed)
+        if target_id == id { patch_row = pi.extend(move patch_row, [("parent", pi.field(target, "workspace"))]) }
+        writes.push(patch("workspaces", one("workspace", target_id), move patch_row))
+        let ids: Vec<str> = [target_id.clone()]
+        for placed in by(w, db, "places", "workspace", target_id)? { ids.push(pi.text(placed, "thing")) }
+        for obj in ids {
+            for grant in by(w, db, "roles", "at", obj)? {
+                let g = pi.text(pi.field(grant, "party"), "group")
+                if g.is_empty() || group_on_path(w, db, g, changed)? { continue }
+                writes.push(drop("roles", assignment(obj, "group/$g")))
+                roles += 1
+            }
+        }
+        for invite in by(w, db, "invites", "workspace", target_id)? {
+            let g = pi.text(invite, "group")
+            if g.is_empty() || group_on_path(w, db, g, changed)? { continue }
+            writes.push(drop("invites", one("invite", pi.text(invite, "invite"))))
+            invites += 1
+        }
+    }
+    pi.obj([("roles", pi.number(roles)), ("invites", pi.number(invites))])
+}
+
+priv fn child_change(w: World, db: pi.store.Store, p: std.json.Value, id: str, method: str, args: std.json.Value,
+    mut writes: Vec<std.json.Value>) -> std.json.Value fails { pi.core.Error }
+{
+    let target = pi.text(args, "workspace")
+    if target.is_empty() || target == w.root { fail invalid("Pi stays in place") }
+    let row = w.place(db, target)?
+    if pi.text(row, "parent") != id { fail denied() }
+    match method {
+        "archiveWorkspace" => {
+            let value = pi.flag(args, "archived")
+            archive(w, db, row, value, mut writes)?
+            pi.obj([("archived", .Bool(value))])
+        }
+        "removeWorkspace" => { cut(w, db, row, mut writes)?; .Null }
+        "moveWorkspace" => reparent(w, db, p, row, pi.text(args, "to"), mut writes)?
+        _ => fail invalid("Unexpected operation")
+    }
+}

@@ -1,0 +1,149 @@
+// Shape the directory for one reader. Names and row sources are looked up at publication time.
+namespace pi.things
+
+priv fn person_info(row: std.json.Value) -> std.json.Value {
+    pi.extend(pick(row, ["person", "name"]), [("owner", .Bool(pi.count(row, "owner") == 1))])
+}
+
+priv fn group_members(w: World, db: pi.store.Store, id: str) -> Vec<std.json.Value> fails { pi.core.Error } {
+    let result = Vec.new<std.json.Value>()
+    let seen = Set.new<str>()
+    for row in by(w, db, "group-members", "group", id)? {
+        let member = pi.text(row, "person")
+        if seen.contains(member) { continue }
+        let user = w.person(db, member)?
+        if user.is_null() { continue }
+        let removable = !pi.text(row, "sourceKey").starts_with("plugin/")
+        result.push(pi.extend(pick(user, ["person", "name"]), [("removable", .Bool(removable)), ("source", pi.field(row, "source"))]))
+        seen.insert(member)
+    }
+    name_order(mut result)
+    result
+}
+
+priv fn groups_of(w: World, db: pi.store.Store, person: str) -> Vec<std.json.Value> fails { pi.core.Error } {
+    let result = Vec.new<std.json.Value>()
+    let seen = Set.new<str>()
+    for row in by(w, db, "group-members", "person", person)? {
+        let id = pi.text(row, "group")
+        if seen.contains(id) { continue }
+        let g = at(w, db, "groups", one("group", id))?
+        if g.is_null() { continue }
+        let home = pi.text(pi.field(g, "managedBy"), "workspace", w.root)
+        result.push(pi.extend(pick(g, ["group", "name", "managedBy"]), [("home", .Str(home)), ("source", pi.field(row, "source"))]))
+        seen.insert(id)
+    }
+    name_order(mut result)
+    result
+}
+
+priv fn everyone(w: World, db: pi.store.Store) -> std.json.Value fails { pi.core.Error } {
+    let result = Vec.new<std.json.Value>()
+    for row in by(w, db, "persons")? {
+        let id = pi.text(row, "person")
+        let count = 0u64
+        let first: std.json.Value = .Null
+        for r in by(w, db, "roles", "partyKey", "person/$id")? {
+            if !live(r) || pi.text(r, "role") == "none" { continue }
+            count += 1
+            if !first.is_null() { continue }
+            let where = pi.text(r, "at")
+            let item = w.thing(db, where)?
+            let place = if item.is_null() { where.clone() } else { w.home(db, where)? }
+            let t: std.json.Value = if item.is_null() { .Null } else { pick(item, ["thing", "name"]) }
+            first = pi.extend(pick(r, ["at", "extras", "role"]), [
+                ("workspace", .Str(place.clone())), ("place", pi.field(w.place(db, place)?, "name")), ("thing", t),
+            ])
+        }
+        result.push(pi.extend(person_info(row), [
+            ("machineOwner", .Bool(id == w.owner)), ("roleCount", pi.number(count)), ("firstRole", first),
+        ]))
+    }
+    name_order(mut result)
+    listing(move result)
+}
+
+priv fn party_name(w: World, db: pi.store.Store, viewer: std.json.Value, who: std.json.Value) -> str fails { pi.core.Error } {
+    match pi.text(who, "kind") {
+        "person" => pi.text(w.person(db, pi.text(who, "person"))?, "name")
+        "group" => pi.text(at(w, db, "groups", one("group", pi.text(who, "group")))?, "name")
+        "agent" => {
+            let id = pi.text(who, "session")
+            if w.role(db, viewer, id)? == 0 { return "" }
+            pi.text(w.place(db, id)?, "name")
+        }
+        _ => ""
+    }
+}
+
+priv fn picker(w: World, db: pi.store.Store, id: str, groups_only: bool) -> std.json.Value fails { pi.core.Error } {
+    let rows = Vec.new<std.json.Value>()
+    let path = pi.text(w.place(db, id)?, "pathText")
+    if !groups_only {
+        for row in by(w, db, "persons")? {
+            let p = person(pi.text(row, "person"))
+            rows.push(pi.obj([("name", pi.field(row, "name")), ("partyKey", .Str(key(p))), ("party", p), ("unnamed", .Bool(false))]))
+        }
+    }
+    for row in by(w, db, "groups")? {
+        let gid = pi.text(row, "group")
+        if !group_on_path(w, db, gid, path)? { continue }
+        if groups_only && pi.text(pi.field(row, "managedBy"), "kind") == "plugin" { continue }
+        rows.push(pi.obj([
+            ("name", pi.field(row, "name")), ("partyKey", .Str("group/$gid")), ("party", group(gid)),
+            ("unnamed", .Bool(false)), ("members", pi.number(group_members(w, db, gid)?.len())),
+        ]))
+    }
+    name_order(mut rows)
+    listing(move rows)
+}
+
+priv fn author(w: World, db: pi.store.Store, viewer: std.json.Value, source: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    let name = party_name(w, db, viewer, source)?
+    match pi.text(source, "kind") {
+        "person" if !name.is_empty() => pi.extend(source.clone(), [("name", .Str(name))])
+        "agent" => pi.extend(source.clone(), [("unnamed", .Bool(name.is_empty())), ("name", .Str(name))])
+        "system" => source.clone()
+        "plugin" => pick(source, ["kind", "plugin"])
+        _ => one("kind", "removed")
+    }
+}
+
+priv fn sharing(w: World, db: pi.store.Store, p: std.json.Value, id: str, thing: str) -> std.json.Value fails { pi.core.Error } {
+    let rows = Vec.new<std.json.Value>()
+    let path = path_ids(w.place(db, id)?)
+    if !thing.is_empty() { path.push(thing.clone()) }
+    let seen = Set.new<str>()
+    let privacy = false
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        let here = path[i]
+        for r in by(w, db, "roles", "at", here)? {
+            let who = pi.field(r, "party")
+            let k = key(who)
+            if seen.contains(k) || !live(r) { continue }
+            let set = rank(pi.text(r, "role"))
+            if privacy && set != ADMIN { continue }
+            let level = if pi.text(who, "kind") == "group" { set } else if thing.is_empty() {
+                w.role(db, who, id)?
+            } else { w.answer(db, who, id, thing)?.rank }
+            seen.insert(k)
+            if level == 0 || set == 0 { continue }
+            let local = i + 1 == path.len()
+            let source: std.json.Value = if local { .Null } else { .Str(here.clone()) }
+            let label = party_name(w, db, p, who)?
+            let extra = pi.field(r, "extras")
+            rows.push(pi.obj([
+                ("by", author(w, db, p, pi.field(r, "by"))?), ("elevation", .Null),
+                ("extras", extra.clone()), ("extrasHere", if local { extra.clone() } else { pi.array([]) }),
+                ("from", source), ("name", .Str(label.clone())), ("opens", .Bool(!label.is_empty())), ("owner", .Bool(owner(w, db, who)?)),
+                ("partyKey", .Str(key(who))), ("party", who.clone()), ("role", .Str(rung(level))), ("rowHere", .Bool(local)),
+                ("set", .Str(rung(set))), ("unnamed", .Bool(label.is_empty())),
+            ]))
+        }
+        if pi.flag(w.place(db, here)?, "private") { privacy = true }
+    }
+    name_order(mut rows)
+    listing(move rows)
+}

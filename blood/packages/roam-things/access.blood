@@ -1,0 +1,184 @@
+namespace pi.things
+
+pub struct Answer {
+    place: str = "",
+    thing: str = "",
+    kind: str = "",
+    from: str = "",
+    depth: u64 = 0,
+    hidden: bool = false,
+    rank: u64 = 0,
+    ticks: Vec<str> = [],
+}
+
+priv fn switch_key(workspace: str, item: str) -> std.json.Value {
+    pi.obj([("workspace", .Str(workspace.clone())), ("itemKey", .Str("thing/$item"))])
+}
+
+priv fn hidden(w: World, db: pi.store.Store, path: Vec<str>, start: u64, id: str, kind: str, replaces: bool)
+    -> bool fails { pi.core.Error }
+{
+    let shown = true
+    for i in start..path.len() {
+        let line = w.place(db, path[i])?
+        if !live(line) { return true }
+        if !pi.flag(line, "showsThings") { shown = false }
+        if replaces {
+            for placed in by(w, db, "places", "workspace", path[i])? {
+                if pi.text(placed, "kind") == kind { return true }
+            }
+            for rule in by(w, db, "switches", "workspace", path[i])? {
+                if pi.flag(rule, "shown") { continue }
+                let other = pi.text(pi.field(rule, "item"), "thing")
+                if pi.text(w.thing(db, other)?, "kind") == kind { shown = false }
+            }
+        }
+        let row = at(w, db, "switches", switch_key(path[i], id))?
+        if live(row) { shown = pi.flag(row, "shown") }
+    }
+    !shown
+}
+
+priv fn permitted(def: std.json.Value, p: std.json.Value, power: u64, here: u64) -> Vec<str> {
+    let allowed = Vec.new<str>()
+    let permissions = pi.field(def, "permissions")
+    let who = audience(p)
+    for name in pi.keys(permissions) {
+        let rule = pi.field(permissions, name)
+        if !includes(rule, who) { continue }
+        let min = rank(pi.text(rule, who))
+        if min != 0 && (power >= min || (pi.flag(rule, "here") && here >= min)) { allowed.push(name.clone()) }
+    }
+    allowed.sort()
+    allowed
+}
+
+/// A role in a place below permits use through that place. Configuration stays with the role at the source.
+pub fn World.answer(w: World, db: pi.store.Store, p: std.json.Value, workspace: str, id: str)
+    -> Answer fails { pi.core.Error }
+{
+    let line = w.place(db, workspace)?
+    let thing = w.thing(db, id)?
+    if !live(line) || !live(thing) { return Answer {} }
+    let home = w.home(db, id)?
+    let path = path_ids(line)
+    let i = 0u64
+    while i < path.len() && path[i] != home { i += 1 }
+    if i == path.len() { return Answer {} }
+    let kind = pi.text(thing, "kind")
+    let def = pi.field(w.kinds, kind)
+    let answer = Answer {
+        place: pi.text(line, "workspace"), thing: id.clone(), kind: kind.clone(), from: home.clone(),
+        depth: path.len() - i - 1, hidden: hidden(w, db, path, i + 1, id, kind, pi.flag(def, "override"))?,
+    }
+    if def.is_null() || answer.hidden { return answer }
+    let (direct, blocked) = walk(w, db, p, w.place(db, home)?, id)?
+    let here = w.role(db, p, workspace)?
+    if blocked || (answer.depth > 0 && here == 0) { return answer }
+    answer.rank = if answer.depth == 0 { direct } else { pi.max(direct, pi.min(here, PARTICIPANT)) }
+    if answer.rank != 0 { answer.ticks = permitted(def, p, answer.rank, if answer.depth > 0 { here } else { 0 }) }
+    answer
+}
+
+priv fn reachable(w: World, db: pi.store.Store, p: std.json.Value, row: std.json.Value) -> bool fails { pi.core.Error } {
+    if !live(row) || !known(w, db, p)? { return false }
+    let path = pi.text(row, "pathText")
+    for item in by(w, db, "workspaces", "under", path)? {
+        if !live(item) { continue }
+        let id = pi.text(item, "workspace")
+        if w.role(db, p, id)? > 0 { return true }
+        for place in by(w, db, "places", "workspace", id)? {
+            if w.answer(db, p, id, pi.text(place, "thing"))?.rank > 0 { return true }
+        }
+    }
+    false
+}
+
+priv fn workspace_ticks(w: World, db: pi.store.Store, p: std.json.Value, line: std.json.Value, power: u64)
+    -> Vec<str> fails { pi.core.Error }
+{
+    let ticks = Vec.new<str>()
+    let human = pi.text(p, "kind") == "person"
+    if power > 0 {
+        ticks.push("present")
+        if !offers(w, db, p, line, power)?.is_empty() { ticks.push("make") }
+    }
+    if power >= PARTICIPANT && human { ticks.push("request") }
+    if power >= EDITOR {
+        ticks.push("move")
+        ticks.push("rename")
+        if human || power == ADMIN { ticks.push("hide") }
+    }
+    if power == ADMIN { ticks.push("share") }
+    ticks
+}
+
+priv fn group_admin(w: World, db: pi.store.Store, p: std.json.Value, g: std.json.Value) -> bool fails { pi.core.Error } {
+    if g.is_null() || pi.text(p, "kind") != "person" { return false }
+    let manager = pi.field(g, "managedBy")
+    match pi.text(manager, "kind") {
+        "workspace" => w.role(db, p, pi.text(manager, "workspace"))? == ADMIN
+        "people" => owner(w, db, p)?
+        _ => false
+    }
+}
+
+priv fn allowed(move ticks: Vec<str> = [], move data: std.json.Value = .Null) -> pi.host.Decision {
+    .Allow { ticks, data }
+}
+
+/// A missing object and an unreachable object have the same admission result.
+pub fn World.decide(w: World, db: pi.store.Store, ctx: pi.host.Context) -> pi.host.Decision fails { pi.core.Error } {
+    let p = ctx.principal
+    let args = ctx.params
+    if !known(w, db, p)? { return .Deny("denied") }
+    let human = pi.text(p, "kind") == "person"
+    let line = w.place(db, pi.text(args, "workspace"))?
+    let id = pi.text(line, "workspace")
+    let role = w.role(db, p, id)?
+    let target = pi.text(args, "thing")
+    match ctx.name {
+        "pi.things.me" => return allowed()
+        "pi.things.workspace" => {
+            if role > 0 || reachable(w, db, p, line)? {
+                return allowed(workspace_ticks(w, db, p, line, role)?, one("workspace", id))
+            }
+        }
+        "pi.things.all-people" => { if owner(w, db, p)? { return allowed() } }
+        "pi.things.my-marks" => { if human { return allowed([], party(p)) } }
+        "pi.things.person" => {
+            let who = pi.text(args, "person")
+            if human && (pi.text(p, "person") == who || owner(w, db, p)?) && !w.person(db, who)?.is_null() {
+                return allowed(["rename"])
+            }
+        }
+        "pi.things.group" => {
+            let id = pi.text(args, "group")
+            let g = at(w, db, "groups", one("group", id))?
+            if group_admin(w, db, p, g)? { return allowed(["change"]) }
+            if !g.is_null() && memberships(w, db, p)?.contains("group/$id") { return allowed() }
+        }
+        "pi.things.archived-place" => {
+            if !line.is_null() && !live(line) && w.role(db, p, pi.text(line, "parent"))? >= EDITOR { return allowed() }
+        }
+        "pi.things.archived-list" => { if role >= EDITOR { return allowed() } }
+        "pi.things.thing-place" => {
+            let home = w.home(db, target)?
+            if !home.is_empty() && w.answer(db, p, home, target)?.rank > 0 { return allowed() }
+        }
+        "pi.things.place-needs" | "pi.things.things-list" | "pi.things.managed-things-list" => {
+            if role > 0 { return allowed() }
+        }
+        "pi.things.picker-list" => { if role == ADMIN { return allowed() } }
+        "pi.things.share-list" => {
+            if role > 0 && (target.is_empty() || w.answer(db, p, id, target)?.rank > 0) { return allowed() }
+        }
+        _ => {
+            let answer = w.answer(db, p, id, target)?
+            if answer.kind == ctx.name && !answer.ticks.is_empty() {
+                return allowed(answer.ticks.clone(), pi.obj([("caller", party(p))]))
+            }
+        }
+    }
+    .Deny("denied")
+}

@@ -1,0 +1,222 @@
+// Pi Roam's durable table declarations. Columns with the same JSON shape share a schema index.
+namespace pi.things
+
+priv const SCHEMAS: str = r#"[
+    {"anyOf":[{"type":"object","properties":{"kind":{"type":"string","const":"person"},"person":{"type":"string"}},"required":["kind","person"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"agent"},"session":{"type":"string"}},"required":["kind","session"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"manual"}},"required":["kind"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"invite"},"invite":{"type":"string"}},"required":["kind","invite"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"system"},"as":{"anyOf":[{"type":"string","const":"owner"},{"type":"string","const":"maker"},{"type":"string","const":"own-agents"}]}},"required":["kind","as"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"thing"},"thing":{"type":"string"}},"required":["kind","thing"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"plugin"},"plugin":{"type":"string"},"name":{"type":"string"}},"required":["kind","plugin"],"additionalProperties":false}]},
+    {},
+    {"anyOf":[{"type":"object","properties":{"kind":{"type":"string","const":"url"},"url":{"type":"string"}},"required":["kind","url"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"command"},"command":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"folder":{"anyOf":[{"type":"null"},{"type":"string"}]}},"required":["kind","command","args","folder"],"additionalProperties":false}]},
+    {"anyOf":[{"type":"object","properties":{"kind":{"type":"string","const":"person"},"person":{"type":"string"}},"required":["kind","person"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"group"},"group":{"type":"string"}},"required":["kind","group"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"agent"},"session":{"type":"string"}},"required":["kind","session"],"additionalProperties":false}]},
+    {"type":"array","items":{"type":"string"}},
+    {"type":"object","properties":{"kind":{"type":"string","const":"thing"},"thing":{"type":"string"}},"required":["kind","thing"],"additionalProperties":false},
+    {"anyOf":[{"type":"object","properties":{"kind":{"type":"string","const":"people"}},"required":["kind"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"workspace"},"workspace":{"type":"string"}},"required":["kind","workspace"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"plugin"},"plugin":{"type":"string"},"name":{"type":"string"}},"required":["kind","plugin"],"additionalProperties":false}]},
+    {"anyOf":[{"type":"integer","minimum":1},{"type":"string","const":"unlimited"}]},
+    {"type":"object","properties":{"conversation":{"type":"string","pattern":"^[1-9][0-9]{0,15}$"},"toolCall":{"type":"string"},"task":{"type":"string","pattern":"^[1-9][0-9]{0,15}$"},"operation":{"type":"object","properties":{"name":{"type":"string"},"arguments":{}},"required":["name","arguments"],"additionalProperties":false}},"required":["conversation"],"additionalProperties":false},
+    {"anyOf":[{"type":"object","properties":{"kind":{"type":"string","const":"first"}},"required":["kind"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"quorum"},"needs":{"type":"integer","minimum":1}},"required":["kind","needs"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"majority"},"field":{"type":"string","minLength":1}},"required":["kind","field"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"everyone"}},"required":["kind"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"custom"}},"required":["kind"],"additionalProperties":false}]},
+    {"anyOf":[{"anyOf":[{"type":"object","properties":{"request":{"type":"string"},"at":{"type":"integer"},"kind":{"type":"string","const":"resolved"},"result":{},"answers":{"type":"array","items":{"type":"object","properties":{"person":{"type":"string"},"name":{"type":"string"},"at":{"type":"integer"},"answer":{}},"required":["person","answer"],"additionalProperties":false}}},"required":["request","at","kind","result","answers"],"additionalProperties":false},{"type":"object","properties":{"request":{"type":"string"},"at":{"type":"integer"},"kind":{"type":"string","const":"declined"},"by":{"type":"string"},"name":{"type":"string"},"why":{"type":"string","maxLength":4000}},"required":["request","at","kind","by"],"additionalProperties":false},{"type":"object","properties":{"request":{"type":"string"},"at":{"type":"integer"},"kind":{"type":"string","const":"expired"},"answers":{"type":"array","items":{"type":"object","properties":{"person":{"type":"string"},"name":{"type":"string"},"at":{"type":"integer"},"answer":{}},"required":["person","answer"],"additionalProperties":false}}},"required":["request","at","kind","answers"],"additionalProperties":false},{"type":"object","properties":{"request":{"type":"string"},"at":{"type":"integer"},"kind":{"type":"string","const":"closed"},"why":{"anyOf":[{"type":"string","const":"withdrawn"},{"type":"string","const":"asker-gone"},{"type":"string","const":"place-gone"}]}},"required":["request","at","kind","why"],"additionalProperties":false}]},{"type":"null"}]},
+    {"anyOf":[{"anyOf":[{"type":"object","properties":{"kind":{"type":"string","const":"answer"},"version":{"type":"integer"},"value":{}},"required":["kind","version","value"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"decline"},"why":{"type":"string"}},"required":["kind"],"additionalProperties":false}]},{"type":"null"}]}
+]"#
+
+priv const TABLES: str = r#"{
+    "pi.things.workspaces":{"version":1,"key":["workspace"],
+        "columns":{
+            "workspace":{"type":"str"},
+            "kind":{"type":"str"},
+            "name":{"type":"str"},
+            "sort":{"type":"str"},
+            "view":{"type":"str"},
+            "opensApp":{"type":"bool"},
+            "madeBy":{"type":"json","version":1,"schema":0},
+            "madeByKey":{"type":"str"},
+            "madeAt":{"type":"int"},
+            "parent":{"type":"str"},
+            "private":{"type":"bool"},
+            "showsThings":{"type":"bool"},
+            "pathText":{"type":"str"},
+            "touchedAt":{"type":"int"},
+            "attention":{"type":"str"},
+            "summary":{"type":"json","version":1,"schema":1},
+            "summaryVersion":{"type":"int"},
+            "archivedAt":{"type":"int","default":0},
+            "archived":{"type":"bool","default":false}
+        },"indexes":{"live":["archivedAt","workspace"],"archived_under":["archivedAt","pathText"],"archived_paths":["archived","pathText","workspace"],"by_name":["kind","sort","workspace"],"by_activity":["kind","touchedAt","workspace"],"children":["parent","workspace"],"children_of":["parent","kind"],"under":["pathText"],"under_of":["kind","pathText"],"recent":["parent","touchedAt","workspace"],"attentive":["parent","attention"]}},
+    "pi.things.things":{"version":1,"key":["thing"],
+        "columns":{
+            "thing":{"type":"str"},
+            "kind":{"type":"str"},
+            "name":{"type":"str"},
+            "view":{"type":"str"},
+            "madeBy":{"type":"json","version":1,"schema":0},
+            "madeByKey":{"type":"str"},
+            "madeAt":{"type":"int"},
+            "fixed":{"type":"bool"},
+            "touchedAt":{"type":"int"},
+            "attention":{"type":"str"},
+            "summary":{"type":"json","version":1,"schema":1},
+            "summaryVersion":{"type":"int"},
+            "archivedAt":{"type":"int","default":0},
+            "keptBy":{"type":"str","default":""},
+            "keptLayer":{"type":"str","default":""},
+            "keptFile":{"type":"str","default":""},
+            "runsState":{"type":"int","default":0},
+            "runs":{"type":"json","optional":true,"version":1,"schema":2},
+            "runsMark":{"type":"str","default":""}
+        },"indexes":{"by_maker":["madeByKey","kind"],"live":["archivedAt","thing"],"by_keeper":["keptBy","keptFile","thing"],"pending_runs":["runsState","kind","archivedAt","thing"],"by_kind":["kind","archivedAt"]}},
+    "pi.things.places":{"version":1,"key":["thing"],
+        "columns":{
+            "thing":{"type":"str"},
+            "workspace":{"type":"str"},
+            "kind":{"type":"str"},
+            "archivedAt":{"type":"int","default":0}
+        },"indexes":{"by_workspace":["workspace","thing"],"by_kind":["workspace","kind"],"live":["archivedAt","thing"],"archived":["workspace","archivedAt","thing"]}},
+    "pi.things.persons":{"version":1,"key":["person"],
+        "columns":{
+            "person":{"type":"str"},
+            "name":{"type":"str"},
+            "owner":{"type":"int"},
+            "madeBy":{"type":"json","version":1,"schema":0},
+            "madeByKey":{"type":"str"}
+        },"indexes":{"by_owner":["owner"],"by_maker":["madeByKey"]}},
+    "pi.things.owner":{"version":1,"key":["mark"],
+        "columns":{
+            "mark":{"type":"str"},
+            "person":{"type":"str"}
+        },"indexes":{}},
+    "pi.things.roles":{"version":1,"key":["at","partyKey"],
+        "columns":{
+            "at":{"type":"str"},
+            "partyKey":{"type":"str"},
+            "party":{"type":"json","version":1,"schema":3},
+            "role":{"type":"str"},
+            "extras":{"type":"json","version":1,"schema":4},
+            "source":{"type":"json","version":1,"schema":0},
+            "sourceKey":{"type":"str"},
+            "by":{"type":"json","version":1,"schema":0},
+            "byKey":{"type":"str"},
+            "archivedAt":{"type":"int","default":0}
+        },"indexes":{"by_party":["partyKey"],"by_setter":["byKey","sourceKey"],"by_at":["at"],"live":["archivedAt","at","partyKey"],"archived_party":["partyKey","archivedAt"],"by_source_party":["sourceKey","partyKey"]}},
+    "pi.things.marks":{"version":1,"key":["person","row","mark"],
+        "columns":{
+            "person":{"type":"str"},
+            "row":{"type":"str"},
+            "mark":{"type":"str"},
+            "value":{"type":"json","version":1,"schema":1},
+            "archivedAt":{"type":"int","default":0}
+        },"indexes":{"by_row":["row"],"by_person_mark":["person","mark"],"live":["archivedAt","person","row","mark"],"archived_row":["row","archivedAt"]}},
+    "pi.things.switches":{"version":1,"key":["workspace","itemKey"],
+        "columns":{
+            "workspace":{"type":"str"},
+            "itemKey":{"type":"str"},
+            "item":{"type":"json","version":1,"schema":5},
+            "shown":{"type":"bool"},
+            "archivedAt":{"type":"int","default":0}
+        },"indexes":{"by_item":["itemKey"],"live":["archivedAt","workspace","itemKey"],"archived_item":["itemKey","archivedAt"]}},
+    "pi.things.group-members":{"version":1,"key":["group","person","sourceKey"],
+        "columns":{
+            "group":{"type":"str"},
+            "person":{"type":"str"},
+            "source":{"type":"json","version":1,"schema":0},
+            "sourceKey":{"type":"str"},
+            "byKey":{"type":"str"}
+        },"indexes":{"by_person":["person"],"by_source":["sourceKey"],"by_setter":["byKey","sourceKey"]}},
+    "pi.things.groups":{"version":1,"key":["group"],
+        "columns":{
+            "group":{"type":"str"},
+            "name":{"type":"str"},
+            "managedBy":{"type":"json","version":1,"schema":6},
+            "managedByKey":{"type":"str"}
+        },"indexes":{"by_manager":["managedByKey"]}},
+    "pi.things.elevations":{"version":1,"key":["at","partyKey"],
+        "columns":{
+            "at":{"type":"str"},
+            "partyKey":{"type":"str"},
+            "party":{"type":"json","version":1,"schema":3},
+            "by":{"type":"json","version":1,"schema":0},
+            "grantedAt":{"type":"int"},
+            "until":{"type":"int"},
+            "request":{"type":"str"},
+            "archivedAt":{"type":"int","default":0}
+        },"indexes":{"by_until":["until"],"live":["archivedAt","at","partyKey"],"archived_party":["partyKey","archivedAt"]}},
+    "pi.things.invites":{"version":1,"key":["invite"],
+        "columns":{
+            "invite":{"type":"str"},
+            "hash":{"type":"str"},
+            "workspace":{"type":"str"},
+            "target":{"type":"str"},
+            "role":{"type":"str"},
+            "note":{"type":"str"},
+            "expiresAt":{"type":"int"},
+            "uses":{"type":"json","version":1,"schema":7},
+            "used":{"type":"int"},
+            "group":{"type":"str"},
+            "by":{"type":"json","version":1,"schema":0},
+            "byKey":{"type":"str"},
+            "redeemedBy":{"type":"str"},
+            "secret":{"type":"str","default":""}
+        },"indexes":{"by_expiry":["expiresAt"],"by_used_expiry":["used","expiresAt","invite"],"by_maker":["byKey"],"by_workspace":["workspace"],"by_target":["target"],"by_group":["group"]}},
+    "pi.things.requests":{"version":1,"key":["request"],
+        "columns":{
+            "request":{"type":"str"},
+            "workspace":{"type":"str"},
+            "session":{"type":"str"},
+            "attentionAt":{"type":"str"},
+            "type":{"type":"str"},
+            "version":{"type":"int"},
+            "input":{"type":"json","version":1,"schema":1},
+            "why":{"type":"str"},
+            "by":{"type":"json","version":1,"schema":0},
+            "byKey":{"type":"str"},
+            "key":{"type":"str"},
+            "origin":{"type":"json","optional":true,"version":1,"schema":8},
+            "rule":{"type":"json","version":1,"schema":9},
+            "atLeast":{"type":"str"},
+            "tally":{"type":"str"},
+            "raisedAt":{"type":"int"},
+            "expiresAt":{"type":"int"},
+            "closedAt":{"type":"int"},
+            "outcome":{"type":"json","version":1,"schema":10},
+            "entry":{"type":"str","optional":true},
+            "ancestors":{"type":"json","optional":true,"version":1,"schema":4},
+            "revision":{"type":"str"},
+            "delivery":{"type":"str","optional":true},
+            "removed":{"type":"int","optional":true},
+            "notice":{"type":"bool","default":true}
+        },"indexes":{"by_place":["workspace","closedAt","request"],"by_session":["session","closedAt","request"],"by_session_revision":["session","revision"],"by_asker":["byKey","closedAt","request"],"by_open_key":["byKey","workspace","type","key","closedAt"],"by_deadline":["closedAt","expiresAt","request"],"by_attention":["attentionAt"],"by_request_key":["byKey","type","key","request"]}},
+    "pi.things.request-addressees":{"version":1,"key":["request","person"],
+        "columns":{
+            "request":{"type":"str"},
+            "person":{"type":"str"},
+            "eligible":{"type":"bool"},
+            "closed":{"type":"bool"},
+            "reply":{"type":"json","version":1,"schema":11},
+            "revision":{"type":"str"},
+            "respondedAt":{"type":"int","optional":true}
+        },"indexes":{"by_inbox":["person","closed","request"],"by_revision":["person","revision"]}},
+    "pi.things.archive-clock":{"version":1,"key":["clock"],
+        "columns":{
+            "clock":{"type":"str"},
+            "archivedAt":{"type":"int"}
+        },"indexes":{}}
+}"#
+
+priv fn declarations() -> Vec<pi.store.Table> fails { pi.core.Error } {
+    let .Ok(shapes) = try std.json.Value.parse(SCHEMAS) else { fail invalid("Invalid JSON shapes") }
+    let .Ok(tables) = try std.json.Value.parse(TABLES) else { fail invalid("Invalid tables") }
+    let result = Vec.new<pi.store.Table>()
+    for name in pi.keys(tables) {
+        let def = pi.field(tables, name)
+        let columns = pi.field(def, "columns")
+        let entries = Vec.new<(str, std.json.Value)>()
+        for field in pi.keys(columns) {
+            let c = pi.field(columns, field)
+            if pi.text(c, "type") == "json" {
+                let index = pi.count(c, "schema", std.u64.MAX)
+                if index >= pi.items(shapes).len { fail invalid("Missing schema for $name.$field") }
+                c = pi.extend(move c, [("schema", pi.items(shapes)[index].clone())])
+            }
+            entries.push((field.clone(), c))
+        }
+        let full = pi.extend(move def, [("columns", pi.obj(move entries))])
+        result.push(pi.store.define("pi.things.store", name, full)?)
+    }
+    result
+}

@@ -1,0 +1,225 @@
+// Declared inputs, starter values and least roles for Pi’s built-in kinds.
+namespace pi.things
+
+priv const KINDS: str = r#"{
+    "pi.coding.project":{
+        "workspace":true,
+        "make":{"atLeast":{"people":"editor","agents":"editor"},"for":"all"},
+        "input":{"type":"object","properties":{"folder":{"type":"string","minLength":1,"maxLength":4096,"pattern":"^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\[^\\\\/]+[\\\\/][^\\\\/]+(?:[\\\\/]|$))"},"machine":{"type":"string","minLength":1,"maxLength":200},"model":{"anyOf":[{"type":"object","properties":{"provider":{"type":"string","maxLength":200},"model":{"type":"string","maxLength":200},"thinking":{"anyOf":[{"type":"string","const":"off"},{"type":"string","const":"minimal"},{"type":"string","const":"low"},{"type":"string","const":"medium"},{"type":"string","const":"high"},{"type":"string","const":"xhigh"},{"type":"string","const":"max"}]}},"required":["provider","model","thinking"],"additionalProperties":false},{"type":"null"}]},"private":{"type":"boolean"}},"required":["folder"],"additionalProperties":false}
+    },
+    "pi.sessions.session":{
+        "workspace":true,
+        "leaf":true,
+        "agent":true,
+        "make":{"atLeast":{"people":"editor","agents":"editor"},"for":"all"},
+        "input":{"type":"object","properties":{"shared":{"type":"boolean"},"model":{"anyOf":[{"type":"object","properties":{"provider":{"type":"string","maxLength":200},"model":{"type":"string","maxLength":200},"thinking":{"anyOf":[{"type":"string","const":"off"},{"type":"string","const":"minimal"},{"type":"string","const":"low"},{"type":"string","const":"medium"},{"type":"string","const":"high"},{"type":"string","const":"xhigh"},{"type":"string","const":"max"}]}},"required":["provider","model","thinking"],"additionalProperties":false},{"type":"null"}]},"location":{"anyOf":[{"anyOf":[{"type":"object","properties":{"kind":{"type":"string","const":"folder"},"location":{"type":"object","properties":{"machine":{"type":"string","minLength":1,"maxLength":200},"folder":{"type":"string","minLength":1,"maxLength":4096,"pattern":"^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\[^\\\\/]+[\\\\/][^\\\\/]+(?:[\\\\/]|$))"}},"required":["machine","folder"],"additionalProperties":false}},"required":["kind","location"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"scratch"},"machine":{"type":"string","minLength":1,"maxLength":200}},"required":["kind","machine"],"additionalProperties":false}]},{"type":"null"}]},"opensWith":{"anyOf":[{"type":"string","pattern":"^(?=.{1,256}$)[a-z][a-z0-9]*(-[a-z0-9]+)*(\\.[a-z][a-z0-9]*(-[a-z0-9]+)*)*$"},{"type":"null"}]},"nameFromFirstMessage":{"type":"boolean"}},"additionalProperties":false}
+    },
+    "pi.environments.this-device":{
+        "seed":{"name":"This device","input":{}},
+        "implements":"pi.environments.machine",
+        "placeAtLeast":{"people":"editor","agents":"admin"},
+        "input":{"type":"object","properties":{},"additionalProperties":false},
+        "permissions":{"read":{"for":"people","here":false,"people":"viewer","agents":"viewer"},"use":{"for":"people","here":true,"people":"editor","agents":"editor"},"work":{"for":"agents","here":false,"people":"viewer","agents":"viewer"}}
+    },
+    "pi.prompt.instructions":{
+        "make":{"atLeast":{"people":"editor","agents":"admin"},"for":"all"},
+        "placeAtLeast":{"people":"editor","agents":"admin"},
+        "input":{"type":"object","properties":{"text":{"type":"string"}},"additionalProperties":false},
+        "permissions":{"read":{"for":"all","here":false,"people":"viewer","agents":"viewer"},"edit":{"for":"all","here":false,"people":"editor","agents":"admin"}}
+    },
+    "pi.prompt.agents-files":{
+        "make":{"atLeast":{"people":"editor","agents":"admin"},"for":"all"},
+        "seed":{"name":"AGENTS.md files","input":{}},
+        "override":true,
+        "placeAtLeast":{"people":"editor","agents":"admin"},
+        "input":{"type":"object","properties":{"serverGlobal":{"type":"boolean"},"machineGlobal":{"type":"boolean"},"workingFolder":{"type":"boolean"},"disabled":{"type":"array","items":{"anyOf":[{"type":"string","const":"manage"}]}}},"additionalProperties":false},
+        "permissions":{"edit":{"for":"all","here":false,"people":"editor","agents":"admin"},"read":{"for":"all","here":false,"people":"viewer","agents":"viewer"}}
+    },
+    "pi.prompt.skills":{
+        "make":{"atLeast":{"people":"editor","agents":"admin"},"for":"all"},
+        "seed":{"name":"Skills","input":{}},
+        "override":true,
+        "placeAtLeast":{"people":"editor","agents":"admin"},
+        "input":{"type":"object","properties":{"user":{"type":"boolean"},"project":{"type":"boolean"},"disabled":{"type":"array","items":{"anyOf":[{"type":"string","const":"manage"}]}}},"additionalProperties":false},
+        "permissions":{"edit":{"for":"all","here":false,"people":"editor","agents":"admin"},"read":{"for":"all","here":false,"people":"viewer","agents":"viewer"}}
+    },
+    "pi.prompt.templates":{
+        "make":{"atLeast":{"people":"editor","agents":"admin"},"for":"all"},
+        "seed":{"name":"Prompt templates","input":{}},
+        "override":true,
+        "placeAtLeast":{"people":"editor","agents":"admin"},
+        "input":{"type":"object","properties":{"user":{"type":"boolean"},"project":{"type":"boolean"},"disabled":{"type":"array","items":{"anyOf":[{"type":"string","const":"manage"}]}}},"additionalProperties":false},
+        "permissions":{"edit":{"for":"all","here":false,"people":"editor","agents":"admin"},"read":{"for":"all","here":false,"people":"viewer","agents":"viewer"}}
+    },
+    "pi.context.tools":{
+        "make":{"atLeast":{"people":"editor","agents":"admin"},"for":"all"},
+        "seed":{"name":"Context tools","input":{}},
+        "override":true,
+        "implements":"pi.harness.agent-tools",
+        "placeAtLeast":{"people":"editor","agents":"admin"},
+        "input":{"type":"object","properties":{"disabled":{"type":"array","items":{"anyOf":[{"type":"string","const":"search"},{"type":"string","const":"read"},{"type":"string","const":"handoff"},{"type":"string","const":"manage"}]}},"searchLimit":{"type":"integer","minimum":1,"maximum":20}},"additionalProperties":false},
+        "permissions":{"read":{"for":"all","here":false,"people":"viewer","agents":"viewer"},"use":{"for":"agents","here":false,"people":"viewer","agents":"viewer"},"edit":{"for":"all","here":false,"people":"editor","agents":"admin"}}
+    },
+    "pi.tools.coding":{
+        "make":{"atLeast":{"people":"editor","agents":"admin"},"for":"all"},
+        "seed":{"name":"Coding tools","input":{"disabled":[]}},
+        "override":true,
+        "implements":"pi.harness.agent-tools",
+        "placeAtLeast":{"people":"editor","agents":"admin"},
+        "input":{"type":"object","properties":{"disabled":{"type":"array","items":{"anyOf":[{"type":"string","const":"read"},{"type":"string","const":"write"},{"type":"string","const":"edit"},{"type":"string","const":"bash"},{"type":"string","const":"manage"}]}},"maxLines":{"type":"integer","minimum":100,"maximum":100000},"maxBytes":{"type":"integer","minimum":4096,"maximum":10485760}},"required":["disabled"],"additionalProperties":false},
+        "permissions":{"read":{"for":"all","here":false,"people":"viewer","agents":"viewer"},"use":{"for":"agents","here":false,"people":"viewer","agents":"viewer"},"edit":{"for":"all","here":false,"people":"editor","agents":"admin"}}
+    },
+    "pi.harness.codemode":{
+        "make":{"atLeast":{"people":"editor","agents":"admin"},"for":"all"},
+        "seed":{"name":"Code mode","input":{}},
+        "override":true,
+        "implements":"pi.harness.agent-tools",
+        "placeAtLeast":{"people":"editor","agents":"admin"},
+        "input":{"type":"object","properties":{"enabled":{"type":"boolean"},"maxOutputTokens":{"type":"integer","minimum":500,"maximum":200000},"disabled":{"type":"array","items":{"anyOf":[{"type":"string","const":"manage"}]}}},"additionalProperties":false},
+        "permissions":{"read":{"for":"all","here":false,"people":"viewer","agents":"viewer"},"use":{"for":"agents","here":false,"people":"viewer","agents":"viewer"},"edit":{"for":"all","here":false,"people":"editor","agents":"admin"}}
+    },
+    "pi.subagents.tools":{
+        "make":{"atLeast":{"people":"editor","agents":"admin"},"for":"all"},
+        "seed":{"name":"Subagent tools","input":{}},
+        "override":true,
+        "implements":"pi.harness.agent-tools",
+        "placeAtLeast":{"people":"editor","agents":"admin"},
+        "input":{"type":"object","properties":{"enabled":{"type":"boolean"},"disabled":{"type":"array","items":{"anyOf":[{"type":"string","const":"manage"}]}}},"additionalProperties":false},
+        "permissions":{"use":{"for":"agents","here":false,"people":"viewer","agents":"viewer"},"read":{"for":"all","here":false,"people":"viewer","agents":"viewer"},"edit":{"for":"all","here":false,"people":"editor","agents":"admin"}}
+    },
+    "pi.sessions.defaults":{
+        "make":{"atLeast":{"people":"editor","agents":"admin"},"for":"all"},
+        "seed":{"name":"Session defaults","input":{"defaults":{"model":null,"location":null,"shared":true,"opensWith":null}}},
+        "override":true,
+        "appliesOnlyBelow":true,
+        "placeAtLeast":{"people":"editor","agents":"admin"},
+        "input":{"type":"object","properties":{"defaults":{"type":"object","properties":{"model":{"anyOf":[{"type":"object","properties":{"provider":{"type":"string","maxLength":200},"model":{"type":"string","maxLength":200},"thinking":{"anyOf":[{"type":"string","const":"off"},{"type":"string","const":"minimal"},{"type":"string","const":"low"},{"type":"string","const":"medium"},{"type":"string","const":"high"},{"type":"string","const":"xhigh"},{"type":"string","const":"max"}]}},"required":["provider","model","thinking"],"additionalProperties":false},{"type":"null"}]},"location":{"anyOf":[{"anyOf":[{"type":"object","properties":{"kind":{"type":"string","const":"folder"},"location":{"type":"object","properties":{"machine":{"type":"string","minLength":1,"maxLength":200},"folder":{"type":"string","minLength":1,"maxLength":4096,"pattern":"^(?:/|(?:/(?!\\.\\.?(?:/|$))[^/\\x00]+)+)$|^(?:[A-Za-z]:|\\\\\\\\(?!(?:\\.\\.?|\\?)\\\\)[^\\\\/\\x00]+\\\\(?!\\.\\.?\\\\)[^\\\\/\\x00]+)\\\\(?:(?!\\.\\.?(?:\\\\|$))[^\\\\/\\x00]+(?:\\\\(?!\\.\\.?(?:\\\\|$))[^\\\\/\\x00]+)*)?$"}},"required":["machine","folder"],"additionalProperties":false}},"required":["kind","location"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"scratch"},"machine":{"type":"string","minLength":1,"maxLength":200}},"required":["kind","machine"],"additionalProperties":false}]},{"type":"null"}]},"shared":{"type":"boolean"},"opensWith":{"anyOf":[{"type":"string","pattern":"^(?=.{1,256}$)[a-z][a-z0-9]*(-[a-z0-9]+)*(\\.[a-z][a-z0-9]*(-[a-z0-9]+)*)*$"},{"type":"null"}]}},"required":["model","location","shared","opensWith"],"additionalProperties":false},"disabled":{"type":"array","items":{"anyOf":[{"type":"string","const":"manage"}]}}},"required":["defaults"],"additionalProperties":false},
+        "permissions":{"edit":{"for":"all","here":false,"people":"editor","agents":"admin"},"read":{"for":"all","here":false,"people":"viewer","agents":"viewer"}}
+    },
+    "pi.sessions.session-tools":{
+        "make":{"atLeast":{"people":"editor","agents":"admin"},"for":"all"},
+        "seed":{"name":"Session tools","input":{"disabled":[]}},
+        "override":true,
+        "implements":"pi.harness.agent-tools",
+        "placeAtLeast":{"people":"editor","agents":"admin"},
+        "input":{"type":"object","properties":{"disabled":{"type":"array","items":{"anyOf":[{"type":"string","const":"config"},{"type":"string","const":"configure"},{"type":"string","const":"archive"},{"type":"string","const":"make"},{"type":"string","const":"manage"}]}}},"required":["disabled"],"additionalProperties":false},
+        "permissions":{"read":{"for":"all","here":false,"people":"viewer","agents":"viewer"},"use":{"for":"agents","here":false,"people":"viewer","agents":"viewer"},"edit":{"for":"all","here":false,"people":"editor","agents":"admin"}}
+    },
+    "pi.markdown-documents.tools":{
+        "make":{"atLeast":{"people":"editor","agents":"admin"},"for":"all"},
+        "seed":{"name":"Document tools","input":{"disabled":[]}},
+        "override":true,
+        "implements":"pi.harness.agent-tools",
+        "placeAtLeast":{"people":"editor","agents":"admin"},
+        "input":{"type":"object","properties":{"disabled":{"type":"array","items":{"anyOf":[{"type":"string","const":"read"},{"type":"string","const":"write"},{"type":"string","const":"edit"},{"type":"string","const":"make"},{"type":"string","const":"manage"}]}}},"required":["disabled"],"additionalProperties":false},
+        "permissions":{"read":{"for":"all","here":false,"people":"viewer","agents":"viewer"},"use":{"for":"agents","here":false,"people":"viewer","agents":"viewer"},"edit":{"for":"all","here":false,"people":"editor","agents":"admin"}}
+    },
+    "pi.coding.project-tools":{
+        "make":{"atLeast":{"people":"editor","agents":"admin"},"for":"all"},
+        "seed":{"name":"Project tools","input":{"disabled":[]}},
+        "override":true,
+        "implements":"pi.harness.agent-tools",
+        "placeAtLeast":{"people":"editor","agents":"admin"},
+        "input":{"type":"object","properties":{"disabled":{"type":"array","items":{"anyOf":[{"type":"string","const":"make"},{"type":"string","const":"manage"}]}}},"required":["disabled"],"additionalProperties":false},
+        "permissions":{"read":{"for":"all","here":false,"people":"viewer","agents":"viewer"},"use":{"for":"agents","here":false,"people":"viewer","agents":"viewer"},"edit":{"for":"all","here":false,"people":"editor","agents":"admin"}}
+    },
+    "pi.vcs.tools":{
+        "make":{"atLeast":{"people":"editor","agents":"admin"},"for":"all"},
+        "seed":{"name":"Review tools","input":{"disabled":[]}},
+        "override":true,
+        "implements":"pi.harness.agent-tools",
+        "placeAtLeast":{"people":"editor","agents":"admin"},
+        "input":{"type":"object","properties":{"disabled":{"type":"array","items":{"anyOf":[{"type":"string","const":"comments"},{"type":"string","const":"comment"},{"type":"string","const":"reply"},{"type":"string","const":"resolve"},{"type":"string","const":"manage"}]}}},"required":["disabled"],"additionalProperties":false},
+        "permissions":{"read":{"for":"all","here":false,"people":"viewer","agents":"viewer"},"use":{"for":"agents","here":false,"people":"viewer","agents":"viewer"},"edit":{"for":"all","here":false,"people":"editor","agents":"admin"}}
+    },
+    "pi.terminals.tools":{
+        "make":{"atLeast":{"people":"editor","agents":"admin"},"for":"all"},
+        "seed":{"name":"Terminal tools","input":{"disabled":[]}},
+        "override":true,
+        "implements":"pi.harness.agent-tools",
+        "placeAtLeast":{"people":"editor","agents":"admin"},
+        "input":{"type":"object","properties":{"disabled":{"type":"array","items":{"anyOf":[{"type":"string","const":"open"},{"type":"string","const":"send"},{"type":"string","const":"read"},{"type":"string","const":"capture"},{"type":"string","const":"list"},{"type":"string","const":"close"},{"type":"string","const":"manage"}]}}},"required":["disabled"],"additionalProperties":false},
+        "permissions":{"read":{"for":"all","here":false,"people":"viewer","agents":"viewer"},"use":{"for":"agents","here":false,"people":"viewer","agents":"viewer"},"edit":{"for":"all","here":false,"people":"editor","agents":"admin"}}
+    },
+    "pi.prompt.instructions-tools":{
+        "make":{"atLeast":{"people":"editor","agents":"admin"},"for":"all"},
+        "seed":{"name":"Instructions tools","input":{"disabled":[]}},
+        "override":true,
+        "implements":"pi.harness.agent-tools",
+        "placeAtLeast":{"people":"editor","agents":"admin"},
+        "input":{"type":"object","properties":{"disabled":{"type":"array","items":{"anyOf":[{"type":"string","const":"read"},{"type":"string","const":"write"},{"type":"string","const":"make"},{"type":"string","const":"manage"}]}}},"required":["disabled"],"additionalProperties":false},
+        "permissions":{"read":{"for":"all","here":false,"people":"viewer","agents":"viewer"},"use":{"for":"agents","here":false,"people":"viewer","agents":"viewer"},"edit":{"for":"all","here":false,"people":"editor","agents":"admin"}}
+    },
+    "pi.docs.tools":{
+        "make":{"atLeast":{"people":"editor","agents":"admin"},"for":"all"},
+        "seed":{"name":"Documentation tools","input":{"disabled":[]}},
+        "override":true,
+        "implements":"pi.harness.agent-tools",
+        "placeAtLeast":{"people":"editor","agents":"admin"},
+        "input":{"type":"object","properties":{"disabled":{"type":"array","items":{"anyOf":[{"type":"string","const":"list"},{"type":"string","const":"read"},{"type":"string","const":"manage"}]}}},"required":["disabled"],"additionalProperties":false},
+        "permissions":{"read":{"for":"all","here":false,"people":"viewer","agents":"viewer"},"use":{"for":"agents","here":false,"people":"viewer","agents":"viewer"},"edit":{"for":"all","here":false,"people":"editor","agents":"admin"}}
+    },
+    "pi.model-tools.tools":{
+        "make":{"atLeast":{"people":"editor","agents":"admin"},"for":"all"},
+        "seed":{"name":"Model tools","input":{"disabled":[]}},
+        "override":true,
+        "implements":"pi.harness.agent-tools",
+        "placeAtLeast":{"people":"editor","agents":"admin"},
+        "input":{"type":"object","properties":{"disabled":{"type":"array","items":{"anyOf":[{"type":"string","const":"classifiers"},{"type":"string","const":"images"},{"type":"string","const":"manage"}]}}},"required":["disabled"],"additionalProperties":false},
+        "permissions":{"read":{"for":"all","here":false,"people":"viewer","agents":"viewer"},"use":{"for":"agents","here":false,"people":"viewer","agents":"viewer"},"edit":{"for":"all","here":false,"people":"editor","agents":"admin"}}
+    },
+    "pi.harness.places":{
+        "make":{"atLeast":{"people":"editor","agents":"admin"},"for":"all"},
+        "seed":{"name":"Places and things tools","input":{"disabled":[]}},
+        "override":true,
+        "implements":"pi.harness.agent-tools",
+        "placeAtLeast":{"people":"editor","agents":"admin"},
+        "input":{"type":"object","properties":{"disabled":{"type":"array","items":{"anyOf":[{"type":"string","const":"things"},{"type":"string","const":"workspaces"},{"type":"string","const":"open"},{"type":"string","const":"rename"},{"type":"string","const":"remove"},{"type":"string","const":"archive"},{"type":"string","const":"restore"},{"type":"string","const":"archived"},{"type":"string","const":"move"},{"type":"string","const":"preview_move"},{"type":"string","const":"hide"},{"type":"string","const":"show_things"},{"type":"string","const":"roles"},{"type":"string","const":"candidates"},{"type":"string","const":"set_role"},{"type":"string","const":"set_role_extra"},{"type":"string","const":"unset_role"},{"type":"string","const":"set_private"},{"type":"string","const":"preview_private"},{"type":"string","const":"invite"},{"type":"string","const":"preview_invite"},{"type":"string","const":"invites"},{"type":"string","const":"invite_link"},{"type":"string","const":"revoke_invite"},{"type":"string","const":"groups"},{"type":"string","const":"group"},{"type":"string","const":"make_group"},{"type":"string","const":"rename_group"},{"type":"string","const":"remove_group"},{"type":"string","const":"add_member"},{"type":"string","const":"remove_member"},{"type":"string","const":"ask"},{"type":"string","const":"ask_elevation"},{"type":"string","const":"drop_elevation"},{"type":"string","const":"request"},{"type":"string","const":"request_schema"},{"type":"string","const":"requests"},{"type":"string","const":"withdraw"},{"type":"string","const":"manage"}]}}},"required":["disabled"],"additionalProperties":false},
+        "permissions":{"read":{"for":"all","here":false,"people":"viewer","agents":"viewer"},"use":{"for":"agents","here":false,"people":"viewer","agents":"viewer"},"edit":{"for":"all","here":false,"people":"editor","agents":"admin"}}
+    },
+    "pi.mcp.server-tools":{
+        "make":{"atLeast":{"people":"editor","agents":"admin"},"for":"all"},
+        "seed":{"name":"MCP server tools","input":{"disabled":[]}},
+        "override":true,
+        "implements":"pi.harness.agent-tools",
+        "placeAtLeast":{"people":"editor","agents":"admin"},
+        "input":{"type":"object","properties":{"disabled":{"type":"array","items":{"anyOf":[{"type":"string","const":"config"},{"type":"string","const":"configure"},{"type":"string","const":"reconnect"},{"type":"string","const":"ask_sign_in"},{"type":"string","const":"make"},{"type":"string","const":"manage"}]}}},"required":["disabled"],"additionalProperties":false},
+        "permissions":{"read":{"for":"all","here":false,"people":"viewer","agents":"viewer"},"use":{"for":"agents","here":false,"people":"viewer","agents":"viewer"},"edit":{"for":"all","here":false,"people":"editor","agents":"admin"}}
+    },
+    "pi.control.tools":{
+        "make":{"atLeast":{"people":"editor","agents":"admin"},"for":"all"},
+        "seed":{"name":"Plugin tools","input":{"disabled":[]}},
+        "override":true,
+        "implements":"pi.harness.agent-tools",
+        "placeAtLeast":{"people":"editor","agents":"admin"},
+        "input":{"type":"object","properties":{"disabled":{"type":"array","items":{"anyOf":[{"type":"string","const":"apply"},{"type":"string","const":"restart"},{"type":"string","const":"config"},{"type":"string","const":"errors"},{"type":"string","const":"list"},{"type":"string","const":"switch"},{"type":"string","const":"sources"},{"type":"string","const":"check_updates"},{"type":"string","const":"install"},{"type":"string","const":"remove"},{"type":"string","const":"update"},{"type":"string","const":"retry"},{"type":"string","const":"new"},{"type":"string","const":"manage"}]}}},"required":["disabled"],"additionalProperties":false},
+        "permissions":{"read":{"for":"all","here":false,"people":"viewer","agents":"viewer"},"use":{"for":"agents","here":false,"people":"viewer","agents":"viewer"},"edit":{"for":"all","here":false,"people":"editor","agents":"admin"}}
+    },
+    "pi.canvas.tools":{
+        "make":{"atLeast":{"people":"editor","agents":"admin"},"for":"all"},
+        "seed":{"name":"Board tools","input":{"disabled":[]}},
+        "override":true,
+        "implements":"pi.harness.agent-tools",
+        "placeAtLeast":{"people":"editor","agents":"admin"},
+        "input":{"type":"object","properties":{"disabled":{"type":"array","items":{"anyOf":[{"type":"string","const":"view"},{"type":"string","const":"read"},{"type":"string","const":"draw"},{"type":"string","const":"change"},{"type":"string","const":"erase"},{"type":"string","const":"make"},{"type":"string","const":"manage"}]}}},"required":["disabled"],"additionalProperties":false},
+        "permissions":{"read":{"for":"all","here":false,"people":"viewer","agents":"viewer"},"use":{"for":"agents","here":false,"people":"viewer","agents":"viewer"},"edit":{"for":"all","here":false,"people":"editor","agents":"admin"}}
+    },
+    "pi.html-widgets.tools":{
+        "make":{"atLeast":{"people":"editor","agents":"admin"},"for":"all"},
+        "seed":{"name":"Widget tools","input":{"disabled":[]}},
+        "override":true,
+        "implements":"pi.harness.agent-tools",
+        "placeAtLeast":{"people":"editor","agents":"admin"},
+        "input":{"type":"object","properties":{"disabled":{"type":"array","items":{"anyOf":[{"type":"string","const":"read"},{"type":"string","const":"write"},{"type":"string","const":"edit"},{"type":"string","const":"state"},{"type":"string","const":"change_state"},{"type":"string","const":"errors"},{"type":"string","const":"frames"},{"type":"string","const":"run"},{"type":"string","const":"make"},{"type":"string","const":"manage"}]}}},"required":["disabled"],"additionalProperties":false},
+        "permissions":{"read":{"for":"all","here":false,"people":"viewer","agents":"viewer"},"use":{"for":"agents","here":false,"people":"viewer","agents":"viewer"},"edit":{"for":"all","here":false,"people":"editor","agents":"admin"}}
+    },
+    "pi.markdown-documents.document":{
+        "make":{"atLeast":{"people":"editor","agents":"editor"},"for":"all"},
+        "input":{"type":"object","properties":{"markdown":{"type":"string","maxLength":2097152}},"additionalProperties":false},
+        "permissions":{"read":{"for":"all","here":false,"people":"viewer","agents":"viewer"},"write":{"for":"all","here":false,"people":"participant","agents":"participant"}}
+    },
+    "pi.sessions.agent":{
+        "input":{"type":"object","properties":{"model":{"anyOf":[{"type":"object","properties":{"provider":{"type":"string","maxLength":200},"model":{"type":"string","maxLength":200},"thinking":{"anyOf":[{"type":"string","const":"off"},{"type":"string","const":"minimal"},{"type":"string","const":"low"},{"type":"string","const":"medium"},{"type":"string","const":"high"},{"type":"string","const":"xhigh"},{"type":"string","const":"max"}]}},"required":["provider","model","thinking"],"additionalProperties":false},{"type":"null"}]},"location":{"anyOf":[{"type":"object","properties":{"kind":{"type":"string","const":"at"},"location":{"type":"object","properties":{"machine":{"type":"string","minLength":1,"maxLength":200},"folder":{"type":"string","minLength":1,"maxLength":4096,"pattern":"^(?:/|(?:/(?!\\.\\.?(?:/|$))[^/\\x00]+)+)$|^(?:[A-Za-z]:|\\\\\\\\(?!(?:\\.\\.?|\\?)\\\\)[^\\\\/\\x00]+\\\\(?!\\.\\.?\\\\)[^\\\\/\\x00]+)\\\\(?:(?!\\.\\.?(?:\\\\|$))[^\\\\/\\x00]+(?:\\\\(?!\\.\\.?(?:\\\\|$))[^\\\\/\\x00]+)*)?$"}},"required":["machine","folder"],"additionalProperties":false}},"required":["kind","location"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"scratch"},"location":{"type":"object","properties":{"machine":{"type":"string","minLength":1,"maxLength":200},"folder":{"type":"string","minLength":1,"maxLength":4096,"pattern":"^(?:/|(?:/(?!\\.\\.?(?:/|$))[^/\\x00]+)+)$|^(?:[A-Za-z]:|\\\\\\\\(?!(?:\\.\\.?|\\?)\\\\)[^\\\\/\\x00]+\\\\(?!\\.\\.?\\\\)[^\\\\/\\x00]+)\\\\(?:(?!\\.\\.?(?:\\\\|$))[^\\\\/\\x00]+(?:\\\\(?!\\.\\.?(?:\\\\|$))[^\\\\/\\x00]+)*)?$"}},"required":["machine","folder"],"additionalProperties":false}},"required":["kind","location"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"nowhere"}},"required":["kind"],"additionalProperties":false}]},"standIn":{"type":"string","maxLength":200}},"required":["model","location"],"additionalProperties":false},
+        "permissions":{"read":{"for":"all","here":false,"people":"viewer","agents":"viewer"},"send":{"for":"people","here":false,"people":"participant","agents":"participant"},"stop":{"for":"people","here":false,"people":"participant","agents":"participant"},"configure":{"for":"all","here":false,"people":"editor","agents":"editor"},"archive":{"for":"all","here":false,"people":"participant","agents":"participant"},"spawn":{"for":"agents","here":false,"people":"editor","agents":"editor"}}
+    }
+}"#

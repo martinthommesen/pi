@@ -1,0 +1,158 @@
+// Every grant records its own source and the person or system that set it.
+namespace pi.things
+
+priv fn group_on_path(w: World, db: pi.store.Store, id: str, path: str) -> bool fails { pi.core.Error } {
+    let g = at(w, db, "groups", one("group", id))?
+    if g.is_null() { return false }
+    let home = pi.text(pi.field(g, "managedBy"), "workspace")
+    home.is_empty() || path.split("/").contains(home)
+}
+
+priv fn remove_group(mut writes: Vec<std.json.Value>, id: str) {
+    writes.push(drop("groups", one("group", id)))
+    writes.push(clear("group-members", "group", id))
+    writes.push(clear("roles", "partyKey", "group/$id"))
+    writes.push(clear("invites", "group", id))
+}
+
+priv fn remove_person(mut writes: Vec<std.json.Value>, id: str) {
+    writes.push(drop("persons", one("person", id)))
+    writes.push(clear("group-members", "person", id))
+    writes.push(clear("marks", "person", id))
+    writes.push(clear("roles", "partyKey", "person/$id"))
+    writes.push(clear("elevations", "partyKey", "person/$id"))
+    writes.push(clear("invites", "byKey", "person/$id"))
+}
+
+priv fn set_owner(w: World, db: pi.store.Store, p: std.json.Value, id: str, active: bool, mut writes: Vec<std.json.Value>)
+    fails { pi.core.Error }
+{
+    if !owner(w, db, p)? || (!active && id == w.owner) || w.person(db, id)?.is_null() { fail denied() }
+    writes.push(patch("persons", one("person", id), pi.obj([("owner", pi.number(if active { 1 } else { 0 }))])))
+    if active { writes.push(grant(w.root, person(id), "admin", system("owner"))) }
+    else { writes.push(drop("roles", assignment(w.root, "person/$id"))) }
+}
+
+priv fn membership(g: str, person: str, source: std.json.Value, by: std.json.Value) -> std.json.Value {
+    put("group-members", pi.obj([
+        ("group", .Str(g.clone())), ("person", .Str(person.clone())), ("source", source.clone()),
+        ("sourceKey", .Str(key(source))), ("byKey", .Str(key(by))),
+    ]))
+}
+
+priv fn change_group(w: World, db: pi.store.Store, p: std.json.Value, group_id: str, method: str, args: std.json.Value,
+    mut writes: Vec<std.json.Value>) fails { pi.core.Error }
+{
+    let row = at(w, db, "groups", one("group", group_id))?
+    if !group_admin(w, db, p, row)? { fail denied() }
+    if method == "renameGroup" {
+        writes.push(patch("groups", one("group", group_id), one("name", check_name(args)?)))
+        return
+    }
+    let id = pi.text(args, "person")
+    if w.person(db, id)?.is_null() { fail denied() }
+    match method {
+        "addMember" => writes.push(membership(group_id, id, one("kind", "manual"), party(p)))
+        "removeMember" => {
+            for item in by(w, db, "group-members", "group", group_id)? {
+                if pi.text(item, "person") != id { continue }
+                let source = pi.text(item, "sourceKey")
+                if !source.starts_with("plugin/") {
+                    writes.push(drop("group-members", pi.obj([
+                        ("group", .Str(group_id.clone())), ("person", .Str(id.clone())), ("sourceKey", .Str(source)),
+                    ])))
+                }
+            }
+        }
+        _ => fail invalid("Unknown membership operation")
+    }
+}
+
+priv fn manage_person(w: World, db: pi.store.Store, p: std.json.Value, method: str, args: std.json.Value,
+    mut writes: Vec<std.json.Value>) fails { pi.core.Error }
+{
+    let id = pi.text(args, "person")
+    let row = w.person(db, id)?
+    if !owner(w, db, p)? || row.is_null() { fail denied() }
+    match method {
+        "setOwner" => set_owner(w, db, p, id, pi.flag(args, "owner"), mut writes)?
+        "removePerson" => {
+            if id == w.owner || pi.count(row, "owner") == 1 { fail denied() }
+            remove_person(mut writes, id)
+        }
+        "revokeDirectAccess" => {
+            let who = "person/$id"
+            for role in by(w, db, "roles", "partyKey", who)? {
+                let source = pi.text(role, "sourceKey")
+                if source == "system/owner" || source.starts_with("plugin/") { continue }
+                writes.push(drop("roles", assignment(pi.text(role, "at"), who)))
+            }
+        }
+        _ => fail invalid("Unknown person operation")
+    }
+}
+
+/// Add a named person from the trusted identity service. An owner flag and the locked root grant change together.
+pub fn World.enroll(w: World, mut db: pi.store.Store, id: str, name: str, is_owner: bool = false)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    if key(person(id)).is_empty() || name.trim().is_empty() || !w.person(db, id)?.is_null() { fail invalid("Invalid or duplicate person") }
+    let writes: Vec<std.json.Value> = [made(id, name, plugin("pi.things"), is_owner)]
+    if is_owner { writes.push(grant(w.root, person(id), "admin", system("owner"))) }
+    let _ = db.commit(writes)?
+}
+
+priv fn share(w: World, db: pi.store.Store, p: std.json.Value, id: str, method: str, args: std.json.Value,
+    mut writes: Vec<std.json.Value>) -> std.json.Value needs { std.sys.Random } fails { pi.core.Error }
+{
+    if w.role(db, p, id)? != ADMIN { fail denied() }
+    if method == "setPrivate" {
+        writes.push(patch("workspaces", one("workspace", id), pi.obj([("private", pi.field(args, "private"))])))
+        return .Null
+    }
+    if method == "makeGroup" {
+        let created = pi.uuid()?
+        let manager = one("kind", "people")
+        if id != w.root { manager = pi.extend(one("kind", "workspace"), [("workspace", .Str(id.clone()))]) }
+        writes.push(put("groups", pi.obj([
+            ("group", .Str(created.clone())), ("name", .Str(check_name(args)?)),
+            ("managedByKey", .Str(key(manager))), ("managedBy", manager),
+        ])))
+        return .Str(created)
+    }
+    if method == "removeGroup" {
+        let requested = pi.text(args, "group")
+        let g = at(w, db, "groups", one("group", requested))?
+        if !group_admin(w, db, p, g)? { fail denied() }
+        remove_group(mut writes, requested)
+        return .Null
+    }
+    let who = pi.field(args, "party")
+    let target = pi.text(args, "thing")
+    let at_id = if target.is_empty() { id.clone() } else { target.clone() }
+    if !target.is_empty() && w.answer(db, p, id, target)?.rank != ADMIN { fail denied() }
+    let pk = key(who)
+    if pk.is_empty() { fail denied() }
+    if pi.text(who, "kind") == "group" {
+        let home = if target.is_empty() { id.clone() } else { w.home(db, target)? }
+        if !group_on_path(w, db, pi.text(who, "group"), pi.text(w.place(db, home)?, "pathText"))? { fail denied() }
+    } else if !known(w, db, who)? { fail denied() }
+    if method == "takeBack" { writes.push(drop("elevations", assignment(id, pk))); return .Null }
+    if at_id == w.root && owner(w, db, who)? { fail denied() }
+    let prev = at(w, db, "roles", assignment(at_id, pk))?
+    match method {
+        "unsetRole" => writes.push(drop("roles", assignment(at_id, pk)))
+        "setRole" => {
+            let role = pi.text(args, "role")
+            let extras: std.json.Value = if role == "none" { .Null } else { pi.field(prev, "extras") }
+            writes.push(grant(at_id, who, role, party(p), .Null, extras))
+            if pi.text(who, "kind") == "agent" && role != "none" {
+                let session = pi.text(who, "session")
+                if session != id { writes.push(patch("workspaces", one("workspace", session), pi.obj([("private", .Bool(true))]))) }
+            }
+        }
+        "setRoleExtra" => fail invalid("Unknown plugin role")
+        _ => fail invalid("Unknown sharing method")
+    }
+    .Null
+}

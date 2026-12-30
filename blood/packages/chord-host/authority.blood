@@ -80,3 +80,23 @@ pub fn Host.decide(mut h: Host, id: u64, move decision: Decision) fails { pi.cor
     h.objects.insert(key, item)
     pump(mut h)
 }
+
+/// One pending policy check per object, even when several references share it.
+pub struct Admission {
+    reference: u64,
+    context: Context,
+}
+
+/// Read active admissions after a policy transition, or just the ones waiting for a decision.
+/// The driver can consult its own store and supply each verdict through decide before flushing.
+pub fn Host.admissions(h: Host, recheck: bool = false) -> Vec<Admission> {
+    let result = Vec.new<Admission>()
+    for key in h.objects.keys() {
+        let .Some(o) = h.objects.get_view(key) else { continue }
+        if o.holders.is_empty() || o.draining > 0 { continue }
+        if !recheck && (o.admitted || !(o.status is .Failed { cause: .Waiting, .. })) { continue }
+        let .Some(p) = h.providers.get_view(o.ctx.name) else { continue }
+        if p.admit.is_some() { result.push(Admission { reference: o.holders[0], context: o.ctx.clone() }) }
+    }
+    result
+}

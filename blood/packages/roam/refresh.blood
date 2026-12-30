@@ -1,0 +1,31 @@
+// Decisions run before any new projection. Rebinding removes stale subscriptions and cancels queued calls.
+namespace pi.roam
+
+priv fn refresh(mut s: Server) needs { std.sys.Fs } fails { pi.core.Error } {
+    let changed = s.db.meta.seq != s.published
+    for pending in s.host.admissions(changed) {
+        let ctx = pending.context
+        if ctx.name == pi.preferences.NAME {
+            if s.world.person(s.db, pi.text(ctx.principal, "person"))?.is_null() {
+                s.host.decide(pending.reference, .Deny("denied"))?
+            }
+            continue
+        }
+        let decision = s.world.decide(s.db, ctx)?
+        s.host.decide(pending.reference, move decision)?
+    }
+    if !changed { return }
+    for id in s.objects.keys() {
+        if !s.host.active(id) { continue }
+        let .Some(ctx) = s.objects.lookup(id) else { continue }
+        match try initial(mut s, ctx) {
+            .Err(why) => s.host.fail_object(id, move why, false)?
+            .Ok(state) => {
+                if s.views.get_view(id) is .Some(old) && pi.schema.equal(old, state) { continue }
+                s.host.publish(id, state)?
+                s.views.insert(id, state.clone())
+            }
+        }
+    }
+    s.published = s.db.meta.seq
+}

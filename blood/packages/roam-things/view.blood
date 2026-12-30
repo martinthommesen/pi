@@ -1,0 +1,50 @@
+namespace pi.things
+
+/// Materialize a current holder's view. Re-evaluate access before serving cached or fresh data.
+pub fn World.view_of(w: World, db: pi.store.Store, ctx: pi.host.Context) -> std.json.Value fails { pi.core.Error } {
+    if !(w.decide(db, ctx)? is .Allow { .. }) { fail denied() }
+    let p = ctx.principal
+    let args = ctx.params
+    let named = pi.text(args, "workspace")
+    let id = if named.is_empty() { w.root.clone() } else { named.clone() }
+    let target = pi.text(args, "thing")
+    match ctx.name {
+        "pi.things.me" => {
+            let who = party(p)
+            if pi.text(who, "kind") == "person" { who = pi.merge(move who, person_info(w.person(db, pi.text(p, "person"))?)) }
+            pi.obj([("me", who)])
+        }
+        "pi.things.workspace" => workspace_view(w, db, p, id)?
+        "pi.things.things-list" | "pi.things.managed-things-list" => {
+            let managed = ctx.name == "pi.things.managed-things-list"
+            listing(w.items(db, p, id, pi.text(args, "kind"), pi.text(args, "from"), managed)?)
+        }
+        "pi.things.thing-place" => one("workspace", w.home(db, target)?)
+        "pi.things.place-needs" => {
+            let req = pi.field(pi.field(w.kinds, pi.text(args, "kind")), "placeAtLeast")
+            let min = rank(pi.text(req, audience(p)))
+            let missing: std.json.Value = if min > w.role(db, p, id)? { .Str(rung(min)) } else { .Null }
+            pi.obj([("needs", missing)])
+        }
+        "pi.things.archived-list" => archived(w, db, id)?
+        "pi.things.archived-place" => pick(w.place(db, id)?, ["parent", "name"])
+        "pi.things.my-marks" => pi.obj([])
+        "pi.things.person" => {
+            let who = pi.text(args, "person")
+            pi.obj([("info", person_info(w.person(db, who)?)), ("groups", list(groups_of(w, db, who)?))])
+        }
+        "pi.things.all-people" => everyone(w, db)?
+        "pi.things.group" => {
+            let gid = pi.text(args, "group")
+            let row = at(w, db, "groups", one("group", gid))?
+            pi.obj([("info", pick(row, ["group", "managedBy", "name"])), ("members", list(group_members(w, db, gid)?))])
+        }
+        "pi.things.picker-list" => picker(w, db, id, pi.text(args, "purpose") == "inviteGroup")?
+        "pi.things.share-list" => sharing(w, db, p, id, target)?
+        _ => {
+            let row = w.thing(db, target)?
+            if ctx.name == AGENT || ctx.name == MARKDOWN { fail pi.host.error("unavailable", "Kind requires its own provider") }
+            pi.extend(settings(ctx.name, w.input(db, target)?), [("name", pi.field(row, "name"))])
+        }
+    }
+}

@@ -1,0 +1,114 @@
+namespace pi.things
+
+pub fn person(id: str) -> std.json.Value { pi.extend(one("kind", "person"), [("person", .Str(id.clone()))]) }
+pub fn agent(id: str) -> std.json.Value { pi.extend(one("kind", "agent"), [("session", .Str(id.clone()))]) }
+priv fn group(id: str) -> std.json.Value { pi.extend(one("kind", "group"), [("group", .Str(id.clone()))]) }
+priv fn system(role: str) -> std.json.Value { pi.extend(one("kind", "system"), [("as", .Str(role.clone()))]) }
+priv fn plugin(id: str) -> std.json.Value { pi.extend(one("kind", "plugin"), [("plugin", .Str(id.clone()))]) }
+
+pub fn key(p: std.json.Value) -> str {
+    let name = pi.text(p, "kind")
+    let field = match name {
+        "agent" => "session"
+        "system" => "as"
+        "person" | "group" | "invite" | "thing" | "workspace" | "plugin" => name.clone()
+        "manual" | "people" => return name
+        _ => return ""
+    }
+    let id = pi.text(p, field)
+    if id.is_empty() || id.contains("/") { return "" }
+    if name == "plugin" && pi.has(p, "name") { return "$name/$id/${pi.text(p, "name")}" }
+    "$name/$id"
+}
+
+priv fn party(p: std.json.Value) -> std.json.Value {
+    match pi.text(p, "kind") {
+        "person" => person(pi.text(p, "person"))
+        "agent" => agent(pi.text(p, "session"))
+        "group" => group(pi.text(p, "group"))
+        _ => .Null
+    }
+}
+
+priv fn made(id: str, name: str, source: std.json.Value, owner: bool) -> std.json.Value {
+    put("persons", pi.obj([
+        ("person", .Str(id.clone())), ("name", .Str(name.clone())), ("owner", pi.number(if owner { 1 } else { 0 })),
+        ("madeBy", source.clone()), ("madeByKey", .Str(key(source))),
+    ]))
+}
+
+priv fn assignment(id: str, who: str) -> std.json.Value {
+    pi.obj([("at", .Str(id.clone())), ("partyKey", .Str(who.clone()))])
+}
+
+priv fn grant(id: str, p: std.json.Value, role: str, source: std.json.Value, by: std.json.Value = .Null, extras: std.json.Value = .Null)
+    -> std.json.Value
+{
+    let setter = if by.is_null() { source.clone() } else { by.clone() }
+    put("roles", pi.extend(assignment(id, key(p)), [
+        ("party", party(p)), ("role", .Str(role.clone())), ("source", source.clone()), ("sourceKey", .Str(key(source))),
+        ("by", setter.clone()), ("byKey", .Str(key(setter))), ("extras", if extras.is_null() { pi.array([]) } else { extras.clone() }),
+    ]))
+}
+
+priv fn metadata(kind: str, name: str, by: std.json.Value, now: u64) -> std.json.Value {
+    pi.obj([
+        ("name", .Str(name.clone())), ("kind", .Str(kind.clone())), ("view", .Str("")),
+        ("madeBy", by.clone()), ("madeByKey", .Str(key(by))), ("madeAt", pi.number(now)),
+        ("touchedAt", pi.number(now)), ("attention", .Str("none")), ("summary", .Null), ("summaryVersion", pi.number(0)),
+    ])
+}
+
+priv fn line(id: str, parent: std.json.Value, kind: str, name: str, by: std.json.Value, now: u64, hidden: bool) -> std.json.Value {
+    let prefix = pi.text(parent, "pathText")
+    pi.extend(metadata(kind, name, by, now), [
+        ("workspace", .Str(id.clone())), ("parent", .Str(pi.text(parent, "workspace"))), ("pathText", .Str("$prefix$id/")),
+        ("sort", .Str(std.text.ascii_lower_str(name))), ("opensApp", .Bool(false)), ("private", .Bool(hidden)), ("showsThings", .Bool(true)),
+    ])
+}
+
+priv fn make_thing(mut writes: Vec<std.json.Value>, place: str, kind: str, name: str, input: std.json.Value, by: std.json.Value,
+    now: u64, fixed: bool) -> str needs { std.sys.Random } fails { pi.core.Error }
+{
+    let id = pi.uuid()?
+    writes.push(put("things", pi.extend(metadata(kind, name, by, now), [("thing", .Str(id.clone())), ("fixed", .Bool(fixed))])))
+    writes.push(put("places", pi.obj([("thing", .Str(id.clone())), ("workspace", .Str(place.clone())), ("kind", .Str(kind.clone()))])))
+    writes.push(input_row(id, input))
+    if pi.text(by, "kind") == "person" { writes.push(grant(id, by, "admin", system("maker"))) }
+    id
+}
+
+/// The root, owner and their grants appear in one commit. Seeded kinds are added once per store.
+pub fn open(mut db: pi.store.Store, now: u64, local: str = "local", name: str = "Owner")
+    -> World needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let w = prepare(mut db)?
+    w.now = now
+    let writes = Vec.new<std.json.Value>()
+    let source = plugin("pi.things")
+    let roots = by(w, db, "workspaces", "parent", "")?
+    let marked = at(w, db, "owner", one("mark", "owner"))?
+    if roots.is_empty() && marked.is_null() {
+        if key(person(local)).is_empty() || name.trim().is_empty() { fail invalid("Missing owner") }
+        w.root = pi.uuid()?
+        w.owner = local.clone()
+        let root = line(w.root, .Null, PI_KIND, "Root", source, now, false)
+        writes.push(put("workspaces", pi.extend(move root, [("view", .Str("pi.coding.app")), ("opensApp", .Bool(true))])))
+        writes.push(made(local, name, source, true))
+        writes.push(put("owner", pi.obj([("mark", .Str("owner")), ("person", .Str(local.clone()))])))
+        writes.push(grant(w.root, person(local), "admin", system("owner")))
+    } else {
+        if roots.len() != 1 || pi.text(roots[0], "kind") != PI_KIND || !live(roots[0]) { fail invalid("Missing or duplicate Pi root") }
+        w.root = pi.text(roots[0], "workspace")
+        w.owner = pi.text(marked, "person")
+        if w.owner.is_empty() || pi.count(w.person(db, w.owner)?, "owner") != 1 { fail invalid("Missing machine owner") }
+    }
+    for kind in pi.keys(w.kinds) {
+        let seed = pi.field(pi.field(w.kinds, kind), "seed")
+        if seed.is_null() || !w.fixed(db, w.root, kind)?.is_empty() { continue }
+        let parts = kind.split(".")
+        let _ = make_thing(mut writes, w.root, kind, pi.text(seed, "name"), pi.field(seed, "input"), plugin("pi.${parts[1]}"), now, true)?
+    }
+    if !writes.is_empty() { let _ = db.commit(writes)? }
+    w
+}

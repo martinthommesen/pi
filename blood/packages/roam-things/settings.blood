@@ -1,0 +1,57 @@
+// Settings use the same schema on make and on edit. Missing optional fields take their plugin's initial values.
+namespace pi.things
+
+priv fn settings(kind: str, stored: std.json.Value) -> std.json.Value {
+    let base = match kind {
+        "pi.environments.this-device" => return one("status", "ready")
+        "pi.prompt.instructions" => return pi.merge(one("text", ""), stored)
+        "pi.prompt.agents-files" => pi.obj([("serverGlobal", .Bool(true)), ("machineGlobal", .Bool(true)), ("workingFolder", .Bool(true))])
+        "pi.prompt.skills" | "pi.prompt.templates" => pi.obj([("user", .Bool(true)), ("project", .Bool(true))])
+        "pi.harness.codemode" => pi.obj([("enabled", .Bool(true)), ("maxOutputTokens", pi.number(10000))])
+        "pi.subagents.tools" => pi.obj([("enabled", .Bool(true))])
+        "pi.context.tools" => pi.obj([("searchLimit", pi.number(10))])
+        "pi.tools.coding" => pi.obj([("maxLines", pi.number(2000)), ("maxBytes", pi.number(51200))])
+        _ => pi.obj([])
+    }
+    pi.merge(pi.extend(move base, [("disabled", pi.array([]))]), stored)
+}
+
+pub fn World.setting(w: World, db: pi.store.Store, place: str, kind: str) -> std.json.Value fails { pi.core.Error } {
+    let id = w.effective(db, place, kind)?
+    if id.is_empty() { return .Null }
+    settings(kind, w.input(db, id)?)
+}
+
+priv fn change_setting(w: World, db: pi.store.Store, kind: str, id: str, method: str, args: std.json.Value,
+    mut writes: Vec<std.json.Value>) -> std.json.Value fails { pi.core.Error }
+{
+    let value = settings(kind, w.input(db, id)?)
+    let answer: std.json.Value = .Null
+    match method {
+        "switchTool" => {
+            let tool = pi.text(args, "tool")
+            let disabled = pi.string_list(pi.field(value, "disabled"))
+            disabled.retain(|name: str| -> bool { name != tool })
+            if !pi.flag(args, "on") { disabled.push(tool.clone()) }
+            answer = pi.strings(disabled)
+            value = pi.extend(move value, [("disabled", answer.clone())])
+        }
+        "switchCodemode" => {
+            answer = pi.field(args, "on")
+            value = pi.extend(move value, [("enabled", answer.clone())])
+        }
+        "setFields" => {
+            answer = pi.merge(pi.field(value, "defaults"), args)
+            value = pi.extend(move value, [("defaults", answer.clone())])
+        }
+        "configure" => {
+            value = pi.merge(move value, args)
+            answer = pi.without(value, ["disabled", "enabled"])
+        }
+        "set" => value = pi.merge(move value, args)
+        _ => fail pi.host.error("unavailable", "Missing $kind.$method")
+    }
+    validate_input(w, kind, value)?
+    writes.push(input_row(id, value))
+    answer
+}

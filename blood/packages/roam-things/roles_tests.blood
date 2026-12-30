@@ -1,0 +1,55 @@
+namespace pi.things
+
+priv fn member(group: str, person: str, by: std.json.Value) -> std.json.Value {
+    put("group-members", pi.obj([
+        ("group", .Str(group.clone())), ("person", .Str(person.clone())), ("source", one("kind", "manual")),
+        ("sourceKey", .Str("manual")), ("byKey", .Str(key(by))),
+    ]))
+}
+
+test "a nearer group can raise but cannot lower a person's role, their None blocks it and Admin passes both" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = open(mut db, 1)?
+        let kim = person("kim")
+        let owner = person(w.owner)
+        let parent = line("P", w.place(db, "")?, PROJECT, "Parent", owner, 2, false)
+        let child = line("S", parent, SESSION, "Child", owner, 3, false)
+        let _ = db.commit([
+            put("workspaces", parent), put("workspaces", child),
+            made("kim", "Kim", owner, false),
+            member("G", "kim", owner), member("H", "kim", owner),
+        ])?
+        let examples: Vec<(str, str, str, str, str, u64)> = [
+            ("", "viewer", "editor", "", "", VIEWER),
+            ("editor", "", "editor", "none", "", EDITOR),
+            ("", "", "editor", "none", "viewer", VIEWER),
+            ("editor", "", "", "viewer", "", EDITOR),
+            ("", "", "editor", "", "viewer", EDITOR),
+            ("", "", "", "viewer", "editor", VIEWER),
+            ("none", "", "", "editor", "", 0),
+            ("admin", "none", "", "", "", ADMIN),
+            ("viewer", "", "", "editor", "", EDITOR),
+        ]
+        for example in examples {
+            let writes = Vec.new<std.json.Value>()
+            let (a, b, c, d, e, expected) = example.clone()
+            for item in [("P", kim.clone(), a), ("S", kim.clone(), b), ("P", group("G"), c), ("S", group("G"), d), ("P", group("H"), e)] {
+                let (id, p, r) = item.clone()
+                if r.is_empty() { writes.push(drop("roles", assignment(id, key(p)))) }
+                else { writes.push(grant(id, p, r, owner)) }
+            }
+            let _ = db.commit(writes)?
+            assert w.role(db, kim, "S")? == expected
+        }
+        let _ = db.commit([
+            patch("workspaces", one("workspace", "S"), pi.obj([("private", .Bool(true))])),
+            drop("roles", assignment("S", "group/G")), grant("P", kim, "editor", owner),
+        ])?
+        assert w.role(db, kim, "S")? == 0
+        let _ = db.commit([grant("P", kim, "admin", owner), grant("S", kim, "none", owner)])?
+        assert w.role(db, kim, "S")? == ADMIN
+        assert w.role(db, person("unknown"), "P")? == 0
+    }
+}

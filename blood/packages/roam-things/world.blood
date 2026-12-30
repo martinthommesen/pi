@@ -1,0 +1,161 @@
+// The things layer owns the catalogs and cache handles. Only the server writes to the Chord store.
+namespace pi.things
+
+pub const PROJECT: str = "pi.coding.project"
+pub const SESSION: str = "pi.sessions.session"
+pub const AGENT: str = "pi.sessions.agent"
+pub const DEFAULTS: str = "pi.sessions.defaults"
+pub const DEVICE: str = "pi.environments.this-device"
+pub const MARKDOWN: str = "pi.markdown-documents.document"
+pub const WORKSPACE: str = "pi.things.workspace"
+pub const PI_KIND: str = "pi.things.pi"
+
+pub struct World {
+    root: str,
+    now: u64 = 0,
+    scratch: str = "",
+    owner: str,
+    priv kinds: std.json.Value,
+    priv checks: Map<str, pi.schema.Validator> = Map.new<str, pi.schema.Validator>(),
+    priv caches: Map<str, u64> = Map.new<str, u64>(),
+}
+
+priv fn table(short: str) -> str { "pi.things.store:pi.things.$short" }
+priv const SETUP: str = "pi.roam.store:pi.roam.inputs"
+
+priv fn prepare_inputs(mut db: pi.store.Store) needs { std.sys.Fs } fails { pi.core.Error } {
+    let .Ok(shape) = try std.json.Value.parse(r#"{
+        "version":1,"key":["id"],"columns":{"id":{"type":"str"},"value":{"type":"json","version":1,"schema":{}}}
+    }"#) else { fail invalid("Invalid make input table") }
+    let _ = db.prepare(pi.store.define("pi.roam.store", "pi.roam.inputs", shape)?)?
+}
+
+priv fn fields(short: str) -> Vec<str> {
+    match short {
+        "workspaces" => ["parent", "kind"]
+        "places" => ["workspace", "kind"]
+        "things" => ["kind"]
+        "roles" | "elevations" => ["at", "partyKey"]
+        "persons" => ["owner"]
+        "groups" => ["managedByKey"]
+        "group-members" => ["person", "group"]
+        "marks" => ["person", "row"]
+        "switches" => ["workspace", "itemKey"]
+        "invites" => ["workspace", "hash"]
+        "requests" => ["workspace", "session", "byKey"]
+        "request-addressees" => ["person", "request"]
+        _ => []
+    }
+}
+
+priv fn prepare(mut db: pi.store.Store) -> World needs { std.sys.Fs } fails { pi.core.Error } {
+    let .Ok(kinds) = try std.json.Value.parse(KINDS) else { fail invalid("Invalid kinds") }
+    let w = World { root: "", owner: "", kinds }
+    for k in pi.keys(w.kinds) {
+        let def = pi.field(w.kinds, k)
+        w.checks.insert(k.clone(), pi.schema.compile(pi.field(def, "input"))?)
+    }
+    let tables = declarations()?
+    for t in move tables {
+        let name = t.name.clone()
+        let prefix = table("")
+        let short = name[prefix.len..name.len].clone()
+        let _ = db.prepare(move t)?
+        let indexes = Vec.new<pi.store.Index>()
+        for f in fields(short) { indexes.push(pi.store.Index { name: f.clone(), equals: [f.clone()] }) }
+        if short == "workspaces" { indexes.push(pi.store.Index { name: "under", prefix: "pathText" }) }
+        w.caches.insert(short, db.cache(name, indexes)?)
+    }
+    prepare_inputs(mut db)?
+    w.caches.insert("inputs", db.cache(SETUP, [])?)
+    w
+}
+
+priv fn cache(w: World, db: pi.store.Store, short: str) -> view pi.store.Cache from { db } fails { pi.core.Error } {
+    let .Some(handle) = w.caches.lookup(short) else { fail invalid("Unknown table $short") }
+    db.cached(handle)?
+}
+
+priv fn at(w: World, db: pi.store.Store, short: str, key: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    cache(w, db, short)?.get(key) ?? .Null
+}
+
+priv fn by(w: World, db: pi.store.Store, short: str, field: str = "", key: str = "") -> Vec<std.json.Value> fails { pi.core.Error } {
+    if field.is_empty() { return cache(w, db, short)?.select()? }
+    cache(w, db, short)?.select(field, [.Str(key.clone())])?
+}
+
+priv fn one(field: str, id: str) -> std.json.Value { pi.obj([(field.clone(), .Str(id.clone()))]) }
+priv fn put(short: str, move row: std.json.Value) -> std.json.Value { pi.store.put(table(short), move row) }
+priv fn patch(short: str, move key: std.json.Value, move fields: std.json.Value) -> std.json.Value { pi.store.update(table(short), move key, move fields) }
+priv fn drop(short: str, move key: std.json.Value) -> std.json.Value { pi.store.remove(table(short), move key) }
+priv fn input_row(id: str, value: std.json.Value) -> std.json.Value {
+    pi.store.put(SETUP, pi.obj([("id", .Str(id.clone())), ("value", value.clone())]))
+}
+
+pub fn World.input(w: World, db: pi.store.Store, id: str) -> std.json.Value fails { pi.core.Error } {
+    pi.field(at(w, db, "inputs", one("id", id))?, "value")
+}
+
+pub fn World.place(w: World, db: pi.store.Store, id: str) -> std.json.Value fails { pi.core.Error } {
+    at(w, db, "workspaces", one("workspace", if id.is_empty() { w.root.clone() } else { id.clone() }))?
+}
+
+pub fn World.person(w: World, db: pi.store.Store, id: str) -> std.json.Value fails { pi.core.Error } {
+    at(w, db, "persons", one("person", id))?
+}
+
+pub fn World.thing(w: World, db: pi.store.Store, id: str) -> std.json.Value fails { pi.core.Error } {
+    at(w, db, "things", one("thing", id))?
+}
+
+pub fn World.home(w: World, db: pi.store.Store, id: str) -> str fails { pi.core.Error } {
+    pi.text(at(w, db, "places", one("thing", id))?, "workspace")
+}
+
+pub fn World.fixed(w: World, db: pi.store.Store, workspace: str, kind: str) -> str fails { pi.core.Error } {
+    for place in by(w, db, "places", "workspace", workspace)? {
+        if pi.text(place, "kind") != kind { continue }
+        let id = pi.text(place, "thing")
+        if pi.flag(w.thing(db, id)?, "fixed") { return id }
+    }
+    ""
+}
+
+priv fn live(row: std.json.Value) -> bool { !row.is_null() && pi.count(row, "archivedAt") == 0 }
+
+pub fn World.knows(w: World, name: str) -> bool { pi.has(w.kinds, name) }
+
+priv fn waiting(ctx: pi.host.Context) -> pi.host.Decision {
+    .Wait(pi.host.error("unavailable", "Waiting for ${ctx.name} access"))
+}
+
+priv fn provider(move c: pi.contract.Contract) -> pi.host.Provider {
+    let plugin = c.name.split(".")
+    let family = if plugin.len() > 1 { "pi.${plugin[1]}" } else { "pi.things" }
+    pi.host.Provider { plugin: family, revision: "1", history: pi.contract.history(move c), admit: .Some(waiting) }
+}
+
+pub fn World.providers(w: World) -> Vec<pi.host.Provider> fails { pi.core.Error } {
+    let result = Vec.new<pi.host.Provider>()
+    for name in [
+        "pi.things.me",
+        "pi.things.workspace",
+        "pi.things.things-list",
+        "pi.things.managed-things-list",
+        "pi.things.thing-place",
+        "pi.things.place-needs",
+        "pi.things.archived-list",
+        "pi.things.archived-place",
+        "pi.things.my-marks",
+        "pi.things.person",
+        "pi.things.all-people",
+        "pi.things.group",
+        "pi.things.picker-list",
+        "pi.things.share-list",
+    ] { result.push(provider(contract(name)?)) }
+    for key in pi.keys(w.kinds) {
+        if !pi.flag(pi.field(w.kinds, key), "workspace") { result.push(provider(thing_contract(key)?)) }
+    }
+    result
+}

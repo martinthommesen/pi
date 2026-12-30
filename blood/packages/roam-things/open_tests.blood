@@ -1,0 +1,18 @@
+namespace pi.things
+
+test "a store opens on Pi, preserves its machine owner and never seeds a kind twice" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = open(mut db, 50)?
+        assert pi.text(w.place(db, "")?, "name") == "Root"
+        assert w.owner == "local"
+        let machine = w.fixed(db, w.root, DEVICE)?
+        assert !machine.is_empty() && w.home(db, machine)? == w.root
+        let seq = db.meta.seq
+        let other = open(mut db, 75, "replacement")?
+        assert other.root == w.root && other.owner == w.owner
+        assert other.fixed(db, w.root, DEVICE)? == machine
+        assert db.meta.seq == seq
+    }
+}

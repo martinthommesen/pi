@@ -1,0 +1,129 @@
+namespace pi.things
+
+priv fn check_name(value: std.json.Value) -> str fails { pi.core.Error } {
+    let name = pi.text(value, "name").trim()
+    if name.is_empty() || name.contains("\x00") { fail invalid("A name cannot be empty") }
+    name.clone()
+}
+
+priv fn touch(id: str, now: u64) -> std.json.Value {
+    patch("workspaces", one("workspace", id), pi.obj([("touchedAt", pi.number(now))]))
+}
+
+priv fn default_fields() -> std.json.Value {
+    pi.obj([("shared", .Bool(true)), ("model", .Null), ("location", .Null), ("opensWith", .Null)])
+}
+
+/// Find the nearest active override, matching the way holds see hidden or replaced kinds.
+pub fn World.effective(w: World, db: pi.store.Store, place: str, kind: str) -> str fails { pi.core.Error } {
+    let path = path_ids(w.place(db, place)?)
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        for row in by(w, db, "places", "workspace", path[i])? {
+            if !live(row) || pi.text(row, "kind") != kind { continue }
+            let id = pi.text(row, "thing")
+            if !hidden(w, db, path, i + 1, id, kind, true)? { return id }
+        }
+    }
+    ""
+}
+
+priv fn defaults(w: World, db: pi.store.Store, parent: str) -> std.json.Value fails { pi.core.Error } {
+    let item = w.effective(db, parent, DEFAULTS)?
+    if item.is_empty() { return default_fields() }
+    pi.field(w.input(db, item)?, "defaults")
+}
+
+priv fn validate_input(w: World, kind: str, input: std.json.Value) fails { pi.core.Error } {
+    let .Some(check) = w.checks.get_view(kind) else { fail invalid("Unknown kind $kind") }
+    if !check.check(input) { fail invalid("Invalid input for $kind") }
+}
+
+priv fn absolute(folder: str) -> str fails { pi.core.Error } {
+    if folder.contains("\x00") { fail invalid("Invalid folder") }
+    if std.path.is_abs_in(.Posix, folder) { return std.path.normalize_in(.Posix, folder) }
+    if std.path.is_abs_in(.Windows, folder) { return std.path.normalize_in(.Windows, folder) }
+    fail invalid("Choose an absolute folder")
+}
+
+priv fn location(w: World, db: pi.store.Store, p: std.json.Value, parent: str, machine: str, folder: str)
+    -> std.json.Value fails { pi.core.Error }
+{
+    let id = if machine.is_empty() { w.fixed(db, w.root, DEVICE)? } else { machine.clone() }
+    let answer = w.answer(db, p, parent, id)?
+    let tick = if audience(p) == "people" { "use" } else { "work" }
+    if !answer.ticks.contains(tick) || pi.text(pi.field(w.kinds, answer.kind), "implements") != "pi.environments.machine" {
+        fail denied()
+    }
+    pi.obj([("folder", .Str(absolute(folder)?)), ("machine", .Str(id))])
+}
+
+priv fn start(w: World, db: pi.store.Store, p: std.json.Value, parent: str, id: str, asked: std.json.Value)
+    -> std.json.Value fails { pi.core.Error }
+{
+    if pi.text(asked, "kind") == "folder" {
+        let choice = pi.field(asked, "location")
+        let here = location(w, db, p, parent, pi.text(choice, "machine"), pi.text(choice, "folder"))?
+        return pi.obj([("kind", .Str("at")), ("location", here)])
+    }
+    if w.scratch.is_empty() { return one("kind", "nowhere") }
+    let scratch = std.path.join_in(std.path.host_flavor(), w.scratch, id)
+    let here = location(w, db, p, parent, pi.text(asked, "machine"), scratch)?
+    pi.obj([("kind", .Str("scratch")), ("location", here)])
+}
+
+priv fn make_workspace(w: World, db: pi.store.Store, p: std.json.Value, parent: std.json.Value, kind: str,
+    name: str, input: std.json.Value, mut writes: Vec<std.json.Value>) -> str needs { std.sys.Random } fails { pi.core.Error }
+{
+    let id = pi.uuid()?
+    let at = pi.text(parent, "workspace")
+    let preset = defaults(w, db, at)?
+    let model = if pi.has(input, "model") { pi.field(input, "model") } else { pi.field(preset, "model") }
+    let row = line(id, parent, kind, name, party(p), w.now, pi.flag(input, "private"))
+    if kind == PROJECT {
+        let chosen = location(w, db, p, at, pi.text(input, "machine"), pi.text(input, "folder"))?
+        let where = pi.obj([("kind", .Str("folder")), ("location", chosen)])
+        let fields = pi.extend(preset.clone(), [("model", model), ("location", where)])
+        let data = pi.obj([("defaults", fields)])
+        validate_input(w, DEFAULTS, data)?
+        let _ = make_thing(mut writes, id, DEFAULTS, "Session defaults", data, plugin("pi.coding"), w.now, true)?
+    } else if kind == SESSION {
+        let config = pi.merge(preset.clone(), input)
+        let place = start(w, db, p, at, id, pi.field(config, "location"))?
+        let stand_in = if pi.flag(input, "nameFromFirstMessage") { name.clone() } else { "" }
+        let data = pi.obj([("location", place), ("model", model), ("standIn", .Str(stand_in))])
+        validate_input(w, AGENT, data)?
+        let _ = make_thing(mut writes, id, AGENT, "Agent", data, plugin("pi.sessions"), w.now, true)?
+        row = pi.extend(move row, [("private", .Bool(!pi.flag(config, "shared", true))), ("view", .Str(pi.text(config, "opensWith")))])
+        writes.push(grant(id, agent(id), "editor", system("own-agents")))
+    } else { fail invalid("Unknown workspace kind") }
+    writes.push(put("workspaces", row))
+    if pi.text(p, "kind") == "person" { writes.push(grant(id, p, "admin", system("maker"))) }
+    id
+}
+
+/// Make a row and all its fixed children in a single commit against the same policy snapshot.
+pub fn World.make(w: World, mut db: pi.store.Store, p: std.json.Value, workspace: str, args: std.json.Value, folder: bool)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let seq = db.meta.seq
+    let row = w.place(db, workspace)?
+    let id = pi.text(row, "workspace")
+    let r = w.role(db, p, id)?
+    let kind = pi.text(args, "kind")
+    if !live(row) || !offers(w, db, p, row, r)?.contains(kind) { fail denied() }
+    if pi.flag(pi.field(w.kinds, kind), "workspace") != folder { fail invalid("Wrong kind of make") }
+    let name = check_name(args)?
+    let input = pi.field(args, "input")
+    validate_input(w, kind, input)?
+    let writes = Vec.new<std.json.Value>()
+    let answer = if folder {
+        one("workspace", make_workspace(w, db, p, row, kind, name, input, mut writes)?)
+    } else {
+        one("thing", make_thing(mut writes, id, kind, name, input, party(p), w.now, false)?)
+    }
+    writes.push(touch(id, w.now))
+    let _ = db.commit(writes, seq)?
+    answer
+}

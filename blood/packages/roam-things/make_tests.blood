@@ -1,0 +1,35 @@
+namespace pi.things
+
+priv fn project(w: World, mut db: pi.store.Store) -> str needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error } {
+    let args = pi.obj([("kind", .Str(PROJECT)), ("name", .Str("Design")), ("input", one("folder", "/src/project"))])
+    pi.text(w.make(mut db, person(w.owner), "", args, true)?, "workspace")
+}
+
+priv fn session(w: World, mut db: pi.store.Store, parent: str) -> str needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error } {
+    let args = pi.obj([("kind", .Str(SESSION)), ("name", .Str("Inspect")), ("input", pi.obj([]))])
+    pi.text(w.make(mut db, person(w.owner), parent, args, true)?, "workspace")
+}
+
+test "a project makes fixed defaults, a session makes its agent, and neither leaks a half-created row" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = open(mut db, 100)?
+        let seq = db.meta.seq
+        let pr = project(w, mut db)?
+        assert db.meta.seq == seq + 1
+        let s = session(w, mut db, pr)?
+        assert db.meta.seq == seq + 2
+        let bot = w.fixed(db, s, AGENT)?
+        let setup = w.input(db, bot)?
+        assert pi.text(pi.field(pi.field(setup, "location"), "location"), "folder") == "/src/project"
+        assert w.role(db, agent(s), s)? == EDITOR
+        assert w.role(db, agent(s), pr)? == 0
+        let args = pi.obj([("kind", .Str(PROJECT)), ("name", .Str("Forbidden")), ("input", one("folder", "/"))])
+        assert (try w.make(mut db, person(w.owner), s, args, true)).is_err()
+        assert (try w.make(mut db, agent(s), pr, args, true)).is_err()
+        assert db.meta.seq == seq + 2
+        let machine = w.fixed(db, w.root, DEVICE)?
+        assert w.answer(db, agent(s), s, machine)?.ticks.contains("work")
+    }
+}

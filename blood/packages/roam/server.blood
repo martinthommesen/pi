@@ -3,6 +3,9 @@ namespace pi.roam
 
 pub linear struct Server {
     host: pi.host.Host,
+    world: pi.things.World,
+    priv published: u64 = 0,
+    priv views: Map<u64, std.json.Value> = Map.new<u64, std.json.Value>(),
     db: pi.store.Store,
     preferences: pi.preferences.Settings,
     incarnation: str,
@@ -27,7 +30,7 @@ priv fn revocations(p: std.json.Value) -> Vec<std.json.Value> {
     }
 }
 
-pub fn open(path: str = ":memory:") -> Server needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error } {
+pub fn open(path: str = ":memory:", scratch: str = "") -> Server needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error } {
     let addr = pi.contract.host_kind("server")?.address(pi.obj([]))?
     let incarnation = pi.uuid()?
     let preferences = pi.preferences.builtins()?
@@ -35,10 +38,25 @@ pub fn open(path: str = ":memory:") -> Server needs { std.sys.Fs, std.sys.Random
         address: addr.key.clone(), incarnation: incarnation.clone(),
         principal: pi.obj([("kind", .Str("server"))]), principal_key: identity, revoked_by: .Some(revocations),
     })
-    host.load([pi.preferences.provider()?])?
     let db = pi.store.open(path)?
-    if (try pi.preferences.prepare(mut db)) is .Err(why) { db.close(); fail why }
-    Server { host, db, preferences, address: addr, incarnation }
+    let world = match try load(mut host, mut db) {
+        .Err(why) => { db.close(); fail why }
+        .Ok(value) => value.clone()
+    }
+    world.scratch = scratch.clone()
+    let published = db.meta.seq
+    Server { host, db, world, preferences, address: addr, incarnation, published }
+}
+
+priv fn load(mut host: pi.host.Host, mut db: pi.store.Store) -> pi.things.World
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    pi.preferences.prepare(mut db)?
+    let world = pi.things.open(mut db, pi.now())?
+    let providers = world.providers()?
+    providers.push(pi.preferences.provider()?)
+    host.load(providers)?
+    world
 }
 
 pub fn Server.close(move s: Server) needs { std.sys.Fs } {
@@ -49,7 +67,7 @@ pub fn Server.close(move s: Server) needs { std.sys.Fs } {
 
 /// Accept a local client. The transport and the client never supply the principal on the wire.
 pub fn Server.accept(s: Server, move principal: std.json.Value, now: u64) -> pi.remote.Endpoint fails { pi.core.Error } {
-    if pi.text(principal, "kind") != "person" || pi.text(principal, "person").is_empty() {
+    if pi.text(principal, "kind") != "person" || s.world.person(s.db, pi.text(principal, "person"))?.is_null() {
         fail pi.host.error("forbidden", "A personal connection needs a person")
     }
     pi.remote.attach(s.incarnation, now, s.address.clone(), pi.remote.Peer { role: .Child, principal, incarnation: "" })?
@@ -61,29 +79,34 @@ priv fn initial(mut s: Server, ctx: pi.host.Context) -> std.json.Value needs { s
             let current = s.preferences.read(mut s.db, pi.text(ctx.admitted, "person"), pi.text(ctx.params, "key"))?
             pi.obj([("current", current)])
         }
-        _ => fail pi.host.error("unavailable", "Unknown object ${ctx.name}")
+        _ => s.world.view_of(s.db, ctx)?
     }
 }
 
-priv fn invoke(mut s: Server, request: pi.host.Invocation) -> pi.host.Value needs { std.sys.Fs } fails { pi.core.Error } {
+priv fn invoke(mut s: Server, request: pi.host.Invocation) -> pi.host.Value needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error } {
     let .Some(ctx) = s.objects.get_view(request.object) else { fail pi.host.error("released", "Object ended") }
     match ctx.name {
         name if name == pi.preferences.NAME => {
             let who = pi.text(ctx.admitted, "person")
-            if who != pi.text(request.principal, "person") || request.name != "set" {
+            if who != pi.text(request.principal, "person") || request.name != "set" || s.world.person(s.db, who)?.is_null() {
                 fail pi.host.error("forbidden", "Invalid preference write")
             }
             s.preferences.set(mut s.db, who, pi.text(ctx.params, "key"), request.args.json)?
-            s.host.publish(request.object, pi.obj([("current", request.args.json.clone())]))?
             pi.host.Value {}
         }
-        _ => fail pi.host.error("invalid/member", request.name)
+        _ => {
+            if identity(ctx.principal) != identity(request.principal) { fail pi.host.error("forbidden", "denied") }
+            let answer = s.world.invoke(mut s.db, ctx, request.name, request.args.json)?
+            pi.host.Value { json: answer }
+        }
     }
 }
 
 /// Process local activations and completed writes before flushing links. No user task runs inside a transaction.
-pub fn Server.drive(mut s: Server, now: u64) needs { std.sys.Fs } fails { pi.core.Error } {
+pub fn Server.drive(mut s: Server, now: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { pi.core.Error } {
+    s.world.now = pi.now()
     s.host.tick(now)
+    refresh(mut s)?
     loop {
         let work = s.host.take()
         if work.is_empty() { break }
@@ -95,7 +118,8 @@ pub fn Server.drive(mut s: Server, now: u64) needs { std.sys.Fs } fails { pi.cor
                     match try initial(mut s, request.context) {
                         .Err(why) => s.host.fail_object(object, why, false)?
                         .Ok(state) => {
-                            s.host.opened(object, state)?
+                            s.host.opened(object, state.clone())?
+                            s.views.insert(object, state)
                             s.objects.insert(object, request.context.clone())
                         }
                     }
@@ -104,8 +128,9 @@ pub fn Server.drive(mut s: Server, now: u64) needs { std.sys.Fs } fails { pi.cor
                     if !s.host.running(request.id) { continue }
                     let outcome = try invoke(mut s, request)
                     let _ = s.host.complete(request.id, move outcome)
+                    if s.db.meta.seq != s.published { refresh(mut s)? }
                 }
-                .Close { object, .. } => { let _ = s.objects.remove(object) }
+                .Close { object, .. } => { let _ = s.objects.remove(object); let _ = s.views.remove(object) }
                 .Live(_) | .Interest { .. } | .Cancel(_) => ()
             }
         }

@@ -1,0 +1,130 @@
+// Row projections never expose a hidden sibling or another person's marks.
+namespace pi.things
+
+priv fn pick(row: std.json.Value, fields: Vec<str>) -> std.json.Value {
+    let pairs = Vec.new<(str, std.json.Value)>()
+    for name in fields { if pi.has(row, name) { pairs.push((name.clone(), pi.field(row, name))) } }
+    pi.obj(move pairs)
+}
+
+priv fn present(id: str) -> std.json.Value { if id.is_empty() { .Null } else { .Str(id.clone()) } }
+priv fn list(move rows: Vec<std.json.Value>) -> std.json.Value { pi.obj([("rows", pi.array(move rows)), ("moreAfter", .Bool(false))]) }
+priv fn listing(move rows: Vec<std.json.Value>) -> std.json.Value { pi.obj([("list", list(move rows))]) }
+
+priv fn name_order(mut rows: Vec<std.json.Value>) {
+    rows.sort_by { a, b => std.text.ascii_lower_str(pi.text(a, "name")).cmp(std.text.ascii_lower_str(pi.text(b, "name"))) }
+}
+
+priv fn opens(row: std.json.Value) -> std.json.Value {
+    let name = pi.text(row, "view")
+    if name.is_empty() { return .Null }
+    let kind = if pi.flag(row, "opensApp") { "app" } else { "view" }
+    pi.extend(one("kind", kind), [(kind.clone(), .Str(name))])
+}
+
+priv fn marks(w: World, db: pi.store.Store, p: std.json.Value, id: str) -> std.json.Value fails { pi.core.Error } {
+    let pairs = Vec.new<(str, std.json.Value)>()
+    if pi.text(p, "kind") == "person" {
+        for row in by(w, db, "marks", "row", id)? {
+            if live(row) && pi.text(p, "person") == pi.text(row, "person") { pairs.push((pi.text(row, "mark"), pi.field(row, "value"))) }
+        }
+    }
+    pi.obj(move pairs)
+}
+
+priv fn activity(row: std.json.Value) -> std.json.Value { pick(row, ["attention", "touchedAt", "summary"]) }
+
+priv fn child(w: World, db: pi.store.Store, p: std.json.Value, row: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    if !live(row) { return .Null }
+    let id = pi.text(row, "workspace")
+    let role = w.role(db, p, id)?
+    let presence = one("kind", "inert")
+    if role == 0 {
+        if !reachable(w, db, p, row)? { return .Null }
+    } else {
+        let count = 0u64
+        let raised = 0u64
+        for r in by(w, db, "roles", "at", id)? {
+            if rank(pi.text(r, "role")) > 0 && pi.text(r, "sourceKey") != "system/own-agents" { count += 1 }
+        }
+        for r in by(w, db, "elevations", "at", id)? { if pi.count(r, "until") > w.now { raised += 1 } }
+        let access = pi.obj([("private", pi.field(row, "private")), ("count", pi.number(count)), ("elevated", pi.number(raised))])
+        presence = pi.extend(activity(row), [("kind", .Str("present")), ("access", access), ("marks", marks(w, db, p, id)?)])
+    }
+    let leaf = pi.flag(pi.field(w.kinds, pi.text(row, "kind")), "leaf")
+    pi.extend(pick(row, ["kind", "name", "workspace"]), [("presence", presence), ("leaf", .Bool(leaf))])
+}
+
+pub fn World.children(w: World, db: pi.store.Store, p: std.json.Value, id: str) -> Vec<std.json.Value> fails { pi.core.Error } {
+    let rows = Vec.new<std.json.Value>()
+    for row in by(w, db, "workspaces", "parent", id)? {
+        let projected = child(w, db, p, row)?
+        if !projected.is_null() { rows.push(projected) }
+    }
+    name_order(mut rows)
+    rows
+}
+
+priv fn workspace_view(w: World, db: pi.store.Store, p: std.json.Value, id: str) -> std.json.Value fails { pi.core.Error } {
+    let row = w.place(db, id)?
+    let r = w.role(db, p, id)?
+    let info = pi.extend(pick(row, ["workspace", "name", "kind"]), [
+        ("present", .Bool(r > 0)), ("parent", present(pi.text(row, "parent"))), ("opensWith", opens(row)),
+    ])
+    if r > 0 { info = pi.merge(move info, pick(row, ["private", "showsThings"])) }
+    let result = pi.obj([("info", info), ("children", list(w.children(db, p, id)?))])
+    if r > 0 {
+        result = pi.extend(move result, [("activity", activity(row)), ("makes", pi.strings(offers(w, db, p, row, r)?))])
+    }
+    if r == ADMIN {
+        result = pi.extend(move result, [("roles", pi.obj([("people", pi.array([])), ("agents", pi.array([]))]))])
+    }
+    result
+}
+
+pub fn World.items(w: World, db: pi.store.Store, p: std.json.Value, id: str, kind: str = "", origin: str = "", managed: bool = false)
+    -> Vec<std.json.Value> fails { pi.core.Error }
+{
+    let here = w.place(db, id)?
+    let power = w.role(db, p, id)?
+    let rows = Vec.new<std.json.Value>()
+    let path = path_ids(here)
+    let can_hide = power >= if audience(p) == "people" { EDITOR } else { ADMIN }
+    for i in 0..path.len() {
+        let source = path[i]
+        let inherited = source != pi.text(here, "workspace")
+        if (origin == "here" && inherited) || (origin == "above" && !inherited) { continue }
+        for place in by(w, db, "places", "workspace", source)? {
+            if !live(place) { continue }
+            let name = pi.text(place, "kind")
+            let def = pi.field(w.kinds, name)
+            let interface = pi.text(def, "implements")
+            if !kind.is_empty() && name != kind && interface != kind { continue }
+            let item = pi.text(place, "thing")
+            let a = w.answer(db, p, id, item)?
+            let row = w.thing(db, item)?
+            let places = power >= rank(pi.text(pi.field(def, "placeAtLeast"), audience(p)))
+            let shares = power == ADMIN && a.rank == ADMIN && !a.hidden
+            let visible = !a.ticks.is_empty()
+            if !visible && (!managed || !(shares || (places && (if inherited { can_hide } else { power >= EDITOR && !pi.flag(row, "fixed") })))) {
+                continue
+            }
+            let from: std.json.Value = if inherited { .Str(source.clone()) } else { .Null }
+            rows.push(pi.extend(pick(row, ["thing", "kind", "name", "fixed"]), [
+                ("implements", .Str(interface)), ("view", present(pi.text(row, "view"))), ("from", from), ("level", pi.number(i)),
+                ("hidden", .Bool(a.hidden)), ("available", .Bool(!def.is_null())), ("letIn", .Bool(visible)), ("kept", .Null), ("blocked", .Null),
+                ("shares", .Bool(shares)), ("places", .Bool(places)), ("ticks", pi.strings(a.ticks)),
+            ]))
+        }
+    }
+    rows
+}
+
+priv fn archived(w: World, db: pi.store.Store, id: str) -> std.json.Value fails { pi.core.Error } {
+    let result = Vec.new<std.json.Value>()
+    for row in by(w, db, "workspaces", "parent", id)? {
+        if pi.flag(row, "archived") { result.push(pick(row, ["archivedAt", "workspace", "name", "kind", "parent"])) }
+    }
+    result.sort_by { a, b => pi.count(b, "archivedAt").cmp(pi.count(a, "archivedAt")) }
+    listing(move result)
+}

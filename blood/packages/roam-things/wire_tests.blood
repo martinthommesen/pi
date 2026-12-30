@@ -1,0 +1,39 @@
+namespace pi.things
+
+test "contract and storage versions match Roam v1" {
+    assert contract("pi.things.me")?.fingerprint == "404e897228152d39"
+    assert contract("pi.things.workspace")?.fingerprint == "b5e0f084cdba4c33"
+    assert contract("pi.things.things-list")?.fingerprint == "8259ed8b1441fe36"
+    assert contract("pi.things.managed-things-list")?.fingerprint == "8259ed8b1441fe36"
+    assert contract("pi.things.thing-place")?.fingerprint == "886945195d29bed2"
+    assert contract("pi.things.place-needs")?.fingerprint == "c25caf96096434cf"
+    assert contract("pi.things.archived-list")?.fingerprint == "24f9a72bd0638b38"
+    assert contract("pi.things.archived-place")?.fingerprint == "fef26bc85975f71f"
+    assert contract("pi.things.my-marks")?.fingerprint == "76aff2ccbe776111"
+    assert contract("pi.things.person")?.fingerprint == "670dee83cca2940a"
+    assert contract("pi.things.all-people")?.fingerprint == "d2f3daa996121cc8"
+    assert contract("pi.things.group")?.fingerprint == "09ba4b9f2b168292"
+    assert contract("pi.things.picker-list")?.fingerprint == "66f1f23e33d2bdeb"
+    assert contract("pi.things.share-list")?.fingerprint == "475b7b8e63a5e517"
+    for table in declarations()? {
+        let expected = match table.name {
+            "pi.things.store:pi.things.workspaces" => "202989c28acce0e9"
+            "pi.things.store:pi.things.things" => "5a0117d080443469"
+            "pi.things.store:pi.things.places" => "bf4f7ebf4bdb6fe6"
+            "pi.things.store:pi.things.persons" => "c9406cbca0ddafeb"
+            "pi.things.store:pi.things.owner" => "858105370bea5dce"
+            "pi.things.store:pi.things.roles" => "119addb42fcc3765"
+            "pi.things.store:pi.things.marks" => "86498859b93a0a24"
+            "pi.things.store:pi.things.switches" => "f168aacfe52ad474"
+            "pi.things.store:pi.things.group-members" => "befc7c4b2b6c3e00"
+            "pi.things.store:pi.things.groups" => "9f4cba75ec58c334"
+            "pi.things.store:pi.things.elevations" => "ce91299362d1eb0e"
+            "pi.things.store:pi.things.invites" => "7b141069ce93c866"
+            "pi.things.store:pi.things.requests" => "e2226a94b36630b7"
+            "pi.things.store:pi.things.request-addressees" => "5a27f531ef4252aa"
+            "pi.things.store:pi.things.archive-clock" => "f4a94ab7d6dcfb76"
+            _ => ""
+        }
+        assert table.fingerprint == expected
+    }
+}

@@ -40,6 +40,10 @@ Use a configured provider or a local service described by `models.json`. The def
 
 Start `bin/pi-roam server --stdio --dir PATH` from a trusted local client. The client has the local owner's permissions. Each packet contains a four-byte big-endian length and a binary Chord frame. The [interoperability test](test/roam.test.ts) opens Roam's `MyPreferences` object, observes changes, and checks that they survive a restart. [Native preferences](packages/roam-preferences) are scoped to each person and validated against the registered schema and version.
 
+The [server](packages/roam/server.blood) hosts workspaces, people and groups, sharing, personal marks and settings. A new project comes with session defaults. A new session inherits the project's folder and gets an agent with its own role. The [role tests](packages/roam-things/roles_tests.blood) cover inheritance, overrides and private places. A permission change can revoke an open view and cancel a queued call before it writes. The transport remains local. A process embedding the server should authenticate each client before assigning its identity.
+
+The [wire declarations](packages/roam-things/shapes.blood), [plugin declarations](packages/roam-things/kind_shapes.blood), and [table schemas](packages/roam-things/tables.blood) capture data from Pi’s v1 contracts. Blood checks their fingerprints at test time. A matching fingerprint checks the shape of a contract. The [client test](test/roam.test.ts) separately checks the order of subscriptions and replies for workspace and session creation, rename, archive, and restore.
+
 ## Durable sessions
 
 Use `bin/pi-durable` to drive a session from a trusted local client over JSON lines. It keeps the session in memory unless you pass `--sqlite FILE` or `--jsonl DIR`. Use `--read-only` for inspection. Opening a writable session resumes pending work, including tool calls. Only open trusted session files this way. Pass `--mcp` for user servers and add `--approve` for project servers.

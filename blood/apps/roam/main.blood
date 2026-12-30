@@ -47,7 +47,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env
     if command == "paths" && !stdio { paths(folders, json)?; return 0 }
     if command != "server" || !stdio || json { fail invalid("Use server --stdio or paths [--json]") }
     let file = database(folders)?
-    let app = pi.roam.open(file)?
+    let app = pi.roam.open(file, pi.env.join(pi.env.parent(file), "scratch"))?
     defer pi.roam.Server.close(move app)
     serve(mut app)?
     0
@@ -58,7 +58,7 @@ priv fn usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 
 priv fn serve(mut app: pi.roam.Server)
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { pi.core.Error, std.sys.IoError }
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { pi.core.Error, std.sys.IoError }
 {
     let peer = app.accept(pi.roam.person("local", "Owner"), std.sys.Clock.now() / 1000000)?
     let packets = pi.remote.Packets.new()

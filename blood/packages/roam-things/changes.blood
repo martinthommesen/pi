@@ -1,0 +1,138 @@
+namespace pi.things
+
+priv fn thing_change(w: World, db: pi.store.Store, p: std.json.Value, id: str, method: str, args: std.json.Value,
+    mut writes: Vec<std.json.Value>) fails { pi.core.Error }
+{
+    let target = pi.text(args, "thing")
+    let place = w.home(db, target)?
+    let row = w.thing(db, target)?
+    if place.is_empty() || !live(row) { fail denied() }
+    let kind = pi.field(w.kinds, pi.text(row, "kind"))
+    let min = rank(pi.text(pi.field(kind, "placeAtLeast"), audience(p)))
+    if kind.is_null() || w.role(db, p, id)? < min { fail denied() }
+    if method == "hideThing" {
+        let a = w.answer(db, p, id, target)?
+        if place == id || a.from != place { fail denied() }
+        let s = switch_key(id, target)
+        let item = pi.extend(one("kind", "thing"), [("thing", .Str(target.clone()))])
+        writes.push(put("switches", pi.extend(move s, [("item", item), ("shown", pi.field(args, "shown"))])))
+        return
+    }
+    if method == "moveThing" {
+        if place != pi.text(args, "from") || place == id || pi.flag(row, "fixed") { fail denied() }
+        if w.role(db, p, place)? < EDITOR || w.answer(db, p, place, target)?.rank < ADMIN { fail denied() }
+        if pi.flag(kind, "override") {
+            for old in by(w, db, "places", "workspace", id)? {
+                if pi.text(old, "kind") == pi.text(row, "kind") { fail invalid("Only one override here") }
+            }
+        }
+        writes.push(patch("places", one("thing", target), one("workspace", id)))
+        writes.push(clear("switches", "itemKey", "thing/$target"))
+        for grant in by(w, db, "roles", "at", target)? {
+            let g = pi.text(pi.field(grant, "party"), "group")
+            if g.is_empty() || group_on_path(w, db, g, pi.text(w.place(db, id)?, "pathText"))? { continue }
+            writes.push(drop("roles", assignment(target, "group/$g")))
+        }
+        return
+    }
+    if id != place { fail denied() }
+    match method {
+        "removeThing" => {
+            if pi.flag(row, "fixed") { fail invalid("A fixed thing stays in place") }
+            cut_thing(mut writes, target)
+        }
+        "renameThing" => writes.push(patch("things", one("thing", target), one("name", check_name(args)?)))
+        "setView" => writes.push(patch("things", one("thing", target), one("view", pi.text(args, "view"))))
+        _ => fail invalid("Unknown thing operation")
+    }
+}
+
+priv fn workspace_change(w: World, db: pi.store.Store, p: std.json.Value, id: str, method: str, args: std.json.Value,
+    mut writes: Vec<std.json.Value>) -> std.json.Value needs { std.sys.Random } fails { pi.core.Error }
+{
+    let target = one("workspace", id)
+    match method {
+        "setName" => {
+            let name = check_name(args)?
+            let values = pi.obj([("sort", .Str(std.text.ascii_lower_str(name))), ("name", .Str(name))])
+            writes.push(patch("workspaces", target, values))
+        }
+        "setOpensWith" => {
+            let pick = pi.field(args, "opensWith")
+            let app = pi.text(pick, "kind") == "app"
+            let view = pi.text(pick, if app { "app" } else { "view" })
+            writes.push(patch("workspaces", target, pi.obj([("view", .Str(view)), ("opensApp", .Bool(app))])))
+        }
+        "setShowsThings" => writes.push(patch("workspaces", target, pi.obj([("showsThings", pi.field(args, "shown"))])))
+        "renameThing" | "moveThing" | "removeThing" | "setView" | "hideThing" => thing_change(w, db, p, id, method, args, mut writes)?
+        "archiveWorkspace" | "removeWorkspace" | "moveWorkspace" => return child_change(w, db, p, id, method, args, mut writes)?
+        "setRole" | "unsetRole" | "setPrivate" | "setRoleExtra" | "takeBack" | "makeGroup" | "removeGroup" =>
+            return share(w, db, p, id, method, args, mut writes)?
+        _ => fail pi.host.error("unavailable", "No provider for $method")
+    }
+    .Null
+}
+
+priv fn mark(w: World, db: pi.store.Store, p: std.json.Value, args: std.json.Value, mut writes: Vec<std.json.Value>) fails { pi.core.Error } {
+    let place = pi.text(args, "workspace")
+    let row = pi.text(args, "row")
+    if w.role(db, p, place)? == 0 || row.is_empty() { fail denied() }
+    let item = w.place(db, row)?
+    if item.is_null() {
+        if w.answer(db, p, place, row)?.rank == 0 { fail denied() }
+    } else if !live(item) || w.role(db, p, row)? == 0 || (place != row && place != pi.text(item, "parent")) { fail denied() }
+    let name = pi.text(args, "mark")
+    let key = pi.obj([("person", pi.field(p, "person")), ("row", .Str(row)), ("mark", .Str(name.clone()))])
+    let value = pi.field(args, "value")
+    match name {
+        "pi.coding.pinned" => { if value.as_bool().is_none() { fail invalid("Expected a boolean pin") } }
+        "pi.sessions.read-at" => {
+            let .Some(stamp) = value.as_u64() else { fail invalid("Expected a read time") }
+            if stamp > pi.store.MAX { fail invalid("Invalid read time") }
+            if stamp <= pi.count(at(w, db, "marks", key)?, "value") { return }
+        }
+        _ => fail invalid("Unknown mark $name")
+    }
+    if value.as_bool() == .Some(false) { writes.push(drop("marks", key)) }
+    else { writes.push(put("marks", pi.extend(move key, [("value", value)]))) }
+}
+
+/// Resolve a method again at the writer, including permissions changed since the request arrived.
+pub fn World.authorize(w: World, db: pi.store.Store, ctx: pi.host.Context, method: str, args: std.json.Value)
+    fails { pi.core.Error }
+{
+    let .Allow { ticks, .. } = w.decide(db, ctx)? else { fail denied() }
+    let c = if w.knows(ctx.name) { thing_contract(ctx.name)? } else { contract(ctx.name)? }
+    if !c.bind(ticks)?.methods.contains(method) { fail denied() }
+    let .Some(i) = c.find(method) else { fail invalid("Unknown method") }
+    if !c.members[i].accepts(args) { fail invalid("Invalid arguments to $method") }
+}
+
+pub fn World.invoke(w: World, mut db: pi.store.Store, ctx: pi.host.Context, method: str, args: std.json.Value)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    w.authorize(db, ctx, method, args)?
+    let p = ctx.principal
+    let params = ctx.params
+    let seq = db.meta.seq
+    let writes = Vec.new<std.json.Value>()
+    let result = std.json.Value.Null
+    match ctx.name {
+        "pi.things.workspace" => {
+            let named = pi.text(params, "workspace")
+            let id = if named.is_empty() { w.root.clone() } else { named.clone() }
+            if method == "makeThing" || method == "makeWorkspace" { return w.make(mut db, p, id, args, method == "makeWorkspace")? }
+            result = workspace_change(w, db, p, id, method, args, mut writes)?
+            writes.push(touch(id, w.now))
+        }
+        "pi.things.person" => writes.push(patch("persons", params.clone(), one("name", check_name(args)?)))
+        "pi.things.all-people" => manage_person(w, db, p, method, args, mut writes)?
+        "pi.things.group" => change_group(w, db, p, pi.text(params, "group"), method, args, mut writes)?
+        "pi.things.my-marks" => mark(w, db, p, args, mut writes)?
+        "pi.things.archived-list" => return .Null
+        name if w.knows(name) => result = change_setting(w, db, name, pi.text(params, "thing"), method, args, mut writes)?
+        _ => fail pi.host.error("unavailable", "No provider for $method")
+    }
+    if !writes.is_empty() { let _ = db.commit(writes, seq)? }
+    result
+}

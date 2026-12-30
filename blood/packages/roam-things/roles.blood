@@ -1,0 +1,154 @@
+// Walk toward Pi. Own None blocks nearer groups. An Admin row always wins, including above a private boundary.
+namespace pi.things
+
+pub const VIEWER: u64 = 1
+pub const PARTICIPANT: u64 = 2
+pub const EDITOR: u64 = 3
+pub const ADMIN: u64 = 4
+
+pub fn rank(name: str) -> u64 {
+    match name {
+        "admin" => ADMIN
+        "editor" => EDITOR
+        "participant" => PARTICIPANT
+        "viewer" => VIEWER
+        _ => 0
+    }
+}
+
+pub fn rung(value: u64) -> str {
+    match value {
+        4 => "admin"
+        3 => "editor"
+        2 => "participant"
+        1 => "viewer"
+        _ => "none"
+    }
+}
+
+priv fn denied() -> pi.core.Error { pi.host.error("forbidden", "denied") }
+
+priv fn audience(p: std.json.Value) -> str { if pi.text(p, "kind") == "person" { "people" } else { "agents" } }
+
+priv fn includes(rule: std.json.Value, audience: str) -> bool {
+    let whom = pi.text(rule, "for")
+    whom == "all" || whom == audience
+}
+
+priv fn known(w: World, db: pi.store.Store, p: std.json.Value) -> bool fails { pi.core.Error } {
+    if key(party(p)).is_empty() { return false }
+    match pi.text(p, "kind") {
+        "person" => !w.person(db, pi.text(p, "person"))?.is_null()
+        "agent" => {
+            let workspace = w.place(db, pi.text(p, "session"))?
+            live(workspace) && pi.text(workspace, "kind") == SESSION
+        }
+        _ => false
+    }
+}
+
+priv fn owner(w: World, db: pi.store.Store, p: std.json.Value) -> bool fails { pi.core.Error } {
+    pi.text(p, "kind") == "person" && pi.count(w.person(db, pi.text(p, "person"))?, "owner") == 1
+}
+
+priv fn memberships(w: World, db: pi.store.Store, p: std.json.Value) -> Vec<str> fails { pi.core.Error } {
+    let groups = Vec.new<str>()
+    if pi.text(p, "kind") == "person" {
+        for row in by(w, db, "group-members", "person", pi.text(p, "person"))? {
+            let g = "group/${pi.text(row, "group")}"
+            if !groups.contains(g) { groups.push(g) }
+        }
+    }
+    groups
+}
+
+priv struct Walk {
+    who: str,
+    groups: Vec<str>,
+    ended: Set<str> = Set.new<str>(),
+    blocked: bool = false,
+    own: Option<u64> = .None,
+    best: u64 = 0,
+    admin: bool = false,
+    denied_on_thing: bool = false,
+}
+
+priv fn level(w: World, db: pi.store.Store, id: str, k: str) -> Option<u64> fails { pi.core.Error } {
+    let key = assignment(id, k)
+    let e = at(w, db, "elevations", key)?
+    if live(e) && pi.count(e, "until") > w.now { return .Some(ADMIN) }
+    let row = at(w, db, "roles", key)?
+    if live(row) { .Some(rank(pi.text(row, "role"))) } else { .None }
+}
+
+priv fn step(w: World, db: pi.store.Store, mut path: Walk, id: str, thing: bool) fails { pi.core.Error } {
+    let own = level(w, db, id, path.who)?
+    if own == .Some(ADMIN) { path.admin = true; return }
+    if !path.blocked && path.own.is_none() { path.own = own }
+    let highest = 0u64
+    let none = false
+    for k in path.groups {
+        let .Some(r) = level(w, db, id, k)? else { continue }
+        if r == ADMIN { path.admin = true; return }
+        if path.ended.contains(k) { continue }
+        if r == 0 { path.ended.insert(k.clone()); none = true }
+        highest = pi.max(highest, r)
+    }
+    if thing { path.denied_on_thing = own == .Some(0) || (own.is_none() && highest == 0 && none) }
+    if !path.blocked && path.best == 0 && path.own.is_none() { path.best = highest }
+}
+
+priv fn path_ids(line: std.json.Value) -> Vec<str> {
+    let ids = pi.text(line, "pathText").split("/")
+    ids.retain(|v: str| -> bool { !v.is_empty() })
+    ids
+}
+
+priv fn walk(w: World, db: pi.store.Store, p: std.json.Value, line: std.json.Value, thing: str = "")
+    -> (u64, bool) fails { pi.core.Error }
+{
+    if !live(line) || !known(w, db, p)? { return (0, true) }
+    let path = Walk { who: key(p), groups: memberships(w, db, p)? }
+    if !thing.is_empty() { step(w, db, mut path, thing, true)? }
+    let ids = path_ids(line)
+    let i = ids.len()
+    while i > 0 {
+        if path.admin { return (ADMIN, false) }
+        i -= 1
+        let row = w.place(db, ids[i])?
+        if !live(row) { return (0, true) }
+        step(w, db, mut path, ids[i], false)?
+        if pi.flag(row, "private") { path.blocked = true }
+    }
+    if path.admin { return (ADMIN, false) }
+    if path.denied_on_thing || path.own == .Some(0) { return (0, path.denied_on_thing) }
+    (pi.max(path.best, path.own ?? 0), false)
+}
+
+pub fn World.role(w: World, db: pi.store.Store, p: std.json.Value, id: str) -> u64 fails { pi.core.Error } {
+    let (r, _) = walk(w, db, p, w.place(db, id)?)?
+    r
+}
+
+priv fn may_make(def: std.json.Value, who: str, power: u64) -> bool {
+    let rule = pi.field(def, "make")
+    let min = rank(pi.text(pi.field(rule, "atLeast"), who))
+    min != 0 && power >= min && includes(rule, who)
+}
+
+priv fn offers(w: World, db: pi.store.Store, p: std.json.Value, row: std.json.Value, power: u64) -> Vec<str> fails { pi.core.Error } {
+    let leaf = pi.flag(pi.field(w.kinds, pi.text(row, "kind")), "leaf")
+    let choices = Vec.new<str>()
+    let here = pi.text(row, "workspace")
+    let who = audience(p)
+    let overrides = Set.new<str>()
+    for item in by(w, db, "places", "workspace", here)? { overrides.insert(pi.text(item, "kind")) }
+    for name in pi.keys(w.kinds) {
+        let def = pi.field(w.kinds, name)
+        if leaf && pi.flag(def, "workspace") { continue }
+        if pi.flag(def, "override") && overrides.contains(name) { continue }
+        if may_make(def, who, power) { choices.push(name.clone()) }
+    }
+    choices.sort()
+    choices
+}

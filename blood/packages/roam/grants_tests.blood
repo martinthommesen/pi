@@ -1,0 +1,41 @@
+namespace pi.roam
+
+priv fn hold(mut s: Server, who: str, place: str = "") -> u64 fails { pi.core.Error } {
+    s.host.hold(pi.host.Request {
+        name: pi.things.WORKSPACE, principal: person(who, "untrusted display name"), params: pi.obj([("workspace", .Str(place.clone()))]),
+    })?
+}
+
+priv fn grant(role: str) -> pi.host.Value {
+    pi.host.Value { json: pi.obj([("party", pi.things.person("guest")), ("role", .Str(role.clone()))]) }
+}
+
+test "role changes rebind existing views and revoke a queued write in the same batch" {
+    provide { std.sys.Host } {
+        let s = open()?
+        defer Server.close(move s)
+        s.world.enroll(mut s.db, "guest", "Ada")?
+        let admin = hold(mut s, "local")?
+        let guest = hold(mut s, "guest")?
+        s.drive(10)?
+        assert s.host.status(admin) is .Live
+        assert s.host.status(guest) is .Failed { cause: .Denied, .. }
+        let edit = s.host.call(admin, "setRole", grant("editor"))?
+        s.drive(11)?
+        assert s.host.result(edit) is .Some(.Ok(_))
+        assert s.host.snapshot(guest)?.binding.methods.contains("setName")
+        let deny = s.host.call(admin, "setRole", grant("none"))?
+        let attempt = s.host.call(guest, "setName", pi.host.Value { json: pi.obj([("name", .Str("Too late"))]) })?
+        s.drive(12)?
+        assert s.host.result(deny) is .Some(.Ok(_))
+        assert s.host.result(attempt) is .Some(.Err(_))
+        assert s.host.status(guest) is .Failed { cause: .Denied, .. }
+        assert pi.text(pi.field(s.host.snapshot(admin)?.state, "info"), "name") == "Root"
+        let view = s.host.call(admin, "setRole", grant("viewer"))?
+        s.drive(13)?
+        assert s.host.result(view) is .Some(.Ok(_))
+        assert !s.host.snapshot(guest)?.binding.methods.contains("setName")
+        s.host.release(admin)
+        s.host.release(guest)
+    }
+}

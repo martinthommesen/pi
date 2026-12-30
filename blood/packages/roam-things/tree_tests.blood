@@ -1,0 +1,61 @@
+namespace pi.things
+
+priv fn ctx(user: str, place: str) -> pi.host.Context {
+    pi.host.Context { name: WORKSPACE, params: one("workspace", place), principal: person(user), identity: "" }
+}
+
+priv fn assign(p: std.json.Value, role: str) -> std.json.Value {
+    pi.obj([("party", p.clone()), ("role", .Str(role.clone()))])
+}
+
+test "archiving and moving whole subtrees keeps descendants private until restored and prevents cycles" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = open(mut db, 100)?
+        let p = project(w, mut db)?
+        let s = session(w, mut db, p)?
+        let other = project(w, mut db)?
+        let home = ctx(w.owner, "")
+        let move_args = pi.obj([("workspace", .Str(p.clone())), ("to", .Str(s.clone()))])
+        assert (try w.invoke(mut db, home, "moveWorkspace", move_args)).is_err()
+        let mark = pi.obj([("workspace", .Str(p.clone())), ("archived", .Bool(true))])
+        let _ = w.invoke(mut db, home, "archiveWorkspace", mark)?
+        assert w.role(db, person(w.owner), s)? == 0
+        assert w.decide(db, ctx(w.owner, s))? is .Deny(_)
+        let _ = w.invoke(mut db, home, "archiveWorkspace", pi.extend(mark, [("archived", .Bool(false))]))?
+        assert w.role(db, person(w.owner), s)? == ADMIN
+        let moved = w.invoke(mut db, home, "moveWorkspace", pi.extend(move_args, [("to", .Str(other.clone()))]))?
+        assert pi.count(moved, "roles") == 0
+        assert pi.text(w.place(db, s)?, "pathText") == "${w.root}/$other/$p/$s/"
+        let agent = w.fixed(db, s, AGENT)?
+        assert (try w.invoke(mut db, ctx(w.owner, s), "removeThing", one("thing", agent))).is_err()
+        let _ = w.invoke(mut db, ctx(w.owner, other), "removeWorkspace", one("workspace", p))?
+        assert w.place(db, s)?.is_null() && w.thing(db, agent)?.is_null()
+        assert w.input(db, agent)?.is_null()
+    }
+}
+
+test "grant and withdraw a single thing through an inert parent and protect the machine owner's row" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = open(mut db, 60)?
+        let p = project(w, mut db)?
+        let admin = ctx(w.owner, p)
+        w.enroll(mut db, "guest", "Leo")?
+        let guest = person("guest")
+        let make = pi.obj([("kind", .Str(MARKDOWN)), ("input", one("markdown", "Body")), ("name", .Str("Doc"))])
+        let id = pi.text(w.invoke(mut db, admin, "makeThing", make)?, "thing")
+        let args = pi.extend(assign(guest, "participant"), [("thing", .Str(id.clone()))])
+        let _ = w.invoke(mut db, admin, "setRole", args)?
+        assert w.role(db, guest, p)? == 0
+        assert w.decide(db, ctx("guest", ""))? is .Allow { .. }
+        assert w.answer(db, guest, p, id)?.ticks.contains("write")
+        assert (try w.invoke(mut db, ctx("guest", p), "renameThing", pi.extend(one("thing", id), [("name", .Str("Changed"))]))).is_err()
+        let _ = w.invoke(mut db, admin, "unsetRole", pi.without(args, ["role"]))?
+        assert w.decide(db, ctx("guest", ""))? is .Deny(_)
+        assert w.answer(db, guest, p, id)?.ticks.is_empty()
+        assert (try w.invoke(mut db, ctx(w.owner, ""), "setRole", assign(person(w.owner), "none"))).is_err()
+    }
+}
