@@ -1,0 +1,86 @@
+// State transitions for the pi.mcp.server thing kind (no OAuth or live connection in this increment).
+namespace pi.roammcp
+
+priv fn invalid(message: str) -> pi.core.Error { pi.core.Error { code: "invalid/args", message: message.clone() } }
+priv fn unavailable(message: str) -> pi.core.Error { pi.core.Error { code: "unavailable", message: message.clone() } }
+
+pub fn server_initial(input: std.json.Value) -> std.json.Value {
+    let transport = if pi.has(input, "transport") { pi.field(input, "transport") } else { .Null }
+    pi.obj([
+        ("transport", transport),
+        ("alias", .Str("")),
+        ("status", pi.obj([("kind", .Str("connecting")), ("problem", .Null)])),
+        ("tools", pi.array([])),
+        ("inputSchemas", pi.obj([])),
+        ("signedIn", .Bool(false)),
+        ("instructions", .Str("")),
+        ("outputSchemas", pi.obj([])),
+        ("source", .Null),
+        ("sourceName", .Str(pi.text(input, "source"))),
+    ])
+}
+
+pub fn server_state(input: std.json.Value) -> std.json.Value {
+    if pi.has(input, "status") { return input.clone() }
+    server_initial(input)
+}
+
+pub fn server_view(input: std.json.Value) -> std.json.Value {
+    pi.without(server_state(input), ["sourceName"])
+}
+
+pub fn same_transport(a: std.json.Value, b: std.json.Value) -> bool {
+    if pi.text(a, "kind") != pi.text(b, "kind") { return false }
+    if pi.text(a, "kind") == "http" { return pi.text(a, "url") == pi.text(b, "url") }
+    if pi.text(a, "command") != pi.text(b, "command") || pi.text(a, "folder") != pi.text(b, "folder") { return false }
+    let left = pi.string_list(pi.field(a, "args"))
+    let right = pi.string_list(pi.field(b, "args"))
+    if left.len() != right.len() { return false }
+    for i in 0..left.len() {
+        if left[i] != right[i] { return false }
+    }
+    true
+}
+
+pub fn server_change(input: std.json.Value, method: str, args: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    let state = server_state(input)
+    let result: std.json.Value = .Null
+    match method {
+        "setTransport" => {
+            let transport = pi.field(args, "transport")
+            if !same_transport(pi.field(state, "transport"), transport) {
+                state = pi.extend(state, [
+                    ("transport", transport),
+                    ("status", pi.obj([("kind", .Str("connecting")), ("problem", .Null)])),
+                    ("tools", pi.array([])),
+                    ("inputSchemas", pi.obj([])),
+                    ("signedIn", .Bool(false)),
+                    ("instructions", .Str("")),
+                    ("outputSchemas", pi.obj([])),
+                    ("source", .Null),
+                ])
+            }
+        }
+        "setAlias" => state = pi.extend(state, [("alias", .Str(pi.text(args, "alias")))])
+        "reconnect" => state = pi.extend(state, [("status", pi.obj([("kind", .Str("connecting")), ("problem", .Null)]))])
+        "signOut" => state = pi.extend(state, [("signedIn", .Bool(false))])
+        "startSignIn" | "signIn" => fail unavailable("mcp: OAuth sign-in is not available in this increment")
+        "call" => fail unavailable("mcp: server calls run through the worker's pi.mcp connection, not the thing method")
+        _ => fail invalid("Unknown MCP server method $method")
+    }
+    pi.obj([("state", state), ("result", result)])
+}
+
+test "server state initializes from make input and changing transport clears connection state" {
+    let input = pi.obj([("transport", pi.obj([("kind", .Str("http")), ("url", .Str("https://example.test/mcp"))]))])
+    let state = server_view(input)
+    assert pi.text(pi.field(state, "status"), "kind") == "connecting"
+    assert pi.text(pi.field(state, "transport"), "url") == "https://example.test/mcp"
+    let changed = server_change(input, "setAlias", pi.obj([("alias", .Str("docs"))]))?
+    assert pi.text(pi.field(changed, "state"), "alias") == "docs"
+    let moved = server_change(pi.field(changed, "state"), "setTransport", pi.obj([("transport", pi.obj([("kind", .Str("stdio")), ("command", .Str("python3")), ("args", pi.strings(["server.py"]))]))]))?
+    let next = pi.field(moved, "state")
+    assert pi.text(pi.field(next, "transport"), "command") == "python3"
+    assert pi.text(pi.field(next, "status"), "kind") == "connecting"
+    assert (try server_change(next, "startSignIn", pi.obj([("method", .Str("oauth"))]))).is_err()
+}
