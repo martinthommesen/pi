@@ -1,23 +1,6 @@
 namespace pi.roamd
 
-priv fn valid_name(name: str) -> bool {
-    if name.is_empty() || name.len > 32 { return false }
-    for i in 0..name.len {
-        let ch = name.byte(i)
-        if std.text.is_ascii_digit(ch) || (ch >= 97 && ch <= 122) { continue }
-        if i == 0 || (ch != 45 && ch != 95) { return false }
-    }
-    true
-}
-
-priv fn dirs(name: str, dir: str) -> std.json.Value needs { std.sys.Env, std.sys.Fs } fails { pi.core.Error, std.sys.IoError } {
-    if !valid_name(name) { fail invalid("Invalid Pi name") }
-    let paths = pi.env.paths(name)
-    if !dir.is_empty() {
-        let root = pi.env.resolve(std.sys.Fs.resolve(".")?, dir)?
-        paths.server = pi.env.Folders { config: root.clone(), data: root.clone(), state: root.clone(), cache: pi.env.join(root, "cache") }
-        paths.plugins = [pi.env.join(root, "plugins")]
-    }
+priv fn dirs(paths: pi.env.Paths) -> std.json.Value {
     let p = paths.server
     pi.obj([
         ("config", .Str(p.config.clone())), ("plugins", pi.strings(paths.plugins)),
@@ -37,16 +20,4 @@ priv fn paths(value: std.json.Value, json: bool) needs { std.sys.Stdio } fails {
             for dir in pi.string_list(field) { std.sys.Stdio.write_out("$label  $dir\n")? }
         } else { std.sys.Stdio.write_out("$label  ${pi.text(value, name)}\n")? }
     }
-}
-
-// Keep the native store apart from installations using Node's storage backend.
-priv fn database(dirs: std.json.Value) -> str needs { std.sys.Fs, std.os.Libc } fails { pi.core.Error, std.sys.IoError } {
-    let root = pi.env.join(pi.text(dirs, "data"), "blood")
-    pi.env.mkdirs(root)?
-    if !(std.os.target() is .Windows) {
-        let .Ok(fd) = try std.os.DirFd.open_dir_nofollow(root) else { fail invalid("Cannot open $root as a private directory") }
-        defer std.os.DirFd.close_quiet(move fd)
-        if (try std.os.fchmod(fd.borrow_dir().raw_fd(), 0o700u32)).is_err() { fail invalid("Cannot make $root private") }
-    }
-    pi.env.join(root, "store.sqlite")
 }

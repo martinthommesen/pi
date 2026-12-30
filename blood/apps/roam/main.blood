@@ -64,17 +64,15 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env
         }
     }
     if named.is_empty() { named = "default" }
-    let folders = dirs(named, dir)?
+    let folders = pi.roam.directories(named, dir)?
     if !public_host.is_empty() && (!http || command != "server") { fail invalid("Use --public-host with server --http") }
     if command.is_empty() { usage()?; return 0 }
-    if command == "paths" && !stdio { paths(folders, json)?; return 0 }
+    if command == "paths" && !stdio { paths(dirs(folders), json)?; return 0 }
     if command != "server" || !stdio || json { fail invalid("Use server --stdio [--http [--port N]] or paths [--json]") }
-    let file = database(folders)?
-    let app = pi.roam.open(file, pi.env.join(pi.env.parent(file), "scratch"))?
+    if agent_dir.is_empty() { agent_dir = pi.env.join(folders.server.config, "agent") }
+    let app = pi.roam.open_local(folders.server.data, agent_dir)?
     defer pi.roam.Server.close(move app)
     if !public_host.is_empty() { app.world.allow_host(public_host)? }
-    if agent_dir.is_empty() { agent_dir = pi.env.join(pi.text(folders, "config"), "agent") }
-    app.start(pi.env.join(pi.env.parent(file), "sessions"), agent_dir)?
     serve(mut app, http, port)?
     0
 }

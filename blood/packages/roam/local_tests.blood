@@ -1,0 +1,29 @@
+// A failed open must not leave the data directory locked until process exit.
+namespace pi.roam
+
+test "a failed store open releases its writer lock and other Pis remain independent" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let root = pi.env.join(std.sys.temp_dir(), "pi-writer-${pi.uuid()?}")
+        std.sys.Fs.create_dir(root)?
+        defer { let _ = try std.os.remove_all(root) }
+        let path = pi.env.join(root, "store.sqlite")
+        std.sys.Fs.create_dir(path)?
+        let refused = try {
+            let wrong = open(path)?
+            wrong.close()
+            false
+        } catch { e => e.code != "busy" }
+        assert refused
+        std.sys.Fs.remove_tree(path)?
+        let server = open(path)?
+        defer Server.close(move server)
+        let other = open(pi.env.join(root, "other.sqlite"))?
+        defer Server.close(move other)
+        let busy = try {
+            let duplicate = open(path)?
+            duplicate.close()
+            false
+        } catch { e => e.code == "busy" }
+        assert busy
+    }
+}

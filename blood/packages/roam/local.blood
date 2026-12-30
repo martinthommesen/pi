@@ -1,0 +1,47 @@
+// The server and desktop share one layout, owner and store lifecycle for a local Pi.
+namespace pi.roam
+
+pub fn valid_pi_name(name: str) -> bool {
+    if name.is_empty() || name.len > 32 { return false }
+    for i in 0..name.len {
+        let ch = name.byte(i)
+        if std.text.is_ascii_digit(ch) || (ch >= 97 && ch <= 122) { continue }
+        if i == 0 || (ch != 45 && ch != 95) { return false }
+    }
+    true
+}
+
+/// Resolve a named Pi or an explicit data directory without creating anything.
+pub fn directories(name: str, dir: str) -> pi.env.Paths
+    needs { std.sys.Fs, std.sys.Env } fails { pi.core.Error, std.sys.IoError }
+{
+    if !valid_pi_name(name) { fail pi.host.error("invalid/args", "Invalid Pi name") }
+    let paths = pi.env.paths(name)
+    if !dir.is_empty() {
+        let root = pi.env.resolve(std.sys.Fs.resolve(".")?, dir)?
+        paths.server = pi.env.Folders { config: root.clone(), data: root.clone(), state: root.clone(), cache: pi.env.join(root, "cache") }
+        paths.plugins = [pi.env.join(root, "plugins")]
+    }
+    paths
+}
+
+/// Keep Blood's private store separate from the reference implementation's databases.
+pub fn open_local(dir: str, agent_dir: str) -> Server
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Net, std.os.Libc, pty.PtySys }
+    fails { pi.core.Error }
+{
+    if dir.is_empty() { fail pi.host.error("invalid/args", "No Pi data directory was named") }
+    let root = pi.env.join(dir, "blood")
+    pi.env.mkdirs(root) catch { _ => fail pi.host.error("io", "Cannot create $root") }
+    if !(std.os.target() is .Windows) {
+        let .Ok(fd) = try std.os.DirFd.open_dir_nofollow(root) else { fail pi.host.error("io", "Cannot open $root as a private directory") }
+        defer std.os.DirFd.close_quiet(move fd)
+        if (try std.os.fchmod(fd.borrow_dir().raw_fd(), 0o700u32)).is_err() { fail pi.host.error("io", "Cannot make $root private") }
+    }
+    let server = open(pi.env.join(root, "store.sqlite"), pi.env.join(root, "scratch"))?
+    let agent = if agent_dir.is_empty() { pi.env.join(dir, "agent") } else { agent_dir.clone() }
+    server.start(pi.env.join(root, "sessions"), agent) catch {
+        e => { server.close(); fail e }
+    }
+    server
+}

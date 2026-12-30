@@ -2,6 +2,7 @@
 namespace pi.roam
 
 pub linear struct Server {
+    priv writer: Option<std.sys.Fs.Lock> = .None,
     host: pi.host.Host,
     world: pi.things.World,
     priv pool: pi.worker.Pool,
@@ -41,6 +42,24 @@ priv fn revocations(p: std.json.Value) -> Vec<std.json.Value> {
 }
 
 pub fn open(path: str = ":memory:", scratch: str = "") -> Server needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error } {
+    if path == ":memory:" { return open_store(path, scratch)? }
+    // The desktop and daemon both cache Chord state across commits. Exclude a second
+    // writer for the entire lifetime, including startup migrations and shutdown.
+    let lock = std.sys.Fs.try_lock_path(path) catch {
+        e => fail pi.host.error("io", "Cannot lock the Pi's store: ${e.kind.message()}")
+    }
+    let .Some(writer) = move lock else {
+        fail pi.host.error("busy", "This Pi is already open in another window or process")
+    }
+    let server = open_store(path, scratch) catch {
+        e => { writer.release(); fail e }
+    }
+    let old = std.mem.replace(mut server.writer, .Some(move writer))
+    if move old is .Some(lock) { lock.release() }
+    server
+}
+
+priv fn open_store(path: str, scratch: str) -> Server needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error } {
     let addr = pi.contract.host_kind("server")?.address(pi.obj([]))?
     let incarnation = pi.uuid()?
     let preferences = pi.preferences.builtins()?
@@ -101,12 +120,13 @@ priv fn load(mut host: pi.host.Host, mut db: pi.store.Store) -> pi.things.World
 }
 
 pub fn Server.close(move s: Server) needs { std.sys.Fs, std.sys.Net, std.sys.Process, pty.PtySys, std.os.Libc } {
-    let Server { host, db, pool, messages, terminals, .. } = move s
+    let Server { host, db, pool, messages, terminals, writer, .. } = move s
     terminals.close()
     messages.close()
     host.close()
     pool.close()
     db.close()
+    if move writer is .Some(lock) { lock.release() }
 }
 
 /// Accept a local client. The transport and the client never supply the principal on the wire.
