@@ -67,28 +67,30 @@ priv struct Walk {
     groups: Vec<str>,
     ended: Set<str> = Set.new<str>(),
     blocked: bool = false,
+    ordinary: bool = false,
     own: Option<u64> = .None,
     best: u64 = 0,
     admin: bool = false,
     denied_on_thing: bool = false,
 }
 
-priv fn level(w: World, db: pi.store.Store, id: str, k: str) -> Option<u64> fails { pi.core.Error } {
+priv fn level(w: World, db: pi.store.Store, id: str, k: str, ordinary: bool = false) -> Option<u64> fails { pi.core.Error } {
     let key = assignment(id, k)
     let e = at(w, db, "elevations", key)?
-    if live(e) && pi.count(e, "until") > w.now { return .Some(ADMIN) }
+    if live(e) && (pi.count(e, "until") == 0 || pi.count(e, "until") > w.now) { return .Some(ADMIN) }
     let row = at(w, db, "roles", key)?
+    if ordinary && pi.text(row, "sourceKey") == "system/owner" { return .None }
     if live(row) { .Some(rank(pi.text(row, "role"))) } else { .None }
 }
 
 priv fn step(w: World, db: pi.store.Store, mut path: Walk, id: str, thing: bool) fails { pi.core.Error } {
-    let own = level(w, db, id, path.who)?
+    let own = level(w, db, id, path.who, path.ordinary)?
     if own == .Some(ADMIN) { path.admin = true; return }
     if !path.blocked && path.own.is_none() { path.own = own }
     let highest = 0u64
     let none = false
     for k in path.groups {
-        let .Some(r) = level(w, db, id, k)? else { continue }
+        let .Some(r) = level(w, db, id, k, path.ordinary)? else { continue }
         if r == ADMIN { path.admin = true; return }
         if path.ended.contains(k) { continue }
         if r == 0 { path.ended.insert(k.clone()); none = true }
@@ -104,11 +106,11 @@ priv fn path_ids(line: std.json.Value) -> Vec<str> {
     ids
 }
 
-priv fn walk(w: World, db: pi.store.Store, p: std.json.Value, line: std.json.Value, thing: str = "")
+priv fn walk(w: World, db: pi.store.Store, p: std.json.Value, line: std.json.Value, thing: str = "", ordinary: bool = false)
     -> (u64, bool) fails { pi.core.Error }
 {
     if !live(line) || !known(w, db, p)? { return (0, true) }
-    let path = Walk { who: key(p), groups: memberships(w, db, p)? }
+    let path = Walk { who: key(p), ordinary, groups: memberships(w, db, p)? }
     if !thing.is_empty() { step(w, db, mut path, thing, true)? }
     let ids = path_ids(line)
     let i = ids.len()

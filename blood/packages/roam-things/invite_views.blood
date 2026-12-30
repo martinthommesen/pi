@@ -91,6 +91,9 @@ priv fn revoke(w: World, db: pi.store.Store, p: std.json.Value, place: str, args
 /// Earliest instant a new projection will be needed without a database write.
 pub fn World.next_expiry(w: World, db: pi.store.Store) -> u64 fails { pi.core.Error } {
     let next = pi.store.MAX
+    for request in by(w, db, "requests")? {
+        if pi.field(request, "outcome").is_null() { next = pi.min(next, pi.count(request, "expiresAt")) }
+    }
     for link in by(w, db, "invites")? {
         if open_link(w, link) { next = pi.min(next, pi.count(link, "expiresAt")) }
     }

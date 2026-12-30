@@ -1,0 +1,161 @@
+namespace pi.things
+
+priv fn path_label(w: World, db: pi.store.Store, p: std.json.Value, id: str) -> str fails { pi.core.Error } {
+    if w.role(db, p, id)? == 0 { return "Workspace" }
+    let names = Vec.new<str>()
+    for here in path_ids(w.place(db, id)?) {
+        if w.role(db, p, here)? > 0 { names.push(pi.text(w.place(db, here)?, "name")) }
+    }
+    std.text.join(names, " › ")
+}
+
+priv fn description(row: std.json.Value) -> str {
+    let input = pi.field(row, "input")
+    let name = pi.text(row, "type")
+    if name == QUESTION { return pi.text(input, "question") }
+    if name == ELEVATION { return "Admin for an agent" }
+    if name == THING_REQUEST { return "Make ${pi.text(input, "kind")}" }
+    name
+}
+
+priv fn placement(w: World, db: pi.store.Store, p: std.json.Value, row: std.json.Value, here: std.json.Value)
+    -> std.json.Value fails { pi.core.Error }
+{
+    let by = pi.field(row, "by")
+    let session = pi.text(row, "session")
+    let asker = "Plugin"
+    let view = std.json.Value.Null
+    if pi.text(by, "kind") == "person" {
+        asker = pi.text(w.person(db, pi.text(by, "person"))?, "name", "Person")
+    } else if !session.is_empty() {
+        asker = "Agent"
+        let item = w.fixed(db, session, AGENT)?
+        if w.role(db, p, session)? > 0 && w.answer(db, p, session, item)?.ticks.contains("read") {
+            asker = "${pi.text(w.place(db, session)?, "name")}'s agent"
+            let origin = pi.field(row, "origin")
+            let c = pi.text(here, "conversation", pi.text(origin, "conversation"))
+            if !c.is_empty() {
+                let key = pi.obj([("request", pi.field(row, "request")), ("conversation", .Str(c.clone()))])
+                let card = at(w, db, "request-conversations", key)?
+                if card.is_null() && c == pi.text(origin, "conversation") { card = pi.merge(pick(row, ["entry", "ancestors"]), origin) }
+                if !card.is_null() {
+                    view = pi.extend(pick(card, ["entry", "ancestors", "toolCall"]), [("session", .Str(session.clone())), ("key", .Str(c))])
+                }
+            }
+        }
+    }
+    if !here.is_null() && (pi.text(view, "session") != pi.text(here, "session") || pi.text(view, "key") != pi.text(here, "conversation")
+        || !pi.has(view, "entry") || pi.text(view, "entry") != pi.text(here, "entry")) { fail denied() }
+    let result = one("asker", asker)
+    if !view.is_null() { result = pi.extend(result, [("conversation", view)]) }
+    result
+}
+
+priv fn project_request(w: World, db: pi.store.Store, p: std.json.Value, row: std.json.Value, member: std.json.Value,
+    here: std.json.Value = .Null) -> std.json.Value fails { pi.core.Error }
+{
+    let request = pi.text(row, "request")
+    if row.is_null() || member.is_null() || pi.text(member, "person") != pi.text(p, "person") { fail denied() }
+    let def = request_form(w, db, pi.text(row, "type"))?
+    let available = !def.is_null() && pi.count(row, "version") == 1 && pi.text(pi.field(row, "rule"), "kind") == "first"
+    let open = request_open(w, row)
+    let requester = pi.text(row, "byKey") == key(p)
+    let can = open && available && pi.flag(member, "eligible") && responding(w, db, p, row)?
+    let own = pi.field(member, "reply")
+    let total = pi.count(row, "removed")
+    let answers = Vec.new<std.json.Value>()
+    let declined = 0u64
+    for item in by(w, db, "request-addressees", "request", request)? {
+        if !pi.flag(item, "eligible") { continue }
+        total += 1
+        let reply = pi.field(item, "reply")
+        if pi.text(reply, "kind") == "decline" { declined += 1; continue }
+        if pi.text(reply, "kind") != "answer" { continue }
+        let id = pi.text(item, "person")
+        answers.push(pi.obj([
+            ("name", .Str(pi.text(w.person(db, id)?, "name", "Person"))), ("person", .Str(id)),
+            ("at", pi.field(item, "respondedAt")), ("answer", pi.field(reply, "value")),
+        ]))
+    }
+    let visible = requester || (pi.flag(member, "eligible") && (!open || pi.text(row, "tally") == "always"
+        || (pi.text(row, "tally") == "after-answer" && !own.is_null())))
+    let input = pi.field(row, "input")
+    let outcome = pi.field(row, "outcome")
+    if pi.text(row, "type") == ELEVATION {
+        let granted = pi.text(pi.field(outcome, "result"), "workspace")
+        if !granted.is_empty() && w.role(db, p, granted)? != ADMIN { visible = false }
+        let renewal = pi.field(input, "renewal")
+        let prior = pi.text(renewal, "workspace")
+        if !prior.is_empty() && w.role(db, p, prior)? != ADMIN { input = pi.obj([("renewal", pick(renewal, ["lasted"]))]) }
+    }
+    if !visible && !outcome.is_null() {
+        let summary = pick(outcome, ["request", "at", "kind"])
+        if pi.text(outcome, "kind") == "closed" { summary = pi.merge(summary, pick(outcome, ["why"])) }
+        outcome = summary
+    }
+    let value = pick(row, ["request", "type", "workspace", "why", "rule", "atLeast", "raisedAt", "expiresAt", "delivery"])
+    value = pi.merge(value, placement(w, db, p, row, here)?)
+    value = pi.merge(value, pick(def, ["title", "waiting"]))
+    value = pi.extend(value, [
+        ("available", .Bool(available)), ("input", input), ("description", .Str(description(row))),
+        ("place", .Str(path_label(w, db, p, pi.text(row, "workspace"))?)), ("outcome", outcome),
+        ("eligible", pi.number(total)), ("answered", pi.number(answers.len())), ("declined", pi.number(declined)),
+        ("youAnswered", .Bool(!own.is_null())), ("youDeclined", .Bool(pi.text(own, "kind") == "decline")),
+        ("canAnswer", .Bool(can)), ("canWithdraw", .Bool(requester && open)),
+    ])
+    if visible {
+        value = pi.extend(value, [("answers", pi.array(move answers))])
+        if pi.text(own, "kind") == "answer" { value = pi.extend(value, [("yourAnswer", pi.field(own, "value"))]) }
+    }
+    value
+}
+
+priv fn request_list(w: World, db: pi.store.Store, p: std.json.Value, method: str, args: std.json.Value)
+    -> std.json.Value fails { pi.core.Error }
+{
+    let all = by(w, db, "request-addressees", "person", pi.text(p, "person"))?
+    all.sort_by { a, b => pi.text(b, "request").cmp(pi.text(a, "request")) }
+    let rows = Vec.new<std.json.Value>()
+    let after = pi.text(args, "after")
+    let count = 0u64
+    for member in all {
+        let request = pi.text(member, "request")
+        if pi.flag(member, "closed") != pi.flag(args, "closed") || (!after.is_empty() && request.cmp(after) != .Less) { continue }
+        let row = at(w, db, "requests", one("request", request))?
+        if row.is_null() { continue }
+        if method != "page" {
+            if !request_open(w, row) || !pi.flag(member, "eligible") || !pi.field(member, "reply").is_null() { continue }
+            if request_form(w, db, pi.text(row, "type"))?.is_null() || !responding(w, db, p, row)? { continue }
+        }
+        if method == "count" { count += 1; continue }
+        if !rows.is_empty() && rows.len() >= pi.count(args, "limit") {
+            let next = pi.text(rows[rows.len() - 1], "request")
+            return pi.obj([("rows", pi.array(move rows)), ("next", .Str(next))])
+        }
+        rows.push(project_request(w, db, p, row, member)?)
+    }
+    if method == "count" { return pi.number(count) }
+    pi.obj([("rows", pi.array(move rows))])
+}
+
+priv fn session_status(row: std.json.Value) -> std.json.Value {
+    let status = pi.merge(receipt(row), pick(row, ["type", "raisedAt", "expiresAt"]))
+    if pi.count(row, "closedAt") != 0 { status = pi.merge(status, pick(row, ["closedAt"])) }
+    status
+}
+
+priv fn request_page(mut db: pi.store.Store, session: str, args: std.json.Value)
+    -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let closed = pi.flag(args, "closed")
+    let compare = if closed { "gt" } else { "eq" }
+    let condition = pi.obj([(compare, pi.array([.Str("closedAt"), pi.number(0)]))])
+    let query = pi.store.Query {
+        table: table("requests"), filter: pi.obj([("and", pi.array([test_eq("session", session), condition]))]),
+        desc: true, order: [if closed { "closedAt" } else { "request" }],
+    }
+    let result = db.page(query, pi.count(args, "limit"), pi.text(args, "after"))?
+    let rows = Vec.new<std.json.Value>()
+    for row in pi.items(pi.field(result, "items")) { rows.push(session_status(row)) }
+    pi.extend(pick(result, ["next"]), [("rows", pi.array(move rows))])
+}

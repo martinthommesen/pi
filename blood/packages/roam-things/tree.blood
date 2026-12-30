@@ -34,9 +34,16 @@ priv fn cut(w: World, db: pi.store.Store, row: std.json.Value, mut writes: Vec<s
         for group in by(w, db, "groups", "managedByKey", "workspace/$id")? {
             remove_group(mut writes, pi.text(group, "group"))
         }
-        for request in by(w, db, "requests", "workspace", id)? {
+        writes.push(drop("elevation-approvals", one("session", id)))
+        let requests = by(w, db, "requests", "workspace", id)?
+        for r in by(w, db, "requests", "session", id)? {
+            if pi.text(r, "workspace") != id { requests.push(r.clone()) }
+        }
+        for request in requests {
             let key = pi.text(request, "request")
             writes.push(clear("request-addressees", "request", key))
+            writes.push(clear("request-conversations", "request", key))
+            writes.push(clear("role-request-invocations", "request", key))
             writes.push(drop("requests", one("request", key)))
         }
         prune(mut writes, id)

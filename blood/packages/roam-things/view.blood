@@ -14,6 +14,9 @@ pub fn World.view_of(w: World, db: pi.store.Store, ctx: pi.host.Context) -> std.
             if pi.text(who, "kind") == "person" { who = pi.merge(move who, person_info(w.person(db, pi.text(p, "person"))?)) }
             pi.obj([("me", who)])
         }
+        name if name == REQUEST || name == SESSION_REQUESTS || name == SESSION_WRITES => pi.obj([])
+        name if name == INBOX => one("revision", "${db.meta.seq}")
+        name if name == ELEVATIONS => elevations(w, db, p, id)?
         "pi.things.workspace" => workspace_view(w, db, p, id)?
         "pi.things.things-list" | "pi.things.managed-things-list" => {
             let managed = ctx.name == "pi.things.managed-things-list"

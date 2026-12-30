@@ -32,6 +32,8 @@ import {
 	Me,
 	NO_KIND,
 	PI_WORKSPACE,
+	RequestInbox,
+	Request as RoamRequest,
 	sessionOf,
 	type ThingId,
 	ThingsList,
@@ -610,6 +612,61 @@ it("keeps invitation secrets out of shared snapshots and revokes a persisted lin
 			assert.equal(await home.inviteLink({ invite }, context), null);
 			all.release();
 			home.release();
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("settles a Pi question across a restart and returns a receipt on retry", { timeout: 30000 }, async () => {
+	const dir = mkdtempSync(join(tmpdir(), "roam-inbox-"));
+	const params = { workspace: PI_WORKSPACE };
+	const args = {
+		type: "pi.things.question",
+		input: { question: "Which file?", choices: ["a", "b"] },
+		why: "To open it",
+		key: "pick",
+	};
+	try {
+		let id = "";
+		await run(dir, async (client) => {
+			const home = withTicks(await client.get(Workspace, params, context), "request");
+			assert.ok(home);
+			const inbox = await client.get(RequestInbox, {}, context, { follow: "all" });
+			const before = inbox.revision.value;
+			const result = await home.raise(args, context);
+			id = result.request;
+			assert.equal(result.status, "open");
+			assert.notEqual(inbox.revision.value, before);
+			assert.equal(await inbox.count({}, context), 1);
+			const page = await inbox.actionablePage({ limit: 5 }, context);
+			assert.equal(page.rows[0]?.request, id);
+			assert.equal(page.rows[0]?.description, "Which file?");
+			assert.ok(page.rows[0]?.canAnswer);
+			home.release();
+			inbox.release();
+		});
+		await run(dir, async (client) => {
+			const inbox = await client.get(RequestInbox, {}, context, { follow: "all" });
+			const { rows } = await inbox.page({ limit: 5, closed: false }, context);
+			const request = rows[0]!.request;
+			assert.equal(request, id);
+			const sheet = withTicks(await client.get(RoamRequest, { request }, context), "view", "respond", "ask");
+			assert.ok(sheet);
+			assert.equal((await sheet.read({}, context)).canWithdraw, true);
+			await assert.rejects(sheet.answer({ answer: { text: "c" } }, context));
+			const final = await sheet.answer({ answer: { text: "b" } }, context);
+			assert.equal(final?.kind, "resolved");
+			assert.equal(await inbox.count({}, context), 0);
+			const closed = await inbox.page({ limit: 5, closed: true }, context);
+			assert.deepEqual(closed.rows[0]?.yourAnswer, { text: "b" });
+			assert.deepEqual(closed.rows[0]?.outcome, final);
+			const home = withTicks(await client.get(Workspace, params, context), "request");
+			assert.ok(home);
+			assert.deepEqual(await home.raise(args, context), { request, status: "resolved" });
+			home.release();
+			sheet.release();
+			inbox.release();
 		});
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

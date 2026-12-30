@@ -113,7 +113,7 @@ priv fn initial(mut s: Server, ctx: pi.host.Context) -> std.json.Value needs { s
     }
 }
 
-priv fn invoke(mut s: Server, request: pi.host.Invocation) -> pi.host.Value needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error } {
+priv fn invoke(mut s: Server, request: pi.host.Invocation) -> pi.host.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error } {
     let .Some(ctx) = s.objects.get_view(request.object) else { fail pi.host.error("released", "Object ended") }
     match ctx.name {
         name if name == pi.preferences.NAME => {

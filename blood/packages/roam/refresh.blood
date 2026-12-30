@@ -3,6 +3,7 @@ namespace pi.roam
 
 priv fn refresh(mut s: Server) needs { std.sys.Fs } fails { pi.core.Error } {
     let changed = s.db.meta.seq != s.published || s.world.now >= s.expires
+    if changed { s.world.expire(mut s.db)? }
     for pending in s.host.admissions(changed) {
         let ctx = pending.context
         if ctx.name == pi.preferences.NAME {

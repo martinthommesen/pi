@@ -1,0 +1,39 @@
+namespace pi.things
+
+priv fn elevate(w: World, db: pi.store.Store, p: std.json.Value, row: std.json.Value, answer: std.json.Value,
+    mut writes: Vec<std.json.Value>) fails { pi.core.Error }
+{
+    let place = pi.text(answer, "workspace")
+    let asked = pi.text(row, "workspace")
+    let session = pi.text(row, "session")
+    if place.is_empty() || !asker_at(w, db, session, place)? || !path_ids(w.place(db, place)?).contains(asked) { fail denied() }
+    if w.role(db, p, place)? != ADMIN { fail denied() }
+    let .Some(until) = pi.field(answer, "until").as_u64() else { fail invalid("Invalid elevation deadline") }
+    if until > pi.store.MAX || (until != 0 && until <= w.now) { fail invalid("An elevation ends in the future") }
+    let who = agent(session)
+    writes.push(put("elevations", pi.extend(assignment(place, key(who)), [
+        ("party", who), ("by", party(p)), ("grantedAt", pi.number(w.now)), ("until", pi.number(until)), ("request", pi.field(row, "request")),
+    ])))
+    if place != session { writes.push(patch("workspaces", one("workspace", session), pi.obj([("private", .Bool(true))]))) }
+    writes.push(put("elevation-approvals", pi.obj([
+        ("session", .Str(session)), ("request", pi.field(row, "request")), ("workspace", .Str(place)),
+        ("lasted", pi.number(if until == 0 { 0 } else { until - w.now })),
+    ])))
+}
+
+priv fn elevations(w: World, db: pi.store.Store, p: std.json.Value, session: str) -> std.json.Value fails { pi.core.Error } {
+    let rows = Vec.new<std.json.Value>()
+    for grant in by(w, db, "elevations", "partyKey", "agent/$session")? {
+        let until = pi.count(grant, "until")
+        if !live(grant) || (until != 0 && until <= w.now) { continue }
+        let id = pi.text(grant, "at")
+        let power = w.role(db, p, id)?
+        let name = if power == 0 { "" } else { pi.text(w.place(db, id)?, "name") }
+        let giver = pi.text(pi.field(grant, "by"), "person")
+        rows.push(pi.obj([
+            ("at", .Str(id)), ("by", .Str(pi.text(w.person(db, giver)?, "name"))), ("place", .Str(name)),
+            ("takeBack", .Bool(power == ADMIN)), ("until", pi.number(until)),
+        ]))
+    }
+    pi.obj([("elevations", list(move rows))])
+}

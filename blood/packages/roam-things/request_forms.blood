@@ -1,0 +1,102 @@
+// Pi's v1 request forms, including the input and answer fingerprints kept with a durable request.
+namespace pi.things
+
+priv const QUESTION: str = "pi.things.question"
+priv const ELEVATION: str = "pi.things.elevation"
+priv const THING_REQUEST: str = "pi.things.thing"
+priv const REQUEST: str = "pi.things.request"
+priv const INBOX: str = "pi.things.request-inbox"
+priv const SESSION_REQUESTS: str = "pi.things.session-requests"
+priv const SESSION_WRITES: str = "pi.things.session-request-writes"
+priv const ELEVATIONS: str = "pi.things.session-elevations"
+
+priv fn form(name: str) -> std.json.Value fails { pi.core.Error } {
+    let source = match name {
+        k if k == QUESTION => r#"{"name":"pi.things.question","version":1,"input":{"type":"object","properties":{"question":{"type":"string","minLength":1,"maxLength":4000,"description":"The question the person sees."},"choices":{"type":"array","items":{"type":"string","minLength":1,"maxLength":400},"minItems":2,"maxItems":10,"description":"The offered answers. Omit for a written reply."}},"required":["question"],"additionalProperties":false},"answer":{"type":"object","properties":{"text":{"type":"string","minLength":1,"maxLength":4000}},"required":["text"],"additionalProperties":false},"fingerprint":"f7b0a4f6c7ca4471:f1724e8ceaf0bceb","atLeast":"participant","lasts":604800000,"workerRaise":true,"tally":"always","waiting":"Waiting for an answer"}"#
+        k if k == ELEVATION => r#"{"name":"pi.things.elevation","version":1,"input":{"type":"object","properties":{"renewal":{"type":"object","properties":{"lasted":{"type":"integer","minimum":0},"workspace":{"type":"string"}},"required":["lasted"],"additionalProperties":false}},"additionalProperties":false},"answer":{"type":"object","properties":{"workspace":{"type":"string"},"until":{"type":"integer"}},"required":["workspace","until"],"additionalProperties":false},"fingerprint":"1fb76b7df2383dca:a83ca7e5c69058d2","atLeast":"admin","lasts":604800000,"raisedBy":"agents","workerRaise":true,"tally":"always"}"#
+        k if k == THING_REQUEST => r#"{"name":"pi.things.thing","version":1,"input":{"type":"object","properties":{"kind":{"type":"string"},"category":{"anyOf":[{"type":"string","const":"kind"},{"type":"string","const":"interface"}]},"prefill":{"type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":200},"input":{"type":"object","patternProperties":{"^.*$":{}}}},"additionalProperties":false}},"required":["kind","category"],"additionalProperties":false},"answer":{"type":"object","properties":{"kind":{"type":"string"},"name":{"type":"string","minLength":1,"maxLength":200}},"required":["kind","name"],"additionalProperties":false},"fingerprint":"5362f9a956979780:a87674fd56e696e0","atLeast":"viewer","lasts":604800000,"workerRaise":true,"tally":"always"}"#
+        _ => return .Null
+    }
+    let .Ok(schema) = try std.json.Value.parse(source) else { fail invalid("Invalid request declaration") }
+    schema
+}
+
+priv fn request_form(w: World, db: pi.store.Store, name: str) -> std.json.Value fails { pi.core.Error } {
+    let def = form(name)?
+    if def.is_null() { return .Null }
+    let stored = at(w, db, "request-forms", one("type", name))?
+    if !stored.is_null() && (pi.count(stored, "version") != 1 || pi.text(stored, "fingerprint") != pi.text(def, "fingerprint")) {
+        return .Null
+    }
+    def
+}
+
+priv fn checked(schema: std.json.Value, value: std.json.Value) fails { pi.core.Error } {
+    if !pi.schema.compile(schema)?.check(value) { fail invalid("Value does not match the request form") }
+}
+
+priv fn suggested_input(w: World, kind: str) -> std.json.Value fails { pi.core.Error } {
+    let def = pi.field(w.kinds, kind)
+    if pi.flag(def, "workspace") || !may_make(def, "people", ADMIN) { fail invalid("Unknown make target") }
+    let prefill = pi.field(pi.field(pi.field(form(THING_REQUEST)?, "input"), "properties"), "prefill")
+    let fields = pi.extend(pi.field(prefill, "properties"), [("input", pi.without(pi.field(def, "input"), ["required"]))])
+    pi.extend(prefill, [("properties", fields)])
+}
+
+priv fn prepare_input(w: World, db: pi.store.Store, kind: str, args: std.json.Value, session: str)
+    -> std.json.Value fails { pi.core.Error }
+{
+    let input = pi.field(args, "input")
+    if kind == ELEVATION {
+        if session.is_empty() || pi.has(args, "to") { fail denied() }
+        let .Ok(why) = try std.json.Value.parse(r#"{"type":"string","minLength":1,"maxLength":500}"#) else { fail invalid("Missing reason") }
+        checked(why, pi.field(args, "why"))?
+        let old = at(w, db, "elevation-approvals", one("session", session))?
+        if old.is_null() { return pi.obj([]) }
+        return pi.obj([("renewal", pick(old, ["workspace", "lasted"]))])
+    }
+    if kind == THING_REQUEST {
+        let target = pi.text(input, "kind")
+        let prefill = suggested_input(w, target)?
+        if pi.has(input, "prefill") { checked(prefill, pi.field(input, "prefill"))? }
+        if pi.has(input, "category") || !input.is_object() { fail invalid("Invalid make target") }
+        return pi.extend(input, [("category", .Str("kind"))])
+    }
+    input
+}
+
+priv fn response_schema(def: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    if pi.text(def, "name") != THING_REQUEST { return pi.field(def, "answer") }
+    let .Ok(shape) = try std.json.Value.parse(r#"{"type":"object","properties":{"kind":{"type":"string"},"name":{"type":"string","minLength":1,"maxLength":200},"input":{}},"required":["kind","name","input"],"additionalProperties":false}"#) else { fail invalid("Invalid Make form") }
+    shape
+}
+
+priv fn receipt(row: std.json.Value) -> std.json.Value {
+    let status = pi.text(pi.field(row, "outcome"), "kind", "open")
+    pi.obj([("request", pi.field(row, "request")), ("status", .Str(status))])
+}
+
+priv fn member_key(request: str, person: str) -> std.json.Value {
+    pi.obj([("request", .Str(request.clone())), ("person", .Str(person.clone()))])
+}
+
+priv fn responding(w: World, db: pi.store.Store, p: std.json.Value, row: std.json.Value) -> bool fails { pi.core.Error } {
+    let place = pi.text(row, "workspace")
+    let power = w.role(db, p, place)?
+    if power < rank(pi.text(row, "atLeast")) || power == 0 { return false }
+    if pi.text(row, "type") != THING_REQUEST { return true }
+    let target = pi.text(pi.field(row, "input"), "kind")
+    offers(w, db, p, w.place(db, place)?, power)?.contains(target)
+}
+
+priv fn request_admission(w: World, db: pi.store.Store, ctx: pi.host.Context) -> pi.host.Decision fails { pi.core.Error } {
+    let id = pi.text(ctx.params, "request")
+    let row = at(w, db, "requests", one("request", id))?
+    let p = ctx.principal
+    let member = at(w, db, "request-addressees", member_key(id, pi.text(p, "person")))?
+    if row.is_null() || member.is_null() { return .Deny("denied") }
+    let ticks: Vec<str> = ["view"]
+    if pi.flag(member, "eligible") && responding(w, db, p, row)? { ticks.push("respond") }
+    if pi.text(row, "byKey") == key(p) { ticks.push("ask") }
+    allowed(move ticks)
+}

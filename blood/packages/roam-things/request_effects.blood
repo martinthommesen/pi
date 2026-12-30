@@ -1,0 +1,108 @@
+namespace pi.things
+
+priv fn request_open(w: World, row: std.json.Value) -> bool {
+    !row.is_null() && pi.field(row, "outcome").is_null() && pi.count(row, "expiresAt") > w.now
+}
+
+priv fn stamp_result(w: World, row: std.json.Value, kind: str) -> std.json.Value {
+    pi.obj([("request", pi.field(row, "request")), ("at", pi.number(w.now)), ("kind", .Str(kind.clone()))])
+}
+
+priv fn seal(w: World, db: pi.store.Store, row: std.json.Value, outcome: std.json.Value, mut writes: Vec<std.json.Value>,
+    who: str = "", response: std.json.Value = .Null) fails { pi.core.Error }
+{
+    let id = pi.text(row, "request")
+    let revision = "$id/${db.meta.seq + 1}"
+    let fields = pi.obj([("closedAt", pi.number(pi.max(1, w.now))), ("outcome", outcome.clone()), ("revision", .Str(revision.clone()))])
+    if !pi.text(row, "session").is_empty() { fields = pi.extend(fields, [("delivery", .Str("pending"))]) }
+    writes.push(patch("requests", one("request", id), fields))
+    for r in by(w, db, "request-addressees", "request", id)? {
+        let person = pi.text(r, "person")
+        let update = pi.obj([("closed", .Bool(true)), ("revision", .Str(revision.clone()))])
+        if !who.is_empty() && person == who { update = pi.extend(update, [("reply", response.clone()), ("respondedAt", pi.number(w.now))]) }
+        writes.push(patch("request-addressees", member_key(id, person), update))
+    }
+}
+
+priv fn answer_effect(w: World, db: pi.store.Store, p: std.json.Value, row: std.json.Value, value: std.json.Value,
+    mut writes: Vec<std.json.Value>) -> std.json.Value needs { std.sys.Random } fails { pi.core.Error }
+{
+    let name = pi.text(row, "type")
+    let input = pi.field(row, "input")
+    let place = pi.text(row, "workspace")
+    let def = request_form(w, db, name)?
+    if def.is_null() { fail invalid("Request form unavailable") }
+    checked(response_schema(def)?, value)?
+    if name == QUESTION {
+        let choices = pi.field(input, "choices")
+        if !choices.is_null() && !pi.string_list(choices).contains(pi.text(value, "text")) { fail invalid("Choose one of the offered answers.") }
+    } else if name == ELEVATION {
+        elevate(w, db, p, row, value, mut writes)?
+    } else if name == THING_REQUEST {
+        let kind = pi.text(value, "kind")
+        if kind != pi.text(input, "kind") { fail invalid("The answer names a different kind") }
+        let data = pi.field(value, "input")
+        validate_input(w, kind, data)?
+        let id = make_thing(mut writes, place, kind, check_name(value)?, data, party(p), w.now, false)?
+        writes.push(touch(place, w.now))
+        return one("thing", id)
+    }
+    value.clone()
+}
+
+priv fn respond_to(w: World, db: pi.store.Store, p: std.json.Value, row: std.json.Value, method: str, args: std.json.Value,
+    mut writes: Vec<std.json.Value>) -> std.json.Value needs { std.sys.Random } fails { pi.core.Error }
+{
+    if method == "withdraw" && !pi.field(row, "outcome").is_null() { return pi.field(row, "outcome") }
+    if !request_open(w, row) { fail invalid("Request already closed or expired") }
+    let who = pi.text(p, "person")
+    let reply = std.json.Value.Null
+    let result = std.json.Value.Null
+    if method == "withdraw" {
+        if key(p) != pi.text(row, "byKey") { fail denied() }
+        result = pi.extend(stamp_result(w, row, "closed"), [("why", .Str("withdrawn"))])
+        seal(w, db, row, result, mut writes)?
+        return result
+    }
+    let member = at(w, db, "request-addressees", member_key(pi.text(row, "request"), who))?
+    if !pi.flag(member, "eligible") || !responding(w, db, p, row)? { fail denied() }
+    let label = pi.text(w.person(db, who)?, "name", "Person")
+    if method == "answer" {
+        let value = pi.field(args, "answer")
+        let effect = answer_effect(w, db, p, row, value, mut writes)?
+        if pi.text(row, "type") == THING_REQUEST { value = pick(value, ["kind", "name"]) }
+        reply = pi.obj([("kind", .Str("answer")), ("version", pi.number(1)), ("value", value.clone())])
+        let answer = pi.obj([("person", .Str(who.clone())), ("name", .Str(label)), ("at", pi.number(w.now)), ("answer", value)])
+        result = pi.extend(stamp_result(w, row, "resolved"), [("result", effect), ("answers", pi.array([answer]))])
+    } else if method == "decline" {
+        let reason = pick(args, ["why"])
+        reply = pi.merge(one("kind", "decline"), reason)
+        result = pi.merge(stamp_result(w, row, "declined"), reason)
+        result = pi.extend(result, [("by", .Str(who.clone())), ("name", .Str(label))])
+    } else { fail invalid("Invalid response") }
+    seal(w, db, row, result, mut writes, who, reply)?
+    result
+}
+
+/// Perform deadlines before admitting the next call, including recovery when the server restarts.
+pub fn World.expire(w: World, mut db: pi.store.Store) needs { std.sys.Fs } fails { pi.core.Error } {
+    let writes = Vec.new<std.json.Value>()
+    for r in by(w, db, "requests")? {
+        if !pi.field(r, "outcome").is_null() { continue }
+        let maker = pi.field(r, "by")
+        let outcome = std.json.Value.Null
+        if !live(w.place(db, pi.text(r, "workspace"))?) {
+            outcome = pi.extend(stamp_result(w, r, "closed"), [("why", .Str("place-gone"))])
+        } else if !known(w, db, maker)? {
+            outcome = pi.extend(stamp_result(w, r, "closed"), [("why", .Str("asker-gone"))])
+        } else if pi.count(r, "expiresAt") <= w.now {
+            outcome = pi.extend(stamp_result(w, r, "expired"), [("answers", pi.array([]))])
+        } else { continue }
+        seal(w, db, r, outcome, mut writes)?
+    }
+    for r in by(w, db, "elevations")? {
+        let until = pi.count(r, "until")
+        if until != 0 && until <= w.now { writes.push(drop("elevations", pick(r, ["at", "partyKey"]))) }
+    }
+    if !writes.is_empty() { let _ = db.commit(writes)? }
+}

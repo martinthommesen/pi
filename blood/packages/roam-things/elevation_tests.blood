@@ -1,0 +1,71 @@
+namespace pi.things
+
+priv fn request_worker(id: str, writes: bool) -> pi.host.Context {
+    let worker = pi.extend(one("kind", "worker"), [("session", .Str(id.clone()))])
+    let name = if writes { SESSION_WRITES.clone() } else { SESSION_REQUESTS.clone() }
+    pi.host.Context { name, principal: worker, identity: "", params: one("session", id) }
+}
+
+priv fn approve_at(id: str, until: u64) -> std.json.Value {
+    let answer = pi.obj([("workspace", .Str(id.clone())), ("until", pi.number(until))])
+    pi.obj([("answer", answer)])
+}
+
+priv fn elevation_ask(place: str, invocation: str) -> std.json.Value {
+    let origin = pi.obj([("conversation", .Str("1")), ("toolCall", .Str("tool-$invocation"))])
+    pi.obj([
+        ("type", .Str(ELEVATION)), ("why", .Str("Manage access")), ("input", .Null),
+        ("origin", origin), ("invocation", .Str(invocation.clone())), ("workspace", .Str(place.clone())),
+    ])
+}
+
+test "only a session worker may ask for elevation, with deduplication, a narrower grant, and exact take-back" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = open(mut db, 100)?
+        let parent = project(w, mut db)?
+        let s = session(w, mut db, parent)?
+        let other = project(w, mut db)?
+        let write = request_worker(s, true)
+        let read = request_worker(s, false)
+        let ask = elevation_ask(w.root, "1")
+        let spoof = request_worker(s, true)
+        spoof.principal = agent(s)
+        assert (try w.invoke(mut db, spoof, "raise", ask)).is_err()
+        assert (try w.invoke(mut db, write, "raise", elevation_ask(other, "2"))).is_err()
+        let receipt = w.invoke(mut db, write, "raise", ask)?
+        let request = pi.text(receipt, "request")
+        assert pi.schema.equal(w.invoke(mut db, write, "raise", elevation_ask(w.root, "3"))?, receipt)
+        let page = pi.obj([("closed", .Bool(false)), ("limit", pi.number(10))])
+        let open = w.invoke(mut db, read, "page", page)?
+        assert pi.items(pi.field(open, "rows")).len == 1 && !open.encode().contains("Manage access")
+        let h = sheet(w.owner, request)
+        assert (try w.invoke(mut db, h, "answer", approve_at(other, 0))).is_err()
+        assert (try w.invoke(mut db, h, "answer", approve_at(parent, 100))).is_err()
+        let _ = w.invoke(mut db, h, "answer", approve_at(parent, 0))?
+        assert pi.flag(w.place(db, s)?, "private") && w.role(db, agent(s), parent)? == ADMIN
+        assert pi.text(w.invoke(mut db, write, "raise", ask)?, "status") == "resolved"
+        let info = w.invoke(mut db, read, "read", one("request", request))?
+        assert pi.count(info, "closedAt") == 100 && pi.text(info, "status") == "resolved"
+        let grants = ctx(w.owner, s)
+        grants.name = ELEVATIONS.clone()
+        let value = w.view_of(db, grants)?
+        assert pi.items(pi.field(pi.field(value, "elevations"), "rows")).len == 1
+        w.now = 600
+        w.expire(mut db)?
+        assert w.role(db, agent(s), parent)? == ADMIN
+        let _ = w.invoke(mut db, grants, "takeBack", one("workspace", parent))?
+        assert w.role(db, agent(s), parent)? == 0
+        let next = w.invoke(mut db, write, "raise", elevation_ask(parent, "4"))?
+        let renewal = sheet(w.owner, pi.text(next, "request"))
+        let fields = pi.field(w.invoke(mut db, renewal, "read", pi.obj([]))?, "input")
+        assert pi.text(pi.field(fields, "renewal"), "workspace") == parent
+        let _ = w.invoke(mut db, renewal, "answer", approve_at(parent, 610))?
+        assert w.role(db, agent(s), parent)? == ADMIN && w.next_expiry(db)? == 610
+        w.now = 610
+        assert w.role(db, agent(s), parent)? == 0
+        w.expire(mut db)?
+        assert by(w, db, "elevations")?.is_empty()
+    }
+}

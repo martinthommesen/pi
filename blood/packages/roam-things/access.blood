@@ -131,6 +131,11 @@ priv fn allowed(move ticks: Vec<str> = [], move data: std.json.Value = .Null) ->
 pub fn World.decide(w: World, db: pi.store.Store, ctx: pi.host.Context) -> pi.host.Decision fails { pi.core.Error } {
     let p = ctx.principal
     let args = ctx.params
+    if ctx.name == SESSION_REQUESTS || ctx.name == SESSION_WRITES {
+        let session = pi.text(args, "session")
+        if pi.text(p, "kind") == "worker" && pi.text(p, "session") == session && known(w, db, agent(session))? { return allowed() }
+        return .Deny("denied")
+    }
     if !known(w, db, p)? { return .Deny("denied") }
     let human = pi.text(p, "kind") == "person"
     let line = w.place(db, pi.text(args, "workspace"))?
@@ -139,6 +144,9 @@ pub fn World.decide(w: World, db: pi.store.Store, ctx: pi.host.Context) -> pi.ho
     let target = pi.text(args, "thing")
     match ctx.name {
         "pi.things.me" => return allowed()
+        name if name == REQUEST && human => return request_admission(w, db, ctx)?
+        name if name == INBOX && human => return allowed()
+        name if name == ELEVATIONS && role > 0 && pi.text(line, "kind") == SESSION => return allowed()
         "pi.things.workspace" => {
             if role > 0 || reachable(w, db, p, line)? {
                 return allowed(workspace_ticks(w, db, p, line, role)?, one("workspace", id))

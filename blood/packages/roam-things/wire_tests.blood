@@ -17,6 +17,11 @@ test "contract and storage versions match Roam v1" {
     assert contract("pi.things.share-list")?.fingerprint == "475b7b8e63a5e517"
     assert contract("pi.things.invite-link")?.fingerprint == "17b73292f5122691"
     assert contract("pi.things.invite-links")?.fingerprint == "2eaef3d7cd186ce0"
+    assert contract("pi.things.request-inbox")?.fingerprint == "ec017cdc9bfeffa5"
+    assert contract("pi.things.request")?.fingerprint == "7c10f7bf9f6544d0"
+    assert contract("pi.things.session-requests")?.fingerprint == "02d47fc312e49534"
+    assert contract("pi.things.session-request-writes")?.fingerprint == "7238513afb0fa3a9"
+    assert contract("pi.things.session-elevations")?.fingerprint == "6c1f218a939b48f7"
     for table in declarations()? {
         let expected = match table.name {
             "pi.things.store:pi.things.workspaces" => "202989c28acce0e9"
@@ -34,6 +39,10 @@ test "contract and storage versions match Roam v1" {
             "pi.things.store:pi.things.requests" => "e2226a94b36630b7"
             "pi.things.store:pi.things.request-addressees" => "5a27f531ef4252aa"
             "pi.things.store:pi.things.archive-clock" => "f4a94ab7d6dcfb76"
+            "pi.things.store:pi.things.request-forms" => "dfbbcb8b662a405a"
+            "pi.things.store:pi.things.request-conversations" => "c506ad153eef3a06"
+            "pi.things.store:pi.things.elevation-approvals" => "c59122a785f1087a"
+            "pi.things.store:pi.things.role-request-invocations" => "9dd56a125095e723"
             _ => ""
         }
         assert table.fingerprint == expected

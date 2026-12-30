@@ -195,7 +195,38 @@ priv const TABLES: str = r#"{
         "columns":{
             "clock":{"type":"str"},
             "archivedAt":{"type":"int"}
-        },"indexes":{}}
+        },"indexes":{}},
+    "pi.things.request-forms":{"version":1,"key":["type"],
+        "columns":{
+            "type":{"type":"str"},
+            "version":{"type":"int"},
+            "fingerprint":{"type":"str"}
+        },"indexes":{}},
+    "pi.things.request-conversations":{"version":1,"key":["request","conversation"],
+        "columns":{
+            "request":{"type":"str"},
+            "conversation":{"type":"str"},
+            "toolCall":{"type":"str"},
+            "card":{"type":"str"},
+            "entry":{"type":"str","optional":true},
+            "ancestors":{"type":"json","optional":true,"version":1,"schema":4},
+            "delivery":{"type":"str","optional":true}
+        },"indexes":{}},
+    "pi.things.elevation-approvals":{"version":1,"key":["session"],
+        "columns":{
+            "session":{"type":"str"},
+            "request":{"type":"str"},
+            "workspace":{"type":"str"},
+            "lasted":{"type":"int"}
+        },"indexes":{}},
+    "pi.things.role-request-invocations":{"version":1,"key":["session","workspace","role","invocation"],
+        "columns":{
+            "session":{"type":"str"},
+            "workspace":{"type":"str"},
+            "role":{"type":"str"},
+            "invocation":{"type":"str"},
+            "request":{"type":"str"}
+        },"indexes":{"by_request":["request"]}}
 }"#
 
 priv fn declarations() -> Vec<pi.store.Table> fails { pi.core.Error } {

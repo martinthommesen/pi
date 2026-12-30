@@ -1,0 +1,100 @@
+namespace pi.things
+
+priv fn inbox(id: str) -> pi.host.Context {
+    pi.host.Context { name: INBOX, principal: person(id), params: pi.obj([]), identity: "" }
+}
+
+priv fn sheet(who: str, request: str) -> pi.host.Context {
+    pi.host.Context { name: REQUEST, principal: person(who), params: one("request", request), identity: "" }
+}
+
+priv fn ask(args: std.json.Value = .Null) -> std.json.Value {
+    let fields = pi.obj([("question", .Str("Tea or coffee?")), ("choices", pi.strings(["Tea", "Coffee"]))])
+    let base = pi.obj([("type", .Str(QUESTION)), ("input", fields), ("why", .Str("Lunch"))])
+    if args.is_null() { base } else { pi.merge(base, args) }
+}
+
+priv fn answer(text: str) -> std.json.Value { pi.obj([("answer", one("text", text))]) }
+
+test "an owner is a fallback, permission to respond is live, and a retry returns the original settlement" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = open(mut db, 1)?
+        let home = ctx(w.owner, "")
+        let _ = db.commit([
+            made("kim", "Kim", person(w.owner), false), grant(w.root, person("kim"), "participant", person(w.owner)),
+        ])?
+        let args = ask(one("key", "meal"))
+        let both = pi.extend(args.clone(), [("to", pi.strings([w.owner.clone(), "kim"]))])
+        assert (try w.invoke(mut db, home, "raise", both)).is_err()
+        let result = w.invoke(mut db, home, "raise", args)?
+        let id = pi.text(result, "request")
+        let view = sheet("kim", id)
+        let empty = pi.obj([])
+        assert w.invoke(mut db, inbox(w.owner), "count", empty)?.as_u64() == .Some(0)
+        assert w.invoke(mut db, inbox("kim"), "count", empty)?.as_u64() == .Some(1)
+        let original = w.invoke(mut db, view, "read", empty)?
+        assert pi.flag(original, "canAnswer") && !pi.flag(original, "canWithdraw") && pi.count(original, "eligible") == 1
+        let _ = w.invoke(mut db, home, "setRole", assign(person("kim"), "viewer"))?
+        assert !pi.flag(w.invoke(mut db, view, "read", empty)?, "canAnswer")
+        assert (try w.invoke(mut db, view, "answer", answer("Tea"))).is_err()
+        let _ = w.invoke(mut db, home, "setRole", assign(person("kim"), "editor"))?
+        assert (try w.invoke(mut db, view, "answer", answer("Water"))).is_err()
+        let outcome = w.invoke(mut db, view, "answer", answer("Tea"))?
+        assert pi.text(outcome, "kind") == "resolved" && pi.text(pi.field(outcome, "result"), "text") == "Tea"
+        assert (try w.invoke(mut db, view, "decline", empty)).is_err()
+        let seq = db.meta.seq
+        let again = open(mut db, 3)?
+        let retry = again.invoke(mut db, home, "raise", args)?
+        assert db.meta.seq == seq && pi.text(retry, "request") == id && pi.text(retry, "status") == "resolved"
+        assert pi.schema.equal(again.invoke(mut db, sheet(w.owner, id), "withdraw", empty)?, outcome)
+    }
+}
+
+test "the inbox pages, counts and expires outstanding questions with a durable reason" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = open(mut db, 100)?
+        let home = ctx(w.owner, "")
+        let box = inbox(w.owner)
+        let args = ask(pi.obj([("lasts", pi.number(500))]))
+        let a = pi.text(w.invoke(mut db, home, "raise", args)?, "request")
+        let b = pi.text(w.invoke(mut db, home, "raise", args)?, "request")
+        let page = pi.obj([("limit", pi.number(1))])
+        let head = w.invoke(mut db, box, "actionablePage", page)?
+        let next = w.invoke(mut db, box, "actionablePage", pi.extend(page, [("after", pi.field(head, "next"))]))?
+        assert pi.has(head, "next") && !pi.has(next, "next") && pi.items(pi.field(next, "rows")).len == 1
+        let outcome = w.invoke(mut db, sheet(w.owner, a), "decline", one("why", "No thanks"))?
+        assert pi.text(outcome, "kind") == "declined" && pi.text(outcome, "why") == "No thanks"
+        assert w.next_expiry(db)? == 600
+        w.now = 600
+        assert (try w.invoke(mut db, sheet(w.owner, b), "answer", answer("Tea"))).is_err()
+        w.expire(mut db)?
+        let closed = w.invoke(mut db, sheet(w.owner, b), "read", pi.obj([]))?
+        assert pi.text(pi.field(closed, "outcome"), "kind") == "expired" && w.next_expiry(db)? == pi.store.MAX
+        let old = w.invoke(mut db, box, "page", pi.obj([("limit", pi.number(10)), ("closed", .Bool(true))]))?
+        assert pi.items(pi.field(old, "rows")).len == 2
+    }
+}
+
+test "a Make answer and its document commit together and the request excludes the document body" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = open(mut db, 100)?
+        let place = project(w, mut db)?
+        let args = pi.obj([("type", .Str(THING_REQUEST)), ("why", .Str("Minutes")), ("input", one("kind", MARKDOWN))])
+        let raised = w.invoke(mut db, ctx(w.owner, place), "raise", args)?
+        let h = sheet(w.owner, pi.text(raised, "request"))
+        let value = pi.obj([("kind", .Str(MARKDOWN)), ("name", .Str("Notes")), ("input", one("markdown", "Meeting details"))])
+        let item = pi.obj([("answer", value)])
+        let seq = db.meta.seq
+        let result = w.invoke(mut db, h, "answer", item)?
+        assert db.meta.seq == seq + 1 && !result.encode().contains("Meeting details")
+        let thing = pi.text(pi.field(result, "result"), "thing")
+        assert w.home(db, thing)? == place && pi.text(w.thing(db, thing)?, "name") == "Notes"
+        assert (try w.invoke(mut db, h, "answer", item)).is_err() && db.meta.seq == seq + 1
+    }
+}

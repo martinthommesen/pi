@@ -1,0 +1,138 @@
+namespace pi.things
+
+// An owner's automatic grant is the fallback when nobody else can answer. A separate live role counts normally.
+priv fn ordinary_owner(w: World, db: pi.store.Store, p: std.json.Value, request: std.json.Value, explicit: bool)
+    -> bool fails { pi.core.Error }
+{
+    let line = w.place(db, pi.text(request, "workspace"))?
+    if explicit {
+        let parties = memberships(w, db, p)?
+        parties.push(key(p))
+        for id in path_ids(line) {
+            for party in parties {
+                if level(w, db, id, party, true)?.is_some() { return true }
+            }
+        }
+        return false
+    }
+    let (power, _) = walk(w, db, p, line, "", true)?
+    if pi.text(request, "type") == THING_REQUEST {
+        return may_make(pi.field(w.kinds, pi.text(pi.field(request, "input"), "kind")), "people", power)
+    }
+    power >= rank(pi.text(request, "atLeast"))
+}
+
+priv fn audience_of(w: World, db: pi.store.Store, request: std.json.Value, to: std.json.Value) -> Vec<str> fails { pi.core.Error } {
+    let candidates = pi.string_list(to)
+    if to.is_null() {
+        for row in by(w, db, "persons")? { candidates.push(pi.text(row, "person")) }
+    }
+    let ordinary = Vec.new<str>()
+    let fallback = Vec.new<str>()
+    let seen = Set.new<str>()
+    for id in candidates {
+        if seen.contains(id) { continue }
+        seen.insert(id.clone())
+        let p = person(id)
+        if !responding(w, db, p, request)? {
+            if !to.is_null() { fail invalid("One or more recipients may not answer this request.") }
+            continue
+        }
+        if owner(w, db, p)? && !ordinary_owner(w, db, p, request, !to.is_null())? { fallback.push(id.clone()) }
+        else { ordinary.push(id.clone()) }
+    }
+    if ordinary.is_empty() {
+        if fallback.is_empty() { fail invalid("Nobody may answer this request.") }
+        return fallback
+    }
+    if !to.is_null() && !fallback.is_empty() { fail invalid("One or more recipients may not answer this request.") }
+    ordinary
+}
+
+priv fn add_member(mut writes: Vec<std.json.Value>, request: str, id: str, eligible: bool) {
+    writes.push(put("request-addressees", pi.extend(member_key(request, id), [
+        ("eligible", .Bool(eligible)), ("closed", .Bool(false)), ("reply", .Null), ("revision", .Str(request.clone())),
+    ])))
+}
+
+priv fn asker_at(w: World, db: pi.store.Store, session: str, id: str) -> bool fails { pi.core.Error } {
+    let row = w.place(db, session)?
+    live(row) && pi.text(row, "kind") == SESSION && path_ids(row).contains(id) && live(w.place(db, id)?)
+}
+
+priv fn join_card(w: World, db: pi.store.Store, request: str, origin: std.json.Value, mut writes: Vec<std.json.Value>) fails { pi.core.Error } {
+    if origin.is_null() { return }
+    let target = pi.obj([("request", .Str(request.clone())), ("conversation", pi.field(origin, "conversation"))])
+    if !at(w, db, "request-conversations", target)?.is_null() { return }
+    writes.push(put("request-conversations", pi.extend(target, [("toolCall", pi.field(origin, "toolCall")), ("card", .Str("pending"))])))
+}
+
+priv fn raise_request(w: World, db: pi.store.Store, p: std.json.Value, id: str, args: std.json.Value,
+    mut writes: Vec<std.json.Value>) -> std.json.Value needs { std.sys.Clock, std.sys.Random } fails { pi.core.Error }
+{
+    let kind = pi.text(args, "type")
+    let def = request_form(w, db, kind)?
+    if def.is_null() || !live(w.place(db, id)?) { fail invalid("Request form or workspace unavailable") }
+    let ttl = pi.count(args, "lasts", WEEK)
+    if ttl == 0 || ttl > WEEK || w.now > pi.store.MAX - ttl { fail invalid("Invalid request lifetime") }
+    let session = pi.text(p, "session")
+    let origin = pi.field(args, "origin")
+    let maker = party(p)
+    let source = key(maker)
+    let token = pi.text(args, "key")
+    let invocation = std.json.Value.Null
+    if !session.is_empty() {
+        token = "worker-ask:${pi.text(origin, "conversation")}:${pi.text(args, "invocation")}:${pi.text(origin, "toolCall")}"
+    }
+    if kind == ELEVATION {
+        if session.is_empty() || !asker_at(w, db, session, id)? || pi.has(args, "to") { fail denied() }
+        invocation = pi.obj([
+            ("session", .Str(session.clone())), ("workspace", .Str(id.clone())), ("role", .Str("admin")), ("invocation", .Str(token)),
+        ])
+        let prior = at(w, db, "role-request-invocations", invocation)?
+        if !prior.is_null() { return receipt(at(w, db, "requests", one("request", pi.text(prior, "request")))?) }
+        token = "admin"
+    }
+    if !token.is_empty() {
+        for row in by(w, db, "requests", "byKey", source)? {
+            if pi.text(row, "workspace") != id || pi.text(row, "type") != kind || pi.text(row, "key") != token { continue }
+            if kind == ELEVATION {
+                if !request_open(w, row) { continue }
+                let request = pi.text(row, "request")
+                join_card(w, db, request, origin, mut writes)?
+                writes.push(put("role-request-invocations", pi.extend(invocation.clone(), [("request", .Str(request))])))
+            } else if kind == QUESTION && !pi.schema.equal(pi.field(row, "origin"), origin) { continue }
+            return receipt(row)
+        }
+    }
+    let input = prepare_input(w, db, kind, args, session)?
+    checked(pi.field(def, "input"), input)?
+    let .Ok(uuid) = try std.Uuid.v7() else { fail invalid("Cannot assign a request id") }
+    let request = uuid.text()
+    let where = if session.is_empty() { id.clone() } else { session.clone() }
+    let row = pi.obj([
+        ("request", .Str(request.clone())), ("workspace", .Str(id.clone())), ("type", .Str(kind.clone())),
+        ("session", .Str(session.clone())), ("attentionAt", .Str(where)), ("version", pi.number(1)),
+        ("input", input), ("why", pi.field(args, "why")), ("by", maker), ("byKey", .Str(source)), ("key", .Str(token)),
+        ("rule", one("kind", "first")), ("atLeast", pi.field(def, "atLeast")), ("tally", pi.field(def, "tally")),
+        ("raisedAt", pi.number(w.now)), ("expiresAt", pi.number(w.now + ttl)), ("closedAt", pi.number(0)),
+        ("outcome", .Null), ("revision", .Str(request.clone())), ("notice", .Bool(true)),
+    ])
+    let people = audience_of(w, db, row, pi.field(args, "to"))?
+    if !origin.is_null() {
+        if kind != QUESTION { join_card(w, db, request, origin, mut writes)? }
+        row = pi.extend(row, [("origin", origin)])
+    }
+    if !invocation.is_null() {
+        writes.push(put("role-request-invocations", pi.extend(invocation, [("request", .Str(request.clone()))])))
+    }
+    for who in people { add_member(mut writes, request, who, true) }
+    let sender = pi.text(p, "person")
+    if !sender.is_empty() && !people.contains(sender) { add_member(mut writes, request, sender, false) }
+    if at(w, db, "request-forms", one("type", kind))?.is_null() {
+        writes.push(put("request-forms", pi.obj([("type", .Str(kind)), ("version", pi.number(1)), ("fingerprint", pi.field(def, "fingerprint"))])))
+    }
+    let result = receipt(row)
+    writes.push(put("requests", row))
+    result
+}
