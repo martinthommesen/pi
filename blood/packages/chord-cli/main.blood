@@ -11,8 +11,15 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
 }
 
 priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { pi.core.Error, std.sys.IoError } {
+    if args.len() == 1 && args[0] == "contract" {
+        let bytes = std.sys.Stdio.read_all_bytes(16777216)?
+        let .Ok(value) = try std.json.Value.parse_bytes(bytes.view_of()) else { fail pi.core.Error { message: "Expected a JSON declaration" } }
+        let out = inspect(value)?
+        std.sys.Stdio.write_out("${out.encode()}\n")?
+        return 0
+    }
     if args.len() != 1 || (args[0] != "decode" && args[0] != "encode") {
-        std.sys.Stdio.write_out("Usage: pi-chord decode | encode\nRead one Chord frame from stdin. Decode binary to text or encode text to binary, preserving byte segments.\n")?
+        std.sys.Stdio.write_out("Usage: pi-chord decode | encode | contract\nRead one Chord frame from stdin. Decode binary to text or encode text to binary, preserving byte segments.\nUse contract to inspect the fingerprint and binding of a JSON declaration.\n")?
         return if args.is_empty() || args[0] == "--help" { 0 } else { 1 }
     }
     let bytes = std.sys.Stdio.read_all_bytes(67108864)?

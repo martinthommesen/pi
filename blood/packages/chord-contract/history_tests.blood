@@ -1,0 +1,35 @@
+namespace pi.contract
+
+test "rename and split project earlier grants, including removed methods, only with every target" {
+    let h = history(rights()?)
+    h.evolve([.RenameTick { name: "change", to: "edit" }])?
+    let targets = std.json.Value.parse(r#"{"update":{"gives":["save"]},"delete":{"gives":["clear"]}}"#)?
+    h.evolve([.SplitTick { name: "edit", targets }])?
+    assert h.current().version == 3
+    assert pi.string_list(pi.field(h.mapping(1)?, "change")) == ["update", "delete"]
+    let limited = h.project(1, h.current().bind(["update"])?)?
+    assert limited.granted.len() == 1 && limited.granted[0] == "save"
+    let full = h.project(1, h.current().bind(["admin"])?)?
+    assert full.granted.contains("change") && full.granted.contains("clear")
+    h.evolve([.Remove("clear")])?
+    let old = h.project(2, h.current().bind(["update", "delete"])?)?
+    assert old.granted.contains("edit") && old.methods.contains("clear")
+    assert !h.current().bind(["admin"])?.methods.contains("clear")
+    h.evolve([.RemoveTick("delete")])?
+    assert pi.items(pi.field(h.mapping(1)?, "change")).len == 1
+    assert h.at(1)?.version == 1 && (try h.at(0)).is_err()
+}
+
+test "a failed draft changes no version, published names keep their kind and grant status across removal" {
+    let h = history(rights()?)
+    let fingerprint = h.current().fingerprint.clone()
+    assert (try h.evolve([.RemoveTick("change")])).is_err()
+    assert h.current().version == 1 && h.current().fingerprint == fingerprint
+    h.evolve([.Remove("save")])?
+    assert (try h.evolve([.Method { name: "save", schema: pi.obj([]) }])).is_err()
+    assert (try h.evolve([.Event { name: "save", schema: pi.schema.string() }])).is_err()
+    assert (try h.evolve([.Tick { name: "save", declaration: pi.obj([]) }])).is_err()
+    assert h.current().version == 2 && h.current().find("save").is_none()
+    h.evolve([.State { name: "name", schema: pi.schema.string(), followed: true }])?
+    assert h.current().version == 3
+}

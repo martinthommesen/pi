@@ -1,0 +1,36 @@
+// Print the binding a client sees after a set of ticks has been granted.
+namespace pi.chord_cli
+
+priv fn inspect(value: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    let name = pi.text(value, "name")
+    let remote = match pi.text(value, "kind") {
+        "remote" => true
+        "local" => false
+        _ => fail pi.core.Error { message: "Choose a local or remote contract" }
+    }
+    let history = pi.contract.load(name, pi.field(value, "definition"), remote, pi.field(value, "history"))?
+    let version = pi.count(value, "version", history.current().version)
+    let contract = history.at(version)?
+    let allowed = pi.field(value, "granted")
+    let requested = pi.string_list(allowed)
+    if !allowed.is_null() && (!allowed.is_array() || requested.len() != pi.items(allowed).len) {
+        fail pi.core.Error { message: "Expected a list of granted ticks" }
+    }
+    let binding = history.project(version, history.current().bind(requested)?)?
+    let indexes = Vec.new<std.json.Value>()
+    for i in binding.indexes { indexes.push(pi.number(i)) }
+    let out = pi.obj([
+        ("name", .Str(name.clone())), ("version", pi.number(contract.version)), ("fingerprint", .Str(contract.fingerprint.clone())),
+        ("granted", pi.strings(binding.granted)), ("indexes", pi.array(move indexes)), ("state", pi.strings(binding.state)),
+        ("methods", pi.strings(binding.methods)), ("events", pi.strings(binding.events)),
+    ])
+    if pi.has(value, "history") {
+        out = pi.extend(move out, [("ticks", history.mapping(version)?), ("current", pi.number(history.current().version))])
+    }
+    if pi.has(value, "params") {
+        let key = contract.params.key(pi.field(value, "params"))?
+        let actor: Option<str> = if remote { pi.field(value, "principalKey").as_str() } else { .None }
+        out = pi.extend(move out, [("key", .Str(key.clone())), ("identity", .Str(pi.contract.identity(name, key, actor)))])
+    }
+    out
+}

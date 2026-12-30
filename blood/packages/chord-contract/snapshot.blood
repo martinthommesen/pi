@@ -1,0 +1,160 @@
+// Chord normal form 2. Schema annotations disappear, data keys and set-like arrays sort in code-unit order.
+namespace pi.contract
+
+pub struct Snapshot {
+    normal: std.json.Value,
+    bytes: bool,
+}
+
+/// Produce the normal form of a Chord schema. Method arguments require closed object shapes.
+pub fn snapshot(schema: std.json.Value, path: str = "schema", arguments: bool = false) -> Snapshot fails { pi.core.Error } {
+    let bytes = false
+    let normal = walk(schema, path, arguments, mut bytes)?
+    Snapshot { normal, bytes }
+}
+
+/// Portable shape identifier used in contract handshakes and stored document schemas.
+pub fn fingerprint(normal: std.json.Value) -> str {
+    let text = pi.obj([("normalFormVersion", pi.number(2)), ("value", normal.clone())]).encode()
+    let low = 0x811c9dc5u64
+    let high = 0xcbf29ce4u64
+    for i in 0..text.len {
+        let byte = text.byte(i).to_u64()
+        low = ((low ^ byte) * 0x01000193) & 0xffffffff
+        high = ((high ^ byte) * 0x01000197) & 0xffffffff
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(high.to_u32())
+    out.push_u32_be(low.to_u32())
+    std.enc.hex_str(out.view_of())
+}
+
+priv fn walk(schema: std.json.Value, path: str, closed: bool, mut bytes: bool) -> std.json.Value fails { pi.core.Error } {
+    if schema.as_bool().is_some() { return schema.clone() }
+    if !schema.is_object() { fail invalid("$path: expected a schema") }
+    let kind = pi.text(schema, "type")
+    let raw = kind == "bytes"
+    if raw { bytes = true }
+    let record = pi.has(schema, "patternProperties") && !pi.has(schema, "properties")
+    if closed && !record && (kind == "object" || pi.has(schema, "properties")) &&
+        pi.field(schema, "additionalProperties").as_bool() != .Some(false) {
+        fail invalid("$path: argument objects must be closed")
+    }
+    let fields = Vec.new<(str, std.json.Value)>()
+    for key in keys(schema) {
+        match key { "title" | "description" | "examples" | "$$comment" | "deprecated" => continue, _ => () }
+        let value = pi.field(schema, key)
+        let next = "$path.$key"
+        if raw && key != "type" {
+            if key != "minLength" && key != "maxLength" { fail invalid("$next: unsupported byte constraint") }
+            if (value.as_u64() ?? std.u64.MAX) > 9007199254740991 { fail invalid("$next: invalid byte bound") }
+        }
+        let child = match key {
+            "additionalProperties" | "additionalItems" => walk(value, next, closed, mut bytes)?
+            "items" => if value.is_array() { schemas(value, next, closed, mut bytes)? } else { walk(value, next, closed, mut bytes)? }
+            "anyOf" | "allOf" | "prefixItems" => schemas(value, next, closed, mut bytes)?
+            "properties" | "patternProperties" | "$$defs" => {
+                if !value.is_object() { fail invalid("$next: expected a schema map") }
+                let entries = Vec.new<(str, std.json.Value)>()
+                for name in keys(value) {
+                    let n = walk(pi.field(value, name), "$next.$name", closed, mut bytes)?
+                    entries.push((name.clone(), n))
+                }
+                pi.obj(move entries)
+            }
+            "type" => {
+                match kind {
+                    "null" | "boolean" | "number" | "integer" | "string" | "array" | "object" | "bytes" => ()
+                    _ => fail invalid("$next: unsupported type")
+                }
+                value
+            }
+            "required" => {
+                let names = strings(value, next)?
+                sort_names(mut names)
+                pi.strings(names)
+            }
+            "enum" => {
+                if !value.is_array() { fail invalid("$next: expected an array") }
+                let values = Vec.new<std.json.Value>()
+                for v in pi.items(value) { values.push(data(v)) }
+                values.sort_by { a, b => compare(a.encode(), b.encode()) }
+                pi.array(move values)
+            }
+            "const" | "default" | "$$ref" | "$$id" | "pattern" | "format" | "minLength" | "maxLength" | "minimum" |
+            "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf" | "minItems" | "maxItems" | "uniqueItems" |
+            "minProperties" | "maxProperties" | "readOnly" | "writeOnly" => data(value)
+            _ => fail invalid("$next: unsupported schema keyword")
+        }
+        fields.push((key.clone(), child))
+    }
+    pi.obj(move fields)
+}
+
+priv fn schemas(s: std.json.Value, path: str, closed: bool, mut bytes: bool) -> std.json.Value fails { pi.core.Error } {
+    if !s.is_array() { fail invalid("$path: expected schemas") }
+    let out = Vec.new<std.json.Value>()
+    for v in pi.items(s) {
+        let at = out.len()
+        out.push(walk(v, "$path[$at]", closed, mut bytes)?)
+    }
+    pi.array(move out)
+}
+
+priv fn data(value: std.json.Value) -> std.json.Value {
+    if value.is_object() {
+        let pairs = Vec.new<(str, std.json.Value)>()
+        for name in keys(value) { pairs.push((name.clone(), data(pi.field(value, name)))) }
+        return pi.obj(move pairs)
+    }
+    if value.is_array() {
+        let values = Vec.new<std.json.Value>()
+        for item in pi.items(value) { values.push(data(item)) }
+        return pi.array(move values)
+    }
+    value.clone()
+}
+
+priv fn strings(value: std.json.Value, path: str) -> Vec<str> fails { pi.core.Error } {
+    if !value.is_array() { fail invalid("$path: expected strings") }
+    let names = pi.string_list(value)
+    if names.len() != pi.items(value).len { fail invalid("$path: expected strings") }
+    names
+}
+
+priv fn keys(dict: std.json.Value) -> Vec<str> {
+    let names = pi.keys(dict).to_vec()
+    names.sort_by { a, b =>
+        // JS own-property enumeration lists array-index keys ahead of the other strings.
+        let order = ordinal(a).cmp(ordinal(b))
+        if order != .Equal { return order }
+        compare(a, b)
+    }
+    names
+}
+
+priv fn ordinal(s: str) -> u64 {
+    if s.is_empty() || s.len > 10 || (s.len > 1 && s.byte(0) == 48) || !std.text.is_ascii_digit(s.byte(0)) { return std.u64.MAX }
+    let n = std.num.parse_u64(s) ?? std.u64.MAX
+    if n >= 4294967295 { return std.u64.MAX }
+    n
+}
+
+priv fn sort_names(mut names: Vec<str>) { names.sort_by { a, b => compare(a, b) } }
+
+/// Compare Unicode text in the order used by Chord member indexes and table keys.
+pub fn compare(a: str, b: str) -> std.Ordering {
+    let n = pi.min(a.len, b.len)
+    for i in 0..n {
+        let left = a.byte(i)
+        let right = b.byte(i)
+        if left == right { continue }
+        // Supplementary scalars start with high surrogates, between U+D7FF and U+E000 in UTF-16.
+        if left >= 240 && right >= 238 && right < 240 { return .Less }
+        if right >= 240 && left >= 238 && left < 240 { return .Greater }
+        return left.cmp(right)
+    }
+    a.len.cmp(b.len)
+}
+
+priv fn invalid(reason: str) -> pi.core.Error { pi.core.Error { code: "invalid", message: reason.clone() } }

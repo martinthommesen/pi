@@ -1,0 +1,55 @@
+namespace pi.contract
+
+priv fn rights() -> Contract fails { pi.core.Error } {
+    let .Ok(d) = try std.json.Value.parse(r#"{
+        "version":1,"params":{},"state":{"items":{"type":"array"},"name":{"type":"string"}},"followed":["items"],
+        "methods":{"clear":{},"save":{"args":{"type":"object","properties":{"name":{"type":"string"}},"additionalProperties":false,"required":["name"]}}},
+        "events":{"written":{"type":"string"}},
+        "ticks":{"change":{"gives":["clear","save"]},"admin":{"gives":["change","written","items"]},"share":{}}
+    }"#) else { fail invalid("fixture") }
+    declare("notes", d)?
+}
+
+test "bindings only index granted members, and numbered methods enforce their own closed argument shape" {
+    let c = rights()?
+    let guest = c.bind()?
+    assert guest.state.len() == 1 && guest.state[0] == "name" && guest.methods.is_empty()
+    let editor = c.bind(["change"])?
+    assert editor.methods.len() == 2 && editor.methods[0] == "clear" && editor.methods[1] == "save"
+    assert editor.events.is_empty() && editor.indexes.len() == 3
+    let all = c.bind(["admin"])?
+    assert all.granted.len() == 6 && all.granted.contains("change") && !all.granted.contains("share")
+    assert c.binding(all.indexes.clone())?.events[0] == "written"
+    assert (try c.bind(["save"])).is_err()
+    assert (try c.binding([1, 1])).is_err()
+    let .Some(index) = c.find("save") else { assert false; return }
+    assert c.members[index].accepts(pi.obj([("name", .Str("valid"))]))
+    assert !c.members[index].accepts(pi.obj([("name", .Str("valid")), ("extra", .Null)]))
+    assert !c.members[index].accepts(pi.obj([("name", .Str("valid"))]), .Some([]))
+}
+
+test "refuse unsafe declarations at installation" {
+    for node in [
+        r#"{"state":{"retry":{}}}"#,
+        r#"{"state":{"foo":{}},"events":{"foo":{}}}"#,
+        r#"{"admission":{"type":"object","properties":{"granted":{}}}}"#,
+        r#"{"methods":{"a":{"args":{"type":"object"}}}}"#,
+        r#"{"events":{"a":{"type":"bytes"}}}"#,
+        r#"{"ticks":{"a":{"gives":["b"]},"b":{"gives":["a"]}}}"#,
+        r#"{"ticks":{"a":{"label":"invalid"}}}"#,
+        r#"{"ticks":{"a":{"gives":["missing"]}}}"#,
+        r#"{"ticks":{"a":{"gives":["b","b"]},"b":{}}}"#,
+        r#"{"version":0}"#,
+    ] {
+        let d = pi.merge(pi.obj([("version", pi.number(1)), ("params", pi.obj([]))]), std.json.Value.parse(node)?)
+        assert (try declare("notes", d)).is_err()
+    }
+    for node in [
+        r#"{"ordered":{"a":{"item":{"type":"object","properties":{"k":{"type":"string"}}},"key":["k"]}}}"#,
+        r#"{"ticks":{}}"#,
+        r#"{"queries":{"a":{"item":{},"args":{"by":{"type":"bytes"}}}}}"#,
+    ] {
+        let d = pi.merge(pi.obj([("version", pi.number(1)), ("params", pi.obj([]))]), std.json.Value.parse(node)?)
+        assert (try declare("notes", d, false)).is_err()
+    }
+}

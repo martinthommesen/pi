@@ -1,0 +1,123 @@
+// Row contracts expose a total order and the forms of each cached index.
+namespace pi.contract
+
+priv fn ordered(node: std.json.Value, path: str) -> std.json.Value fails { pi.core.Error } {
+    check_keys(node, ["item", "key", "order", "direction"], path)?
+    let row = snapshot(pi.field(node, "item"), "$path.item")?.normal
+    let key = columns(row, pi.field(node, "key"), "$path.key", .Scalar)?
+    if key.is_empty() { fail invalid("$path: expected at least one key field") }
+    let order = Vec.new<str>()
+    if pi.has(node, "order") { order = columns(row, pi.field(node, "order"), "$path.order", .Scalar)? }
+    for field in key { if !order.contains(field) { order.push(field.clone()) } }
+    pi.obj([("item", row), ("key", pi.strings(key)), ("order", pi.strings(order)), ("direction", .Str(direction(node, path)?))])
+}
+
+priv fn direction(node: std.json.Value, path: str) -> str fails { pi.core.Error } {
+    if !pi.has(node, "direction") { return "asc" }
+    let d = pi.text(node, "direction")
+    if d != "asc" && d != "desc" { fail invalid("$path: invalid direction") }
+    d
+}
+
+@derive(Copy)
+priv enum Column { Scalar, Key, Index, Prefix }
+
+priv fn columns(row: std.json.Value, value: std.json.Value, path: str, use: Column) -> Vec<str> fails { pi.core.Error } {
+    let fields = strings(value, path)?
+    let required = pi.string_list(pi.field(row, "required"))
+    let seen = Set.new<str>()
+    for key in fields {
+        let field = pi.field(pi.field(row, "properties"), key)
+        let kind = pi.text(field, "type")
+        let fits = match use {
+            .Scalar => scalar(field)
+            .Key => kind == "string" || kind == "integer"
+            .Index => kind == "string" || kind == "integer" || kind == "boolean"
+            .Prefix => kind == "string"
+        }
+        if pi.text(row, "type") != "object" || !required.contains(key) || !fits || seen.contains(key) {
+            fail invalid("$path: invalid or repeated column $key")
+        }
+        seen.insert(key.clone())
+    }
+    fields
+}
+
+priv fn scalar(field: std.json.Value) -> bool {
+    if scalar_type(pi.text(field, "type")) { return true }
+    let options = pi.field(field, "anyOf")
+    if pi.items(options).is_empty() { return false }
+    let kind = pi.text(pi.items(options)[0], "type")
+    if !scalar_type(kind) { return false }
+    for option in pi.items(options) {
+        if pi.text(option, "type") != kind || !pi.has(option, "const") { return false }
+    }
+    true
+}
+
+priv fn scalar_type(kind: str) -> bool {
+    match kind { "string" | "integer" | "number" | "boolean" => true, _ => false }
+}
+
+priv fn caches(node: std.json.Value, path: str) -> std.json.Value fails { pi.core.Error } {
+    if !node.is_object() { fail invalid("$path: expected cache facts") }
+    let facts = Vec.new<(str, std.json.Value)>()
+    for key in keys(node) {
+        let item = pi.field(node, key)
+        let at = "$path.$key"
+        check_keys(item, ["row", "key", "where", "indexes", "ordered"], at)?
+        let row = snapshot(pi.field(item, "row"), "$at.row")?.normal
+        let names = columns(row, pi.field(item, "key"), "$at.key", .Key)?
+        if names.is_empty() { fail invalid("$at: missing cache key") }
+        let fields = pi.obj([("row", row.clone()), ("key", pi.strings(names))])
+        if pi.has(item, "where") { fields = pi.extend(move fields, [("where", filter(item, at)?)]) }
+        for group in ["indexes", "ordered"] {
+            let indexes = Vec.new<(str, std.json.Value)>()
+            let declared = pi.field(item, group)
+            if pi.has(item, group) && !declared.is_object() { fail invalid("$at.$group: expected indexes") }
+            for name in keys(declared) {
+                let source = pi.field(declared, name)
+                let full = "$at.$group.$name"
+                let form = if group == "indexes" { index_form(row, source, full)? }
+                else {
+                    check_keys(source, ["by", "order", "direction"], full)?
+                    let by = index_form(row, pi.field(source, "by"), "$full.by")?
+                    if pi.has(by, "prefix") { fail invalid("$full: expected an equality index") }
+                    let ord = columns(row, pi.field(source, "order"), "$full.order", .Index)?
+                    pi.obj([("by", by), ("order", pi.strings(ord)), ("direction", .Str(direction(source, full)?))])
+                }
+                indexes.push((name.clone(), form))
+            }
+            fields = pi.extend(move fields, [(group.clone(), pi.obj(move indexes))])
+        }
+        facts.push((key.clone(), fields))
+    }
+    pi.obj(move facts)
+}
+
+priv fn index_form(row: std.json.Value, form: std.json.Value, path: str) -> std.json.Value fails { pi.core.Error } {
+    check_keys(form, ["eq", "prefix", "where"], path)?
+    let out = pi.obj([])
+    if pi.has(form, "prefix") {
+        let name = pi.field(form, "prefix")
+        let _ = columns(row, pi.array([name.clone()]), path, .Prefix)?
+        out = pi.obj([("prefix", name)])
+    }
+    let eq = Vec.new<str>()
+    if pi.has(form, "eq") { eq = columns(row, pi.field(form, "eq"), path, .Index)? }
+    if eq.is_empty() && !pi.has(form, "prefix") { fail invalid("$path: expected equality columns") }
+    pi.extend(move out, [("eq", pi.strings(eq)), ("where", filter(form, path)?)])
+}
+
+priv fn filter(node: std.json.Value, path: str) -> std.json.Value fails { pi.core.Error } {
+    if !pi.has(node, "where") { return pi.array([]) }
+    let clauses = pi.field(node, "where")
+    if pi.keys(clauses).is_empty() { fail invalid("$path.where: expected columns") }
+    let out = Vec.new<std.json.Value>()
+    for name in keys(clauses) {
+        let x = pi.field(clauses, name)
+        if !x.is_str() && !x.is_bool() && x.as_i64().is_none() { fail invalid("$path.where.$name: invalid value") }
+        out.push(pi.array([.Str(name.clone()), x]))
+    }
+    pi.array(move out)
+}

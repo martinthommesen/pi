@@ -10,6 +10,7 @@ priv struct Eval {
     visits: u64 = 0,
     exhausted: bool = false,
     stop_early: bool = false,
+    segment_sizes: Option<Vec<u64>> = .None,
 }
 
 /// Report each failing keyword at its JSON Pointer.
@@ -22,6 +23,13 @@ pub fn Validator.errors(v: Validator, input: std.json.Value) -> Vec<Violation> {
 
 pub fn Validator.check(v: Validator, input: std.json.Value) -> bool {
     let state = Eval { stop_early: true }
+    let _ = evaluate(v, 0, input, "", mut state)
+    !state.exhausted && state.errors.is_empty()
+}
+
+/// Validate a Chord payload that carries byte segments. Ordinary JSON validation keeps "$$bytes" as data.
+pub fn Validator.check_segments(v: Validator, input: std.json.Value, move sizes: Vec<u64>) -> bool {
+    let state = Eval { stop_early: true, segment_sizes: .Some(sizes) }
     let _ = evaluate(v, 0, input, "", mut state)
     !state.exhausted && state.errors.is_empty()
 }
@@ -121,7 +129,9 @@ priv fn visit(
             issue(mut state, path, op, if op == "anyOf" { "expected a match" } else { "expected exactly one match" })
         }
     }
-    if input.is_object() { check_object(v, node, input, path, mut marks, mut state) }
+    if input.is_object() && !(state.segment_sizes.is_some() && pi.has(input, "$$bytes")) {
+        check_object(v, node, input, path, mut marks, mut state)
+    }
     if input.is_array() { check_array(v, node, input, path, mut marks, mut state) }
     move marks
 }

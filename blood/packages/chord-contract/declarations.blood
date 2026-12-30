@@ -1,0 +1,43 @@
+// Portable form for a facet manifest: one base and an array of versions, each an ordered list of edits.
+namespace pi.contract
+
+/// Load declarations without executing code. The provider supplies host addresses and callbacks separately.
+pub fn load(name: str, definition: std.json.Value, remote: bool, revisions: std.json.Value = .Null)
+    -> History fails { pi.core.Error }
+{
+    let h = history(declare(name, definition, remote)?)
+    if revisions.is_null() { return h }
+    if !revisions.is_array() { fail invalid("$name: expected a history of edits") }
+    for revision in pi.items(revisions) {
+        if !revision.is_array() { fail invalid("$name: expected a list of edits") }
+        let edits = Vec.new<Edit>()
+        for operation in pi.items(revision) { edits.push(read_edit(operation)?) }
+        h.evolve(edits)?
+    }
+    h
+}
+
+priv fn read_edit(value: std.json.Value) -> Edit fails { pi.core.Error } {
+    let op = pi.text(value, "op")
+    let name = pi.text(value, "name")
+    if op != "admission" && !pi.field(value, "name").is_str() { fail invalid("Edit $op requires a name") }
+    let schema = pi.field(value, "value")
+    match op {
+        "state" => .State { name, schema, followed: pi.flag(value, "followed") }
+        "event" => .Event { name, schema }
+        "method" => .Method { name, schema }
+        "args" => .Args { name, schema }
+        "result" => .Result { name, schema }
+        "keyed" => .Keyed { name, schema }
+        "remove" => .Remove(name)
+        "tick" => .Tick { name, declaration: schema }
+        "removeTick" => .RemoveTick(name)
+        "renameTick" => {
+            let .Some(to) = schema.as_str() else { fail invalid("Expected a new tick name") }
+            .RenameTick { name, to }
+        }
+        "splitTick" => .SplitTick { name, targets: schema }
+        "admission" => .Admission(schema)
+        _ => fail invalid("Unknown contract edit $op")
+    }
+}

@@ -1,0 +1,40 @@
+namespace pi.contract
+
+priv fn unwrap(item: std.json.Value) -> std.json.Value { pi.field(item, "name") }
+priv fn wrap(item: std.json.Value) -> std.json.Value { pi.obj([("name", item.clone())]) }
+priv fn old_clear(args: std.json.Value, state: std.json.Value) -> Dispatch {
+    .Answer(pi.field(state, "name"))
+}
+
+test "a direct adapter handles changed inputs, results, events, projected state and a removed method" {
+    let h = history(rights()?)
+    h.evolve([
+        .Args { name: "save", schema: pi.schema.string() },
+        .State { name: "name", schema: pi.schema.string(), followed: false },
+        .Event { name: "written", schema: pi.schema.obj([pi.schema.field("name", pi.schema.string())]) },
+    ])?
+    h.evolve([.Result { name: "save", schema: pi.schema.string() }, .Remove("clear")])?
+    let a = Adapters { version: 1, mappings: [
+        Mapping { name: "name", via: .Value(unwrap) },
+        Mapping { name: "written", via: .Value(unwrap) },
+        Mapping { name: "save", via: .Method { args: .Some(unwrap), result: .Some(wrap) } },
+        Mapping { name: "clear", via: .Replacement(old_clear) },
+    ] }
+    assert pi.text(h.accepts([a.clone()])?, "1") == h.at(1)?.fingerprint
+    let state = pi.obj([("name", .Str("news"))])
+    assert a.value("name", state, true)? == .Str("news")
+    assert a.value("written", state)? == .Str("news")
+    let .Invoke { method, args } = a.invoke("save", state, .Null)? else { assert false; return }
+    assert method == "save" && args == .Str("news")
+    assert a.result("save", args)? == state
+    assert a.invoke("clear", .Null, state)? is .Answer(answer) && answer == .Str("news")
+    a.mappings[2].via = .Method { args: .Some(unwrap), result: .None }
+    assert (try h.accepts([a.clone()])).is_err()
+    a.mappings[2].via = .Refuse
+    assert (try h.accepts([a.clone()])).is_ok()
+    assert a.supports(h.at(1)?.bind()?) && !a.supports(h.at(1)?.bind(["change"])?)
+    assert (try a.invoke("save", state, .Null)).is_err()
+    a.mappings[0].via = .Refuse
+    assert (try h.accepts([a.clone()])).is_err()
+    assert (try h.accepts([Adapters { version: 2 }])).is_err()
+}

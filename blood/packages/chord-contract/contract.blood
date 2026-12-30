@@ -1,0 +1,168 @@
+// A portable declaration of one version. Host address functions and provider code live outside the shape.
+namespace pi.contract
+
+@derive(Copy, Eq)
+pub enum Kind { State, Method, Event, Keyed, Ordered, Queries, Cached }
+
+pub struct Member {
+    name: str,
+    kind: Kind,
+    normal: std.json.Value,
+    followed: bool = false,
+    args_bytes: bool = false,
+    result_bytes: bool = false,
+    priv validator: Option<pi.schema.Validator> = .None,
+}
+
+pub struct Contract {
+    name: str,
+    version: u64,
+    remote: bool,
+    params: Params,
+    members: Vec<Member>,
+    ticks: Vec<Tick>,
+    grants: Vec<str>,
+    fingerprint: str,
+    admission: str,
+    declaration: std.json.Value,
+}
+
+/// Read a declarative local or remote contract. State names in "followed" are active only on demand.
+pub fn declare(name: str, definition: std.json.Value, remote: bool = true) -> Contract fails { pi.core.Error } {
+    if !valid_name(name) { fail invalid("Invalid contract name $name") }
+    let permitted: Vec<str> = ["version", "params", "state", "methods", "events", "followed"]
+    if remote { permitted.append_cloned(["ticks", "admission"]) }
+    else { permitted.append_cloned(["keyed", "ordered", "queries", "cached"]) }
+    check_keys(definition, permitted, name)?
+    let version = pi.count(definition, "version")
+    if version == 0 || version > 9007199254740991 { fail invalid("$name: invalid version") }
+    let params = parameters(pi.field(definition, "params"), "$name.params")?
+    let followed = Vec.new<str>()
+    if pi.has(definition, "followed") { followed = strings(pi.field(definition, "followed"), "$name.followed")? }
+    let names = Set.new<str>()
+    let members = Vec.new<Member>()
+    for group in ["state", "methods", "events", "keyed", "ordered", "queries", "cached"] {
+        if !pi.has(definition, group) { continue }
+        let fields = pi.field(definition, group)
+        if !fields.is_object() { fail invalid("$name.$group: expected a declaration map") }
+        for key in pi.keys(fields) {
+            if reserved(key) || names.contains(key) { fail invalid("$name.$group.$key: reserved or duplicate member name") }
+            names.insert(key.clone())
+            let follows = group == "state" && followed.contains(key)
+            members.push(member(group, key, pi.field(fields, key), "$name.$group.$key", follows)?)
+        }
+    }
+    for key in followed {
+        if !pi.has(pi.field(definition, "state"), key) { fail invalid("$name: unknown followed state $key") }
+    }
+    members.sort_by { a, b => compare(a.name, b.name) }
+    let admission = ""
+    if pi.has(definition, "admission") {
+        let s = snapshot(pi.field(definition, "admission"), "$name.admission")?
+        if s.bytes || pi.text(s.normal, "type") != "object" || pi.has(pi.field(s.normal, "properties"), "granted") {
+            fail invalid("$name: admission must be a JSON object without a granted field")
+        }
+        admission = fingerprint(s.normal)
+    }
+    let raw = pi.field(definition, "ticks")
+    if pi.has(definition, "ticks") && !raw.is_object() { fail invalid("$name: expected a tick map") }
+    let ticks = read_ticks(raw, members, "$name.ticks")?
+    let grants = grant_names(ticks)
+    let entries = Vec.new<(str, std.json.Value)>()
+    for m in members { entries.push((m.name.clone(), m.normal.clone())) }
+    let kind = if remote { "remote" } else { "local" }
+    let normal = pi.obj([("kind", .Str(kind)), ("params", params.normal.clone()), ("members", pi.obj(move entries))])
+    if remote { normal = pi.extend(move normal, [("ticks", normal_ticks(ticks))]) }
+    Contract {
+        name: name.clone(), version, remote, params, members, ticks, grants, admission,
+        declaration: definition.clone(), fingerprint: fingerprint(normal),
+    }
+}
+
+priv fn member(group: str, name: str, node: std.json.Value, path: str, followed: bool) -> Member fails { pi.core.Error } {
+    let result = Member { name: name.clone(), kind: .State, normal: .Null, followed }
+    match group {
+        "state" => {
+            result.normal = pi.obj([("state", snapshot(node, path)?.normal)])
+            if followed { result.normal = pi.extend(result.normal, [("followed", .Bool(true))]) }
+        }
+        "events" => {
+            let s = snapshot(node, path)?
+            if s.bytes { fail invalid("$path: events carry JSON only") }
+            result.kind = .Event
+            result.normal = pi.obj([("event", s.normal)])
+        }
+        "methods" => {
+            check_keys(node, ["args", "result"], path)?
+            let args = method_side(node, "args", path)?
+            let output = method_side(node, "result", path)?
+            result.kind = .Method
+            result.args_bytes = args.bytes
+            result.result_bytes = output.bytes
+            result.validator = .Some(pi.schema.compile(args.normal)?)
+            result.normal = pi.obj([("args", args.normal), ("result", output.normal)])
+        }
+        "keyed" => {
+            check_keys(node, ["item", "key"], path)?
+            let s = snapshot(pi.field(node, "item"), path)?
+            result.kind = .Keyed
+            result.normal = pi.obj([("keyed", s.normal)])
+            if pi.has(node, "key") {
+                if !valid_name(pi.text(node, "key")) { fail invalid("$path: invalid keyed host kind") }
+                result.normal = pi.extend(result.normal, [("key", pi.field(node, "key"))])
+            }
+        }
+        "ordered" => {
+            result.kind = .Ordered
+            result.normal = pi.obj([("ordered", ordered(node, path)?)])
+        }
+        "queries" => {
+            check_keys(node, ["item", "args"], path)?
+            let item = snapshot(pi.field(node, "item"), "$path.item")?
+            let queries = pi.field(node, "args")
+            if !queries.is_object() { fail invalid("$path: expected named query arguments") }
+            let fields = Vec.new<(str, std.json.Value)>()
+            for key in keys(queries) {
+                let args = snapshot(pi.field(queries, key), "$path.args.$key", true)?
+                if args.bytes { fail invalid("$path.args.$key: queries accept JSON only") }
+                fields.push((key.clone(), args.normal))
+            }
+            result.kind = .Queries
+            result.normal = pi.obj([("queries", item.normal), ("args", pi.obj(move fields))])
+        }
+        "cached" => {
+            result.kind = .Cached
+            result.normal = pi.obj([("cached", caches(node, path)?)])
+        }
+        _ => fail invalid("$path: unknown member group")
+    }
+    result
+}
+
+priv fn method_side(node: std.json.Value, side: str, path: str) -> Snapshot fails { pi.core.Error } {
+    let s = if pi.has(node, side) { pi.field(node, side) } else { pi.schema.nul() }
+    snapshot(s, "$path.$side", side == "args")?
+}
+
+priv fn reserved(name: str) -> bool {
+    match name { "then" | "release" | "granted" | "state" | "retry" => true, _ => false }
+}
+
+priv fn check_keys(node: std.json.Value, allowed: Vec<str>, path: str) fails { pi.core.Error } {
+    if !node.is_object() { fail invalid("$path: expected an object") }
+    for name in pi.keys(node) { if !allowed.contains(name) { fail invalid("$path: unknown key $name") } }
+}
+
+/// Position in the version's full member set, including names hidden by admission.
+pub fn Contract.find(c: Contract, name: str) -> Option<u64> {
+    for i in 0..c.members.len() { if c.members[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Check only arguments crossing the provider boundary. The method schema decides whether segments are present.
+pub fn Member.accepts(m: Member, args: std.json.Value, segments: Option<Vec<u64>> = .None) -> bool {
+    let .Some(v) = m.validator else { return false }
+    if m.args_bytes != segments.is_some() { return false }
+    if segments is .Some(lengths) { return v.check_segments(args, lengths.clone()) }
+    v.check(args)
+}

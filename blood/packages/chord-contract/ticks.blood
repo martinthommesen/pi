@@ -1,0 +1,130 @@
+// Admission grants ticks. A binding exposes the transitive closure, including members each tick gives.
+namespace pi.contract
+
+pub struct Tick {
+    name: str,
+    label: std.json.Value = .Null,
+    gives: Vec<str> = [],
+    closure: Vec<str> = [],
+    members: Vec<str> = [],
+}
+
+pub struct Binding {
+    granted: Vec<str> = [],
+    indexes: Vec<u64> = [],
+    state: Vec<str> = [],
+    methods: Vec<str> = [],
+    events: Vec<str> = [],
+}
+
+priv fn read_ticks(dict: std.json.Value, members: Vec<Member>, path: str) -> Vec<Tick> fails { pi.core.Error } {
+    let ticks = Vec.new<Tick>()
+    let known = Set.new<str>()
+    for field in members { known.insert(field.name.clone()) }
+    let names = pi.keys(dict).to_vec()
+    sort_names(mut names)
+    for name in names {
+        if known.contains(name) || reserved(name) { fail invalid("$path.$name: unavailable tick name") }
+        known.insert(name.clone())
+        let d = pi.field(dict, name)
+        check_keys(d, ["gives", "label"], "$path.$name")?
+        let t = Tick { name: name.clone(), label: pi.field(d, "label") }
+        if pi.has(d, "label") && !is_message(t.label) { fail invalid("$path.$name: expected a message label") }
+        if pi.has(d, "gives") {
+            t.gives = strings(pi.field(d, "gives"), "$path.$name.gives")?
+            sort_names(mut t.gives)
+            for i in 1..t.gives.len() { if t.gives[i] == t.gives[i - 1] { fail invalid("$path.$name: duplicate grant") } }
+        }
+        ticks.push(t)
+    }
+    for i in 0..ticks.len() {
+        let reachable = Vec.new<str>()
+        let given = Vec.new<str>()
+        let pending: Vec<str> = [ticks[i].name.clone()]
+        let at = 0u64
+        while at < pending.len() {
+            let actor = pending[at].clone()
+            at += 1
+            if !known.contains(actor) { fail invalid("$path: unknown tick or member $actor") }
+            if !names.contains(actor) {
+                if !given.contains(actor) { given.push(actor) }
+                continue
+            }
+            if reachable.contains(actor) { continue }
+            reachable.push(actor.clone())
+            for tick in ticks {
+                if tick.name != actor { continue }
+                if tick.gives.contains(ticks[i].name) { fail invalid("$path.$actor: cycle of ticks") }
+                pending.append_cloned(tick.gives)
+                break
+            }
+        }
+        sort_names(mut reachable)
+        sort_names(mut given)
+        ticks[i].closure = reachable
+        ticks[i].members = given
+    }
+    ticks
+}
+
+/// Message labels carry a namespace, key and scalar parameters for the caller's locale.
+pub fn is_message(value: std.json.Value) -> bool {
+    if pi.keys(value).len != 3 || !pi.field(value, "key").is_str() || !pi.field(value, "namespace").is_str() { return false }
+    let params = pi.field(value, "params")
+    if !params.is_array() { return false }
+    for item in pi.items(params) { if item.is_object() || item.is_array() { return false } }
+    true
+}
+
+priv fn normal_ticks(ticks: Vec<Tick>) -> std.json.Value {
+    let list = Vec.new<std.json.Value>()
+    for tick in ticks { list.push(pi.obj([("name", .Str(tick.name.clone())), ("gives", pi.strings(tick.gives))])) }
+    pi.array(move list)
+}
+
+priv fn grant_names(ticks: Vec<Tick>) -> Vec<str> {
+    let list = Vec.new<str>()
+    for t in ticks {
+        list.push(t.name.clone())
+        for name in t.members { if !list.contains(name) { list.push(name.clone()) } }
+    }
+    sort_names(mut list)
+    list
+}
+
+/// Expand the admission result and number the state, methods and events visible to this caller.
+pub fn Contract.bind(c: Contract, allowed: Vec<str> = []) -> Binding fails { pi.core.Error } {
+    let names = Set.new<str>()
+    for key in allowed {
+        let ok = for tick in c.ticks {
+            if tick.name != key { continue }
+            for n in tick.closure { names.insert(n.clone()) }
+            for n in tick.members { names.insert(n.clone()) }
+            break true
+        } else { false }
+        if !ok { fail invalid("${c.name}: unknown tick $key") }
+    }
+    let indexes = Vec.new<u64>()
+    for i in 0..c.grants.len() { if names.contains(c.grants[i]) { indexes.push(i) } }
+    c.binding(move indexes)?
+}
+
+/// Reconstruct a binding from the grant indexes in a remote snapshot.
+pub fn Contract.binding(c: Contract, move indexes: Vec<u64>) -> Binding fails { pi.core.Error } {
+    let granted = Vec.new<str>()
+    for i in indexes {
+        if i >= c.grants.len() || granted.contains(c.grants[i]) { fail invalid("Invalid granted index $i") }
+        granted.push(c.grants[i].clone())
+    }
+    let out = Binding { granted, indexes }
+    for field in c.members {
+        if c.grants.contains(field.name) && !out.granted.contains(field.name) { continue }
+        match field.kind {
+            .State => out.state.push(field.name.clone())
+            .Method => out.methods.push(field.name.clone())
+            .Event => out.events.push(field.name.clone())
+            _ => ()
+        }
+    }
+    out
+}

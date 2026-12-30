@@ -1,0 +1,222 @@
+// Contract histories retain the declaration of each accepted version and the changes between versions.
+namespace pi.contract
+
+pub struct History {
+    priv versions: Vec<Contract>,
+    priv steps: Vec<Step> = [],
+}
+
+pub enum Edit {
+    State { name: str, schema: std.json.Value, followed: bool },
+    Event { name: str, schema: std.json.Value },
+    Method { name: str, schema: std.json.Value },
+    Args { name: str, schema: std.json.Value },
+    Result { name: str, schema: std.json.Value },
+    Keyed { name: str, schema: std.json.Value },
+    Remove { name: str },
+    Tick { name: str, declaration: std.json.Value },
+    RemoveTick { name: str },
+    RenameTick { name: str, to: str },
+    SplitTick { name: str, targets: std.json.Value },
+    Admission { schema: std.json.Value },
+}
+
+@derive(Copy, Eq)
+pub enum Side { State, Event, Args, Result, Keyed }
+
+priv struct Step {
+    declaration: std.json.Value,
+    images: std.json.Value,
+    changes: Vec<(str, Side)> = [],
+}
+
+/// Begin a contract history. A fresh base has no older versions.
+pub fn history(move base: Contract) -> History { History { versions: [base] } }
+
+/// The version a provider implements.
+pub fn History.current(h: History) -> view Contract from { h } { h.versions[h.versions.len() - 1] }
+
+/// The declaration a caller of this version knows.
+pub fn History.at(h: History, version: u64) -> view Contract from { h } fails { pi.core.Error } {
+    if version < h.versions[0].version || version > h.current().version { fail invalid("Unknown contract version $version") }
+    h.versions[version - h.versions[0].version]
+}
+
+/// Apply an ordered set of edits as one version. Only a complete, valid draft enters the history.
+pub fn History.evolve(mut h: History, edits: Vec<Edit>) fails { pi.core.Error } {
+    let prior = h.current()
+    let definition = pi.extend(prior.declaration.clone(), [("version", pi.number(prior.version + 1))])
+    let step = Step { declaration: definition, images: initial_images(prior) }
+    for i in 0..edits.len() {
+        if edits[i] is .Admission(_) && i + 1 != edits.len() { fail invalid("Admission must be the last edit") }
+        step.edit(edits[i])?
+    }
+    let next = declare(prior.name, step.declaration, prior.remote)?
+    for old in h.versions {
+        for field in next.members {
+            if old.tick(field.name) { fail invalid("A tick cannot become a member: ${field.name}") }
+            if old.find(field.name) is .Some(index) {
+                if old.members[index].kind != field.kind { fail invalid("Member kind changed: ${field.name}") }
+                if old.grants.contains(field.name) != next.grants.contains(field.name) {
+                    fail invalid("Whether a tick gives ${field.name} cannot change across a history")
+                }
+            }
+        }
+        for t in next.ticks { if old.find(t.name).is_some() { fail invalid("A member cannot become a tick: ${t.name}") } }
+    }
+    step.declaration = .Null
+    h.versions.push(next)
+    h.steps.push(step)
+}
+
+priv fn Contract.tick(c: Contract, key: str) -> bool {
+    for tick in c.ticks { if tick.name == key { return true } }
+    false
+}
+
+priv fn initial_images(c: Contract) -> std.json.Value {
+    let images = Vec.new<(str, std.json.Value)>()
+    for tick in c.ticks { images.push((tick.name.clone(), pi.strings([tick.name.clone()]))) }
+    pi.obj(move images)
+}
+
+/// For every tick at the given version return its current names. Removal leaves an empty list.
+pub fn History.mapping(h: History, version: u64) -> std.json.Value fails { pi.core.Error } {
+    let images = initial_images(h.at(version)?)
+    for i in version - h.versions[0].version..h.steps.len() {
+        let fields = Vec.new<(str, std.json.Value)>()
+        for key in pi.keys(images) {
+            let targets = Vec.new<str>()
+            for old in pi.string_list(pi.field(images, key)) {
+                targets.append_cloned(pi.string_list(pi.field(h.steps[i].images, old)))
+            }
+            fields.push((key.clone(), pi.strings(targets)))
+        }
+        images = pi.obj(move fields)
+    }
+    images
+}
+
+/// Project a current grant onto an older version. A split grants its former tick only when every target is present.
+pub fn History.project(h: History, version: u64, binding: Binding) -> Binding fails { pi.core.Error } {
+    if version == h.current().version { return binding.clone() }
+    let old = h.at(version)?
+    let images = h.mapping(version)?
+    let names = Set.new<str>()
+    for tick in old.ticks {
+        let mapped = pi.string_list(pi.field(images, tick.name))
+        if mapped.is_empty() { continue }
+        let allowed = for target in mapped { if !binding.granted.contains(target) { break false } } else { true }
+        if !allowed { continue }
+        let complete = for key in tick.members {
+            if h.current().grants.contains(key) && !binding.granted.contains(key) { break false }
+        } else { true }
+        if !complete { continue }
+        names.insert(tick.name.clone())
+        for key in tick.members { if !h.current().grants.contains(key) { names.insert(key.clone()) } }
+    }
+    for m in old.members { if binding.granted.contains(m.name) { names.insert(m.name.clone()) } }
+    let indices = Vec.new<u64>()
+    for i in 0..old.grants.len() { if names.contains(old.grants[i]) { indices.push(i) } }
+    old.binding(move indices)?
+}
+
+priv fn Step.set(mut step: Step, group: str, name: str, value: std.json.Value) {
+    let fields = pi.extend(pi.field(step.declaration, group), [(name.clone(), value.clone())])
+    step.declaration = pi.extend(step.declaration.clone(), [(group.clone(), fields)])
+}
+
+priv fn Step.erase(mut step: Step, group: str, name: str) {
+    let fields = pi.without(pi.field(step.declaration, group), [name.clone()])
+    step.declaration = pi.extend(step.declaration.clone(), [(group.clone(), fields)])
+}
+
+priv fn Step.edit(mut s: Step, edit: Edit) fails { pi.core.Error } {
+    match edit {
+        .State { name, schema, followed } => {
+            s.set("state", name, schema)
+            s.follow(name, followed)
+            s.changes.push((name.clone(), .State))
+        }
+        .Event { name, schema } => { s.set("events", name, schema); s.changes.push((name.clone(), .Event)) }
+        .Keyed { name, schema } => { s.set("keyed", name, schema); s.changes.push((name.clone(), .Keyed)) }
+        .Method { name, schema } => {
+            s.set("methods", name, schema)
+            s.changes.push((name.clone(), .Args))
+            s.changes.push((name.clone(), .Result))
+        }
+        .Args { name, schema } => s.method(name, schema, .Args)?
+        .Result { name, schema } => s.method(name, schema, .Result)?
+        .Remove(name) => {
+            let group = for kind in ["state", "events", "methods", "keyed"] {
+                if pi.has(pi.field(s.declaration, kind), name) { break kind.clone() }
+            } else { "" }
+            if group.is_empty() { fail invalid("Unknown member $name") }
+            s.erase(group, name)
+            if group == "state" { s.follow(name, false) }
+            s.rewrite(name, [])
+        }
+        .Admission(value) => s.declaration = pi.extend(s.declaration.clone(), [("admission", value.clone())])
+        .Tick { name, declaration } => s.set("ticks", name, declaration)
+        .RemoveTick(name) => s.replace_tick(name, pi.obj([]))?
+        .RenameTick { name, to } => {
+            let prior = pi.field(pi.field(s.declaration, "ticks"), name)
+            s.replace_tick(name, pi.obj([(to.clone(), prior)]))?
+        }
+        .SplitTick { name, targets } => {
+            if pi.keys(targets).len < 2 { fail invalid("A split requires two or more ticks") }
+            s.replace_tick(name, targets)?
+        }
+    }
+}
+
+priv fn Step.follow(mut s: Step, name: str, active: bool) {
+    let names = pi.string_list(pi.field(s.declaration, "followed"))
+    names.retain(|n: str| -> bool { n != name })
+    if active { names.push(name.clone()) }
+    s.declaration = pi.extend(s.declaration.clone(), [("followed", pi.strings(names))])
+}
+
+priv fn Step.method(mut s: Step, name: str, schema: std.json.Value, side: Side) fails { pi.core.Error } {
+    let old = pi.field(pi.field(s.declaration, "methods"), name)
+    if old.is_null() { fail invalid("Unknown method $name") }
+    let key = if side == .Args { "args" } else { "result" }
+    s.set("methods", name, pi.extend(move old, [(key, schema.clone())]))
+    s.changes.push((name.clone(), side))
+}
+
+priv fn Step.replace_tick(mut s: Step, from: str, targets: std.json.Value) fails { pi.core.Error } {
+    let ticks = pi.field(s.declaration, "ticks")
+    if !pi.has(ticks, from) { fail invalid("Unknown tick $from") }
+    for key in pi.keys(targets) { if pi.has(ticks, key) { fail invalid("Tick $key already exists") } }
+    s.erase("ticks", from)
+    s.rewrite(from, pi.keys(targets).to_vec())
+    for key in pi.keys(targets) { s.set("ticks", key, pi.field(targets, key)) }
+}
+
+priv fn Step.rewrite(mut s: Step, from: str, targets: Vec<str>) {
+    let ticks = pi.field(s.declaration, "ticks")
+    for key in pi.keys(ticks) {
+        let t = pi.field(ticks, key)
+        let gives = pi.string_list(pi.field(t, "gives"))
+        if gives.contains(from) {
+            let next = substitute(gives, from, targets)
+            s.set("ticks", key, pi.extend(move t, [("gives", pi.strings(next))]))
+        }
+    }
+    let images = Vec.new<(str, std.json.Value)>()
+    for key in pi.keys(s.images) {
+        let current = pi.string_list(pi.field(s.images, key))
+        images.push((key.clone(), pi.strings(substitute(current, from, targets))))
+    }
+    s.images = pi.obj(move images)
+}
+
+priv fn substitute(names: Vec<str>, from: str, targets: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for name in names {
+        if name == from { out.append_cloned(targets) }
+        else { out.push(name.clone()) }
+    }
+    out
+}

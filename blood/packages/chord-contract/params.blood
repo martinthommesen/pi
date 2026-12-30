@@ -1,0 +1,171 @@
+// Object identities and host addresses use the same, declaration-ordered params.
+namespace pi.contract
+
+pub struct Params {
+    fields: Vec<str>,
+    normal: std.json.Value,
+    priv validator: pi.schema.Validator,
+}
+
+pub struct Address {
+    kind: str,
+    params: std.json.Value,
+    key: str,
+}
+
+pub struct HostKind {
+    name: str,
+    params: Params,
+}
+
+/// Stored names are lowercase and cannot include a namespace separator.
+pub fn valid_name(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len {
+        let c = s.byte(i)
+        if std.text.is_ascii_digit(c) || (c >= 97 && c <= 122) { continue }
+        match c { 64 | 47 | 46 | 95 | 45 => (), _ => return false }
+    }
+    true
+}
+
+/// Declare the identity fields in their permanent order, separately from an object's mutable data.
+pub fn parameters(fields: std.json.Value, path: str = "params") -> Params fails { pi.core.Error } {
+    if !fields.is_object() { fail invalid("$path: expected params") }
+    let normal = Vec.new<std.json.Value>()
+    let names = pi.keys(fields).to_vec()
+    for key in names {
+        let s = snapshot(pi.field(fields, key), "$path.$key")?.normal
+        if !allowed(s) { fail invalid("$path.$key: expected a required string, integer, boolean or union of string literals") }
+        normal.push(pi.array([.Str(key.clone()), s]))
+    }
+    let shape = pi.obj([
+        ("type", .Str("object")), ("properties", fields.clone()), ("required", pi.strings(names)), ("additionalProperties", .Bool(false)),
+    ])
+    Params { fields: names, normal: pi.array(move normal), validator: pi.schema.compile(shape)? }
+}
+
+priv fn allowed(s: std.json.Value) -> bool {
+    if pi.has(s, "anyOf") {
+        let options = pi.field(s, "anyOf")
+        if pi.keys(s).len != 1 || !options.is_array() { return false }
+        for item in pi.items(options) {
+            if pi.text(item, "type") != "string" || !pi.field(item, "const").is_str() || pi.keys(item).len != 2 { return false }
+        }
+        return true
+    }
+    let permits: Vec<str> = match pi.text(s, "type") {
+        "string" => ["type", "minLength", "maxLength", "pattern", "format"]
+        "integer" => ["type", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"]
+        "boolean" => ["type"]
+        _ => return false
+    }
+    for key in pi.keys(s) { if !permits.contains(key) { return false } }
+    true
+}
+
+/// Check an object selection at the owner. Omitted and additional fields both fail.
+pub fn Params.check(p: Params, value: std.json.Value) -> bool {
+    if !p.validator.check(value) { return false }
+    for name in p.fields {
+        let v = pi.field(value, name)
+        if v.is_number() {
+            let .Some(n) = v.as_i64() else { return false }
+            if n < -9007199254740991 || n > 9007199254740991 { return false }
+        }
+    }
+    true
+}
+
+/// Escape separators and escape characters before joining the identity fields.
+pub fn join(parts: Vec<str>) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push("|") }
+        out.push(parts[i].replace("\\", "\\\\").replace("|", "\\|"))
+    }
+    out
+}
+
+/// Read stored keys, refusing ambiguous encodings.
+pub fn split(key: str) -> Vec<str> fails { pi.core.Error } {
+    let fields = Vec.new<str>()
+    let value = ""
+    let start = 0u64
+    let i = 0u64
+    while i < key.len {
+        let c = key.byte(i)
+        if c == 92 || c == 124 {
+            value.push(key[start..i].clone())
+            if c == 92 {
+                i += 1
+                if i == key.len || (key.byte(i) != 92 && key.byte(i) != 124) { fail invalid("Invalid key escape") }
+                value.push(key[i..i + 1].clone())
+            } else {
+                fields.push(value)
+                value = ""
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    value.push(key[start..key.len].clone())
+    fields.push(value)
+    fields
+}
+
+priv fn values(p: Params, value: std.json.Value) -> Vec<str> fails { pi.core.Error } {
+    if !p.check(value) { fail invalid("Invalid params") }
+    let fields = Vec.new<str>()
+    for field in p.fields {
+        let item = pi.field(value, field)
+        if item.as_str() is .Some(s) { fields.push(s) }
+        else if item.as_i64() is .Some(n) { fields.push("$n") }
+        else { fields.push(item.encode()) }
+    }
+    fields
+}
+
+/// Preserve the declared parameter order in the key, even when a consumer sends another order.
+pub fn Params.key(p: Params, value: std.json.Value) -> str fails { pi.core.Error } {
+    join(values(p, value)?)
+}
+
+/// Object identities nest the complete params key. Local objects omit the principal component.
+pub fn identity(name: str, key: str, principal: Option<str> = .None) -> str {
+    if principal is .Some(actor) { return join([name.clone(), key.clone(), actor.clone()]) }
+    join([name.clone(), key.clone()])
+}
+
+/// Declare an addressable host, for example a server or a session process.
+pub fn host_kind(name: str, fields: std.json.Value = .Null) -> HostKind fails { pi.core.Error } {
+    if !valid_name(name) { fail invalid("Invalid host kind: $name") }
+    let shape = if fields.is_null() { pi.obj([]) } else { fields.clone() }
+    HostKind { name: name.clone(), params: parameters(shape, "$name.params")? }
+}
+
+/// Validate the address at the routing boundary and recompute the key from the params.
+pub fn HostKind.address(h: HostKind, params: std.json.Value) -> Address fails { pi.core.Error } {
+    let fields: Vec<str> = [h.name.clone()]
+    fields.append_cloned(values(h.params, params)?)
+    Address { kind: h.name.clone(), params: params.clone(), key: join(fields) }
+}
+
+/// Restore the field types of a persisted address and require the key to be canonical.
+pub fn HostKind.restore(h: HostKind, key: str) -> Address fails { pi.core.Error } {
+    let fields = split(key)?
+    if fields.len() != h.params.fields.len() + 1 || fields[0] != h.name { fail invalid("Invalid host address") }
+    let pairs = Vec.new<(str, std.json.Value)>()
+    for i in 0..h.params.fields.len() {
+        let text = fields[i + 1]
+        let node = pi.items(pi.items(h.params.normal)[i])[1]
+        let item: std.json.Value = match pi.text(node, "type") {
+            "integer" | "boolean" => std.json.Value.parse(text) ?? .Null
+            _ => .Str(text.clone())
+        }
+        pairs.push((h.params.fields[i].clone(), item))
+    }
+    let address = h.address(pi.obj(move pairs))?
+    if address.key != key { fail invalid("Noncanonical address key") }
+    address
+}

@@ -1,0 +1,20 @@
+namespace pi.contract
+
+test "address and identity keys escape pipes and round-trip each required field in declared order" {
+    let def = std.json.Value.parse(r#"{"id":{"type":"string","minLength":1},"active":{"type":"boolean"},"seq":{"type":"integer"}}"#)?
+    let h = host_kind("pi.session", def)?
+    let fields = std.json.Value.parse(r#"{"active":false,"id":"a|ø\\b","seq":-2}"#)?
+    let address = h.address(fields)?
+    assert address.key == r#"pi.session|a\|ø\\b|false|-2"#
+    assert pi.schema.equal(h.restore(address.key)?.params, fields)
+    let key = h.params.key(fields)?
+    let principal = r#"test\|actor"#
+    let components = split(identity("pi.session", key, .Some(principal.clone())))?
+    assert components.len() == 3 && components[1] == key && components[2] == principal
+    assert split(identity("local", ""))?.len() == 2
+    assert (try h.address(pi.obj([]))).is_err()
+    assert (try h.restore("pi.session||false|-2")).is_err()
+    assert (try h.restore("pi.session|a|false|1.0")).is_err()
+    assert (try host_kind("host:invalid")).is_err()
+    assert (try parameters(pi.obj([("x", pi.schema.num())]))).is_err()
+}

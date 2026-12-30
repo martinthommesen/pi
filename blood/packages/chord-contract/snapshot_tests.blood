@@ -1,0 +1,25 @@
+namespace pi.contract
+
+test "schema normal form sorts sets and keeps annotation-like names inside data" {
+    let schema = std.json.Value.parse(r#"{"description":"docs","required":["z","a"],"properties":{"a":{"type":"string","format":"email"},"z":{"enum":[3,1,2]}},"default":{"title":"kept","a":1},"type":"object"}"#)?
+    let n = snapshot(schema)?
+    assert n.normal.encode() == r#"{"default":{"a":1,"title":"kept"},"properties":{"a":{"format":"email","type":"string"},"z":{"enum":[1,2,3]}},"required":["a","z"],"type":"object"}"#
+    assert (try snapshot(schema, "args", true)).is_err()
+    assert (try snapshot(std.json.Value.parse(r#"{"type":"bytes","minLength":-1}"#)?)).is_err()
+    assert (try snapshot(std.json.Value.parse(r#"{"allOf":[{"not":{}}]}"#)?)).is_err()
+    assert compare("𐀀", "") == .Less && compare("𐀀", "あ") == .Greater
+    assert fingerprint(n.normal) == fingerprint(snapshot(n.normal)?.normal)
+}
+
+test "byte validation sees lengths only on a marked payload" {
+    let schema = std.json.Value.parse(r#"{"type":"array","items":{"anyOf":[{"type":"string"},{"type":"bytes","minLength":2,"maxLength":4}]}}"#)?
+    assert snapshot(schema)?.bytes
+    let validate = pi.schema.compile(schema)?
+    let input = std.json.Value.parse(r#"["x",{"$bytes":0}]"#)?
+    assert !validate.check(input)
+    assert validate.check_segments(input, [2]) && validate.check_segments(input, [4])
+    assert !validate.check_segments(input, [1]) && !validate.check_segments(input, [5])
+    assert !validate.check_segments(input, [])
+    let object = pi.schema.compile(pi.schema.typed("object"))?
+    assert object.check(pi.items(input)[1]) && !object.check_segments(pi.items(input)[1], [3])
+}

@@ -60,6 +60,15 @@ priv fn scalar(v: Validator, draft: Draft, rules: std.json.Value, x: std.json.Va
         if !valid_format(name, s) { issue(mut state, path, "format", "expected $name") }
     }
     if !v.validation { return }
+    if state.segment_sizes is .Some(sizes) && pi.has(x, "$$bytes") {
+        let index = pi.count(x, "$$bytes", sizes.len())
+        if pi.keys(x).len != 1 || index >= sizes.len() { issue(mut state, path, "bytes", "invalid segment"); return }
+        let n = sizes[index]
+        if pi.has(rules, "type") && pi.text(rules, "type") != "bytes" { issue(mut state, path, "type", "unexpected bytes") }
+        if pi.has(rules, "const") || pi.has(rules, "enum") { issue(mut state, path, "bytes", "expected JSON") }
+        bounds(rules, path, n, "minLength", "maxLength", mut state)
+        return
+    }
     if rules.get_view("type") is .Some(t) && !typed_match(t, x) {
         let want = t.as_str() ?? t.encode()
         issue(mut state, path, "type", "expected $want")

@@ -1,0 +1,161 @@
+// Direct adapters between a caller's version and today's implementation. Staging never executes application code.
+namespace pi.contract
+
+pub struct Adapters {
+    version: u64,
+    mappings: Vec<Mapping> = [],
+}
+
+pub struct Mapping {
+    name: str,
+    via: Adapter,
+}
+
+@derive(Copy)
+pub enum Adapter {
+    Refuse,
+    Value { project: fn(std.json.Value) -> std.json.Value },
+    Method {
+        args: Option<fn(std.json.Value) -> std.json.Value>,
+        result: Option<fn(std.json.Value) -> std.json.Value>,
+    },
+    Replacement { call: fn(std.json.Value, std.json.Value) -> Dispatch },
+}
+
+pub enum Dispatch {
+    Invoke { method: str, args: std.json.Value },
+    Answer { value: std.json.Value },
+}
+
+@derive(Copy)
+priv enum Need {
+    State, Event, Keyed, RemovedState, RemovedMethod, Refuse,
+    Method { args: bool, result: bool },
+}
+
+/// Validate all accepted versions and return their wire fingerprints. Each mapping goes directly to the current version.
+pub fn History.accepts(h: History, adapters: Vec<Adapters>) -> std.json.Value fails { pi.core.Error } {
+    let versions = Set.new<u64>()
+    let out = Vec.new<(str, std.json.Value)>()
+    for entry in adapters {
+        let version = entry.version
+        if version >= h.current().version || versions.contains(version) { fail invalid("Invalid accepted version $version") }
+        let c = h.at(version)?
+        versions.insert(version)
+        let matched = 0u64
+        for field in c.members {
+            let .Some(need) = need(h, version, field) else { continue }
+            let .Some(i) = entry.find(field.name) else { fail invalid("Missing mapping for ${field.name} at version $version") }
+            if !appropriate(entry.mappings[i].via, need) { fail invalid("Wrong mapping for ${field.name} at version $version") }
+            matched += 1
+        }
+        if matched != entry.mappings.len() { fail invalid("Duplicate or unnecessary mapping for version $version") }
+        out.push(("$version", .Str(c.fingerprint.clone())))
+    }
+    pi.obj(move out)
+}
+
+priv fn changed(h: History, version: u64, field: str, side: Side) -> bool {
+    for i in version - h.versions[0].version..h.steps.len() {
+        for record in h.steps[i].changes { if record.0 == field && record.1 == side { return true } }
+    }
+    false
+}
+
+priv fn need(h: History, v: u64, field: Member) -> Option<Need> {
+    let name = field.name
+    let current = h.current()
+    let index = current.find(name)
+    match field.kind {
+        .State => {
+            if index.is_none() { return .Some(.RemovedState) }
+            if changed(h, v, name, .State) { return .Some(.State) }
+        }
+        .Keyed => {
+            let .Some(i) = index else { return .Some(.Refuse) }
+            if pi.text(current.members[i].normal, "key") != pi.text(field.normal, "key") { return .Some(.Refuse) }
+            if changed(h, v, name, .Keyed) { return .Some(.Keyed) }
+        }
+        .Method => {
+            if index.is_none() { return .Some(.RemovedMethod) }
+            let args = changed(h, v, name, .Args)
+            let result = changed(h, v, name, .Result)
+            if args || result { return .Some(.Method { args, result }) }
+        }
+        .Event => { if index.is_some() && changed(h, v, name, .Event) { return .Some(.Event) } }
+        _ => ()
+    }
+    .None
+}
+
+priv fn appropriate(via: Adapter, need: Need) -> bool {
+    match need {
+        .Refuse => via is .Refuse
+        .State => via is .Value(_)
+        .RemovedState | .Keyed | .Event => via is .Value(_) || via is .Refuse
+        .RemovedMethod => via is .Replacement(_) || via is .Refuse
+        .Method { args, result } => match via {
+            .Refuse | .Replacement(_) => true
+            .Method { args: input, result: output } => args == input.is_some() && result == output.is_some()
+            _ => false
+        }
+    }
+}
+
+priv fn Adapters.find(a: Adapters, key: str) -> Option<u64> {
+    for i in 0..a.mappings.len() { if a.mappings[i].name == key { return .Some(i) } }
+    .None
+}
+
+/// Resolve refusals after admission, so a member this binding cannot see does not block it.
+pub fn Adapters.supports(a: Adapters, binding: Binding) -> bool {
+    for m in a.mappings {
+        if m.via is .Refuse && (binding.methods.contains(m.name) || binding.state.contains(m.name) || binding.events.contains(m.name)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Map current state or an event to an older value. State projections receive the visible state map.
+pub fn Adapters.value(a: Adapters, name: str, current: std.json.Value, state: bool = false) -> std.json.Value fails { pi.core.Error } {
+    if a.find(name) is .Some(i) {
+        match a.mappings[i].via {
+            .Refuse => fail mismatch(name)
+            .Value(project) => return project(current).clone()
+            _ => fail invalid("Expected a state or event mapping")
+        }
+    }
+    if state { pi.field(current, name) } else { current.clone() }
+}
+
+/// Turn an old call into a direct answer or a call on the current implementation.
+pub fn Adapters.invoke(a: Adapters, name: str, args: std.json.Value, state: std.json.Value) -> Dispatch fails { pi.core.Error } {
+    if a.find(name) is .Some(i) {
+        match a.mappings[i].via {
+            .Refuse => fail mismatch(name)
+            .Replacement(call) => return call(args, state).clone()
+            .Method { args: convert, .. } => {
+                if convert is .Some(f) { return .Invoke { method: name.clone(), args: f(args).clone() } }
+            }
+            _ => fail invalid("Expected a method mapping")
+        }
+    }
+    .Invoke { method: name.clone(), args: args.clone() }
+}
+
+/// Return the representation expected by the consumer of an adapted method.
+pub fn Adapters.result(a: Adapters, name: str, current: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    if a.find(name) is .Some(i) {
+        match a.mappings[i].via {
+            .Refuse => fail mismatch(name)
+            .Method { result: convert, .. } => { if convert is .Some(f) { return f(current).clone() } }
+            _ => ()
+        }
+    }
+    current.clone()
+}
+
+priv fn mismatch(name: str) -> pi.core.Error {
+    pi.core.Error { code: "version_mismatch", message: "Cannot serve $name at the requested version" }
+}
