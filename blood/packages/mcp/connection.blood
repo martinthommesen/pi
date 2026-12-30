@@ -1,0 +1,277 @@
+// Pi offers initialize first for compatibility with servers that stop reading
+// after an unfamiliar method. Probe the stateless protocol on rejection.
+namespace pi.mcp
+
+pub struct Reply {
+    ticket: u64,
+    value: std.json.Value = .Null,
+    error: str = "",
+    progress: bool = false,
+}
+
+@derive(Copy)
+priv struct Pending {
+    ticket: u64,
+    call: mcp.client.CallId,
+    deadline: u64,
+}
+
+pub linear struct Connection {
+    server: Server,
+    ready: bool = false,
+    instructions: str = "",
+    protocol: str = "",
+    resources: bool = false,
+    tools: Vec<Tool> = [],
+    revision: u64 = 0,
+    warnings: Vec<str> = [],
+    replies: Vec<Reply> = [],
+    priv client: mcp.client.Client,
+    priv children: Vec<mcp.process.Child> = [],
+    priv posts: Vec<Post> = [],
+    priv outbound: Vec<mcp.client.Outbound> = [],
+    priv session: str = "",
+    priv modern: bool,
+    priv deadline: u64,
+    priv pending: Vec<Pending> = [],
+    priv listing: Option<mcp.client.CallId> = .None,
+    priv tracker: mcp.client.PageCursorTracker,
+    priv raw: Vec<std.json.Value> = [],
+}
+
+priv fn client_for(modern: bool) -> mcp.client.Client fails { pi.core.Error } {
+    let cfg = mcp.client.Client.Config.new("pi", pi.core.VERSION.clone())
+    cfg.mode = if modern { .Modern } else { .Legacy }
+    let client = match try mcp.client.Client.new(move cfg) {
+        .Ok(c) => c
+        .Err(e) => fail problem(e.message)
+    }
+    if modern {
+        if (try client.discover()) is .Err(e) { fail problem(e.message) }
+    } else if (try client.start()) is .Err(e) { fail problem(e.message) }
+    client
+}
+
+priv fn tracker() -> mcp.client.PageCursorTracker fails { pi.core.Error } {
+    match try mcp.client.PageCursorTracker.new() {
+        .Ok(t) => t
+        .Err(e) => fail problem(e.message)
+    }
+}
+
+pub fn connect(s: Server) -> Connection needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } fails { pi.core.Error } {
+    if !s.enabled { fail problem("Server ${s.name} is disabled") }
+    let modern = pi.text(s.config, "protocol") == MODERN
+    let client = client_for(modern)?
+    let pages = tracker()?
+    let children = Vec.new<mcp.process.Child>()
+    if s.url.is_empty() {
+        let result = try spawn(s)
+        if move result is .Ok(child) { children.push_linear(move child) }
+        else {
+            Vec.drain_with<mcp.process.Child>(move children) { move p => p.abort() }
+            fail problem("Cannot start ${s.name}")
+        }
+    }
+    Connection { server: s.clone(), client, tracker: pages, children: move children, modern, deadline: pi.now() + s.timeout_ms }
+}
+
+pub fn Connection.close(move c: Connection) needs { std.sys.Net, std.sys.Process } {
+    let Connection { client, children, posts, .. } = move c
+    Vec.drain_with<Post>(move posts) { move p => close_post(move p) }
+    Vec.drain_with<mcp.process.Child>(move children) { move p => let _ = p.close(mut client) }
+}
+
+priv fn stop_posts(mut c: Connection) needs { std.sys.Net, std.sys.Process } {
+    while !c.posts.is_empty_linear() {
+        if move c.posts.try_remove(0) is .Some(p) { close_post(move p) }
+    }
+    c.outbound.clear()
+}
+
+priv fn restart_modern(mut c: Connection)
+    needs { std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { pi.core.Error }
+{
+    stop_posts(mut c)
+    if move c.children.try_remove(0) is .Some(old) { old.abort() }
+    c.client = client_for(true)?
+    c.modern = true
+    c.session = ""
+    c.deadline = pi.now() + c.server.timeout_ms
+    if c.server.url.is_empty() { c.children.push_linear(spawn(c.server)?) }
+}
+
+priv fn next_page(mut c: Connection, cursor: Option<str>) needs { std.sys.Clock } fails { pi.core.Error } {
+    c.listing = match try c.client.list_tools_page(cursor) {
+        .Ok(id) => .Some(id)
+        .Err(e) => fail problem(e.message)
+    }
+    c.deadline = pi.now() + c.server.timeout_ms
+}
+
+priv fn initialized(mut c: Connection, capabilities: mcp.JsonObject, instructions: str)
+    needs { std.sys.Clock } fails { pi.core.Error }
+{
+    let caps = std.json.Value.parse(capabilities.as_str()) ?? .Null
+    c.protocol = c.client.protocol_version() ?? MODERN
+    c.instructions = instructions.clone()
+    c.server.summary = summary(c.server.summary, instructions)
+    c.resources = pi.has(caps, "resources")
+    if pi.has(caps, "tools") { next_page(mut c, .None)? }
+    else { c.ready = true; c.revision += 1 }
+}
+
+priv fn listed(mut c: Connection, page: mcp.client.ToolPage) needs { std.sys.Clock } fails { pi.core.Error } {
+    for skipped in page.skipped { c.warnings.push("Tool ${skipped.index}: ${skipped.reason}") }
+    let next = match try c.tracker.record(page.tools.len() + page.skipped.len(), page.next_cursor) {
+        .Ok(cursor) => cursor
+        .Err(e) => fail problem(e.message)
+    }
+    for t in page.tools { if (try std.json.Value.parse(t.raw.as_str())) is .Ok(raw) { c.raw.push(raw) } }
+    if next.is_some() { next_page(mut c, next)?; return }
+    c.listing = .None
+    c.tools = tools(c.server, c.raw, mut c.warnings)
+    c.raw.clear()
+    c.ready = true
+    c.revision += 1
+}
+
+priv fn resolve(mut c: Connection, id: mcp.client.CallId, move value: std.json.Value, error: str = "") {
+    for i in 0..c.pending.len() {
+        if c.pending[i].call == id {
+            let ticket = c.pending[i].ticket
+            let _ = c.pending.try_remove(i)
+            c.replies.push(Reply { ticket, value, error: error.clone() })
+            return
+        }
+    }
+}
+
+priv fn response(mut c: Connection, id: mcp.client.CallId, response: mcp.client.Response)
+    needs { std.sys.Clock } fails { pi.core.Error }
+{
+    match response {
+        .Discover { result } => {
+            if !result.supported_versions.contains(MODERN) { fail problem("No compatible protocol revision") }
+            initialized(mut c, result.capabilities, result.instructions ?? "")?
+        }
+        .Tools { page } => listed(mut c, page)?
+        .CallTool { outcome } => match outcome {
+            .Complete { result } => resolve(mut c, id, std.json.Value.parse(result.raw.as_str()) ?? .Null)
+            .InputRequired { .. } => resolve(mut c, id, .Null, "MCP tool requested additional input")
+            .Other { result_type, .. } => resolve(mut c, id, .Null, "Unsupported MCP result type $result_type")
+        }
+        .Raw { value } => resolve(mut c, id, std.json.Value.parse(value.as_str()) ?? .Null)
+        _ => resolve(mut c, id, .Null, "Unexpected response")
+    }
+}
+
+priv fn handle(mut c: Connection, event: mcp.client.Event)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net } fails { pi.core.Error }
+{
+    match event {
+        .Ready { .. } => {
+            let .Some(capabilities) = c.client.capabilities() else { fail problem("Missing server capabilities") }
+            let instructions = c.client.instructions() ?? ""
+            initialized(mut c, capabilities, instructions)?
+        }
+        .Response { call, response: value } => response(mut c, call, value)?
+        .Progress { call, progress, .. } => {
+            for i in 0..c.pending.len() {
+                if call != .Some(c.pending[i].call) { continue }
+                c.pending[i].deadline = pi.now() + c.server.timeout_ms
+                let text = progress.message.clone() ?? "Running"
+                c.replies.push(Reply { ticket: c.pending[i].ticket, progress: true, value: .Str(text) })
+            }
+        }
+        .ListChanged { kind } => if kind is .Tools && c.listing.is_none() && c.ready {
+            c.tracker = tracker()?
+            next_page(mut c, .None)?
+        }
+        .Failed { call, error } => {
+            if !c.ready && !c.modern && c.listing.is_none() && (error.kind is .Protocol { .. } | .VersionMismatch { .. }) {
+                restart_modern(mut c)?
+            } else if c.listing == .Some(call) || !c.ready { fail problem(error.message) }
+            else { resolve(mut c, call, .Null, error.message) }
+        }
+        .InvalidMessage { error } => fail problem(error.message)
+        _ => ()
+    }
+}
+
+priv fn stdio_step(mut c: Connection, mut events: Vec<mcp.client.Event>)
+    needs { std.sys.Process, std.sys.Clock } fails { pi.core.Error }
+{
+    let step = match try c.children[0].next(mut c.client, .Some(std.time.Duration { ns: 0 })) {
+        .Ok(value) => value
+        .Err(e) => fail problem(e.message)
+    }
+    match move step {
+        .Event { event } => events.push(event)
+        .Timeout => ()
+        .Closed { .. } => fail problem("MCP server closed its output")
+    }
+}
+
+pub fn Connection.poll(mut c: Connection, auth: pi.ai.Credentials)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net } fails { pi.core.Error }
+{
+    let now = pi.now()
+    if (!c.ready || c.listing.is_some()) && now >= c.deadline { fail problem("MCP server startup or tool discovery timed out") }
+    let i = c.pending.len()
+    while i > 0 {
+        i -= 1
+        if c.pending[i].deadline <= now {
+            let call = c.pending[i].call
+            let _ = c.client.cancel(call, .Some("Request timeout"))
+            resolve(mut c, call, .Null, "MCP request timed out")
+        }
+    }
+    let events = Vec.new<mcp.client.Event>()
+    if c.server.url.is_empty() { stdio_step(mut c, mut events)? }
+    else { http_step(mut c, auth, mut events)? }
+    for event in events { handle(mut c, event)? }
+}
+
+pub fn Connection.cancel(mut c: Connection) needs { std.sys.Net, std.sys.Process } {
+    for item in c.pending { let _ = c.client.cancel(item.call, .Some("Interrupted by Pi")) }
+    if !c.pending.is_empty() { stop_posts(mut c) }
+    c.pending.clear()
+    c.replies.clear()
+}
+
+priv fn send(mut c: Connection, ticket: u64, method: str, name: str, value: std.json.Value, schema: std.json.Value)
+    needs { std.sys.Clock } fails { pi.core.Error }
+{
+    if !c.ready { fail problem("Server is not connected") }
+    let .Ok(args) = try mcp.JsonObject.from_value(value) else { fail problem("Expected object arguments") }
+    let opts = mcp.client.RequestOptions { progress_token: .Some(.Int { value: ticket.to_i64() }) }
+    if !name.is_empty() { opts.mcp_name = .Some(name.clone()) }
+    if c.modern && !c.server.url.is_empty() && !schema.is_null() {
+        if (try mcp.JsonObject.from_value(schema)) is .Ok(input) {
+            opts.headers = match try mcp.client.extract_mcp_headers(input, args) {
+                .Ok(headers) => headers
+                .Err(e) => fail problem(e.message)
+            }
+        }
+    }
+    let result = if method == "tools/call" { try c.client.call_tool(name, .Some(args), move opts) }
+        else { try c.client.request(method, .Some(args), move opts) }
+    match result {
+        .Ok(call) => c.pending.push(Pending { ticket, call, deadline: pi.now() + c.server.timeout_ms })
+        .Err(e) => fail problem(e.message)
+    }
+}
+
+pub fn Connection.call(mut c: Connection, ticket: u64, name: str, args: std.json.Value)
+    needs { std.sys.Clock } fails { pi.core.Error }
+{
+    for tool in c.tools {
+        if name != tool.name || tool.exposure == "hidden" { continue }
+        let original = tool.original.clone()
+        let schema = pi.field(tool.definition, "parameters")
+        send(mut c, ticket, "tools/call", original, args, schema)?
+        return
+    }
+    fail problem("No such MCP tool: $name")
+}

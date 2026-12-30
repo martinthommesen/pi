@@ -114,7 +114,8 @@ pub fn system_prompt(a: Args, cfg: Config, tools: Vec<std.json.Value>) -> str ne
 pub fn enabled(a: Args, settings: std.json.Value) -> Vec<std.json.Value> fails { pi.core.Error } {
     if a.has("no-tools") { return [] }
     let available = if a.has("no-builtin-tools") { Vec.new<std.json.Value>() } else { pi.tools.builtins() }
-    if !a.has("no-extensions") { available.push(pi.codemode.definition()) }
+    if built_in(a, settings, "codemode") { available.push(pi.codemode.definition()) }
+    if built_in(a, settings, "tool-search") { available.push(search_definition()) }
     let defaults = pi.tools.selection(["read", "bash", "edit", "write"], pi.string_list(pi.field(settings, "defaultTools")))?
     let selected = pi.tools.selection(defaults, pi.tools.csv(a.get("tools")))?
     pi.tools.filter(available, selected, pi.tools.csv(a.get("exclude-tools")))
@@ -150,6 +151,7 @@ pub struct Runtime {
     tools: pi.tools.Settings,
     store: std.json.Value = .Null,
     active_tools: Vec<std.json.Value> = [],
+    registry: Registry = Registry {},
     auto_compact: bool = true,
     compacting: bool = false,
     scoped_models: Vec<str> = [],
@@ -173,6 +175,7 @@ pub fn runtime(a: Args, dir: str, cwd: str, catalog: pi.ai.Catalog, auth: pi.ai.
     let active = enabled(a, settings)?
     let system = system_prompt(a, cfg, active)?
     let expose = exposed(active, settings)
+    let registry = registry(a, settings, active, system)
     let ctx = pi.ai.Context { system, messages: replay.messages.clone(), tools: expose }
     let opts = pi.ai.Options { session_id: session.id(), thinking: choice.thinking.clone() }
     let agent = pi.agent.Agent.new(choice.model, ctx, opts)
@@ -206,5 +209,5 @@ pub fn runtime(a: Args, dir: str, cwd: str, catalog: pi.ai.Catalog, auth: pi.ai.
     }
     let auto_compact = pi.flag(pi.field(settings, "compaction"), "enabled", true)
     let scoped_models = if a.has("models") { pi.tools.csv(a.get("models")) } else { pi.string_list(pi.field(settings, "enabledModels")) }
-    Runtime { config: cfg, session, agent, tools, store: replay.store.clone(), active_tools: active, auto_compact, scoped_models }
+    Runtime { config: cfg, session, agent, tools, store: replay.store.clone(), active_tools: active, auto_compact, scoped_models, registry }
 }

@@ -142,6 +142,12 @@ priv fn interact(a: Args, mut ui: Ui, mut d: pi.tui.Display, mut rt: Runtime, au
         if rt.busy() {
             engine.poll(mut rt, auth)
             receive(mut ui, engine.events(mut rt)?)
+        } else {
+            let prior = rt.registry.revision
+            background(mut engine, mut rt, auth)
+            if prior != rt.registry.revision && !rt.registry.snapshot.problems.is_empty() {
+                notice(mut ui, std.text.join(rt.registry.snapshot.problems, "\n"), .Warning)
+            }
         }
         if shell.busy() {
             if shell.poll() { ui.dirty = true }
@@ -172,7 +178,7 @@ priv fn interact(a: Args, mut ui: Ui, mut d: pi.tui.Display, mut rt: Runtime, au
             draw(mut ui, rt, shell, mut d.screen.grid, now)
             if !d.present() { fail invalid("Terminal write failed") }
         }
-        let delay = if busy || scanning { 4u64 } else { 100u64 }
+        let delay = if busy || scanning || rt.registry.snapshot.connecting { 4u64 } else { 100u64 }
         let typed = d.read(delay)
         for input in typed {
             if input.closed { ui.quit = true; break }

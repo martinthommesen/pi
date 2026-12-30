@@ -1,0 +1,187 @@
+// Resolve trusted server definitions before any environment expansion, child
+// spawn or network access. The UI only receives the public status of a server.
+namespace pi.mcp
+
+pub const MODERN: str = "2026-07-28"
+
+pub struct Server {
+    name: str,
+    source: str,
+    config: std.json.Value,
+    cwd: str,
+    url: str = "",
+    timeout_ms: u64 = 60000,
+    enabled: bool = true,
+    exposure: str = "codemode",
+    summary: str = "",
+}
+
+pub struct Config {
+    servers: Vec<Server> = [],
+    problems: Vec<str> = [],
+    auto_codemode: bool = true,
+    dir: str = "",
+}
+
+priv fn problem(message: str) -> pi.core.Error { pi.core.Error { code: "mcp", message: message.clone() } }
+
+pub fn server_key(name: str) -> str { "mcp__${name.replace("-", "_")}" }
+
+pub fn valid_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len {
+        let c = name.byte(i)
+        if c != 45 && c != 95 && !std.text.is_ascii_alpha(c) && !std.text.is_ascii_digit(c) { return false }
+    }
+    true
+}
+
+pub fn summary(description: str, instructions: str) -> str {
+    let body = if description.trim().is_empty() { instructions.trim().clone() } else { description.trim().clone() }
+    for line in body.split("\n") {
+        let text = line.trim()
+        if !text.is_empty() && !text.ends_with(":") { return text.clone() }
+    }
+    body.split("\n")[0].trim().clone()
+}
+
+pub fn exposure(value: str) -> str fails { pi.core.Error } {
+    match value {
+        "codemode-deferred" => "codemode"
+        "direct" | "codemode" | "deferred" | "hidden" => value.clone()
+        _ => fail problem("Invalid exposure '$value'. Choose direct, codemode, deferred or hidden.")
+    }
+}
+
+priv fn string_map(data: std.json.Value, key: str) fails { pi.core.Error } {
+    if !pi.has(data, key) { return }
+    let fields = pi.field(data, key)
+    if !fields.is_object() { fail problem("$key must map names to strings") }
+    for k in pi.keys(fields) {
+        if pi.field(fields, k).as_str().is_none() { fail problem("Expected a string for $key.$k") }
+    }
+}
+
+pub fn server(name: str, value: std.json.Value, cwd: str, source: str) -> Server fails { pi.core.Error } {
+    if !valid_name(name) { fail problem("Expected letters, digits, - or _ in the server name") }
+    if !value.is_object() { fail problem("Expected a server configuration object") }
+    let kind = pi.text(value, "type")
+    let url = pi.text(value, "url")
+    let command = pi.text(value, "command")
+    if kind == "sse" { fail problem("Use a streamable HTTP URL for this server") }
+    for field in ["type", "protocol", "description", "exposure", "url", "command", "cwd"] {
+        if pi.has(value, field) && pi.field(value, field).as_str().is_none() { fail problem("$field must be a string") }
+    }
+    let protocol = pi.text(value, "protocol", "auto")
+    if protocol != MODERN && protocol != "auto" { fail problem("Expected protocol auto or $MODERN") }
+    if pi.has(value, "enabled") && pi.field(value, "enabled").as_bool().is_none() { fail problem("enabled must be a boolean") }
+    let timeout = if pi.has(value, "timeout") { pi.real(value, "timeout") } else { 60.0 }
+    if timeout <= 0.0 || timeout > 31536000.0 { fail problem("timeout must be a positive number of seconds up to one year") }
+    if !url.is_empty() && command.is_empty() && (kind.is_empty() || kind == "http" || kind == "streamable-http") {
+        let address = pi.http.validate(pi.http.Request { url: url.clone() })?
+        string_map(value, "headers")?
+        if pi.has(value, "auth") {
+            if source != "user" { fail problem("Provider credentials require a user-level MCP server") }
+            if pi.text(pi.field(value, "auth"), "provider").is_empty() || pi.has(value, "oauth") { fail problem("Expected auth.provider without oauth") }
+            if address.scheme != "https" && address.host != "localhost" && address.host != "127.0.0.1" && address.host != "[::1]" {
+                fail problem("Provider credentials require HTTPS or loopback")
+            }
+        }
+    } else if !command.is_empty() && url.is_empty() && (kind.is_empty() || kind == "stdio") {
+        string_map(value, "env")?
+        if pi.has(value, "args") {
+            let args = pi.field(value, "args")
+            if !args.is_array() || pi.items(args).len != pi.string_list(args).len() { fail problem("args must be an array of strings") }
+        }
+        if pi.has(value, "auth") { fail problem("auth.provider is only valid for HTTP") }
+    } else { fail problem("Expected one stdio command or streamable HTTP URL") }
+    string_map(value, "toolExposure")?
+    let overrides = pi.field(value, "toolExposure")
+    for key in pi.keys(overrides) { let _ = exposure(pi.text(overrides, key))? }
+    Server {
+        name: name.clone(), source: source.clone(), config: value.clone(), cwd: cwd.clone(), url,
+        timeout_ms: pi.max(1, (timeout * 1000.0).to_u64()), enabled: pi.flag(value, "enabled", true),
+        exposure: exposure(pi.text(value, "exposure", "codemode"))?, summary: summary(pi.text(value, "description"), ""),
+    }
+}
+
+priv fn overlay(base: std.json.Value, patch: std.json.Value) -> std.json.Value {
+    let fields = Vec.new<(str, std.json.Value)>()
+    for key in ["enabled", "exposure", "toolExposure"] {
+        if pi.has(patch, key) { fields.push((key.clone(), pi.field(patch, key))) }
+    }
+    pi.extend(base.clone(), move fields)
+}
+
+pub fn config(user: std.json.Value, project: std.json.Value, cwd: str) -> Config {
+    let cfg = Config { auto_codemode: pi.flag(project, "autoEnableCodemode", pi.flag(user, "autoEnableCodemode", true)) }
+    let first = pi.field(user, "mcpServers")
+    let second = pi.field(project, "mcpServers")
+    if !user.is_null() && !first.is_object() { cfg.problems.push("User mcp.json must contain mcpServers") }
+    if !project.is_null() && !second.is_object() { cfg.problems.push("Project mcp.json must contain mcpServers") }
+    let all = pi.merge(first.clone(), second)
+    let seen = Set.new<str>()
+    for name in pi.keys(all) {
+        let value = pi.field(all, name)
+        let local = pi.has(second, name)
+        let source = if local { "project" } else { "user" }
+        if local && value.is_object() && !pi.has(value, "command") && !pi.has(value, "url") && !pi.has(value, "type") && pi.has(first, name) {
+            value = overlay(pi.field(first, name), value)
+            source = "user"
+        }
+        let key = server_key(name)
+        if seen.contains(key) { cfg.problems.push("MCP server '$name' has a duplicate namespace $key"); continue }
+        match try server(name, value, cwd, source) {
+            .Ok(s) => {
+                if local && source == "user" { s.source = "project override" }
+                cfg.servers.push(s)
+                seen.insert(key)
+            }
+            .Err(e) => cfg.problems.push("MCP server '$name': ${e.message}")
+        }
+    }
+    cfg
+}
+
+pub fn load(dir: str, cwd: str, trusted: bool) -> Config needs { std.sys.Fs } {
+    let user = try pi.env.read_json(pi.env.join(dir, "mcp.json"))
+    let project: Result<std.json.Value, pi.core.Error> = if trusted { try pi.env.read_json(pi.env.join(cwd, ".pi/mcp.json")) } else { .Ok(std.json.Value.Null) }
+    let global = if user is .Ok(value) { value.clone() } else { std.json.Value.Null }
+    let local = if project is .Ok(value) { value.clone() } else { std.json.Value.Null }
+    let cfg = config(global, local, cwd)
+    cfg.dir = dir.clone()
+    if user is .Err(e) { cfg.problems.push(e.message.clone()) }
+    if project is .Err(e) { cfg.problems.push(e.message.clone()) }
+    cfg
+}
+
+pub fn update(path: str, name: str, value: std.json.Value)
+    needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let prior = pi.env.read_json(path)?
+    if !prior.is_null() && !prior.is_object() { fail problem("Expected an object in $path") }
+    let servers = pi.field(prior, "mcpServers")
+    if pi.has(prior, "mcpServers") && !servers.is_object() { fail problem("Expected mcpServers in $path") }
+    if value.is_null() {
+        if !pi.has(servers, name) { fail problem("Server '$name' not found in $path") }
+        servers = pi.without(servers, [name.clone()])
+    } else {
+        for other in pi.keys(servers) {
+            if name != other && server_key(other) == server_key(name) { fail problem("Server name conflicts with '$other'") }
+        }
+        servers = pi.extend(move servers, [(name.clone(), value.clone())])
+    }
+    let next = pi.extend(move prior, [("mcpServers", servers)])
+    pi.env.save_private(path, "${next.encode()}\n")?
+}
+
+test "project overrides preserve user credentials and cannot redirect them" {
+    let user = std.json.Value.parse(r#"{"mcpServers":{"a-b":{"url":"https://example.test","auth":{"provider":"example"}}}}"#)?
+    let local = std.json.Value.parse(r#"{"mcpServers":{"a-b":{"enabled":false,"headers":{"x":"override"}},"a_b":{"command":"test"},"invalid":{"url":"http://localhost","auth":{"provider":"local"}}}}"#)?
+    let cfg = config(user, local, ".")
+    assert cfg.servers.len() == 1 && cfg.problems.len() == 2
+    assert !cfg.servers[0].enabled && !pi.has(cfg.servers[0].config, "headers")
+    assert pi.text(pi.field(cfg.servers[0].config, "auth"), "provider") == "example"
+    assert summary("", "Rules:\nUse this service\nmore") == "Use this service"
+    assert (try server("name", std.json.Value.parse(r#"{"command":"x","timeout":0}"#)?, ".", "user")).is_err()
+}

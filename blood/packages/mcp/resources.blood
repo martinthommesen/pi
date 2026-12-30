@@ -1,0 +1,77 @@
+namespace pi.mcp
+
+priv struct Collection {
+    ticket: u64,
+    method: str,
+    key: str,
+    server: str,
+    uri: str,
+    remaining: u64 = 0,
+    items: Vec<std.json.Value> = [],
+    seen: Set<str> = Set.new<str>(),
+}
+
+priv fn forget(mut pending: Vec<Collection>, ticket: u64) {
+    for i in 0..pending.len() {
+        if pending[i].ticket == ticket { let _ = pending.try_remove(i); return }
+    }
+}
+
+priv fn uri_allowed(resource: std.json.Value) -> bool {
+    let uri = pi.text(resource, "uri", pi.text(resource, "uriTemplate"))
+    let mime = pi.text(resource, "mimeType")
+    !uri.starts_with("ui://") && !mime.starts_with("text/html;profile=mcp-app")
+}
+
+priv fn resource_request(mut connections: Vec<Connection>, ticket: u64, name: str, args: std.json.Value)
+    -> Collection needs { std.sys.Clock } fails { pi.core.Error }
+{
+    let server = pi.text(args, "server")
+    let read = name == "read_mcp_resource"
+    let templates = name == "list_mcp_resource_templates"
+    let key = if read { "contents" } else if templates { "resourceTemplates" } else { "resources" }
+    let method = if read { "resources/read" } else if templates { "resources/templates/list" } else { "resources/list" }
+    let uri = pi.text(args, "uri")
+    if read && (server.is_empty() || uri.is_empty() || !uri_allowed(args)) { fail problem("Expected server and a readable resource URI") }
+    if server.is_empty() && pi.has(args, "cursor") { fail problem("Choose a server before passing a cursor") }
+    let value = pi.without(args, ["server"])
+    let count = 0u64
+    for i in 0..connections.len_linear() {
+        if !connections[i].ready || !connections[i].resources || connections[i].server.exposure == "hidden" { continue }
+        if !server.is_empty() && connections[i].server.name != server { continue }
+        send(mut connections[i], ticket, method, uri, value, .Null)?
+        count += 1
+    }
+    if count == 0 { fail problem("No matching server supports resources") }
+    Collection { ticket, method, key, server, uri, remaining: count }
+}
+
+priv fn collect(mut task: Collection, mut c: Connection, reply: Reply)
+    -> std.json.Value needs { std.sys.Clock } fails { pi.core.Error }
+{
+    if !reply.error.is_empty() { fail problem(reply.error) }
+    let items = pi.field(reply.value, task.key)
+    if !items.is_array() { fail problem("Missing ${task.key} in MCP reply") }
+    for item in pi.items(items) {
+        if !uri_allowed(item) { continue }
+        let entry = pi.without(item, ["icons"])
+        if task.key != "contents" { entry = pi.extend(move entry, [("server", .Str(c.server.name.clone()))]) }
+        task.items.push(entry)
+        if task.items.len() > 10000 { fail problem("Too many resources") }
+    }
+    let cursor = pi.text(reply.value, "nextCursor")
+    if task.server.is_empty() && !cursor.is_empty() {
+        let key = "${c.server.name}\x00$cursor"
+        if task.seen.contains(key) || task.seen.len() >= 1000 || cursor.len > 65536 { fail problem("Invalid resource page cursor") }
+        task.seen.insert(key)
+        send(mut c, task.ticket, task.method, "", pi.obj([("cursor", .Str(cursor))]), .Null)?
+        return .Null
+    }
+    task.remaining -= 1
+    if task.remaining != 0 { return .Null }
+    let result = pi.obj([(task.key.clone(), pi.array(std.mem.replace(mut task.items, Vec.new<std.json.Value>())))])
+    if !task.server.is_empty() { result = pi.extend(move result, [("server", .Str(task.server.clone()))]) }
+    if !task.uri.is_empty() { result = pi.extend(move result, [("uri", .Str(task.uri.clone()))]) }
+    if !cursor.is_empty() { result = pi.extend(move result, [("nextCursor", .Str(cursor))]) }
+    result
+}

@@ -51,7 +51,7 @@ priv fn listing(a: Args, c: pi.ai.Catalog, auth: pi.ai.Credentials) -> str needs
 }
 
 priv fn help() -> str {
-    "Pi ${pi.core.VERSION}\n\nUsage: pi [options] [--] [@files...] [messages...]\n\n  -p, --print               Print the final answer and exit\n  --mode text|json|rpc      Text output, JSONL events or bidirectional RPC\n  -c, --continue            Resume the most recent session\n  --session <path|id>       Resume a session by path or ID prefix\n  --session-id <id>         Reopen or create a named session ID\n  --session-dir <dir>       Override the session storage location\n  --export <session> [out]  Save a readable HTML transcript\n  --fork <path|id>          Start a branch of an existing session\n  --no-session              Keep this conversation in memory\n  -n, --name <name>         Name the session\n  -t, --tools <list>        Select tools or use +name,-name (try +codemode)\n  -xt, --exclude-tools      Exclude comma-separated tool patterns\n  -nt, --no-tools           Disable tools\n  --system-prompt <text>    Replace the built-in system prompt\n  --append-system-prompt    Append instructions or a file\n  -nc, --no-context-files   Skip AGENTS.md and CLAUDE.md\n  -a, --approve             Trust this project's configuration\n  -na, --no-approve         Skip project configuration\n  --agent-dir <dir>         Set the configuration and session directory\n  --list-models [search]    Show configured models (--all for full catalog, --json for JSON)\n  --provider <name>         Choose a provider\n  --model <id>              Choose a model by ID or provider/ID\n  --thinking <level>        off, minimal, low, medium, high, xhigh, max\n  -v, --version             Print version\n  -h, --help                Print help\n"
+    "Pi ${pi.core.VERSION}\n\nUsage: pi [options] [--] [@files...] [messages...]\n\n  -p, --print               Print the final answer and exit\n  --mode text|json|rpc      Text output, JSONL events or bidirectional RPC\n  -c, --continue            Resume the most recent session\n  --session <path|id>       Resume a session by path or ID prefix\n  --session-id <id>         Reopen or create a named session ID\n  --session-dir <dir>       Override the session storage location\n  --export <session> [out]  Save a readable HTML transcript\n  --fork <path|id>          Start a branch of an existing session\n  --no-session              Keep this conversation in memory\n  -n, --name <name>         Name the session\n  -t, --tools <list>        Select tools or use +name,-name (try +codemode)\n  -xt, --exclude-tools      Exclude comma-separated tool patterns\n  -nt, --no-tools           Disable tools\n  --no-mcp                  Skip MCP servers for this session\n  mcp <add|remove|list>     Manage MCP servers (pi mcp --help)\n  --system-prompt <text>    Replace the built-in system prompt\n  --append-system-prompt    Append instructions or a file\n  -nc, --no-context-files   Skip AGENTS.md and CLAUDE.md\n  -a, --approve             Trust this project's configuration\n  -na, --no-approve         Skip project configuration\n  --agent-dir <dir>         Set the configuration and session directory\n  --list-models [search]    Show configured models (--all for full catalog, --json for JSON)\n  --provider <name>         Choose a provider\n  --model <id>              Choose a model by ID or provider/ID\n  --thinking <level>        off, minimal, low, medium, high, xhigh, max\n  -v, --version             Print version\n  -h, --help                Print help\n"
 }
 
 priv fn run(a: Args) -> u8
@@ -59,14 +59,17 @@ priv fn run(a: Args) -> u8
 {
     if a.has("version") { std.sys.Stdio.write_out("${pi.core.VERSION}\n")?; return 0 }
     if a.has("help") {
+        if a.word(0) == "mcp" { std.sys.Stdio.write_out(mcp_help())?; return 0 }
         std.sys.Stdio.write_out(help())?
         std.sys.Stdio.write_out("  --tui-mode <mode>         fullscreen (default) or regular\n  -r, --resume              Choose a saved session interactively\n")?
         return 0
     }
     let cwd = std.sys.Fs.resolve(".")?
-    if a.has("cwd") { cwd = pi.env.resolve(cwd, a.get("cwd"))? }
+    let mcp = a.word(0) == "mcp" && !a.has("print") && !a.has("mode")
+    if a.has("cwd") && !mcp { cwd = pi.env.resolve(cwd, a.get("cwd"))? }
     let dir = agent_dir(a, cwd)?
     let auth = pi.ai.credentials(dir, a.get("api-key"), a.get("provider"))?
+    if mcp { return mcp_cli(a, cwd, dir, auth)? }
     let catalog = pi.ai.catalog()?
     catalog.apply(auth.providers)?
     if a.has("list-models") { std.sys.Stdio.write_out(listing(a, catalog, auth))?; return 0 }

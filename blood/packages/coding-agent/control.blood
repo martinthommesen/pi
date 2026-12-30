@@ -113,6 +113,7 @@ pub fn Runtime.switch(mut rt: Runtime, move next: Session, catalog: pi.ai.Catalo
     rt.agent.last = .Null
     rt.store = replay.store.clone()
     rt.config.cwd = rt.session.cwd()
+    rt.registry.reload = true
     update_tool_env(mut rt)
 }
 
@@ -131,6 +132,7 @@ priv fn replace_session(mut rt: Runtime, cmd: std.json.Value, catalog: pi.ai.Cat
         let active = enabled(a, cfg.values)?
         let prompt = system_prompt(a, cfg, active)?
         rt.switch(move next, catalog)?
+        rt.registry = registry(a, cfg.values, active, prompt)
         rt.agent.context.tools = exposed(active, cfg.values)
         rt.active_tools = active
         rt.agent.context.system = prompt

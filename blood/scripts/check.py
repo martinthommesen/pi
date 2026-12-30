@@ -9,6 +9,7 @@ from catalog import install
 import compaction_test
 import conpty
 import conversations
+import mcp_test
 import psychoscript
 import resources_test
 import rpc_test
@@ -61,6 +62,7 @@ def main():
             raise RuntimeError(f"unexpected pi-env paths {paths!r}")
     conversations.main()
     rpc_test.main()
+    mcp_test.main()
     resources_test.main()
     compaction_test.main()
     transport_test.main()

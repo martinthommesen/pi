@@ -1,0 +1,182 @@
+// Keep the declarations sent to providers separate from the larger set of
+// capabilities a script may use. Rebuild from scratch after a discovery change.
+namespace pi.coding
+
+pub struct Registry {
+    fixed: Vec<std.json.Value> = [],
+    system: str = "",
+    include: Vec<str> = [],
+    exclude: Vec<str> = [],
+    limited: bool = false,
+    filter_mcp: bool = false,
+    mcp: bool = false,
+    script: bool = false,
+    search: bool = false,
+    reload: bool = true,
+    revision: u64 = 0,
+    snapshot: pi.mcp.Snapshot = pi.mcp.Snapshot {},
+    namespaces: Vec<std.json.Value> = [],
+    loaded: Vec<str> = [],
+    candidates: Vec<std.json.Value> = [],
+}
+
+priv fn built_in(a: Args, settings: std.json.Value, name: str) -> bool {
+    let key = "builtin:$name"
+    if a.all("extension").contains(key) { return true }
+    if a.has("no-extensions") { return false }
+    let yes = false
+    let selected = false
+    for item in pi.string_list(pi.field(settings, "extensions")) {
+        if item.starts_with("-") || item.starts_with("!") {
+            if pi.tools.matches(item[1..item.len], key) { return false }
+        } else if !item.starts_with("+") {
+            selected = true
+            if pi.tools.matches(item, key) { yes = true }
+        }
+    }
+    !selected || yes
+}
+
+priv fn search_definition() -> std.json.Value {
+    let schema = pi.obj([
+        ("type", .Str("object")), ("required", pi.strings(["query"])),
+        ("properties", pi.obj([
+            ("query", pi.obj([("type", .Str("string")), ("description", .Str("Search query for deferred tools."))])),
+            ("limit", pi.obj([("type", .Str("integer")), ("minimum", pi.number(1))])),
+        ])),
+    ])
+    pi.tools.definition("tool_search", "Search deferred tool names and descriptions. Matches are available on the next model call.", schema)
+}
+
+priv fn matches_any(entries: Vec<str>, name: str) -> bool {
+    for pattern in entries { if pi.tools.matches(pattern, name) { return true } }
+    false
+}
+
+priv fn registry(a: Args, settings: std.json.Value, fixed: Vec<std.json.Value>, system: str) -> Registry {
+    let r = Registry {
+        fixed: fixed.clone(), system: system.clone(),
+        mcp: !a.has("no-tools") && !a.has("no-mcp") && built_in(a, settings, "mcp"),
+        script: built_in(a, settings, "codemode"), search: built_in(a, settings, "tool-search"),
+        exclude: pi.tools.csv(a.get("exclude-tools")),
+    }
+    for entry in pi.tools.csv(a.get("tools")) {
+        if entry.starts_with("-") { r.exclude.push(entry[1..entry.len].clone()) }
+        else if !entry.starts_with("+") {
+            r.limited = true
+            if entry.starts_with("mcp__") { r.filter_mcp = true }
+            r.include.push(entry.clone())
+        }
+    }
+    r
+}
+
+priv fn can_add(r: Registry, name: str) -> bool {
+    (!r.limited || matches_any(r.include, name)) && !matches_any(r.exclude, name)
+}
+
+priv fn allowed(r: Registry, name: str) -> bool {
+    if pi.mcp.is_resource(name) && r.exclude.contains("mcp__*") { return false }
+    !matches_any(r.exclude, name) && (!r.filter_mcp || matches_any(r.include, name))
+}
+
+priv fn contains_tool(tools: Vec<std.json.Value>, name: str) -> bool {
+    for d in tools { if pi.text(d, "name") == name { return true } }
+    false
+}
+
+priv fn restored_tools(session: Session) -> Vec<str> {
+    let names = Vec.new<str>()
+    for item in session.branch() {
+        let message = pi.field(item, "message")
+        if pi.text(message, "role") != "toolResult" || pi.text(message, "toolName") != "tool_search" || pi.flag(message, "isError") { continue }
+        for key in pi.string_list(pi.field(pi.field(message, "details"), "loaded")) {
+            if !names.contains(key) { names.push(key.clone()) }
+        }
+    }
+    names
+}
+
+priv fn register(mut rt: Runtime) {
+    let direct = rt.registry.fixed.clone()
+    let active = Vec.new<std.json.Value>()
+    for d in direct { if pi.text(d, "name") != "tool_search" { active.push(d.clone()) } }
+    let script = false
+    let search = false
+    let candidates = Vec.new<std.json.Value>()
+    let visible = Set.new<str>()
+    let summaries = Map.new<str, str>()
+    for row in rt.registry.snapshot.status {
+        let name = pi.text(row, "name")
+        summaries.insert(name.clone(), pi.text(row, "summary"))
+        if pi.text(row, "state") != "connecting" { continue }
+        let key = pi.mcp.server_key(name)
+        if !allowed(rt.registry, "${key}__*") { continue }
+        let exposure = pi.text(row, "exposure")
+        if exposure == "codemode" { script = true; visible.insert(name.clone()) }
+        if exposure == "deferred" { search = true; visible.insert(name.clone()) }
+    }
+    for tool in rt.registry.snapshot.tools {
+        if !allowed(rt.registry, tool.name) { continue }
+        if !tool.server.is_empty() { visible.insert(tool.server.clone()) }
+        let summary = summaries.lookup(tool.server) ?? ""
+        let definition = pi.extend(tool.definition.clone(), [("external", .Bool(true)), ("summary", .Str(summary.clone()))])
+        active.push(definition.clone())
+        if tool.exposure == "codemode" { script = true }
+        if tool.exposure == "deferred" { search = true }
+        if !pi.mcp.portable(pi.field(tool.definition, "parameters")) { continue }
+        if (tool.exposure == "direct" && can_add(rt.registry, tool.name)) || rt.registry.loaded.contains(tool.name) {
+            direct.push(tool.definition.clone())
+        } else { candidates.push(definition) }
+    }
+    if script && rt.registry.script && rt.registry.snapshot.auto_codemode && can_add(rt.registry, "codemode") && !contains_tool(direct, "codemode") {
+        direct.push(pi.codemode.definition())
+    }
+    if search && rt.registry.search && can_add(rt.registry, "tool_search") && !contains_tool(direct, "tool_search") { direct.push(search_definition()) }
+    let namespaces = Vec.new<std.json.Value>()
+    let section = ""
+    let has_script = contains_tool(direct, "codemode")
+    for row in rt.registry.snapshot.status {
+        let name = pi.text(row, "name")
+        if !visible.contains(name) { continue }
+        let key = pi.mcp.server_key(name)
+        let status = pi.text(row, "state")
+        let description = pi.text(row, "summary")
+        namespaces.push(pi.obj([
+            ("name", .Str(key.clone())), ("description", .Str(description.clone())), ("instructions", pi.field(row, "instructions")),
+        ]))
+        let access = if has_script { "codemode" } else { pi.text(row, "exposure") }
+        section.push("\n- $key ($access, $status) $description")
+    }
+    rt.registry.namespaces = namespaces
+    rt.registry.candidates = candidates
+    rt.active_tools = active
+    rt.agent.context.tools = exposed(direct, rt.config.values)
+    rt.agent.context.system = rt.registry.system.clone()
+    if !section.is_empty() {
+        let tag = if has_script { "codemode" } else { "mcp_servers" }
+        rt.agent.context.system.push("\n\n<$tag>$section\n</$tag>")
+    }
+}
+
+priv fn discover_tools(mut rt: Runtime, args: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    let query = pi.text(args, "query")
+    let limit = pi.count(args, "limit", 8)
+    if query.trim().is_empty() || limit == 0 { fail invalid("Expected a non-empty query and a positive limit") }
+    let hits = pi.codemode.search_tools(rt.registry.candidates, query, limit)
+    let names = Vec.new<str>()
+    let text = ""
+    for item in pi.items(hits) {
+        let name = pi.text(item, "name")
+        names.push(name.clone())
+        rt.registry.loaded.push(name.clone())
+        text.push("\n- $name: ${pi.text(item, "description").split("\n")[0]}")
+    }
+    if names.is_empty() { text = "No matching tools found." }
+    else {
+        register(mut rt)
+        let suffix = if names.len() == 1 { "" } else { "s" }
+        text = "Loaded ${names.len()} tool$suffix. They are available from your next call:$text"
+    }
+    pi.agent.result(text, pi.obj([("loaded", pi.strings(names))]))
+}

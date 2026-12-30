@@ -6,7 +6,18 @@ priv linear struct Pending {
     index: u64,
 }
 
+/// Work delegated to the enclosing session, which owns network connections and
+/// extension lifetimes. The script only sees its own ordinal, never a transport handle.
+pub struct External {
+    name: str,
+    args: std.json.Value,
+    index: u64,
+    started: u64,
+}
+
 pub linear struct Run {
+    priv outbox: Vec<External> = [],
+    priv delegated: u64 = 0,
     state: State,
     priv worker: pi.env.Job,
     priv tasks: Vec<Pending> = [],
@@ -18,7 +29,8 @@ pub linear struct Run {
 
 /// One dedicated VM process per script. The parent supplies only JSON and the selected tools.
 /// In particular the worker inherits no provider configuration or authentication environment.
-pub fn start(id: str, code: str, settings: pi.tools.Settings, tools: Vec<std.json.Value>, store: std.json.Value = .Null) -> Run
+pub fn start(id: str, code: str, settings: pi.tools.Settings, tools: Vec<std.json.Value>, store: std.json.Value = .Null,
+             namespaces: Vec<std.json.Value> = []) -> Run
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { pi.core.Error }
 {
     let opts = options(code)?
@@ -35,7 +47,7 @@ pub fn start(id: str, code: str, settings: pi.tools.Settings, tools: Vec<std.jso
         fail pi.tools.failure("PsychoScript input too large")
     }
     Run {
-        state: State { settings: settings.clone(), tools: tools.clone(), options: opts, started, id: id.clone(), store: store.clone() },
+        state: State { settings: settings.clone(), tools: tools.clone(), options: opts, started, id: id.clone(), store: store.clone(), namespaces: namespaces.clone() },
         worker: move worker,
     }
 }
@@ -45,23 +57,31 @@ priv fn rejected(reason: str) -> std.json.Value { pi.obj([("error", .Str(reason.
 priv fn nested(mut run: Run, call: std.json.Value) -> std.json.Value
     needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pi.core.Error }
 {
-    if run.tasks.len_linear() >= 32 { fail pi.tools.failure("Too many concurrent tools") }
+    if run.tasks.len_linear() + run.delegated >= 32 { fail pi.tools.failure("Too many concurrent tools") }
     let i = run.replies.len()
     if i >= 4096 { fail pi.tools.failure("Script tool call limit exceeded") }
     let name = resolve(run.state.tools, pi.text(call, "name"))?
     let args = pi.tools.validate(name, pi.field(call, "args"), run.state.tools)?
     let started = pi.now()
-    let runner = pi.tools.Runner.new()
-    if (try runner.start(run.state.settings, name, args)) is .Err(e) {
-        runner.close()
-        fail e
+    let external = for tool in run.state.tools {
+        if pi.text(tool, "name") == name { break pi.flag(tool, "external") }
+    } else { false }
+    if external {
+        run.outbox.push(External { name: name.clone(), args: args.clone(), index: i, started })
+        run.delegated += 1
+    } else {
+        let runner = pi.tools.Runner.new()
+        if (try runner.start(run.state.settings, name, args)) is .Err(e) {
+            runner.close()
+            fail e
+        }
+        run.tasks.push_linear(Pending { runner: move runner, started, index: i })
     }
     let preview = args.encode()
     let summary = if preview.len > 1024 { "${std.text.from_utf8_lossy(preview[0..1024])}…" } else { preview.clone() }
     run.state.calls.push(pi.obj([
         ("id", .Str("${run.state.id}/${i + 1}")), ("name", .Str(name.clone())), ("args", .Str(summary)), ("status", .Str("running")),
     ]))
-    run.tasks.push_linear(Pending { runner: move runner, started, index: i })
     run.replies.push(.Null)
     response(pi.number(i + 1))
 }
@@ -99,6 +119,35 @@ priv fn answer(output: std.json.Value, failed: bool) -> std.json.Value {
     response(.Str(text))
 }
 
+priv fn finish_task(mut run: Run, index: u64, started: u64, move result: std.json.Value)
+    needs { std.sys.Clock } fails { pi.core.Error }
+{
+    let status = if pi.has(result, "error") { "error" } else { "ok" }
+    let now = pi.now()
+    run.state.calls[index] = pi.extend(run.state.calls[index].clone(), [
+        ("status", .Str(status)), ("durationMs", pi.number(now - pi.min(started, now))),
+    ])
+    if run.waiting == index + 1 {
+        run.waiting = 0
+        reply(mut run, result)?
+    }
+    run.replies[index] = result
+}
+
+pub fn Run.take_external(mut run: Run) -> Vec<External> {
+    std.mem.replace(mut run.outbox, Vec.new<External>())
+}
+
+pub fn Run.resume(mut run: Run, task: External, value: std.json.Value, error: str = "") needs { std.sys.Clock } {
+    if task.index >= run.replies.len() || !run.replies[task.index].is_null() || run.delegated == 0 { return }
+    run.delegated -= 1
+    let result = if error.is_empty() { response(value.clone()) } else { rejected(error) }
+    if (try finish_task(mut run, task.index, task.started, move result)) is .Err(e) {
+        run.state.error = e.message.clone()
+        run.state.finished = true
+    }
+}
+
 priv fn advance_tasks(mut run: Run)
     needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { pi.core.Error }
 {
@@ -110,16 +159,7 @@ priv fn advance_tasks(mut run: Run)
             let Pending { runner, started, index } = move task
             let result = answer(runner.output, runner.failed)
             runner.close()
-            let status = if pi.has(result, "error") { "error" } else { "ok" }
-            let now = pi.now()
-            run.state.calls[index] = pi.extend(run.state.calls[index].clone(), [
-                ("status", .Str(status)), ("durationMs", pi.number(now - pi.min(started, now))),
-            ])
-            if run.waiting == index + 1 {
-                run.waiting = 0
-                reply(mut run, result)?
-            }
-            run.replies[index] = result
+            finish_task(mut run, index, started, move result)?
         }
     }
 }

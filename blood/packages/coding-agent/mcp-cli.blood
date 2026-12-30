@@ -1,0 +1,104 @@
+namespace pi.coding
+
+priv fn mcp_help() -> str {
+    "Usage: pi mcp add <server> [-l] [--env KEY=VALUE] [--cwd dir] -- <program> [args...]\n       pi mcp add <server> [-l] --url URL [--header KEY=VALUE] [--bearer-token-env-var NAME]\n       pi mcp remove <server> [-l]\n       pi mcp list [--json]\n\nUse --local for .pi/mcp.json. Add --exposure direct|codemode|deferred|hidden and --description TEXT to configure access.\n"
+}
+
+priv fn pairs(values: Vec<str>) -> std.json.Value fails { pi.core.Error } {
+    let fields = pi.obj([])
+    for item in values {
+        let .Ok(pair) = try std.text.split_once(item, "=") else { fail invalid("Expected KEY=VALUE") }
+        let key = pair.before.trim().clone()
+        if key.is_empty() { fail invalid("Expected a non-empty name before =") }
+        fields = pi.extend(move fields, [(key, .Str(pair.after.clone()))])
+    }
+    fields
+}
+
+priv fn mcp_entry(a: Args) -> std.json.Value fails { pi.core.Error } {
+    let data = pi.obj([])
+    for field in ["description", "exposure"] {
+        if a.has(field) { data = pi.extend(move data, [(field.clone(), .Str(a.get(field)))]) }
+    }
+    if a.has("timeout") {
+        let timeout: Option<u64> = try std.num.parse_u64(a.get("timeout"))
+        let .Some(seconds) = timeout else { fail invalid("Expected a timeout in seconds") }
+        data = pi.extend(move data, [("timeout", pi.number(seconds))])
+    }
+    if a.has("url") {
+        if a.words.len() > 3 || a.has("env") || a.has("cwd") { fail invalid("Choose an HTTP URL or a local server command") }
+        let headers = pairs(a.all("header"))?
+        if a.has("bearer-token-env-var") {
+            let key = a.get("bearer-token-env-var")
+            if !pi.mcp.valid_name(key) || key.contains("-") || std.text.is_ascii_digit(key.byte(0)) { fail invalid("Expected an environment variable name") }
+            headers = pi.extend(move headers, [("Authorization", .Str("Bearer $${$key}"))])
+        }
+        data = pi.extend(move data, [("url", .Str(a.get("url")))])
+        if !pi.keys(headers).is_empty() { data = pi.extend(move data, [("headers", headers)]) }
+        let oauth = pi.obj([])
+        for pair in [("oauth-client-id", "clientId"), ("oauth-client-secret", "clientSecret"),
+                     ("oauth-client-name", "clientName"), ("oauth-client-registration", "clientRegistration")] {
+            if a.has(pair.0) { oauth = pi.extend(move oauth, [(pair.1.clone(), .Str(a.get(pair.0)))]) }
+        }
+        if a.has("oauth-callback-port") {
+            let number: Option<u64> = try std.num.parse_u64(a.get("oauth-callback-port"))
+            let .Some(port) = number else { fail invalid("Expected a callback port") }
+            if port == 0 || port > 65535 { fail invalid("Expected a port from 1 to 65535") }
+            oauth = pi.extend(move oauth, [("callbackPort", pi.number(port))])
+        }
+        if !pi.keys(oauth).is_empty() { data = pi.extend(move data, [("oauth", oauth)]) }
+    } else {
+        if a.words.len() < 4 || a.has("header") || a.has("bearer-token-env-var") { fail invalid(mcp_help()) }
+        let args = Vec.new<str>()
+        for i in 4..a.words.len() { args.push(a.word(i)) }
+        data = pi.extend(move data, [("command", .Str(a.word(3))), ("args", pi.strings(args))])
+        if a.has("cwd") { data = pi.extend(move data, [("cwd", .Str(a.get("cwd")))]) }
+        if a.has("env") { data = pi.extend(move data, [("env", pairs(a.all("env"))?)]) }
+    }
+    data
+}
+
+priv fn mcp_cli(a: Args, cwd: str, dir: str, auth: pi.ai.Credentials) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random }
+    fails { pi.core.Error, std.sys.IoError }
+{
+    if !a.unknown.is_empty() { fail invalid("Unknown option --${a.unknown[0]}") }
+    let kind = a.word(1)
+    let name = a.word(2)
+    let local = a.has("local")
+    let file = if local { pi.env.join(cwd, ".pi/mcp.json") } else { pi.env.join(dir, "mcp.json") }
+    if kind == "add" || kind == "remove" {
+        if !pi.mcp.valid_name(name) { fail invalid("Expected a valid MCP server name") }
+        let data = std.json.Value.Null
+        if kind == "add" {
+            data = mcp_entry(a)?
+            let _ = pi.mcp.server(name, data, cwd, if local { "project" } else { "user" })?
+        } else if a.words.len() != 3 { fail invalid(mcp_help()) }
+        pi.mcp.update(file, name, data)?
+        let verb = if kind == "add" { "Saved" } else { "Removed" }
+        std.sys.Stdio.write_out("$verb $name in ${pi.visible(file)}\n")?
+        return 0
+    }
+    if kind != "list" { fail invalid(mcp_help()) }
+    let cfg = pi.mcp.load(dir, cwd, trusted(a, dir, cwd)?)
+    let hub = pi.mcp.Hub.open(move cfg)
+    while hub.connecting() {
+        hub.poll(auth)
+        if hub.connecting() { std.sys.Clock.sleep(std.time.Duration { ns: 2000000 }) }
+    }
+    let snapshot = hub.snapshot()
+    hub.close()
+    let ok = snapshot.problems.is_empty()
+    if a.has("json") { json_line(pi.obj([("servers", pi.array(snapshot.status.clone())), ("problems", pi.strings(snapshot.problems))]))? }
+    else { std.sys.Stdio.write_out("${pi.visible(snapshot.describe(), true)}\n")? }
+    if ok { 0u8 } else { 1u8 }
+}
+
+test "MCP configuration edits keep environment references unresolved" {
+    let a = parse_args(["mcp", "add", "docs", "--url", "https://example.com", "--bearer-token-env-var", "DOCS_TOKEN"])?
+    assert pi.text(pi.field(mcp_entry(a)?, "headers"), "Authorization") == r#"Bearer ${DOCS_TOKEN}"#
+    let b = parse_args(["mcp", "add", "dev", "--env", "NAME=one=two", "--", "node", "--test", "@script"])?
+    let entry = mcp_entry(b)?
+    assert pi.string_list(pi.field(entry, "args")) == ["--test", "@script"]
+    assert pi.text(pi.field(entry, "env"), "NAME") == "one=two"
+}

@@ -22,6 +22,7 @@ priv fn reload(mut ui: Ui, a: Args, mut rt: Runtime)
     let system = system_prompt(a, cfg, active)?
     let keys = load_keys(cfg.dir)?
     let settings = cfg.values
+    rt.registry = registry(a, settings, active, system)
     rt.agent.context.tools = exposed(active, settings)
     rt.active_tools = active
     rt.agent.context.system = system

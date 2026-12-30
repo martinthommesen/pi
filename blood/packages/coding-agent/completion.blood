@@ -19,7 +19,8 @@ priv fn builtins() -> Vec<(str, str)> {
         ("clone", "Duplicate this branch"), ("trust", "Remember a project trust decision"),
         ("new", "Start a new session"), ("compact", "Summarize earlier messages"), ("resume", "Open a saved session"),
         ("reload", "Refresh settings, keyboard shortcuts, skills, prompts and instructions"),
-        ("tools", "List active tools"), ("search", "Search the transcript"), ("help", "Show commands"), ("quit", "Exit Pi"),
+        ("tools", "List active tools"), ("mcp", "Inspect or reconnect MCP servers"),
+        ("search", "Search the transcript"), ("help", "Show commands"), ("quit", "Exit Pi"),
     ]
 }
 

@@ -91,7 +91,7 @@ pub fn interpolate(value: str) -> str needs { std.sys.Env } fails { pi.core.Erro
     out
 }
 
-priv fn resolve_secret(value: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { pi.core.Error } {
+pub fn resolve_secret(value: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { pi.core.Error } {
     if !value.starts_with("!") { return interpolate(value)? }
     let cmd = pi.env.command(pi.obj([("command", .Str(value[1..value.len].clone())), ("timeoutMs", pi.number(10000))]))?
     let failure = settings_error("Credential command failed")

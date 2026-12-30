@@ -1,0 +1,125 @@
+// Keep original tool names for the wire and stable provider-safe names at Pi's
+// tool boundary. Count collisions across all pages before assigning any name.
+namespace pi.mcp
+
+pub struct Tool {
+    server: str,
+    original: str,
+    name: str,
+    exposure: str,
+    definition: std.json.Value,
+}
+
+priv fn sanitized(server: str, name: str) -> str {
+    let out = "${server_key(server)}__"
+    let i = 0u64
+    while i < name.len {
+        let c = name.byte(i)
+        if std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) || c == 95 { out.push(name[i..i + 1]) }
+        else {
+            out.push("_")
+            if std.text.scalar_at(name, i) > 65535 { out.push("_") }
+        }
+        i += std.text.scalar_len(c)
+    }
+    out
+}
+
+pub fn tool_name(server: str, name: str, conflict: bool = false) -> str {
+    let clean = sanitized(server, name)
+    if clean.len <= 64 && !conflict { return clean }
+    let hash = std.enc.hex_32(std.crypto.sha256("$server\x00$name"))
+    "${clean[0..pi.min(clean.len, 55)]}_${hash[0..8]}"
+}
+
+pub fn tool_exposure(server: Server, original: str) -> str {
+    let rules = pi.field(server.config, "toolExposure")
+    if pi.has(rules, original) { return exposure(pi.text(rules, original)) ?? "hidden" }
+    for key in pi.keys(rules) {
+        if pi.tools.matches(key, original) { return exposure(pi.text(rules, key)) ?? "hidden" }
+    }
+    server.exposure.clone()
+}
+
+pub fn portable(schema: std.json.Value) -> bool {
+    for key in pi.keys(pi.field(schema, "properties")) {
+        for i in 0..key.len {
+            let c = key.byte(i)
+            if c != 95 && c != 45 && c != 46 && !std.text.is_ascii_alpha(c) && !std.text.is_ascii_digit(c) { return false }
+        }
+    }
+    true
+}
+
+pub fn tools(server: Server, items: Vec<std.json.Value>, mut warnings: Vec<str>) -> Vec<Tool> {
+    let seen = Set.new<str>()
+    let conflicts = Set.new<str>()
+    for item in items {
+        let clean = sanitized(server.name, pi.text(item, "name"))
+        if seen.contains(clean) { conflicts.insert(clean.clone()) }
+        seen.insert(clean)
+    }
+    let result = Vec.new<Tool>()
+    let used = Set.new<str>()
+    for item in items {
+        let original = pi.text(item, "name")
+        let name = tool_name(server.name, original, conflicts.contains(sanitized(server.name, original)))
+        if original.is_empty() || used.contains(name) { warnings.push("Duplicate or empty tool name in ${server.name}"); continue }
+        used.insert(name.clone())
+        let schema = pi.field(item, "inputSchema")
+        if !schema.is_object() || pi.text(schema, "type", "object") != "object" {
+            warnings.push("$name has no object input schema")
+            continue
+        }
+        let access = tool_exposure(server, original)
+        if access == "direct" && !portable(schema) {
+            access = "codemode"
+            warnings.push("$name uses parameter names that require codemode")
+        }
+        let desc = pi.text(item, "description", pi.text(item, "title", original))
+        let def = pi.tools.definition(name, desc, schema)
+        if pi.has(item, "annotations") { def = pi.extend(move def, [("annotations", pi.field(item, "annotations"))]) }
+        result.push(Tool { server: server.name.clone(), original, name, exposure: access, definition: def })
+    }
+    result
+}
+
+pub fn is_resource(name: str) -> bool {
+    name == "list_mcp_resources" || name == "list_mcp_resource_templates" || name == "read_mcp_resource"
+}
+
+pub fn owns(name: str) -> bool { name.starts_with("mcp__") || is_resource(name) }
+
+pub fn resource_tools(access: str) -> Vec<Tool> {
+    let tools = Vec.new<Tool>()
+    for pair in [
+        ("list_mcp_resources", "List resources offered by one or all MCP servers."),
+        ("list_mcp_resource_templates", "List resource URI templates offered by MCP servers."),
+        ("read_mcp_resource", "Read a resource identified by its MCP server and URI."),
+    ] {
+        let server = pi.schema.string("MCP server name")
+        let schema = if pair.0 == "read_mcp_resource" {
+            pi.schema.obj([pi.schema.field("server", server), pi.schema.field("uri", pi.schema.string("Resource URI"))])
+        } else {
+            pi.schema.obj([pi.schema.opt("server", server), pi.schema.opt("cursor", pi.schema.string("Next page cursor"))])
+        }
+        let definition = pi.tools.definition(pair.0, pair.1, schema)
+        definition = pi.extend(move definition, [("annotations", pi.obj([("readOnlyHint", .Bool(true))]))])
+        tools.push(Tool { server: "", original: pair.0.clone(), name: pair.0.clone(), exposure: access.clone(), definition })
+    }
+    tools
+}
+
+test "colliding tool names and per-tool visibility are independent of page order" {
+    let srv = server("my-tools", std.json.Value.parse(r#"{"command":"x","exposure":"hidden","toolExposure":{"a*":"deferred","a_b":"direct"}}"#)?, ".", "user")?
+    let warnings = Vec.new<str>()
+    let items = Vec.new<std.json.Value>()
+    for name in ["a_b", "a-b", "hidden"] {
+        items.push(pi.obj([("name", .Str(name.clone())), ("inputSchema", pi.obj([("type", .Str("object"))]))]))
+    }
+    let list = tools(srv, items, mut warnings)
+    assert list.len() == 3 && list[0].name != list[1].name
+    assert list[0].name.starts_with("mcp__my_tools__a_b_") && list[1].name.starts_with("mcp__my_tools__a_b_")
+    assert list[0].exposure == "direct" && list[1].exposure == "deferred" && list[2].exposure == "hidden"
+    assert tool_name("x", std.text.repeat("v", 120)).len == 64
+}

@@ -3,6 +3,7 @@ namespace pi.codemode
 pub struct State {
     settings: pi.tools.Settings,
     tools: Vec<std.json.Value>,
+    namespaces: Vec<std.json.Value> = [],
     options: Options,
     started: u64,
     id: str,
@@ -75,11 +76,10 @@ priv fn evaluate(mut s: State, op: str, call: std.json.Value) -> std.json.Value 
             if !d.is_null() { return response(move d) }
         }
         "namespace" => {
-            let name = pi.text(call, "name")
-            let list = search_tools(s.tools, "", 10000, name)
-            if !pi.items(list).is_empty() { return response(pi.obj([("name", .Str(name)), ("tools", list)])) }
+            let info = namespace_info(s.tools, s.namespaces, pi.text(call, "name"))
+            if !info.is_null() { return response(move info) }
         }
-        "api" => return response(.Str(api(s.tools, pi.field(call, "queries"))))
+        "api" => return response(.Str(api(s.tools, pi.field(call, "queries"), s.namespaces)))
         _ => fail pi.tools.failure("Unknown script operation")
     }
     pi.obj([])

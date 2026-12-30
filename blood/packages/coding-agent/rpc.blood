@@ -144,7 +144,9 @@ priv fn serve_rpc(
             return 130
         }
         let busy = rt.busy() || rpc.shell.busy()
-        if !rpc.eof && pi.env.input_ready(if busy { 0u32 } else { 50u32 }) {
+        if !rt.busy() { background(mut engine, mut rt, auth) }
+        let delay = if busy { 0u32 } else if rt.registry.snapshot.connecting { 5u32 } else { 50u32 }
+        if !rpc.eof && pi.env.input_ready(delay) {
             commands(mut rpc, mut rt, mut engine, catalog, auth, a)?
         }
         if rpc.shell.busy() { run_shell(mut rpc, mut rt)? }

@@ -1,0 +1,181 @@
+// Poll all connections from the caller's event loop. A tool call id is local to
+// Pi, independent from the JSON-RPC ids on each connection.
+namespace pi.mcp
+
+pub struct Snapshot {
+    tools: Vec<Tool> = [],
+    status: Vec<std.json.Value> = [],
+    problems: Vec<str> = [],
+    auto_codemode: bool = true,
+    connecting: bool = false,
+}
+
+pub linear struct Hub {
+    priv config: Config,
+    priv connections: Vec<Connection> = [],
+    priv failures: Map<str, str> = Map.new<str, str>(),
+    priv replies: Vec<Reply> = [],
+    priv resources: Vec<Collection> = [],
+    priv sequence: u64 = 0,
+    revision: u64 = 1,
+}
+
+pub fn Hub.new() -> Hub { Hub { config: Config {} } }
+
+pub fn Hub.open(move config: Config) -> Hub needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let h = Hub { config }
+    for s in h.config.servers {
+        if !s.enabled { continue }
+        match try connect(s) {
+            .Ok(c) => h.connections.push_linear(move c)
+            .Err(e) => h.failures.insert(s.name.clone(), e.message.clone())
+        }
+    }
+    h
+}
+
+pub fn Hub.close(move h: Hub) needs { std.sys.Process, std.sys.Net } {
+    let Hub { connections, .. } = move h
+    Vec.drain_with<Connection>(move connections) { move c => c.close() }
+}
+
+pub fn Hub.cancel(mut h: Hub) needs { std.sys.Net, std.sys.Process } {
+    for i in 0..h.connections.len_linear() { h.connections[i].cancel() }
+    h.resources.clear()
+    h.replies.clear()
+}
+
+pub fn Hub.connecting(h: Hub, direct_only: bool = false) -> bool {
+    for i in 0..h.connections.len_linear() {
+        let c = h.connections[i]
+        if c.ready { continue }
+        if !direct_only || c.server.exposure == "direct" { return true }
+        let overrides = pi.field(c.server.config, "toolExposure")
+        for key in pi.keys(overrides) { if pi.text(overrides, key) == "direct" { return true } }
+    }
+    false
+}
+
+priv fn failed(mut h: Hub, move c: Connection, message: str) needs { std.sys.Net, std.sys.Process } {
+    let name = c.server.name.clone()
+    h.failures.insert(name.clone(), message.clone())
+    for p in c.pending {
+        h.replies.push(Reply { ticket: p.ticket, error: "$name: $message" })
+        forget(mut h.resources, p.ticket)
+    }
+    h.revision += 1
+    c.close()
+}
+
+pub fn Hub.poll(mut h: Hub, auth: pi.ai.Credentials) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock } {
+    let i = h.connections.len_linear()
+    while i > 0 {
+        i -= 1
+        let revision = h.connections[i].revision
+        if (try h.connections[i].poll(auth)) is .Err(e) {
+            if move h.connections.try_remove(i) is .Some(c) { failed(mut h, move c, e.message) }
+            continue
+        }
+        if h.connections[i].revision != revision { h.revision += 1 }
+        let replies = std.mem.replace(mut h.connections[i].replies, Vec.new<Reply>())
+        for r in move replies {
+            if r.progress { h.replies.push(r); continue }
+            let index = for j in 0..h.resources.len() {
+                if h.resources[j].ticket == r.ticket { break j }
+            } else { h.resources.len() }
+            if index == h.resources.len() { h.replies.push(r); continue }
+            let result = try collect(mut h.resources[index], mut h.connections[i], r)
+            match result {
+                .Ok(value) => {
+                    if value.is_null() { continue }
+                    h.replies.push(Reply { ticket: r.ticket, value })
+                }
+                .Err(e) => h.replies.push(Reply { ticket: r.ticket, error: e.message.clone() })
+            }
+            let _ = h.resources.try_remove(index)
+        }
+    }
+}
+
+pub fn Hub.take_replies(mut h: Hub) -> Vec<Reply> { std.mem.replace(mut h.replies, Vec.new<Reply>()) }
+
+pub fn Hub.invoke(mut h: Hub, name: str, args: std.json.Value) -> u64 needs { std.sys.Clock } fails { pi.core.Error } {
+    h.sequence += 1
+    let id = h.sequence
+    if is_resource(name) {
+        let request = resource_request(mut h.connections, id, name, args)?
+        h.resources.push(request)
+        return id
+    }
+    for i in 0..h.connections.len_linear() {
+        for t in h.connections[i].tools {
+            if t.name == name && t.exposure != "hidden" {
+                h.connections[i].call(id, name, args)?
+                return id
+            }
+        }
+    }
+    fail problem("No connected server offers $name")
+}
+
+pub fn Hub.snapshot(h: Hub) -> Snapshot {
+    let s = Snapshot {
+        problems: h.config.problems.clone(), auto_codemode: h.config.auto_codemode, connecting: h.connecting(),
+    }
+    let resource_access = ""
+    for srv in h.config.servers {
+        let state = if !srv.enabled { "disabled" } else { "connecting" }
+        let err = ""
+        let version = ""
+        let title = srv.summary.clone()
+        let instructions = ""
+        let descriptors = Vec.new<std.json.Value>()
+        if h.failures.lookup(srv.name) is .Some(e) { state = "failed"; err = e.clone(); s.problems.push("${srv.name}: $err") }
+        for i in 0..h.connections.len_linear() {
+            let c = h.connections[i]
+            if c.server.name != srv.name { continue }
+            if c.ready { state = "connected" }
+            version = c.protocol.clone()
+            title = c.server.summary.clone()
+            instructions = c.instructions.clone()
+            for warning in c.warnings { s.problems.push("${srv.name}: $warning") }
+            for tool in c.tools {
+                descriptors.push(pi.obj([("name", .Str(tool.name.clone())), ("exposure", .Str(tool.exposure.clone()))]))
+                if tool.exposure != "hidden" { s.tools.push(tool.clone()) }
+            }
+            if c.ready && c.resources && srv.exposure != "hidden" && resource_access != "direct" {
+                if resource_access.is_empty() || srv.exposure == "direct" || srv.exposure == "codemode" {
+                    resource_access = srv.exposure.clone()
+                }
+            }
+            break
+        }
+        s.status.push(pi.obj([
+            ("name", .Str(srv.name.clone())), ("state", .Str(state)), ("error", .Str(err)),
+            ("source", .Str(srv.source.clone())), ("exposure", .Str(srv.exposure.clone())), ("protocol", .Str(version)),
+            ("summary", .Str(title)), ("instructions", .Str(instructions)), ("tools", pi.array(move descriptors)),
+        ]))
+    }
+    if !resource_access.is_empty() { for t in move resource_tools(resource_access) { s.tools.push(t) } }
+    s
+}
+
+pub fn Snapshot.describe(s: Snapshot) -> str {
+    let lines = Vec.new<str>()
+    for entry in s.status {
+        let tools = pi.field(entry, "tools")
+        let name = pi.text(entry, "name")
+        let state = pi.text(entry, "state")
+        let exposure = pi.text(entry, "exposure")
+        lines.push("$name  $state  ${pi.text(entry, "source")}  $exposure  ${pi.items(tools).len} tools  ${pi.text(entry, "protocol")}")
+        for tool in pi.items(tools) {
+            let key = pi.text(tool, "name")
+            let mode = pi.text(tool, "exposure")
+            let suffix = if mode == exposure { "" } else { "  ($mode)" }
+            lines.push("  $key$suffix")
+        }
+    }
+    for p in s.problems { lines.push(p.clone()) }
+    if lines.is_empty() { return "No MCP servers configured." }
+    std.text.join(lines, "\n")
+}

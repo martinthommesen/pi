@@ -107,6 +107,15 @@ priv fn slash(mut ui: Ui, mut rt: Runtime, mut engine: Engine, a: Args, auth: pi
             if ui.copy.is_empty() { fail invalid("No answer to copy") }
         }
         "session" => notice(mut ui, session_info(rt), .Text)
+        "mcp" => {
+            if !rt.registry.mcp { fail invalid("MCP is disabled") }
+            if arg.is_empty() { notice(mut ui, rt.registry.snapshot.describe(), .Text) }
+            else if arg == "reconnect" || arg.starts_with("reconnect ") {
+                if rt.busy() { fail invalid("Wait for the current turn to finish") }
+                rt.registry.reload = true
+                notice(mut ui, "Reconnecting MCP servers")
+            } else { fail invalid("Usage: /mcp [reconnect]") }
+        }
         "tools" => {
             let list = Vec.new<str>()
             for tool in rt.agent.context.tools { list.push("${pi.text(tool, "name")}   ${pi.text(tool, "description")}") }

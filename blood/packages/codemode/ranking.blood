@@ -1,0 +1,184 @@
+// One BM25 index per lookup. The same ranking drives tool_search and the
+// script discovery API, including schema text and the server summary.
+namespace pi.codemode
+
+priv fn stem(word: str) -> str {
+    let n = word.len
+    if n > 4 {
+        if word.ends_with("ies") { return "${word[0..n - 3]}y" }
+        for suffix in ["ches", "shes", "sses", "xes", "zes"] {
+            if word.ends_with(suffix) { return word[0..n - 2].clone() }
+        }
+    }
+    if n > 3 && word.ends_with("s") && !word.ends_with("ss") { return word[0..n - 1].clone() }
+    word.clone()
+}
+
+priv fn stop(word: str) -> bool {
+    match word {
+        "a" | "an" | "and" | "are" | "as" | "at" | "be" | "by" | "for" | "from" | "in" | "is" |
+        "it" | "of" | "on" | "or" | "that" | "the" | "this" | "to" | "with" => true
+        _ => false
+    }
+}
+
+priv fn terms(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let start = 0u64
+    let i = 0u64
+    while i < text.len {
+        let c = text.byte(i)
+        let char = std.text.Char(std.text.scalar_at(text, i))
+        let gap = !std.text.is_alphanumeric(char)
+        let camel = i > start && std.text.is_ascii_upper(c) &&
+            (!std.text.is_ascii_upper(text.byte(i - 1)) || (i + 1 < text.len && std.text.is_ascii_lower(text.byte(i + 1))))
+        if gap || camel {
+            let word = std.text.lower(text[start..i])
+            if !word.is_empty() && !stop(word) { out.push(stem(word)) }
+            start = if gap { i + std.text.scalar_len(c) } else { i }
+        }
+        i += std.text.scalar_len(c)
+    }
+    if start < i {
+        let word = std.text.lower(text[start..i])
+        if !stop(word) { out.push(stem(word)) }
+    }
+    out
+}
+
+priv fn properties(schema: std.json.Value, root: std.json.Value, mut parts: str, mut seen: Set<str>, depth: u64) {
+    if !schema.is_object() || depth >= 40 || parts.len > 131072 { return }
+    let ref = pi.text(schema, "$$ref")
+    if ref.starts_with("#/") && !seen.contains(ref) && seen.len() < 128 {
+        seen.insert(ref.clone())
+        if pi.schema.resolve_pointer(root, ref[2..ref.len]) is .Some(next) { properties(next, root, mut parts, mut seen, depth + 1) }
+    }
+    parts.push(" ${pi.text(schema, "description")}")
+    let props = pi.field(schema, "properties")
+    for name in pi.keys(props) {
+        parts.push(" $name")
+        properties(pi.field(props, name), root, mut parts, mut seen, depth + 1)
+    }
+    properties(pi.field(schema, "items"), root, mut parts, mut seen, depth + 1)
+    for key in ["anyOf", "oneOf", "allOf"] {
+        for variant in pi.items(pi.field(schema, key)) { properties(variant, root, mut parts, mut seen, depth + 1) }
+    }
+}
+
+priv struct Document {
+    name: str,
+    local: Vec<str>,
+    names: Vec<str>,
+    summary: Vec<str>,
+    length: u64,
+    counts: Map<str, u64>,
+    description: str,
+}
+
+priv fn document(tool: std.json.Value) -> Document {
+    let name = identifier(pi.text(tool, "name"))
+    let suffix = name.split("__")
+    let param = pi.field(tool, "parameters")
+    let text = pi.text(tool, "description")
+    let seen = Set.new<str>()
+    properties(param, param, mut text, mut seen, 0)
+    let counts = Map.new<str, u64>()
+    let tokens = terms(text)
+    for word in tokens {
+        let n = counts.lookup(word) ?? 0u64
+        counts.insert(word.clone(), n + 1)
+    }
+    Document {
+        name: name.clone(), local: terms(suffix[suffix.len() - 1]), names: terms(name), summary: terms(pi.text(tool, "summary")),
+        length: tokens.len(), counts, description: pi.text(tool, "description"),
+    }
+}
+
+@derive(Copy)
+priv struct Hit { index: u64, exact: bool, coverage: u64, score: f64 }
+
+priv fn rank(docs: Vec<Document>, query: str) -> Vec<Hit> {
+    let total = 0u64
+    for doc in docs { total += doc.length }
+    let average = if total > 0 { total.to_f64() / docs.len().to_f64() } else { 1.0 }
+    let idf = Vec.new<(str, f64)>()
+    let query_words = Set.new<str>()
+    let bonus = 0.0
+    for term in terms(query) {
+        if query_words.contains(term) { continue }
+        query_words.insert(term.clone())
+        let freq = 0u64
+        for doc in docs {
+            if doc.names.contains(term) || doc.summary.contains(term) || doc.counts.lookup(term).is_some() { freq += 1 }
+        }
+        let value = ((docs.len().to_f64() + 1.0) / (freq.to_f64() + 0.5)).ln()
+        bonus += value
+        idf.push((term.clone(), value))
+    }
+    let normalized = std.text.ascii_lower_str(identifier(query.trim()))
+    let hits = Vec.new<Hit>()
+    for i in 0..docs.len() {
+        let doc = docs[i]
+        let norm = 1.2 * (0.25 + 0.75 * doc.length.to_f64() / average)
+        let coverage = 0u64
+        let score = 0.0
+        for pair in idf {
+            let n = (doc.counts.lookup(pair.0) ?? 0u64).to_f64()
+            let weight = n * 2.2 / (n + norm)
+            if doc.names.contains(pair.0) { weight += 3.0 }
+            if doc.summary.contains(pair.0) { weight += 0.5 }
+            if weight > 0.0 { coverage += 1 }
+            score += weight * pair.1
+        }
+        if score == 0.0 { continue }
+        let all = for word in doc.local { if !query_words.contains(word) { break false } } else { true }
+        if all && !doc.local.is_empty() { score += bonus }
+        let key = std.text.ascii_lower_str(doc.name)
+        let exact = normalized == key || key.ends_with("__$normalized")
+        hits.push(Hit { index: i, score, coverage, exact })
+    }
+    // Stable sorts give exact names precedence, then term coverage and BM25 score.
+    hits.sort_by_key(|h: Hit| -> u64 { std.u64.MAX - h.score.to_bits() })
+    hits.sort_by_key(|h: Hit| -> u64 { std.u64.MAX - h.coverage })
+    hits.sort_by_key(|h: Hit| -> u64 { if h.exact { 0u64 } else { 1u64 } })
+    hits
+}
+
+priv fn namespace_matches(name: str, prefix: str) -> bool {
+    if prefix.is_empty() { return true }
+    let key = folded(prefix)
+    let pieces = name.split("__")
+    if pieces.len() < 2 { return false }
+    let short = folded(pieces[1])
+    key == short || key == "mcp$short"
+}
+
+pub fn search_tools(tools: Vec<std.json.Value>, query: str, limit: u64 = 8, prefix: str = "") -> std.json.Value {
+    let docs = Vec.new<Document>()
+    for t in tools {
+        let name = pi.text(t, "name")
+        if name == "codemode" || !namespace_matches(name, prefix) { continue }
+        let doc = document(t)
+        if !prefix.is_empty() { doc.summary.clear() }
+        docs.push(doc)
+    }
+    let hits = Vec.new<std.json.Value>()
+    for hit in rank(docs, query) {
+        if hits.len() >= limit { break }
+        let doc = docs[hit.index]
+        hits.push(pi.obj([("name", .Str(doc.name.clone())), ("description", .Str(doc.description.clone()))]))
+    }
+    pi.array(move hits)
+}
+
+test "exact suffix, parameter descriptions and namespace aliases" {
+    let schema = pi.schema.obj([pi.schema.field("repoID", pi.schema.string("Repository identifier"))])
+    let a = pi.tools.definition("mcp__dev_1__issue", "Get one item", schema)
+    let b = pi.tools.definition("mcp__dev_2__findIssues", "Issue search", .Null)
+    let docs: Vec<std.json.Value> = [b, a]
+    let result = search_tools(docs, "issue")
+    assert pi.text(pi.items(result)[0], "name") == "mcp__dev_1__issue"
+    assert pi.items(search_tools(docs, "repositories", 6, "dev-1")).len == 1
+    assert pi.items(search_tools(docs, "issues")).len == 2
+    assert pi.items(search_tools(docs, "are in the")).is_empty()
+}

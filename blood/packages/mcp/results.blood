@@ -1,0 +1,61 @@
+// MCP results remain intact on the guest bridge. Bound only their model-facing presentation.
+namespace pi.mcp
+
+priv fn save(data: [u8], suffix: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { pi.core.Error } {
+    let path = pi.env.join(std.sys.temp_dir(), "pi-mcp-${pi.uuid()?}.$suffix")
+    if (try pi.env.write_file(path, data, .CreateNew, false, 0o600)) is .Err(err) { fail pi.env.io_error(err) }
+    path
+}
+
+priv fn bounded(text: str) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { pi.core.Error } {
+    if text.len <= 20480 { return pi.ai.text_block(text) }
+    let left = 10240u64
+    let right = text.len - left
+    while text.byte(left) >= 128 && text.byte(left) < 192 { left -= 1 }
+    while text.byte(right) >= 128 && text.byte(right) < 192 { right += 1 }
+    let count = 0u64
+    let i = left
+    while i < right { i += std.text.scalar_len(text.byte(i)); count += 1 }
+    let file = save(text, "txt")?
+    pi.ai.text_block("${text[0..left]}…$count chars truncated…${text[right..text.len]}\n[Full output saved to $file]")
+}
+
+priv fn resource_block(item: std.json.Value, images: bool) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { pi.core.Error }
+{
+    if pi.has(item, "text") { return bounded(pi.text(item, "text"))? }
+    let mime = pi.text(item, "mimeType", "application/octet-stream")
+    let data = pi.text(item, "data", pi.text(item, "blob"))
+    if !data.is_empty() {
+        let .Ok(bytes) = try std.enc.base64_decode_vec(data, .Standard) else { fail problem("Invalid MCP binary data") }
+        if images && (mime == "image/png" || mime == "image/jpeg" || mime == "image/gif" || mime == "image/webp") {
+            return pi.ai.image_block(mime, data)
+        }
+        let path = save(bytes, "bin")?
+        return pi.ai.text_block("$mime saved to $path")
+    }
+    bounded(item.encode())?
+}
+
+pub fn presentation(value: std.json.Value, images: bool, server: str) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { pi.core.Error }
+{
+    let blocks = Vec.new<std.json.Value>()
+    for item in pi.items(pi.field(value, "content")) {
+        let kind = pi.text(item, "type")
+        if kind == "resource_link" {
+            let uri = pi.text(item, "uri")
+            if !uri.starts_with("ui://") { blocks.push(bounded("Read with read_mcp_resource (server $server, uri $uri)")?) }
+        } else if kind == "resource" {
+            let resource = pi.field(item, "resource")
+            if uri_allowed(resource) { blocks.push(resource_block(resource, images)?) }
+        } else { blocks.push(resource_block(item, images)?) }
+    }
+    for item in pi.items(pi.field(value, "contents")) { blocks.push(resource_block(item, images)?) }
+    if blocks.is_empty() {
+        if pi.has(value, "structuredContent") { blocks.push(bounded(pi.field(value, "structuredContent").encode())?) }
+        else if pi.has(value, "content") || pi.has(value, "contents") { blocks.push(pi.ai.text_block("(no output)")) }
+        else { blocks.push(bounded(value.encode())?) }
+    }
+    pi.obj([("content", pi.array(move blocks))])
+}

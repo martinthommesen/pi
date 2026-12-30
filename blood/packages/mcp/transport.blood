@@ -1,0 +1,176 @@
+// Use Blood's MCP subprocess runner and SSE decoder. Pi supplies its existing
+// cancellable HTTP transport so model and tool traffic share proxy settings.
+namespace pi.mcp
+
+priv fn expand_fields(fields: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { pi.core.Error }
+{
+    let values = Vec.new<(str, std.json.Value)>()
+    for key in pi.keys(fields) {
+        let value = pi.ai.resolve_secret(pi.text(fields, key))?
+        values.push((key.clone(), .Str(value)))
+    }
+    pi.obj(move values)
+}
+
+priv fn expand_home(value: str) -> str needs { std.sys.Env } {
+    if value.starts_with("~/") { return pi.env.join(pi.env.home(), value[2..value.len].clone()) }
+    value.clone()
+}
+
+priv fn spawn(s: Server) -> mcp.process.Child
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { pi.core.Error }
+{
+    let argv = Vec.new<str>()
+    argv.push(expand_home(pi.text(s.config, "command")))
+    for arg in pi.string_list(pi.field(s.config, "args")) { argv.push(expand_home(arg)) }
+    let cwd = pi.env.resolve(s.cwd, expand_home(pi.text(s.config, "cwd", ".")))?
+    let env = expand_fields(pi.field(s.config, "env"))?
+    let cmd = pi.env.command(pi.obj([("argv", pi.strings(argv)), ("cwd", .Str(cwd)), ("env", env)]))?
+    let options = mcp.process.Config { close_grace: std.time.millis(100) }
+    match try mcp.process.Child.spawn(cmd, options) {
+        .Ok(child) => move child
+        .Err(e) => fail problem(e.message)
+    }
+}
+
+priv linear struct Post {
+    frame: mcp.client.Outbound,
+    transfer: pi.http.Transfer,
+    body: std.bytes.Bytes = std.bytes.Bytes.new(),
+    decoder: mcp.http.SseDecoder,
+    sse: bool = false,
+    session: str = "",
+    retry: u64 = 0,
+    finished: bool = false,
+}
+
+priv fn close_post(move p: Post) needs { std.sys.Net, std.sys.Process } {
+    let Post { transfer, .. } = move p
+    transfer.close()
+}
+
+priv fn post(s: Server, session: str, auth: pi.ai.Credentials, move frame: mcp.client.Outbound, retry: u64 = 0) -> Post
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock } fails { pi.core.Error }
+{
+    let req = pi.http.Request { url: s.url.clone(), method: "POST", timeout_ms: s.timeout_ms, body: frame.bytes.clone(), decompress: true }
+    req.apply(expand_fields(pi.field(s.config, "headers"))?)
+    let provider = pi.text(pi.field(s.config, "auth"), "provider")
+    if !provider.is_empty() {
+        let model = pi.ai.Model { id: "", api: "", provider, base_url: s.url.clone() }
+        let access = auth.resolve(model)?
+        if access.key.is_empty() { fail problem("Sign in to ${model.provider} to use ${s.name}") }
+        req.set("Authorization", "Bearer ${access.key}")
+    }
+    req.set("Content-Type", "application/json")
+    req.set("Accept", "application/json, text/event-stream")
+    if !session.is_empty() { req.set(mcp.client.HEADER_SESSION_ID, session) }
+    let ctx = frame.context
+    if ctx.protocol_version is .Some(version) {
+        req.set(mcp.client.HEADER_PROTOCOL_VERSION, version)
+        if version == MODERN {
+            if ctx.method is .Some(m) { req.set(mcp.client.HEADER_MCP_METHOD, m) }
+            if ctx.mcp_name is .Some(n) && mcp.client.mcp_name_header(n) is .Some(pair) { req.set(pair.0, pair.1) }
+        }
+    }
+    for h in ctx.headers { req.set(h.0, h.1) }
+    let .Ok(decoder) = try mcp.http.SseDecoder.new() else { fail problem("Cannot initialize MCP event decoder") }
+    let transfer = pi.http.start(req)?
+    Post { frame, transfer: move transfer, decoder, retry }
+}
+
+priv fn decode_reply(mut p: Post, mut client: mcp.client.Client, data: [u8], mut events: Vec<mcp.client.Event>) {
+    if client.feed(data) is .Some(ev) {
+        if ev is .Response { call, .. } | .Failed { call, .. } {
+            if p.frame.context.call == .Some(call) { p.finished = true }
+        } else if ev is .Ready { .. } { p.finished = true }
+        events.push(ev)
+    }
+}
+
+priv fn collect_post(mut p: Post, mut client: mcp.client.Client, mut events: Vec<mcp.client.Event>)
+    needs { std.sys.Net, std.sys.Clock } fails { pi.core.Error }
+{
+    let chunk = p.transfer.poll()?
+    if chunk.head is .Some(head) {
+        let status = head.status
+        if status < 200 || status >= 300 {
+            let code = if status == 401 || status == 403 { "auth" }
+                else if status == 408 || status == 429 || (status >= 500 && status != 501) { "transient" } else { "http" }
+            fail pi.core.Error { code, message: "MCP HTTP $status" }
+        }
+        p.session = pi.http.find_header(head.headers, mcp.client.HEADER_SESSION_ID)
+        p.sse = std.text.ascii_lower_str(pi.http.find_header(head.headers, "content-type")).starts_with("text/event-stream")
+    }
+    if p.sse {
+        let packets = match try p.decoder.feed(chunk.data.view_of()) {
+            .Ok(data) => data
+            .Err(e) => fail problem(e.message)
+        }
+        for packet in packets {
+            if packet.event == "message" && !packet.data.is_empty() {
+                decode_reply(mut p, mut client, packet.data, mut events)
+            }
+        }
+    } else {
+        if p.body.len() + chunk.data.len() > client.max_message_bytes() { fail problem("MCP response exceeds the message limit") }
+        p.body.push_bytes(chunk.data.view_of())
+        if chunk.done && !p.body.is_empty() {
+            let data = std.mem.replace(mut p.body, std.bytes.Bytes.new())
+            decode_reply(mut p, mut client, data.view_of(), mut events)
+        }
+    }
+    if chunk.done && !p.finished {
+        if p.frame.context.call is .Some(id) && client.stream_ended(id) is .Some(err) { events.push(err) }
+        p.finished = true
+    }
+}
+
+priv fn retryable(frame: mcp.client.Outbound, err: pi.core.Error, attempt: u64) -> bool {
+    if err.code == "auth" || err.code == "http" || err.code == "mcp" { return false }
+    match frame.context.method ?? "" {
+        "tools/list" | "server/discover" | "initialize" => attempt < 2
+        "resources/read" | "resources/list" | "resources/templates/list" => attempt < 1
+        _ => false
+    }
+}
+
+priv fn http_step(mut c: Connection, auth: pi.ai.Credentials, mut events: Vec<mcp.client.Event>)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock } fails { pi.core.Error }
+{
+    for frame in move c.client.take_outbound() { c.outbound.push(frame) }
+    // An initialized notification must arrive before tools/list. Independent
+    // requests can be in flight together after that notification is acknowledged.
+    let blocked = false
+    for i in 0..c.posts.len_linear() {
+        if c.posts[i].frame.context.method == .Some("notifications/initialized") { blocked = true }
+    }
+    while !blocked && !c.outbound.is_empty() {
+        let .Some(frame) = c.outbound.try_remove(0) else { break }
+        blocked = frame.context.method == .Some("notifications/initialized")
+        let next = post(c.server, c.session, auth, move frame)?
+        c.posts.push_linear(move next)
+    }
+    let i = c.posts.len_linear()
+    while i > 0 {
+        i -= 1
+        let outcome = try collect_post(mut c.posts[i], mut c.client, mut events)
+        if !c.posts[i].session.is_empty() { c.session = c.posts[i].session.clone() }
+        if outcome is .Err(e) {
+            if move c.posts.try_remove(i) is .Some(old) {
+                let Post { transfer, frame, retry, .. } = move old
+                transfer.close()
+                if retryable(frame, e, retry) {
+                    let next = post(c.server, c.session, auth, move frame, retry + 1)?
+                    c.posts.push_linear(move next)
+                } else if !c.ready || e.code == "auth" { fail e }
+                else if frame.context.call is .Some(call) {
+                    let error = mcp.client.Error { message: e.message.clone(), kind: .Transport, execution: .MayHaveRun }
+                    if c.client.fail_call(call, move error) is .Some(event) { events.push(event) }
+                }
+            }
+        } else if c.posts[i].finished {
+            if move c.posts.try_remove(i) is .Some(done) { close_post(move done) }
+        }
+    }
+}

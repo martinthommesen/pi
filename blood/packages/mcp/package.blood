@@ -1,0 +1,15 @@
+Package {
+    name: "pi.mcp"
+    deps: [
+        Dep { name: "pi.core" }
+        Dep { name: "pi.schema" }
+        Dep { name: "pi.http" }
+        Dep { name: "pi.env", allow_ffi: true, caps: [.Env, .Fs] }
+        Dep { name: "pi.ai", allow_ffi: true, caps: [.Env, .Fs] }
+        Dep { name: "pi.tools", allow_ffi: true, caps: [.Env, .Fs] }
+        Dep { name: "mcp", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "d756d1afc8266f7dff45b181e0755d8975e9dc2c", path: "pkg/mcp" } }
+        Dep { name: "mcp.client", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "d756d1afc8266f7dff45b181e0755d8975e9dc2c", path: "pkg/mcp/client" } }
+        Dep { name: "mcp.process", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "d756d1afc8266f7dff45b181e0755d8975e9dc2c", path: "pkg/mcp/process" }, caps: [.Clock, .Process] }
+        Dep { name: "mcp.http", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "d756d1afc8266f7dff45b181e0755d8975e9dc2c", path: "pkg/mcp/http" } }
+    ]
+}

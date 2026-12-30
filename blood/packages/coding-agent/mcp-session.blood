@@ -1,0 +1,93 @@
+namespace pi.coding
+
+priv fn cancel_remote(mut e: Engine) needs { std.sys.Net, std.sys.Process } {
+    if !e.hubs.is_empty_linear() { e.hubs[0].cancel() }
+    e.pending_mcp = 0
+    e.server = ""
+    e.remote.clear()
+    e.awaiting = 0
+}
+
+priv fn background(mut e: Engine, mut rt: Runtime, auth: pi.ai.Credentials)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock }
+{
+    if rt.registry.reload {
+        if move e.hubs.try_remove(0) is .Some(old) { old.close() }
+        rt.registry.reload = false
+        rt.registry.loaded = restored_tools(rt.session)
+        rt.registry.revision = 0
+        rt.registry.snapshot = pi.mcp.Snapshot {}
+        if rt.registry.mcp {
+            let config = pi.mcp.load(rt.config.dir, rt.config.cwd, rt.config.trusted)
+            e.hubs.push_linear(pi.mcp.Hub.open(move config))
+        } else { register(mut rt) }
+        e.direct_until = pi.now() + 10000
+        e.awaiting = 0
+    }
+    if e.hubs.is_empty_linear() { return }
+    e.hubs[0].poll(auth)
+    if rt.registry.revision != e.hubs[0].revision {
+        rt.registry.revision = e.hubs[0].revision
+        rt.registry.snapshot = e.hubs[0].snapshot()
+        register(mut rt)
+    }
+}
+
+priv fn needs_discovery(mut e: Engine, rt: Runtime) -> bool needs { std.sys.Clock } {
+    if e.hubs.is_empty_linear() || !rt.registry.snapshot.connecting { return false }
+    if rt.agent.phase == .Request {
+        return pi.now() < e.direct_until && (e.hubs[0].connecting(true) || !rt.registry.loaded.is_empty())
+    }
+    if rt.agent.phase != .Tools { return false }
+    let next = pi.text(rt.agent.pending_call(), "name")
+    if next != "tool_search" && !pi.mcp.owns(next) && next != "codemode" { return false }
+    if next == "codemode" {
+        let args = pi.field(rt.agent.pending_call(), "arguments")
+        let code = args.as_str() ?? pi.text(args, "code")
+        if !std.text.ascii_lower_str(code).contains("mcp") && !code.contains("api(") && !code.contains("searchTools") && !code.contains("describe") && !code.contains("ALL_TOOLS") && !code.contains("tools[") {
+            return false
+        }
+    }
+    if e.awaiting == 0 { e.awaiting = pi.now() + 60000 }
+    pi.now() < e.awaiting
+}
+
+priv fn dispatch_external(mut e: Engine) needs { std.sys.Clock } {
+    for task in move e.scripts[0].take_external() {
+        if e.hubs.is_empty_linear() { e.scripts[0].resume(task, .Null, "No connected servers"); continue }
+        match try e.hubs[0].invoke(task.name, task.args) {
+            .Ok(id) => e.remote.push((id, task))
+            .Err(error) => e.scripts[0].resume(task, .Null, error.message)
+        }
+    }
+}
+
+priv fn route_replies(mut e: Engine, mut rt: Runtime)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    if e.hubs.is_empty_linear() { return }
+    for reply in move e.hubs[0].take_replies() {
+        if reply.ticket == e.pending_mcp && reply.ticket != 0 {
+            if reply.progress {
+                rt.agent.progress(pi.agent.result(reply.value.as_str() ?? "Running"))
+                continue
+            }
+            e.pending_mcp = 0
+            if !reply.error.is_empty() { rt.agent.report(pi.agent.result(reply.error), true, pi.now()); continue }
+            match try pi.mcp.presentation(reply.value, rt.tools.images, e.server) {
+                .Ok(result) => rt.agent.report(move result, pi.flag(reply.value, "isError"), pi.now())
+                .Err(err) => rt.agent.report(pi.agent.result(err.message), true, pi.now())
+            }
+        } else if !e.scripts.is_empty_linear() && !reply.progress {
+            for i in 0..e.remote.len() {
+                if e.remote[i].0 != reply.ticket { continue }
+                if e.remote.try_remove(i) is .Some(pair) { e.scripts[0].resume(pair.1, reply.value, reply.error) }
+                break
+            }
+        }
+    }
+}
+
+priv fn wait_mcp(wait_ns: u64) needs { std.sys.Clock } {
+    if wait_ns > 0 { std.sys.Clock.sleep(std.time.Duration { ns: pi.min(wait_ns, 3000000).to_i64() }) }
+}

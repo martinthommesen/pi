@@ -36,13 +36,12 @@ pub fn identifier(name: str) -> str {
     let i: u64 = 0
     while i < name.len {
         let c = name.byte(i)
-        if std.text.is_ascii_digit(c) || std.text.is_ascii_alpha(c) || c == 95 || c == 36 {
-            if i == 0 && std.text.is_ascii_digit(c) { out.push("_") }
+        if (i > 0 && std.text.is_ascii_digit(c)) || std.text.is_ascii_alpha(c) || c == 95 || c == 36 {
             out.push(name[i..i + 1].clone())
         } else { out.push("_") }
         i += std.text.scalar_len(c)
     }
-    out
+    if out.is_empty() { "_" } else { out }
 }
 
 priv fn folded(name: str) -> str {
@@ -75,28 +74,6 @@ priv fn catalog(tools: Vec<std.json.Value>) -> std.json.Value {
         if name != "codemode" { list.push(pi.obj([("name", .Str(identifier(name))), ("description", pi.field(tool, "description"))])) }
     }
     pi.array(move list)
-}
-
-pub fn search_tools(tools: Vec<std.json.Value>, query: str, limit: u64 = 8, prefix: str = "") -> std.json.Value {
-    let list = Vec.new<(u64, std.json.Value)>()
-    let words = std.text.ascii_lower_str(query).split(" ")
-    for t in pi.items(catalog(tools)) {
-        let name = std.text.ascii_lower_str(pi.text(t, "name"))
-        if !prefix.is_empty() && !name.starts_with(prefix) && !name.starts_with("mcp__${prefix}__") { continue }
-        let body = std.text.ascii_lower_str(pi.text(t, "description"))
-        let score: u64 = 0
-        for word in words {
-            if word.is_empty() { continue }
-            if word == name { score += 16 }
-            if name.contains(word) { score += 4 }
-            if body.contains(word) { score += 1 }
-        }
-        if score != 0 || query.is_empty() { list.push((score, t.clone())) }
-    }
-    list.sort_by_key(|p: (u64, std.json.Value)| -> u64 { 0x7fffffffffffffff - p.0 })
-    let hits = Vec.new<std.json.Value>()
-    for i in 0..pi.min(list.len(), limit) { hits.push(list[i].1.clone()) }
-    pi.array(move hits)
 }
 
 priv fn ts(schema: std.json.Value) -> str {
@@ -136,10 +113,41 @@ pub fn describe(tools: Vec<std.json.Value>, query: str) -> std.json.Value {
     .Null
 }
 
-pub fn api(tools: Vec<std.json.Value>, queries: std.json.Value) -> str {
+priv fn namespace_info(tools: Vec<std.json.Value>, namespaces: Vec<std.json.Value>, query: str) -> std.json.Value {
+    for entry in namespaces {
+        let name = pi.text(entry, "name")
+        let short = if name.starts_with("mcp__") { name[5..name.len].clone() } else { name.clone() }
+        if folded(name) != folded(query) && folded(short) != folded(query) { continue }
+        let items = Vec.new<str>()
+        for t in tools {
+            let key = pi.text(t, "name")
+            if key.starts_with("${name}__") { items.push(identifier(key)) }
+        }
+        return pi.extend(entry.clone(), [("tools", pi.strings(items))])
+    }
+    .Null
+}
+
+priv fn namespace_api(tools: Vec<std.json.Value>, entry: std.json.Value) -> str {
+    let instructions = pi.text(entry, "instructions")
+    let body = if instructions.len <= 1800 { instructions.clone() } else { pi.text(entry, "description") }
+    let names = pi.string_list(pi.field(entry, "tools"))
+    for name in names {
+        body.push("\n${pi.text(describe(tools, name), "signature")}")
+        if body.len > 6000 { return "${pi.text(entry, "description")}\n${std.text.join(names, " ")}" }
+    }
+    body
+}
+
+pub fn api(tools: Vec<std.json.Value>, queries: std.json.Value, namespaces: Vec<std.json.Value> = []) -> str {
     let out = Vec.new<str>()
     for query in pi.items(queries) {
         let text = query.as_str() ?? pi.text(query, "query")
+        let group = namespace_info(tools, namespaces, query.as_str() ?? pi.text(query, "namespace"))
+        if !group.is_null() && (query.as_str().is_some() || text.is_empty()) {
+            out.push(namespace_api(tools, group))
+            continue
+        }
         let desc = describe(tools, text)
         if !desc.is_null() { out.push("${pi.text(desc, "description")}\n${pi.text(desc, "signature")}"); continue }
         let names = search_tools(tools, text, pi.count(query, "limit", 6), pi.text(query, "namespace"))
@@ -169,7 +177,7 @@ const image = value => __call({op:"image", value})
 const store = (key, value) => __call({op:"store", key, value})
 const load = key => __call({op:"load", key})
 const exit = () => __call({op:"exit"})
-const api = async (...queries) => __call({op:"api", queries})
+const api = async (...queries) => __call({op:"api", queries: queries.flat()})
 const searchTools = async (query, options={}) => __call({op:"search", query, options})
 const describeTool = async name => __call({op:"describe", name})
 const describeNamespace = async name => __call({op:"namespace", name})

@@ -80,7 +80,7 @@ pub fn compile(schema: std.json.Value, options: Options = Options {}) -> Validat
 }
 
 // A pointer can name a schema in an extension keyword. Compile these only if reached.
-priv fn resolve_pointer(root: std.json.Value, path: str) -> Option<std.json.Value> {
+pub fn resolve_pointer(root: std.json.Value, path: str) -> Option<std.json.Value> {
     let current = root.clone()
     for token in path.split("/") {
         let key = token.replace("~1", "/").replace("~0", "~")
