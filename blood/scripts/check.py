@@ -13,6 +13,7 @@ import documents
 import durable_test
 import evals_test
 import mcp_test
+import page_assets
 import psychoscript
 import resources_test
 import rpc_test
@@ -35,6 +36,7 @@ def main():
     conpty.configure()
     catalog = json.loads(install().read_bytes())
     documents.install()
+    page_assets.install()
     search_tools.install()
     psychoscript.build()
     build("pi.transport.main", "pi-fetch")

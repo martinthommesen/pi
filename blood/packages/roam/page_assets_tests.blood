@@ -1,0 +1,85 @@
+// Page assets stay on the exact allowlist and serve GET and HEAD under direct and invite addresses.
+namespace pi.roam
+
+priv fn page_asset_cleanup(path: str) needs { std.sys.Fs } { if (try std.sys.Fs.remove_tree(path)).is_err() { assert false } }
+
+priv fn page_asset_response_text(response: Vec<u8>) -> (str, str) {
+    let text = std.text.from_utf8_lossy(response.view_of())
+    let .Ok(end) = try std.text.find(text, "\r\n\r\n") else { return ("", "") }
+    (text[0..end].clone(), text[end + 4..text.len].clone())
+}
+
+test "GET and HEAD serve only allowlisted page assets under direct and invite addresses" {
+    provide { std.sys.Host } {
+        let root = pi.env.join(std.sys.temp_dir(), "pi-page-assets-${pi.uuid()?}")
+        pi.env.mkdirs(root)?
+        defer page_asset_cleanup(root)
+        pi.env.write_file(pi.env.join(root, "tokens.css"), "tokens\n")?
+        pi.env.write_file(pi.env.join(root, "fonts/elanor/niphra-sans.css"), "sans\n")?
+        pi.env.write_file(pi.env.join(root, "fonts/elanor/files/NiphraSans-latin.woff2"), "font")?
+        pi.env.write_file(pi.env.join(root, "fonts/elanor/licenses/niphra-sans.txt"), "license\n")?
+        pi.env.write_file(pi.env.join(root, "fonts/elanor/files/DepartureMono-Regular.woff2"), "unused")?
+        pi.env.write_file(pi.env.join(root, "secret.txt"), "secret")?
+        let base = page_assets(root)
+        pi.env.write_file(pi.env.join(root, "tokens.css"), "changed after startup")?
+
+        for prefix in ["", "/_pi-roam/invite", "/_p4/invite"] {
+            let tokens = page_asset_in(base, "GET", "${prefix}/tokens.css") ?? fail pi.host.error("invalid", "tokens")
+            let (head, body) = page_asset_response_text(tokens)
+            assert head.starts_with("HTTP/1.1 200 OK\r\n")
+            assert head.contains("Content-Type: text/css; charset=utf-8\r\n")
+            assert head.contains("Content-Disposition: inline\r\n")
+            assert head.contains("; sandbox\r\n")
+            assert head.contains("Cache-Control: public, max-age=86400\r\n")
+            assert head.contains("Content-Length: 7\r\n")
+            assert body == "tokens\n"
+
+            let css = page_asset_in(base, "GET", "${prefix}/fonts/elanor/niphra-sans.css") ?? fail pi.host.error("invalid", "css")
+            let (head, body) = page_asset_response_text(css)
+            assert head.contains("Content-Type: text/css; charset=utf-8\r\n") && body == "sans\n"
+
+            let font = page_asset_in(base, "GET", "${prefix}/fonts/elanor/files/NiphraSans-latin.woff2") ?? fail pi.host.error("invalid", "font")
+            let (head, body) = page_asset_response_text(font)
+            assert head.contains("Content-Type: font/woff2\r\n") && body == "font"
+
+            let license = page_asset_in(base, "GET", "${prefix}/fonts/elanor/licenses/niphra-sans.txt") ?? fail pi.host.error("invalid", "license")
+            let (head, body) = page_asset_response_text(license)
+            assert head.contains("Content-Type: text/plain; charset=utf-8\r\n") && body == "license\n"
+        }
+
+        let direct = page_asset_in(base, "GET", "/fonts/elanor/files/NiphraSans-latin.woff2") ?? fail pi.host.error("invalid", "direct")
+        for prefix in ["/_pi-roam/invite", "/_p4/invite"] {
+            let alias = page_asset_in(base, "GET", "${prefix}/fonts/elanor/files/NiphraSans-latin.woff2") ?? fail pi.host.error("invalid", "alias")
+            assert std.bytes.eq(direct.view_of(), alias.view_of())
+        }
+
+        let head = page_asset_in(base, "HEAD", "/tokens.css") ?? fail pi.host.error("invalid", "head")
+        let (head_text, body) = page_asset_response_text(head)
+        assert head_text.starts_with("HTTP/1.1 200 OK\r\n")
+        assert head_text.contains("Content-Length: 7\r\n")
+        assert body.is_empty()
+
+        let head_font = page_asset_in(base, "HEAD", "/_p4/invite/fonts/elanor/files/NiphraSans-latin.woff2") ?? fail pi.host.error("invalid", "head font")
+        let (head_text, body) = page_asset_response_text(head_font)
+        assert head_text.contains("Content-Type: font/woff2\r\n") && head_text.contains("Content-Length: 4\r\n")
+        assert body.is_empty()
+
+        for path in [
+            "/fonts/elanor/departure-mono.css",
+            "/fonts/elanor/files/DepartureMono-Regular.woff2",
+            "/fonts/elanor/licenses/departure-mono.txt",
+            "/fonts/elanor/niphra-serif.css",
+            "/secret.txt",
+            "/../tokens.css",
+            "/_pi-roam/invite/../tokens.css",
+            "/_pi-roam/invite/secret.txt",
+            "/_p4/invite/%2e%2e/tokens.css",
+            "/tokens.css?x=1",
+        ] {
+            assert page_asset_in(base, "GET", path).is_none()
+        }
+        assert page_asset_in(base, "POST", "/tokens.css").is_none()
+        assert page_asset_in(base, "get", "/tokens.css").is_none()
+        assert page_asset_in(base, "HEAD", "/fonts/elanor/files/DepartureMono-Regular.woff2").is_none()
+    }
+}

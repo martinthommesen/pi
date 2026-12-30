@@ -43,5 +43,6 @@ pub fn open_local(dir: str, agent_dir: str) -> Server
     server.start(pi.env.join(root, "sessions"), agent) catch {
         e => { server.close(); fail e }
     }
+    server.load_page_assets()
     server
 }

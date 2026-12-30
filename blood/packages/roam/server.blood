@@ -10,6 +10,7 @@ pub linear struct Server {
     priv signins: pi.signin.Host,
     priv tokens: pi.signin.Tokens = pi.signin.Tokens.new(),
     priv slots: pi.files.AttachSlots = pi.files.AttachSlots.new(),
+    priv assets: Map<str, PageAsset> = Map.new<str, PageAsset>(),
     priv boards: Boards = Boards {},
     priv messages: pi.search.Index,
     priv published: u64 = 0,

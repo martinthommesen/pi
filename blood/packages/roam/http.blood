@@ -272,6 +272,7 @@ priv fn serve_http(mut s: Server, mut exchange: Exchange, req: HttpRequest, now:
     needs { std.sys.Fs, std.sys.Random, std.sys.Stdio }
 {
     let .Ok(source) = admission(s, req, port) else { return error_response(403, "Forbidden") }
+    if page_asset_in(s.assets, req.method, req.path) is .Some(response) { return response }
     let allowed = source.allowed.clone()
     let signed: Option<std.json.Value> = if source.foreign { .None } else { authenticate(mut s, req, now) }
     if req.path.starts_with(pi.signin.SIGN_IN_PREFIX) || req.path.starts_with("/_p4/sign-in/") {

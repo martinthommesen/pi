@@ -1,0 +1,69 @@
+// Stable public page files. Only the installation supplies filenames, never an HTTP request or the working directory.
+namespace pi.roam
+
+priv struct PageAsset {
+    mime: str,
+    bytes: Vec<u8>,
+}
+
+/// Load the page's shared stylesheets, font files and licenses once when HTTP starts.
+pub fn Server.load_page_assets(mut s: Server) needs { std.sys.Fs, std.sys.Process } {
+    let .Ok(exe) = try std.sys.Process.self_path() else { return }
+    s.assets = page_assets(pi.env.join(pi.env.parent(exe), "pi-web"))
+}
+
+priv fn page_assets(root: str) -> Map<str, PageAsset> needs { std.sys.Fs } {
+    let assets = Map.new<str, PageAsset>()
+    let .Ok(st) = try std.sys.Fs.lstat(root) else { return assets }
+    if st.kind != .Dir { return assets }
+    load_asset(mut assets, root, "tokens.css", "text/css; charset=utf-8")
+    let folder = pi.env.join(root, "fonts")
+    let .Ok(fonts) = try std.sys.Fs.lstat(folder) else { return assets }
+    if fonts.kind != .Dir { return assets }
+    let .Ok(elanor) = try std.sys.Fs.lstat(pi.env.join(folder, "elanor")) else { return assets }
+    if elanor.kind != .Dir { return assets }
+    for name in ["niphra-sans.css", "niphra-serif.css", "niphra-mono.css"] {
+        load_asset(mut assets, root, "fonts/elanor/$name", "text/css; charset=utf-8")
+    }
+    for (dir, suffix, mime) in [("files", ".woff2", "font/woff2"), ("licenses", ".txt", "text/plain; charset=utf-8")] {
+        let path = pi.env.join(root, "fonts/elanor/$dir")
+        let .Ok(info) = try std.sys.Fs.lstat(path) else { continue }
+        if info.kind != .Dir { continue }
+        let .Ok(entries) = try std.sys.Fs.list(path) else { continue }
+        for item in entries {
+            if item.kind == .File && lower(item.name).starts_with("niphra") && item.name.ends_with(suffix) {
+                load_asset(mut assets, root, "fonts/elanor/$dir/${item.name}", mime)
+            }
+        }
+    }
+    assets
+}
+
+priv fn load_asset(mut assets: Map<str, PageAsset>, root: str, file: str, mime: str) needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(pi.env.join(root, file), 4194304) else { return }
+    assets.insert("/$file", PageAsset { mime: mime.clone(), bytes: bytes.into_vec() })
+}
+
+priv fn page_asset_in(assets: Map<str, PageAsset>, method: str, path: str) -> Option<Vec<u8>> {
+    if method != "GET" && method != "HEAD" { return .None }
+    for prefix in ["/_pi-roam/invite", "/_p4/invite"] {
+        if path.starts_with(prefix) && path.len > prefix.len && path.byte(prefix.len) == 47 {
+            return asset_reply(assets, method, path[prefix.len..path.len].clone())
+        }
+    }
+    asset_reply(assets, method, path)
+}
+
+priv fn asset_reply(assets: Map<str, PageAsset>, method: str, path: str) -> Option<Vec<u8>> {
+    let .Some(asset) = assets.get_view(path) else { return .None }
+    let headers: Vec<(str, str)> = [
+        ("Content-Type", asset.mime.clone()),
+        ("Content-Disposition", "inline"),
+        ("Cache-Control", "public, max-age=86400"),
+        ("Content-Security-Policy", "default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; sandbox"),
+    ]
+    let out = std.bytes.Bytes.new()
+    out.push_str(response_head(200, "OK", headers, asset.bytes.len()))
+    if method == "GET" { out.push_bytes(asset.bytes.view_of()) }
+    .Some(out.into_vec())
+}
