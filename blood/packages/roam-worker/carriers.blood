@@ -1,0 +1,109 @@
+// Delivery and settlement are persisted alongside the conversations. Request IDs make reports idempotent.
+namespace pi.worker
+
+priv fn carriers() -> pi.durable.Doc {
+    pi.durable.Doc { kind: "pi.subagents.carriers", scope: .Session, initial: pi.obj([]) }
+}
+
+priv fn waits(args: std.json.Value) -> bool { pi.flag(args, "wait") || pi.flag(args, "once") }
+
+priv fn message(call: pi.harness.Call, child: u64, author: std.json.Value) -> std.json.Value {
+    let args = call.args
+    let name = pi.text(args, "name", pi.text(args, "to"))
+    pi.obj([
+        ("id", pi.number(call.id)), ("from", pi.number(call.conversation)), ("to", pi.number(child)),
+        ("name", .Str(name)), ("text", .Str(pi.text(args, "task", pi.text(args, "message")))), ("author", author.clone()),
+        ("wait", .Bool(waits(args))), ("once", .Bool(pi.flag(args, "once"))), ("schema", .Bool(pi.has(args, "schema"))),
+    ])
+}
+
+priv fn remember_carrier(mut tx: pi.durable.Tx, mut s: pi.durable.Session, id: u64, item: std.json.Value)
+    fails { pi.core.Error }
+{
+    let doc = carriers()
+    let mail = tx.doc(mut s, doc)?
+    tx.set_doc(mut s, doc, pi.extend(move mail, [("$id", item.clone())]))?
+}
+
+priv fn queue(mut s: pi.durable.Session, item: std.json.Value) needs { std.sys.Fs } fails { pi.core.Error } {
+    let tx = s.begin()?
+    remember_carrier(mut tx, mut s, pi.count(item, "id"), item)?
+    let _ = s.commit(move tx)?
+}
+
+priv fn retire(mut s: pi.durable.Session, id: u64) needs { std.sys.Fs } fails { pi.core.Error } {
+    let doc = carriers()
+    let tx = s.begin()?
+    let mail = tx.doc(mut s, doc)?
+    tx.set_doc(mut s, doc, pi.without(mail, ["$id"]))?
+    let _ = s.commit(move tx)?
+}
+
+priv fn deliver_message(mut s: pi.durable.Session, item: std.json.Value, now: u64, retry: bool)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let id = pi.count(item, "id")
+    let text = if retry { "Call the reply tool with your result. Your answer must be its arguments." } else { pi.text(item, "text") }
+    let request = if retry { "reply:$id" } else { "subagent:$id" }
+    let args = pi.obj([
+        ("author", pi.field(item, "author")), ("requestId", .Str(request)), ("whenBusy", .Str("steer")), ("text", .Str(text)),
+    ])
+    let tx = s.begin()?
+    let submission = tx.admit(mut s, pi.count(item, "to"), pi.transcript.control(args), now)?
+    let next = pi.extend(item.clone(), [("input", pi.number(submission)), ("retried", .Bool(retry))])
+    remember_carrier(mut tx, mut s, id, next)?
+    let _ = s.commit(move tx)?
+}
+
+priv fn report_back(mut worker: Worker, item: std.json.Value, outcome: std.json.Value)
+    needs { std.sys.Fs, std.sys.Clock } fails { pi.core.Error }
+{
+    let child = pi.count(item, "to")
+    let sender = pi.obj([
+        ("kind", .Str("subagent")), ("name", pi.field(item, "name")), ("conversation", .Str("$child")), ("outcome", pi.field(outcome, "state")),
+    ])
+    let args = pi.obj([
+        ("author", sender), ("requestId", .Str("answer:${pi.count(item, "id")}")), ("whenBusy", .Str("steer")), ("text", pi.field(outcome, "text")),
+    ])
+    let _ = admission(mut worker, pi.count(item, "from"), pi.transcript.control(args))?
+}
+
+priv fn forward(mut worker: Worker, w: pi.things.World, mut db: pi.store.Store)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { pi.core.Error }
+{
+    let mail = worker.h.session.snapshot(carriers())?
+    for key in pi.keys(mail) {
+        let item = pi.field(mail, key)
+        let id = pi.count(item, "id")
+        let child = pi.count(item, "to")
+        let quiet = pi.flag(item, "quiet")
+        let archived = pi.count(w.agents.conversation(db, worker.agent, "$child")?, "archived") == 1
+        let input = pi.count(item, "input")
+        let outcome = ended(one("reason", "aborted"))
+        if !quiet && !archived {
+            if input == 0 { deliver_message(mut worker.h.session, item, w.now, false)?; continue }
+            let record = worker.h.session.db.store.lookup("submission", input)?
+            let status = pi.text(record, "status")
+            if status == "queued" || status == "placed" { continue }
+            if status == "done" {
+                let answer = worker.h.session.db.store.lookup("entry", pi.count(record, "answer"))?
+                outcome = answer_at(worker.h.session, child, answer)?
+                if pi.flag(item, "schema") && !pi.has(outcome, "result") && !pi.flag(item, "retried") {
+                    deliver_message(mut worker.h.session, item, w.now, true)?
+                    continue
+                }
+                if pi.flag(item, "once") {
+                    // A concurrent permission change must not prevent delivery of a finished answer.
+                    if (try archive_agent(worker, w, mut db, child, true)) is .Err(why) && why.code != "forbidden" { fail why.clone() }
+                }
+            } else { outcome = ended(record) }
+        }
+        if pi.flag(item, "wait") {
+            let reply = waited(outcome, pi.flag(item, "schema"))
+            let _ = worker.h.complete(id, output(reply.encode(), reply))?
+        } else if !quiet && !archived && pi.text(item, "name") != "main" {
+            report_back(mut worker, item, outcome)?
+        }
+        retire(mut worker.h.session, id)?
+    }
+}

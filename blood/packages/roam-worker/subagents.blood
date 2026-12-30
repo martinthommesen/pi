@@ -1,0 +1,94 @@
+namespace pi.worker
+
+priv const SUBAGENTS: str = "pi__subagents__tools"
+priv const SUB_PREFIX: str = "pi__subagents__tools__"
+
+priv fn kept(verb: str) -> bool { verb == "send" || verb == "list" || verb == "answer" }
+
+priv fn offers(agent: pi.harness.Agent) -> Vec<std.json.Value> {
+    let list = Vec.new<std.json.Value>()
+    for group in [agent.offered.clone(), agent.namespaces.clone()] {
+        for tool in group {
+            let name = pi.text(tool, "name")
+            if name == "reply" || name == SUBAGENTS { continue }
+            let about = pi.text(tool, "description")
+            if (try std.text.find(about, ". ")) is .Ok(i) { about = about[0..i + 1].clone() }
+            list.push(pi.obj([("name", .Str(name)), ("about", .Str(about))]))
+        }
+    }
+    list
+}
+
+priv fn recognized(allowed: std.json.Value, offered: Vec<std.json.Value>) -> std.json.Value {
+    if !allowed.is_array() { return .Null }
+    let requested = pi.string_list(allowed)
+    let names = Vec.new<str>()
+    for offer in offered {
+        let name = pi.text(offer, "name")
+        if requested.contains(name) { names.push(name) }
+    }
+    pi.strings(names)
+}
+
+priv fn granted(config: std.json.Value, offers: Vec<std.json.Value>) -> std.json.Value {
+    let selected = pi.field(config, "tools")
+    let allowed = pi.string_list(selected)
+    let names = Vec.new<str>()
+    if !selected.is_array() || !allowed.is_empty() {
+        for item in offers {
+            let name = pi.text(item, "name")
+            if name == "codemode" || !selected.is_array() || allowed.contains(name) { names.push(name) }
+        }
+        for verb in ["send", "answer", "list"] { names.push("$SUB_PREFIX$verb") }
+    }
+    if pi.has(config, "reply") { names.push("reply") }
+    pi.strings(names)
+}
+
+priv fn subagent_state(s: pi.durable.Session, c: u64) -> str fails { pi.core.Error } {
+    let live = s.snapshot(pi.durable.builtin("pi.live", c))?
+    if pi.has(live, "run") { return "working" }
+    let reason = pi.text(pi.field(live, "runFailure"), "reason")
+    if reason == "aborted" { return "stopped" }
+    if !reason.is_empty() { return "failed" }
+    "idle"
+}
+
+priv fn named(w: pi.things.World, db: pi.store.Store, id: str, name: str) -> std.json.Value fails { pi.core.Error } {
+    let view = w.agents.view_of(db, id)?
+    if name == "main" { return pi.extend(one("name", name), [("conversation", pi.field(view, "main"))]) }
+    for field in ["subagents", "archivedSubagents"] {
+        for item in rows(view, field) {
+            if pi.text(item, "name") == name {
+                return pi.extend(item.clone(), [("archived", .Bool(field == "archivedSubagents"))])
+            }
+        }
+    }
+    .Null
+}
+
+priv fn subagent_list(worker: Worker, w: pi.things.World, db: pi.store.Store, c: u64, past: bool, main: bool)
+    -> std.json.Value fails { pi.core.Error }
+{
+    let offered = offers(worker.h.agent(c)?)
+    let view = w.agents.view_of(db, worker.agent)?
+    let agents = Vec.new<std.json.Value>()
+    for field in ["subagents", "archivedSubagents"] {
+        let archived = field == "archivedSubagents"
+        if archived && !past { break }
+        for row in rows(view, field) {
+            let key = pi.text(row, "conversation")
+            let number = std.num.parse_u64(key) ?? 0
+            let state = if number == 0 || worker.h.session.db.store.lookup("conversation", number)?.is_null() { "idle" }
+                else { subagent_state(worker.h.session, number)? }
+            let config = w.agents.desired(db, worker.agent, key)?
+            let tools = if main { granted(config, offered) } else { pi.field(config, "tools") }
+            agents.push(pi.extend(select(row, ["name", "conversation"]), [
+                ("state", .Str(state)), ("model", pi.field(config, "model")), ("location", pi.field(config, "location")),
+                ("tools", tools), ("archived", .Bool(archived)),
+            ]))
+        }
+    }
+    let result = pi.obj([("agents", pi.array(move agents))])
+    if main { pi.extend(move result, [("tools", pi.array(move offered))]) } else { result }
+}

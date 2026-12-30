@@ -1,0 +1,96 @@
+namespace pi.worker
+
+priv fn circular(mail: std.json.Value, from: u64, to: u64) -> bool {
+    let seen = Set.new<u64>()
+    let pending: Vec<u64> = [to]
+    let i = 0u64
+    while i < pending.len() {
+        let c = pending[i]
+        i += 1
+        if c == from { return true }
+        if seen.contains(c) { continue }
+        seen.insert(c)
+        for key in pi.keys(mail) {
+            let route = pi.field(mail, key)
+            if pi.flag(route, "wait") && pi.count(route, "from") == c { pending.push(pi.count(route, "to")) }
+        }
+    }
+    false
+}
+
+priv fn stop_agent(mut s: pi.durable.Session, c: u64, now: u64) needs { std.sys.Fs } fails { pi.core.Error } {
+    let tx = s.begin()?
+    let mail = tx.doc(mut s, carriers())?
+    let changed = mail.clone()
+    for key in pi.keys(mail) {
+        let item = pi.field(mail, key)
+        if pi.count(item, "to") == c {
+            changed = pi.extend(move changed, [(key.clone(), pi.extend(move item, [("quiet", .Bool(true))]))])
+        }
+    }
+    tx.set_doc(mut s, carriers(), move changed)?
+    let _ = tx.abort_conversation(mut s, c, now)?
+    let _ = s.commit(move tx)?
+}
+
+priv fn update_agent(worker: Worker, w: pi.things.World, mut db: pi.store.Store, call: pi.harness.Call, target: str)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let args = call.args
+    let edit = select(args, ["model"])
+    let offered = offers(worker.h.agent(call.conversation)?)
+    let p = pi.things.agent(worker.session)
+    if pi.has(args, "location") {
+        let choice = w.agents.desired(db, worker.agent, target)?
+        let at = resolve_machine(w, db, p, worker.session, pi.field(args, "location"), pi.field(choice, "location"))?
+        edit = pi.extend(move edit, [("location", at)])
+    }
+    if pi.has(args, "tools") { edit = pi.extend(move edit, [("tools", recognized(pi.field(args, "tools"), offered))]) }
+    if !pi.keys(edit).is_empty() { w.edit_session(mut db, p, worker.session, target, edit)? }
+    let result = pi.extend(done("updated"), [("note", .Str("A model or location applies from its next tool call or request."))])
+    if pi.has(args, "tools") {
+        let config = w.agents.settings(db, worker.agent, target)?
+        result = pi.extend(move result, [("tools", granted(config, offered))])
+    }
+    result
+}
+
+priv fn subagent_tool(mut worker: Worker, w: pi.things.World, mut db: pi.store.Store, call: pi.harness.Call)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    let c = call.conversation
+    let verb = call.name[SUB_PREFIX.len..call.name.len]
+    let args = call.args
+    let main = top_level(w, db, worker.session, c)?
+    if !main && !kept(verb) { fail denied() }
+    let mail = worker.h.session.snapshot(carriers())?
+    if pi.has(mail, "${call.id}") { return .Null }
+    if verb == "list" { return subagent_list(worker, w, db, c, pi.flag(args, "archived"), main)? }
+    if verb == "spawn" { return start_agent(mut worker, w, mut db, call)? }
+    let name = pi.text(args, "name", pi.text(args, "to"))
+    if name == "main" && verb != "send" { fail invalid("Choose a subagent") }
+    let row = named(w, db, worker.agent, name)?
+    if row.is_null() { fail invalid("No such subagent") }
+    let key = pi.text(row, "conversation")
+    let to = conversation(worker.h.session, key)?
+    match verb {
+        "send" => {
+            if waits(args) && (name == "main" || circular(mail, c, to)) { fail invalid("Cannot wait on main or create a circular wait") }
+            if pi.flag(row, "archived") {
+                if !main { fail denied() }
+                archive_agent(worker, w, mut db, to, false)?
+            }
+            let author = sender(worker, w, db, c)?
+            queue(mut worker.h.session, message(call, to, author))?
+            if waits(args) { .Null } else { done("sent") }
+        }
+        "answer" => latest(worker.h.session, to)?
+        "update" => update_agent(worker, w, mut db, call, key)?
+        "stop" => {
+            stop_agent(mut worker.h.session, to, w.now)?
+            if pi.flag(args, "archive") { archive_agent(worker, w, mut db, to, true)? }
+            done("stopped")
+        }
+        _ => fail invalid("Unknown subagent operation")
+    }
+}

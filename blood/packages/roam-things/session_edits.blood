@@ -30,10 +30,11 @@ pub fn World.edit_session(w: World, mut db: pi.store.Store, p: std.json.Value, i
     }
     if !writes.is_empty() { writes.push(touch(id, w.now)) }
     let choices = one("conversation", c)
-    for k in ["model", "location"] {
+    for k in ["model", "location", "tools"] {
         if !pi.has(edit, k) { continue }
         let args = pi.extend(one("conversation", c), [(k.clone(), pi.field(edit, k))])
-        w.authorize(db, a, if k == "model" { "setModel" } else { "moveLocation" }, args)?
+        let method = match k { "model" => "setModel", "tools" => "setTools", _ => "moveLocation" }
+        w.authorize(db, a, method, args)?
         choices = pi.extend(move choices, [(k.clone(), pi.field(edit, k))])
     }
     if pi.keys(choices).len > 1 { let _ = change_agent(w, db, p, thing, "setChoices", choices, mut writes)? }

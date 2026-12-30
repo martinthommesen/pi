@@ -38,6 +38,9 @@ test "session tools keep settings scoped and validate a whole change before writ
         assert pi.field(settings, "location").is_null() && pi.text(settings, "name") == "Changed"
         let high = setting_call(w, mut db, s, "configure", one("thinking", "high"))?
         assert pi.text(pi.field(high, "model"), "thinking") == "high"
+        give(w, mut db, project, pi.things.agent(s), "editor")?
+        let private_args = pi.obj([("workspace", .Str(project.clone())), ("name", .Str("Restricted")), ("shared", .Bool(false))])
+        assert (try setting_call(w, mut db, s, "make", private_args)).is_err()
         give(w, mut db, project, pi.things.agent(s), "admin")?
         let make = pi.obj([("workspace", .Str(project)), ("name", .Str("New")), ("shared", .Bool(true))])
         let made = setting_call(w, mut db, s, "make", make)?

@@ -18,6 +18,10 @@ priv fn groups() -> Vec<Group> {
             description: "List workspaces and things you can reach. Your role there determines what you may change. Ask people questions or request access and items. An answer arrives as a message.",
         },
         Group {
+            kind: "pi.subagents.tools", name: SUBAGENTS.clone(), source: SUBAGENT_TOOLS,
+            description: "Delegate to helper conversations when permitted. For a result now, use wait or once. Otherwise the answer comes as a message. Do not poll for it.",
+        },
+        Group {
             kind: "pi.sessions.session-tools", name: "pi__sessions__session", source: SESSION_TOOLS,
             description: "Create a session, read or change settings, or archive your own session when asked.",
         },
@@ -33,18 +37,20 @@ priv fn catalog(source: str) -> Vec<std.json.Value> fails { pi.core.Error } {
     pi.items(rows).to_vec()
 }
 
-priv fn add_tools(mut tools: Vec<str>, w: pi.things.World, db: pi.store.Store, session: str, requested: std.json.Value, group: Group)
+priv fn add_tools(mut tools: Vec<str>, w: pi.things.World, db: pi.store.Store, session: str, requested: std.json.Value, group: Group, sub: bool)
     fails { pi.core.Error }
 {
     let config = enabled(w, db, session, group.kind)?
     if config.is_null() || !pi.flag(config, "enabled", true) { return }
     let off = pi.string_list(pi.field(config, "disabled"))
     let allow = pi.string_list(requested)
-    if requested.is_array() && !allow.contains(group.name) { return }
+    let limited = sub && group.name == SUBAGENTS
+    if requested.is_array() && (allow.is_empty() || (!limited && !allow.contains(group.name))) { return }
     for row in catalog(group.source)? {
         let name = pi.text(row, "name")
         let words = name.split("__")
         if words.is_empty() || off.contains(words[words.len() - 1]) { continue }
+        if limited && !kept(words[words.len() - 1]) { continue }
         tools.push(name)
     }
 }
@@ -64,7 +70,9 @@ priv fn extension() -> pi.harness.Extension fails { pi.core.Error } {
             tools.push(pi.harness.Tool { definition: def, hosted: true, safe, model: false, output_schema: pi.field(row, "structuredOutputSchema") })
         }
     }
-    pi.harness.Extension { name: "roam", tools, namespaces }
+    let reply = pi.tools.definition("reply", "Return the requested structured result and finish.", one("type", "object"))
+    tools.push(pi.harness.Tool { definition: reply, hosted: true, nested: false, safe: true, parameters_from: "replySchema" })
+    pi.harness.Extension { name: "roam", tools, namespaces, tasks: [anchor()], signals: [anchor_signal()] }
 }
 
 priv fn tool_context(name: str, p: std.json.Value, params: std.json.Value) -> pi.host.Context {
@@ -174,10 +182,20 @@ priv fn dispatch(mut worker: Worker, w: pi.things.World, mut db: pi.store.Store,
 {
     for call in worker.h.calls() {
         if !worker.h.permits(call.id)? { continue }
-        let reply = if call.name == "${SESSION_PREFIX}archive" { try archive_on_answer(mut worker, w, db, call.conversation) }
+        if call.name == "reply" {
+            let result = output("Result accepted", call.args)
+            let details = pi.obj([("reply", call.args.clone())])
+            result.output = pi.extend(result.output.clone(), [("details", details)])
+            result.control = done("terminate")
+            let _ = worker.h.complete(call.id, result)?
+            continue
+        }
+        let reply = if call.name.starts_with(SUB_PREFIX) { try subagent_tool(mut worker, w, mut db, call) }
+            else if call.name == "${SESSION_PREFIX}archive" { try archive_on_answer(mut worker, w, db, call.conversation) }
             else { try execute(w, mut db, worker.session, call) }
         let result = match reply {
             .Ok(value) => {
+                if value.is_null() && call.name.starts_with(SUB_PREFIX) { continue }
                 if call.name == "${WORKSPACE_TOOLS}open" { shown.push((worker.session.clone(), pi.text(call.args, "thing"))) }
                 output(value.encode(), value)
             }

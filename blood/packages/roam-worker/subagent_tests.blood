@@ -1,0 +1,69 @@
+namespace pi.worker
+
+priv fn helper_call(mut worker: Worker, w: pi.things.World, mut db: pi.store.Store, verb: str, args: std.json.Value, id: u64, c: u64 = 1)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    let call = pi.harness.Call { id, conversation: c, args: args.clone(), name: "$SUB_PREFIX$verb", call_id: "test$id" }
+    let result = subagent_tool(mut worker, w, mut db, call)?
+    for spec in catalog(SUBAGENT_TOOLS)? {
+        if pi.text(spec, "name") != call.name { continue }
+        assert pi.schema.compile(pi.field(spec, "parameters"))?.check(args)
+        if !result.is_null() { assert pi.schema.compile(pi.field(spec, "structuredOutputSchema"))?.check(result) }
+        return result
+    }
+    fail invalid("No such tool")
+}
+
+test "a restricted helper cannot spawn, edit the parent, wait on itself or restore a sibling" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = pi.things.open(mut db, 40)?
+        let project = make_project(w, mut db, "Test")?
+        let s = make_session(w, mut db, project)?
+        let pool = empty()
+        defer Pool.close(move pool)
+        let i = start(mut pool, w, db, s)?
+        let spec = std.json.Value.parse(r#"{"name":"review","task":"Review text","tools":["codemode","no_such_tool"]}"#)?
+        let made = helper_call(mut pool.workers[i], w, mut db, "spawn", spec, 200)?
+        let child = conversation(pool.workers[i].h.session, pi.text(made, "conversation"))?
+        assert child > 1 && pi.items(pi.field(made, "tools")).len == 4
+        configure(mut pool.workers[i], w, db)?
+        let agent = pool.workers[i].h.agent(child)?
+        assert agent.offered.len() == 1 && pi.text(agent.offered[0], "name") == "codemode" && agent.nested.len() == 3
+        assert (try helper_call(mut pool.workers[i], w, mut db, "spawn", spec, 201)).is_err()
+        let absent = pi.extend(spec.clone(), [("name", .Str("sibling"))])
+        assert (try helper_call(mut pool.workers[i], w, mut db, "spawn", absent, 202, child)).is_err()
+        assert (try setting_call(w, mut db, s, "configure", one("name", "attempt"), child)).is_err()
+        let loopback = std.json.Value.parse(r#"{"to":"review","message":"work","wait":true}"#)?
+        assert (try helper_call(mut pool.workers[i], w, mut db, "send", loopback, 203, child)).is_err()
+        let update = std.json.Value.parse(r#"{"name":"review","tools":[],"location":null}"#)?
+        let updated = helper_call(mut pool.workers[i], w, mut db, "update", update, 204)?
+        assert pi.items(pi.field(updated, "tools")).is_empty()
+        configure(mut pool.workers[i], w, db)?
+        assert pool.workers[i].h.agent(child)?.tools.is_empty()
+        let stopped = pi.extend(one("name", "review"), [("archive", .Bool(true))])
+        let _ = helper_call(mut pool.workers[i], w, mut db, "stop", stopped, 205)?
+        forward(mut pool.workers[i], w, mut db)?
+        let hidden = helper_call(mut pool.workers[i], w, mut db, "list", pi.obj([]), 206)?
+        assert pi.items(pi.field(hidden, "agents")).is_empty()
+        let sibling = helper_call(mut pool.workers[i], w, mut db, "spawn", absent, 207)?
+        let from = conversation(pool.workers[i].h.session, pi.text(sibling, "conversation"))?
+        assert (try helper_call(mut pool.workers[i], w, mut db, "send", loopback, 208, from)).is_err()
+        let again = pi.without(loopback, ["wait"])
+        let sent = helper_call(mut pool.workers[i], w, mut db, "send", again, 209)?
+        assert pi.flag(sent, "sent")
+        forward(mut pool.workers[i], w, mut db)?
+        let summary = helper_call(mut pool.workers[i], w, mut db, "list", pi.obj([]), 210)?
+        assert pi.items(pi.field(summary, "agents")).len == 2
+        assert pi.text(latest(pool.workers[i].h.session, child)?, "state") == "working"
+        let _ = helper_call(mut pool.workers[i], w, mut db, "stop", stopped, 211)?
+        forward(mut pool.workers[i], w, mut db)?
+        assert pi.keys(pool.workers[i].h.session.snapshot(carriers())?).len == 1
+    }
+}
+
+test "a wait chain cannot deadlock two conversations" {
+    let mail = std.json.Value.parse(r#"{"1":{"from":8,"to":5,"wait":true},"2":{"from":5,"to":3,"wait":true},"3":{"from":3,"to":1,"wait":false}}"#)?
+    assert circular(mail, 3, 8) && circular(mail, 2, 2) && !circular(mail, 1, 8)
+}

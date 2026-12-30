@@ -67,6 +67,7 @@ pub fn Pool.poll(mut pool: Pool, w: pi.things.World, mut db: pi.store.Store, mut
         configure(mut pool.workers[i], w, db)?
         deliver(mut pool.workers[i], w, mut db)?
         pool.workers[i].h.poll()?
+        forward(mut pool.workers[i], w, mut db)?
         dispatch(mut pool.workers[i], w, mut db, mut pool.shown)?
         if publish(mut pool.workers[i], w, mut db)? { pool.changed = true }
         if finish_archive(mut pool.workers[i], w, mut db)? {

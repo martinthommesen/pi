@@ -89,7 +89,7 @@ pub fn Registry.change(r: Registry, db: pi.store.Store, id: str, person: str, me
                 "setModel" => ["model"]
                 "setCompaction" => ["compaction"]
                 "setTools" => ["tools"]
-                "setChoices" => pi.keys(pick(args, ["model", "location"])).to_vec()
+                "setChoices" => pi.keys(pick(args, ["model", "location", "tools"])).to_vec()
                 _ => ["location"]
             }
             let changed = false

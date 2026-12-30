@@ -81,7 +81,11 @@ priv fn make_workspace(w: World, db: pi.store.Store, p: std.json.Value, parent: 
     let preset = defaults(w, db, at)?
     let model = if pi.has(input, "model") { pi.field(input, "model") } else { pi.field(preset, "model") }
     check_model(w, model)?
-    let row = line(id, parent, kind, name, party(p), w.now, pi.flag(input, "private"))
+    let restricted = if kind == SESSION { !pi.flag(input, "shared", pi.flag(preset, "shared", true)) } else { pi.flag(input, "private") }
+    if restricted && pi.text(p, "kind") == "agent" && w.role(db, p, at)? != ADMIN {
+        fail pi.host.error("forbidden", "Creating a private workspace requires Admin on its parent. Pass shared: true to share a session.")
+    }
+    let row = line(id, parent, kind, name, party(p), w.now, restricted)
     if kind == PROJECT {
         let chosen = location(w, db, p, at, pi.text(input, "machine"), pi.text(input, "folder"))?
         let where = pi.obj([("kind", .Str("folder")), ("location", chosen)])
@@ -98,7 +102,7 @@ priv fn make_workspace(w: World, db: pi.store.Store, p: std.json.Value, parent: 
         let thing = make_thing(mut writes, id, AGENT, "Agent", data, plugin("pi.sessions"), w.now, true)?
         let agent_row = w.agents.insert(db, thing, id, data, pi.text(p, "person"), w.now, mut writes)?
         row = pi.merge(move row, pi.agents.facts(agent_row))
-        row = pi.extend(move row, [("private", .Bool(!pi.flag(config, "shared", true))), ("view", .Str(pi.text(config, "opensWith")))])
+        row = pi.extend(move row, [("view", .Str(pi.text(config, "opensWith")))])
         writes.push(grant(id, agent(id), "editor", system("own-agents")))
     } else { fail invalid("Unknown workspace kind") }
     writes.push(put("workspaces", row))

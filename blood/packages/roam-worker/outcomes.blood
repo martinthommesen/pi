@@ -1,0 +1,61 @@
+namespace pi.worker
+
+priv fn ended(error: std.json.Value) -> std.json.Value {
+    let reason = pi.text(error, "reason", "unanswered")
+    let stopped = reason == "aborted"
+    let text = if stopped { "The user stopped this subagent." } else { "Failed: $reason. ${pi.text(error, "detail")}" }
+    pi.obj([("state", .Str(if stopped { "stopped" } else { "failed" })), ("text", .Str(text.trim().clone()))])
+}
+
+priv fn answer_at(s: pi.durable.Session, c: u64, entry: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    let msg = pi.field(entry, "model").at(0) ?? .Null
+    let words = Vec.new<str>()
+    let calls = 0u64
+    let structured = false
+    for block in pi.ai.blocks(msg) {
+        if pi.text(block, "type") == "text" { words.push(pi.text(block, "text")) }
+        if pi.text(block, "type") == "toolCall" {
+            calls += 1
+            if pi.text(block, "name") == "reply" { structured = true }
+        }
+    }
+    let text = std.text.join(words, "")
+    if text.trim().is_empty() { text = "It finished without a closing message." }
+    let result = pi.obj([("state", .Str("answered")), ("text", .Str(text))])
+    if !structured { return result }
+    // Read only a committed, successful tool result. A model's unvalidated call is never the reply.
+    let query = pi.obj([("conversationId", pi.number(c)), ("minEntryId", pi.field(entry, "id")), ("order", .Str("ascending"))])
+    let after = s.db.store.scan("entry", query, calls + 1)?
+    for row in pi.items(pi.field(after, "items")) {
+        let message = pi.field(row, "model").at(0) ?? .Null
+        if pi.text(message, "role") != "toolResult" || pi.text(message, "toolName") != "reply" || pi.flag(message, "isError") { continue }
+        let details = pi.field(message, "details")
+        if pi.has(details, "reply") { return pi.extend(move result, [("result", pi.field(details, "reply"))]) }
+    }
+    result
+}
+
+priv fn latest(s: pi.durable.Session, c: u64) -> std.json.Value fails { pi.core.Error } {
+    let live = s.snapshot(pi.durable.builtin("pi.live", c))?
+    if pi.has(live, "run") { return one("state", "working") }
+    if pi.has(live, "runFailure") { return ended(pi.field(live, "runFailure")) }
+    let cursor = std.json.Value.Null
+    let query = pi.obj([("conversationId", pi.number(c))])
+    loop {
+        let page = s.db.store.scan("entry", query, 20, cursor)?
+        for e in pi.items(pi.field(page, "items")) {
+            if pi.text(e, "kind") != "pi.assistant" { continue }
+            if pi.count(e, "conversationId") != c { return one("state", "idle") }
+            return pi.extend(answer_at(s, c, e)?, [("state", .Str("idle"))])
+        }
+        cursor = pi.field(page, "next")
+        if cursor.is_null() { return one("state", "idle") }
+    }
+}
+
+priv fn waited(outcome: std.json.Value, reply: bool) -> std.json.Value {
+    if pi.text(outcome, "state") != "answered" { return one("error", pi.text(outcome, "text")) }
+    if !reply { return select(outcome, ["text"]) }
+    if !pi.has(outcome, "result") { return one("error", "It answered without calling reply.") }
+    select(outcome, ["result"])
+}

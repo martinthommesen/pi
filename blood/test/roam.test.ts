@@ -926,3 +926,280 @@ it(
 		}
 	},
 );
+
+type ModelTurn = {
+	messages: { role: string; content: unknown }[];
+	tools?: { function: { name: string; parameters: unknown } }[];
+};
+type FixtureAnswer = string | { tool: string; args: object };
+
+async function scriptedSession(
+	respond: (request: ModelTurn, index: number) => FixtureAnswer,
+	exercise: (client: Host, workspace: WorkspaceId, turns: ModelTurn[], dir: string) => Promise<void>,
+	reopen?: (client: Host, workspace: WorkspaceId, turns: ModelTurn[]) => Promise<void>,
+) {
+	const dir = mkdtempSync(join(tmpdir(), "roam-agent-"));
+	const turns: ModelTurn[] = [];
+	const server = createServer(async (req, res) => {
+		let body = "";
+		req.setEncoding("utf8");
+		for await (const chunk of req) body += chunk;
+		const request = JSON.parse(body) as ModelTurn;
+		const reply = respond(request, turns.length);
+		turns.push(request);
+		res.writeHead(200, { "Content-Type": "text/event-stream" });
+		function emit(delta: object, finish_reason: string | null = null) {
+			const event = {
+				id: "test",
+				model: "echo",
+				object: "chat.completion.chunk",
+				choices: [{ index: 0, delta, finish_reason }],
+			};
+			res.write(`data: ${JSON.stringify(event)}\n\n`);
+		}
+		emit({ role: "assistant" });
+		if (typeof reply === "string") {
+			emit({ content: reply });
+			emit({}, "stop");
+		} else {
+			emit({
+				tool_calls: [
+					{
+						id: `t${turns.length}`,
+						index: 0,
+						type: "function",
+						function: { name: reply.tool, arguments: JSON.stringify(reply.args) },
+					},
+				],
+			});
+			emit({}, "tool_calls");
+		}
+		res.end("data: [DONE]\n\n");
+	});
+	try {
+		server.listen(0, "127.0.0.1");
+		await once(server, "listening");
+		const address = server.address();
+		assert.ok(address && typeof address === "object");
+		mkdirSync(join(dir, "agent"));
+		const fixture = {
+			api: "openai-completions",
+			apiKey: "fixture-only",
+			baseUrl: `http://127.0.0.1:${address.port}/v1`,
+			models: [{ id: "echo" }],
+		};
+		writeFileSync(join(dir, "agent", "models.json"), JSON.stringify({ providers: { fixture } }));
+		let workspace!: WorkspaceId;
+		await run(dir, async (client) => {
+			const root = withTicks(await client.get(Workspace, { workspace: PI_WORKSPACE }, context), "make");
+			assert.ok(root);
+			const project = await root.makeWorkspace(
+				{ kind: Project.name, name: "Fixture", input: { folder: dir } },
+				context,
+			);
+			const home = withTicks(await client.get(Workspace, project, context), "make");
+			assert.ok(home);
+			workspace = (
+				await home.makeWorkspace(
+					{
+						kind: SessionWorkspace.name,
+						name: "Review",
+						input: { model: { provider: "fixture", model: "echo", thinking: "off" } },
+					},
+					context,
+				)
+			).workspace;
+			await exercise(client, workspace, turns, dir);
+			home.release();
+			root.release();
+		});
+		if (reopen) await run(dir, (client) => reopen(client, workspace, turns));
+	} finally {
+		server.closeAllConnections();
+		server.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+async function agentView(client: Host, workspace: WorkspaceId) {
+	const list = await client.get(ThingsList, { workspace, from: "here", kind: AgentKind.name }, context, {
+		follow: "all",
+	});
+	const thing = list.list.value.rows[0]!.thing;
+	list.release();
+	const view = withTicks(
+		await client.get(AgentKind.contract, { workspace, thing }, context, { follow: "all" }),
+		"read",
+	);
+	assert.ok(view);
+	return view;
+}
+
+async function mainChat(client: Host, workspace: WorkspaceId) {
+	const chat = withTicks(
+		await client.get(AgentConversation, { session: sessionOf(workspace), conversation: ROOT_MAIN }, context, {
+			follow: "all",
+		}),
+		"read",
+		"send",
+		"stop",
+	);
+	assert.ok(chat);
+	return chat;
+}
+
+it(
+	"passes a structured one-shot reply back to PsychoScript and keeps the archived conversation on reopen",
+	{ timeout: 35000 },
+	async () => {
+		const code = `const report=await tools.pi__subagents__tools__spawn({name:"reviewer",task:"Classify this text",once:true,tools:[],schema:{type:"object",properties:{category:{type:"string"}},required:["category"],additionalProperties:false}});
+ text(report);
+ text(await tools.pi__subagents__tools__answer({name:"reviewer"}));
+ text(await tools.pi__subagents__tools__list({archived:true}));`;
+		await scriptedSession(
+			(_request, i) => {
+				if (i === 0) return { tool: "codemode", args: { code } };
+				if (i === 1) return { tool: "reply", args: { category: "purple" } };
+				return "All classified.";
+			},
+			async (client, workspace, turns) => {
+				const chat = await mainChat(client, workspace);
+				const view = await agentView(client, workspace);
+				await chat.submit({ requestId: "test", parts: ["Classify a sample."], whenBusy: "followUp" }, context);
+				await eventually(
+					() => JSON.stringify(chat.view.value).includes("All classified.") || turns.length > 3,
+					() => ({ turns, chat: chat.view.value, agents: view.subagents.value }),
+				);
+				assert.equal(turns.length, 3);
+				assert.deepEqual(
+					turns[1]!.tools?.map((t) => t.function.name),
+					["reply"],
+				);
+				assert.match(JSON.stringify(turns[1]!.tools), /category/);
+				assert.match(JSON.stringify(turns[1]!.messages), /Classify this text/);
+				assert.doesNotMatch(JSON.stringify(turns[1]!.messages), /Classify a sample/);
+				const outcome = JSON.stringify(turns[2]!.messages.find((m) => m.role === "tool"));
+				assert.match(outcome, /purple/);
+				assert.match(outcome, /reviewer/);
+				assert.equal(view.subagents.value.rows.length, 0);
+				assert.equal(view.archivedSubagents.value.rows[0]?.name, "reviewer");
+				chat.release();
+				view.release();
+			},
+			async (client, workspace, turns) => {
+				const view = await agentView(client, workspace);
+				const row = view.archivedSubagents.value.rows[0]!;
+				assert.equal(row.name, "reviewer");
+				const chat = withTicks(
+					await client.get(
+						AgentConversation,
+						{ session: sessionOf(workspace), conversation: row.conversation },
+						context,
+						{ follow: "all" },
+					),
+					"read",
+				);
+				assert.ok(chat);
+				assert.match(JSON.stringify(await chat.entries({ limit: 100 }, context)), /purple/);
+				assert.equal(turns.length, 3);
+				chat.release();
+				view.release();
+			},
+		);
+	},
+);
+
+it(
+	"forks before the calling run, waits for a reply and restores a stopped helper on send",
+	{ timeout: 30000 },
+	async () => {
+		const code = `const first=await tools.pi__subagents__tools__spawn({name:"notes",task:"review-notes",context:"fork",wait:true,tools:["codemode"]});
+ text(first);
+ text(await tools.pi__subagents__tools__stop({name:"notes",archive:true}));
+ text(await tools.pi__subagents__tools__update({name:"notes",tools:[]}));
+ text(await tools.pi__subagents__tools__send({to:"notes",message:"finish-notes",wait:true}));`;
+		await scriptedSession(
+			(_request, i) => {
+				switch (i) {
+					case 0:
+						return "baseline response";
+					case 1:
+						return { tool: "codemode", args: { code } };
+					case 2:
+						return "first notes";
+					case 3:
+						return "last notes";
+					default:
+						return "notes complete";
+				}
+			},
+			async (client, workspace, turns) => {
+				const chat = await mainChat(client, workspace);
+				const view = await agentView(client, workspace);
+				await chat.submit({ requestId: "seed", parts: ["common context"], whenBusy: "followUp" }, context);
+				await eventually(
+					() => JSON.stringify(chat.view.value).includes("baseline response"),
+					() => chat.view.value,
+				);
+				await chat.submit({ requestId: "fork", parts: ["unshared instruction"], whenBusy: "followUp" }, context);
+				await eventually(
+					() => JSON.stringify(chat.view.value).includes("notes complete") || turns.length > 5,
+					() => ({
+						chat: chat.view.value,
+						agents: view.subagents.value,
+						turns: turns.map((t) => t.messages.at(-1)),
+					}),
+				);
+				assert.equal(turns.length, 5);
+				assert.match(JSON.stringify(turns[2]!.messages), /common context/);
+				assert.match(JSON.stringify(turns[2]!.messages), /review-notes/);
+				assert.doesNotMatch(JSON.stringify(turns[2]!.messages), /unshared instruction/);
+				assert.deepEqual(
+					turns[2]!.tools?.map((t) => t.function.name),
+					["codemode"],
+				);
+				assert.equal(turns[3]!.tools?.length ?? 0, 0);
+				assert.match(JSON.stringify(turns[3]!.messages), /finish-notes/);
+				const result = JSON.stringify(turns[4]!.messages.find((m) => m.role === "tool"));
+				assert.match(result, /first notes/);
+				assert.match(result, /last notes/);
+				assert.equal(view.subagents.value.rows[0]?.forked, true);
+				assert.equal(view.archivedSubagents.value.rows.length, 0);
+				chat.release();
+				view.release();
+			},
+		);
+	},
+);
+
+it("delivers a background helper's answer exactly once, including after a restart", { timeout: 30000 }, async () => {
+	const code = `text(await tools.pi__subagents__tools__spawn({name:"searcher",task:"independent-task",tools:[]}))`;
+	await scriptedSession(
+		(request, i) => {
+			if (i === 0) return { tool: "codemode", args: { code } };
+			if (JSON.stringify(request.messages.at(-1)).includes("independent-task")) return "worker finding";
+			if (JSON.stringify(request.messages).includes("worker finding")) return "received report";
+			return "queued";
+		},
+		async (client, workspace, turns) => {
+			const chat = await mainChat(client, workspace);
+			await chat.submit({ requestId: "background", parts: ["Background review"], whenBusy: "followUp" }, context);
+			await eventually(
+				() => JSON.stringify(chat.view.value).includes("received report"),
+				() => ({ chat: chat.view.value, tail: turns.map((t) => t.messages.at(-1)) }),
+			);
+			const msg = turns
+				.at(-1)
+				?.messages.find((m) => m.role === "user" && JSON.stringify(m).includes("worker finding"));
+			assert.match(JSON.stringify(msg), /searcher/);
+			assert.match(JSON.stringify(msg), /answered/);
+			chat.release();
+		},
+		async (client, workspace) => {
+			const chat = await mainChat(client, workspace);
+			const entries = await chat.entries({ limit: 100 }, context);
+			assert.equal(entries.items.filter((e) => JSON.stringify(e).includes("worker finding")).length, 1);
+			chat.release();
+		},
+	);
+});

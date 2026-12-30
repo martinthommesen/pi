@@ -1,0 +1,66 @@
+namespace pi.worker
+
+priv fn starting_options(worker: Worker, w: pi.things.World, db: pi.store.Store, call: pi.harness.Call)
+    -> std.json.Value fails { pi.core.Error }
+{
+    let args = call.args
+    let name = pi.text(args, "name")
+    if name.trim().is_empty() || name == "main" { fail invalid("Choose another subagent name") }
+    let existing = named(w, db, worker.agent, name)?
+    if !existing.is_null() && !pi.flag(existing, "archived") { fail invalid("Agent exists. Send it a message instead") }
+    let data = select(args, ["name"])
+    if pi.has(args, "schema") {
+        if !waits(args) { fail invalid("A reply schema requires wait or once") }
+        let schema = pi.field(args, "schema")
+        if pi.text(schema, "type") != "object" { fail invalid("Expected an object schema") }
+        let _ = pi.schema.compile(schema)?
+        data = pi.extend(move data, [("reply", schema)])
+    }
+    let current = w.agents.desired(db, worker.agent, "${call.conversation}")?
+    let model = pi.field(args, "model")
+    if model.is_null() { model = pi.field(current, "model") }
+    if !model.is_null() { data = pi.extend(move data, [("model", model)]) }
+    if !pi.field(args, "location").is_null() {
+        let to = resolve_machine(w, db, pi.things.agent(worker.session), worker.session, pi.field(args, "location"), pi.field(current, "location"))?
+        data = pi.extend(move data, [("location", to)])
+    }
+    if pi.has(args, "tools") {
+        let allow = recognized(pi.field(args, "tools"), offers(worker.h.agent(call.conversation)?))
+        data = pi.extend(move data, [("tools", allow)])
+    }
+    data
+}
+
+priv fn start_agent(mut worker: Worker, w: pi.things.World, mut db: pi.store.Store, call: pi.harness.Call)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { pi.core.Error }
+{
+    let args = call.args
+    let c = call.conversation
+    let data = starting_options(worker, w, db, call)?
+    let author = sender(worker, w, db, c)?
+    let point = if pi.text(args, "context") == "fork" { fork_point(worker.h.session, c)? } else { 0u64 }
+    let tx = worker.h.session.begin()?
+    let task = anchor().task(.Null)
+    task.background = true
+    let owner = tx.spawn(mut worker.h.session, c, move task)?
+    let opts = pi.durable.Conversation { owner }
+    if point != 0 {
+        opts.parent = c
+        opts.at = point
+        data = pi.extend(move data, [("forkedAt", pi.number(point))])
+    }
+    let child = tx.create(mut worker.h.session, opts)?
+    data = pi.extend(move data, [("conversation", .Str("$child"))])
+    let carrier = message(call, child, author)
+    remember_carrier(mut tx, mut worker.h.session, call.id, carrier)?
+    // Discard the draft, including its helper conversation, if registration is refused.
+    let _ = w.invoke(mut db, agent_handle(worker), "addAgent", data)?
+    let _ = worker.h.session.commit(move tx)?
+    if waits(args) { return .Null }
+    let tools = granted(data, offers(worker.h.agent(c)?))
+    let result = pi.extend(select(data, ["name", "conversation"]), [("tools", tools)])
+    if point > 0 && (pi.has(args, "tools") || pi.has(args, "model")) {
+        result = pi.extend(move result, [("note", .Str("Changing tools or model on a fork can invalidate cached context."))])
+    }
+    result
+}

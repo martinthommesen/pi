@@ -1,0 +1,47 @@
+// A sleeping background task anchors each helper conversation for its entire lifetime.
+namespace pi.worker
+
+priv fn anchor_signal() -> pi.durable.Signal { pi.durable.Signal { name: "pi.subagents.retire" } }
+
+priv fn anchor() -> pi.harness.Definition {
+    pi.harness.Definition { name: "pi.subagents.anchor", initial: anchor_phase, invoke: anchored }
+}
+
+priv fn anchor_phase(_input: std.json.Value) -> std.json.Value { one("phase", "start") }
+
+priv fn anchored(mut _tx: pi.durable.Tx, mut _s: pi.durable.Session, call: pi.harness.Invocation)
+    -> Result<pi.harness.Next, pi.core.Error>
+{
+    if pi.text(call.checkpoint, "phase") == "parked" { return .Ok(.Finish(.Completed(.Null))) }
+    let signal = match try anchor_signal().key("retire") { .Ok(key) => key.clone(), .Err(why) => return .Err(why.clone()) }
+    .Ok(.Sleep { checkpoint: one("phase", "parked"), until: 0, signals: pi.array([signal]) })
+}
+
+priv fn fork_point(s: pi.durable.Session, caller: u64) -> u64 fails { pi.core.Error } {
+    let live = s.snapshot(pi.durable.builtin("pi.live", caller))?
+    let first = pi.count(pi.field(live, "run"), "first")
+    if first <= 1 { return 0 }
+    let query = pi.obj([("conversationId", pi.number(caller)), ("maxEntryId", pi.number(first - 1))])
+    pi.count(pi.field(s.db.store.scan("entry", query, 1)?, "items").at(0) ?? .Null, "id")
+}
+
+priv fn agent_handle(worker: Worker) -> pi.host.Context {
+    let params = pi.obj([("workspace", .Str(worker.session.clone())), ("thing", .Str(worker.agent.clone()))])
+    tool_context(pi.things.AGENT, pi.things.agent(worker.session), params)
+}
+
+priv fn archive_agent(worker: Worker, w: pi.things.World, mut db: pi.store.Store, c: u64, archived: bool)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    let args = pi.obj([("conversation", .Str("$c")), ("archived", .Bool(archived))])
+    let _ = w.invoke(mut db, agent_handle(worker), "archiveAgent", args)?
+}
+
+priv fn sender(worker: Worker, w: pi.things.World, db: pi.store.Store, c: u64) -> std.json.Value fails { pi.core.Error } {
+    let mine = w.agents.settings(db, worker.agent, "$c")?
+    let name = pi.text(mine, "name", "main")
+    let kind = if name == "main" { "conversation" } else { "subagent" }
+    let author = pi.obj([("kind", .Str(kind)), ("name", .Str(name)), ("conversation", .Str("$c"))])
+    if pi.text(w.agents.row(db, worker.agent)?, "main") == "$c" { return pi.extend(move author, [("main", .Bool(true))]) }
+    author
+}

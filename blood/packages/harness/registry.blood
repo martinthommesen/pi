@@ -36,6 +36,8 @@ pub struct Tool {
     execute: Option<fn(mut pi.durable.Tx, mut pi.durable.Session, ToolInvocation) -> Result<ToolDecision, pi.core.Error>> = .None,
     hosted: bool = false,
     output_schema: std.json.Value = .Null,
+    // An extension may take a per-conversation schema from a host-owned document field.
+    parameters_from: str = "",
     deferred: bool = false,
     model: bool = true,
     nested: bool = true,
@@ -195,6 +197,11 @@ pub fn Registry.resolve(registry: Registry, config: std.json.Value, servers: pi.
     let available = Vec.new<str>()
     for name in selection(enabled, pi.field(config, "tools")) {
         let .Some(t) = lookup_tool(all, name) else { continue }
+        if !t.parameters_from.is_empty() {
+            let params = pi.field(config, t.parameters_from)
+            if !params.is_object() { continue }
+            t.definition = pi.extend(t.definition.clone(), [("parameters", params)])
+        }
         if t.nested { agent.nested.push(t.definition.clone()) }
         if t.model && !t.deferred { available.push(name.clone()) }
         agent.tools.push(t)

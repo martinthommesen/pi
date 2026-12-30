@@ -6,7 +6,7 @@ priv fn enabled(w: pi.things.World, db: pi.store.Store, session: str, kind: str)
     w.setting(db, session, kind)?
 }
 
-priv fn toolbox(w: pi.things.World, db: pi.store.Store, session: str, requested: std.json.Value, located: bool)
+priv fn toolbox(w: pi.things.World, db: pi.store.Store, session: str, requested: std.json.Value, located: bool, sub: bool)
     -> std.json.Value fails { pi.core.Error }
 {
     let tools = Vec.new<str>()
@@ -24,7 +24,7 @@ priv fn toolbox(w: pi.things.World, db: pi.store.Store, session: str, requested:
     let mode = enabled(w, db, session, "pi.harness.codemode")?
     if !mode.is_null() && pi.flag(mode, "enabled") {
         let before = tools.len()
-        for group in groups() { add_tools(mut tools, w, db, session, requested, group)? }
+        for group in groups() { add_tools(mut tools, w, db, session, requested, group, sub)? }
         if !requested.is_array() || allow.contains("codemode") || tools.len() > before { tools.push("codemode") }
     }
     pi.strings(tools)
@@ -63,8 +63,19 @@ priv fn configuration(w: pi.things.World, db: pi.store.Store, session: str, id: 
 {
     let choice = w.agents.desired(db, id, c)?
     let place = location(w, db, session, pi.field(choice, "location"))?
-    let tools = toolbox(w, db, session, pi.field(choice, "tools"), !place.is_null())?
+    let name = pi.text(choice, "name")
+    let sub = !name.is_empty()
+    let tools = toolbox(w, db, session, pi.field(choice, "tools"), !place.is_null(), sub)?
     let instructions = prompt(w, db, session)?
+    if sub {
+        instructions.push("\nYou are the subagent ${std.json.Value.Str(name).encode()}. Your final answer is your report. Send messages only for questions and notes while you work.")
+    }
+    if pi.has(choice, "reply") {
+        instructions.push("\nCall reply to give your result in the requested schema.")
+        let allowed = pi.string_list(tools)
+        allowed.push("reply")
+        tools = pi.strings(allowed)
+    }
     let names = pi.string_list(tools)
     if names.contains("codemode") {
         for group in groups() {
@@ -86,6 +97,7 @@ priv fn configuration(w: pi.things.World, db: pi.store.Store, session: str, id: 
     }
     if !pi.field(choice, "compaction").is_null() { config = pi.extend(move config, [("compaction", pi.field(choice, "compaction"))]) }
     pi.harness.check_agent(config)?
+    if pi.has(choice, "reply") { config = pi.extend(move config, [("replySchema", pi.field(choice, "reply"))]) }
     config
 }
 
@@ -98,7 +110,7 @@ priv fn configure(mut worker: Worker, w: pi.things.World, db: pi.store.Store)
         let config = configuration(w, db, worker.session, worker.agent, "$c")?
         let doc = pi.durable.builtin("pi.agent", c)
         let current = worker.h.session.snapshot(doc)?
-        let keep = pi.without(current, ["cwd", "tools", "instructions", "model", "thinkingLevel", "compaction"])
+        let keep = pi.without(current, ["cwd", "tools", "instructions", "model", "thinkingLevel", "compaction", "replySchema"])
         let next = pi.merge(move keep, config)
         if !pi.schema.equal(next, current) {
             let tx = worker.h.session.begin()?
