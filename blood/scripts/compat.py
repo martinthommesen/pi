@@ -68,11 +68,17 @@ def harness():
 
 
 def main():
+    # Roam's public contracts import the provider catalog. A clean checkout has no generated data.
+    ai = ROOT / "packages" / "ai"
+    if not (ai / "src" / "providers" / "data").exists():
+        subprocess.run(["node", ai / "scripts" / "hydrate-model-catalog.ts",
+                        ROOT / "blood" / "bin" / "pi-models.json"], timeout=120, check=True)
     subprocess.run(["node", ROOT / "node_modules" / "typescript" / "bin" / "tsc", "-p", "test/tsconfig.json"],
                    cwd=ROOT / "blood", timeout=180, check=True)
     sessions()
     harness()
-    subprocess.run(["node", "--conditions=source", "--test", "test/roam.test.ts"],
+    subprocess.run(["node", "--conditions=source", "--import", "./test/roam-source.ts",
+                    "--test", "test/roam.test.ts"],
                    cwd=ROOT / "blood", timeout=180, check=True)
     subprocess.run(["node", VITEST, "--run", "test/storage.test.ts", "test/evals.test.ts", "test/chord-link.test.ts",
                     "test/contracts.test.ts", "test/chord-store.test.ts"], cwd=ROOT / "blood", timeout=300, check=True)
