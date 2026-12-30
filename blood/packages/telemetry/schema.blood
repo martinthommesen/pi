@@ -15,10 +15,14 @@ pub struct Schema {
     metrics: Map<str, MetricSpec> = Map.new<str, MetricSpec>(),
 }
 
-priv fn attributes(defs: std.json.Value) -> pi.schema.Validator fails { pi.core.Error } {
+priv fn attributes(defs: std.json.Value, metric: bool = false) -> pi.schema.Validator fails { pi.core.Error } {
     let fields = Vec.new<pi.schema.Field>()
-    for key in pi.keys(defs) {
-        let def = pi.field(defs, key)
+    let source = if defs.is_null() { pi.obj([]) } else { defs.clone() }
+    for key in pi.keys(source) {
+        let def = pi.field(source, key)
+        if metric && pi.text(def, "cardinality") == "high" {
+            fail pi.core.Error { message: "High-cardinality metric attribute $key" }
+        }
         let kind = pi.text(def, "type")
         let list = kind.ends_with("[]")
         let primitive = if list { kind[0..kind.len - 2].clone() } else { kind.clone() }
@@ -41,16 +45,28 @@ priv fn metric(name: str, def: std.json.Value) -> MetricSpec fails { pi.core.Err
         "histogram" => .Histogram
         _ => fail pi.core.Error { message: "Unknown metric kind for $name" }
     }
-    let instrument = Instrument { name: name.clone(), kind, unit: pi.text(def, "unit"), description: pi.text(def, "description") }
-    for boundary in pi.items(pi.field(def, "boundaries")) {
-        let .Some(value) = boundary.as_f64() else { fail pi.core.Error { message: "Invalid histogram boundary for $name" } }
-        let n = instrument.boundaries.len()
-        if kind != .Histogram || (n > 0 && instrument.boundaries[n - 1] >= value) {
-            fail pi.core.Error { message: "Expected increasing histogram boundaries for $name" }
-        }
-        instrument.boundaries.push(value)
+    let description = pi.field(def, "description")
+    let unit = pi.field(def, "unit")
+    let instrument = Instrument {
+        name: name.clone(), kind, unit: pi.text(def, "unit"), unit_set: pi.has(def, "unit") && !unit.is_null(),
+        description: pi.text(def, "description"), description_set: pi.has(def, "description") && !description.is_null(),
     }
-    MetricSpec { instrument, attributes: attributes(pi.field(def, "attributes"))? }
+    let boundaries = pi.field(def, "boundaries")
+    if pi.has(def, "boundaries") && !boundaries.is_null() {
+        if !boundaries.is_array() { fail pi.core.Error { message: "Invalid histogram boundaries for $name" } }
+        instrument.boundaries_set = true
+        if kind != .Histogram { fail pi.core.Error { message: "Expected increasing histogram boundaries for $name" } }
+        for boundary in pi.items(boundaries) {
+            let .Some(value) = boundary.as_f64() else { fail pi.core.Error { message: "Invalid histogram boundary for $name" } }
+            if !value.is_finite() { fail pi.core.Error { message: "Invalid histogram boundary for $name" } }
+            let n = instrument.boundaries.len()
+            if n > 0 && instrument.boundaries[n - 1] >= value {
+                fail pi.core.Error { message: "Expected increasing histogram boundaries for $name" }
+            }
+            instrument.boundaries.push(value)
+        }
+    }
+    MetricSpec { instrument, attributes: attributes(pi.field(def, "attributes"), true)? }
 }
 
 pub fn bind(definitions: Vec<std.json.Value>) -> Schema fails { pi.core.Error } {
@@ -80,25 +96,30 @@ pub fn bind(definitions: Vec<std.json.Value>) -> Schema fails { pi.core.Error } 
 }
 
 priv fn require_attributes(name: str, validator: pi.schema.Validator, attrs: std.json.Value) fails { pi.core.Error } {
-    let errors = validator.errors(attrs)
+    let errors = if attrs.is_null() { validator.errors(pi.obj([])) } else { validator.errors(attrs) }
     if !errors.is_empty() {
         fail pi.core.Error { message: "$name${errors[0].path}: ${errors[0].message}" }
     }
 }
 
 pub fn Schema.start(
-    s: Schema, mut r: Recorder, name: str, attrs: std.json.Value, parent: Context = .Root,
+    s: Schema, mut r: Recorder, name: str, attrs: std.json.Value, parent: Context = .Root, links: Vec<SpanLink> = [],
 ) -> Context needs { std.sys.Clock } fails { pi.core.Error } {
     let .Some(spec) = s.spans.get_view(name) else { fail pi.core.Error { message: "Undeclared span $name" } }
     require_attributes(name, spec.start, attrs)?
     let policy = pi.text(spec.parents, "kind")
-    if parent is .Live { index, .. } && index < r.spans.len() {
+    if policy == "spans" {
         let accepted = pi.string_list(pi.field(spec.parents, "spans"))
-        if policy == "root_or_external" || (policy == "spans" && !accepted.contains(r.spans[index].name)) {
+        let .Some(index) = active(r, parent) else { fail pi.core.Error { message: "Missing parent for $name" } }
+        if !accepted.contains(r.spans[index].name) { fail pi.core.Error { message: "Invalid parent for $name" } }
+    } else if policy == "root_or_external" {
+        if active(r, parent) is .Some(index) && s.spans.get_view(r.spans[index].name).is_some() {
             fail pi.core.Error { message: "Invalid parent for $name" }
         }
-    } else if policy == "spans" && parent is .Root { fail pi.core.Error { message: "Missing parent for $name" } }
-    r.start(name, attrs, parent)
+    } else if !policy.is_empty() && policy != "any" {
+        fail pi.core.Error { message: "Unknown parent rule for $name" }
+    }
+    r.start(name, attrs, parent, links)
 }
 
 pub fn Schema.event(
@@ -126,4 +147,28 @@ pub fn Schema.measure(
     if spec.instrument.kind == .Counter && value < 0.0 { fail pi.core.Error { message: "Negative counter increment" } }
     require_attributes(name, spec.attributes, attrs)?
     r.measure(spec.instrument, value, attrs, ctx)
+}
+
+/// Return the schema's retained instrument metadata for one declared metric.
+pub fn Schema.instrument(s: Schema, name: str) -> Instrument fails { pi.core.Error } {
+    let .Some(spec) = s.metrics.get_view(name) else { fail pi.core.Error { message: "Undeclared metric $name" } }
+    spec.instrument.clone()
+}
+
+pub fn Schema.counter(s: Schema, name: str) -> Instrument fails { pi.core.Error } {
+    let instrument = s.instrument(name)?
+    if instrument.kind != .Counter { fail pi.core.Error { message: "Metric $name is not a counter" } }
+    instrument
+}
+
+pub fn Schema.up_down_counter(s: Schema, name: str) -> Instrument fails { pi.core.Error } {
+    let instrument = s.instrument(name)?
+    if instrument.kind != .UpDownCounter { fail pi.core.Error { message: "Metric $name is not an upDownCounter" } }
+    instrument
+}
+
+pub fn Schema.histogram(s: Schema, name: str) -> Instrument fails { pi.core.Error } {
+    let instrument = s.instrument(name)?
+    if instrument.kind != .Histogram { fail pi.core.Error { message: "Metric $name is not a histogram" } }
+    instrument
 }

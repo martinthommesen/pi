@@ -1,57 +1,143 @@
 // Terminal trace rendering, including orphaned spans in distributed traces.
 namespace pi.telemetry
 
+priv fn escaped(text: str) -> str { pi.visible(text) }
+
+priv fn json_string(text: str) -> str {
+    let out = "\""
+    let i = 0u64
+    while i < text.len {
+        let c = std.text.scalar_at(text, i)
+        match c {
+            34 => out.push("\\\"")
+            92 => out.push("\\\\")
+            8 => out.push("\\b")
+            12 => out.push("\\f")
+            10 => out.push("\\n")
+            13 => out.push("\\r")
+            9 => out.push("\\t")
+            _ => if c < 32 {
+                out.push("\\u${std.text.fmt_hex_u64(c.to_u64(), 4)}")
+            } else { std.text.push_scalar(mut out, c) }
+        }
+        i += std.text.scalar_len(text.byte(i))
+    }
+    out.push("\"")
+    out
+}
+
+priv fn json_number_text(value: std.json.Value) -> str {
+    let n = value.as_f64() ?? 0.0
+    if n == 0.0 { return "0" }
+    if n.is_finite() && n.trunc() == n && n.abs() < 9.0e15 { return "${n.to_i64()}" }
+    let out = ""
+    std.text.push_f64_shortest(mut out, n)
+    out
+}
+
+priv fn json_text(value: std.json.Value) -> str {
+    if value.is_null() { return "null" }
+    if value.is_str() { return json_string(value.as_str() ?? "") }
+    if value.is_bool() { return if value.as_bool() == .Some(true) { "true" } else { "false" } }
+    if value.is_number() { return json_number_text(value) }
+    if value.is_array() {
+        let out = "["
+        let items = pi.items(value)
+        for i in 0..items.len() {
+            if i > 0 { out.push(",") }
+            out.push(json_text(items[i]))
+        }
+        out.push("]")
+        return out
+    }
+    if value.is_object() {
+        let out = "{"
+        let keys = pi.keys(value)
+        for i in 0..keys.len() {
+            if i > 0 { out.push(",") }
+            out.push(json_string(keys[i]))
+            out.push(":")
+            out.push(json_text(pi.field(value, keys[i])))
+        }
+        out.push("}")
+        return out
+    }
+    "null"
+}
+
 priv fn suffix(attributes: std.json.Value) -> str {
     let out = ""
     for key in pi.keys(attributes) {
-        out.push(" ${pi.visible(key)}=${pi.visible(pi.field(attributes, key).encode())}")
+        out.push(" ${escaped(key)}=${json_text(pi.field(attributes, key))}")
     }
     out
 }
 
-priv fn ms(us: u64) -> str {
+priv fn ms(value: f64) -> str {
     let out = ""
-    std.text.push_f64_trimmed(mut out, millis(us), 3)
+    std.text.push_f64_trimmed(mut out, (value * 1000.0).round() / 1000.0, 3)
     out
 }
 
-pub fn render_trace(spans: Vec<Span>) -> str {
-    let sorted = spans.clone()
-    sorted.sort_by_key(|s: Span| -> u64 { s.start_us })
-    let ids = Set.new<str>()
-    let children = Map.new<str, Vec<u64>>()
+pub fn render_stored_trace(spans: Vec<StoredSpan>) -> str {
+    let unique = Vec.new<u64>()
+    let slots = Map.new<str, u64>()
+    for i in 0..spans.len() {
+        if slots.lookup_str(spans[i].id) is .Some(slot) {
+            unique[slot] = i
+        } else {
+            slots.insert(spans[i].id.clone(), unique.len())
+            unique.push(i)
+        }
+    }
+    let by_id = Map.new<str, u64>()
+    for index in unique { by_id.insert(spans[index].id.clone(), index) }
+    unique.sort_by(|left: u64, right: u64| -> std.Ordering {
+        if spans[left].started_ms < spans[right].started_ms { return .Less }
+        if spans[left].started_ms > spans[right].started_ms { return .Greater }
+        .Equal
+    })
+    let children = Map.new<u64, Vec<u64>>()
     let pending = Vec.new<(u64, u64)>()
-    for span in sorted { ids.insert(span.carrier.id()) }
-    for i in 0..sorted.len() {
-        if sorted[i].parent is .Some(c) && ids.contains(c.id()) {
-            children.push_entry(c.id(), i)
-        } else { pending.push((i, 0)) }
+    for index in unique {
+        let parent = spans[index].parent_id
+        if parent is .Some(c) && by_id.lookup_str(c) is .Some(parent_index) {
+            children.push_entry(parent_index, index)
+        } else { pending.push((index, 0)) }
     }
     pending.reverse()
     let lines = Vec.new<str>()
-    let seen = Set.new<str>()
     while pending.try_pop() is .Some(item) {
-        let s = sorted[item.0]
-        let id = s.carrier.id()
-        if seen.contains(id) { continue }
-        seen.insert(id.clone())
+        let s = spans[item.0]
         let indent = std.text.repeat("  ", item.1)
         let error = match s.status {
             .Ok => ""
             .Error => " error"
-            .Failure { name, message } => " error ${pi.visible(name)}: ${pi.visible(message)}"
+            .Failure { name, message } => " error ${escaped(name)}: ${escaped(message)}"
         }
-        lines.push("$indent${pi.visible(s.name)}${suffix(s.attributes)} (${ms(s.duration_us)}ms)$error")
+        lines.push("$indent${escaped(s.name)}${suffix(s.attributes)} (${ms(s.ended_ms - s.started_ms)}ms)$error")
         for e in s.events {
-            lines.push("$indent  · ${pi.visible(e.name)}${suffix(e.attributes)} (+${ms(e.elapsed_us)}ms)")
+            lines.push("$indent  · ${escaped(e.name)}${suffix(e.attributes)} (+${ms(e.time_ms)}ms)")
         }
         for link in s.links {
-            lines.push("$indent  → link trace ${pi.visible(link.carrier.trace)} span ${pi.visible(link.carrier.id())}${suffix(link.attributes)}")
+            lines.push("$indent  → link trace ${escaped(link.trace_id)} span ${escaped(link.span_id)}${suffix(link.attributes)}")
         }
-        if children.get_view(id) is .Some(descendants) {
+        if children.get_view(item.0) is .Some(descendants) {
             let i = descendants.len()
             while i > 0 { i -= 1; pending.push((descendants[i], item.1 + 1)) }
         }
     }
     std.text.join(lines, "\n")
+}
+
+pub fn render_trace(spans: Vec<Span>) -> str {
+    let stored = Vec.new<StoredSpan>()
+    for span in spans { stored.push(span.stored()) }
+    render_stored_trace(stored)
+}
+
+pub fn render_wire_trace(spans: Vec<std.json.Value>) -> str fails { pi.core.Error } {
+    let stored = Vec.new<StoredSpan>()
+    for span in spans { stored.push(StoredSpan.read(span)?) }
+    render_stored_trace(stored)
 }

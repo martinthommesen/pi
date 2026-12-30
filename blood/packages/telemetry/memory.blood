@@ -5,6 +5,10 @@ pub struct Carrier { scope: str, span: str, trace: str }
 
 pub fn Carrier.id(c: Carrier) -> str { "${c.scope}:${c.span}" }
 
+pub fn Carrier.wire(c: Carrier) -> std.json.Value {
+    pi.obj([("pi-memory-scope", .Str(c.scope.clone())), ("pi-memory-span", .Str(c.span.clone())), ("pi-memory-trace", .Str(c.trace.clone()))])
+}
+
 pub enum Context {
     Root,
     Live { index: u64, carrier: Carrier },
@@ -22,7 +26,7 @@ pub fn Context.carrier(ctx: Context) -> Option<Carrier> {
 
 pub fn Context.inject(ctx: Context) -> std.json.Value {
     let .Some(c) = ctx.carrier() else { return .Null }
-    pi.obj([("pi-memory-scope", .Str(c.scope)), ("pi-memory-span", .Str(c.span)), ("pi-memory-trace", .Str(c.trace))])
+    c.wire()
 }
 
 pub fn extract(data: std.json.Value) -> Context {
@@ -30,6 +34,22 @@ pub fn extract(data: std.json.Value) -> Context {
     let .Some(span) = pi.field(data, "pi-memory-span").as_str() else { return .Root }
     let .Some(trace) = pi.field(data, "pi-memory-trace").as_str() else { return .Root }
     .Extracted(Carrier { scope, span, trace })
+}
+
+pub fn noop_context() -> Context { .Inert }
+
+pub fn noop_inject(_ctx: Context) -> std.json.Value { .Null }
+
+pub fn noop_extract(_data: std.json.Value) -> Context { .Inert }
+
+pub fn Recorder.extract(r: Recorder, data: std.json.Value) -> Context {
+    if r.scope.is_empty() { return .Inert }
+    extract(data)
+}
+
+pub fn Recorder.inject(r: Recorder, ctx: Context) -> std.json.Value {
+    if r.scope.is_empty() { return .Null }
+    ctx.inject()
 }
 
 pub enum Status { Ok, Error, Failure { name: str, message: str } }
@@ -45,10 +65,16 @@ pub struct Link {
     attributes: std.json.Value,
 }
 
+pub struct SpanLink {
+    context: Context,
+    attributes: std.json.Value = .Null,
+}
+
 pub struct Span {
     name: str,
     carrier: Carrier,
     parent: Option<Carrier>,
+    parent_local: Option<u64> = .None,
     attributes: std.json.Value,
     events: Vec<Event> = [],
     links: Vec<Link> = [],
@@ -65,11 +91,66 @@ pub struct Recorder {
     spans: Vec<Span> = [],
     measurements: Vec<Measurement> = [],
     settled: u64 = 0,
+    clock: ClockAnchor = ClockAnchor {},
 }
 
 /// A default Recorder {} has no backing scope and stores nothing.
 pub fn memory() -> Recorder needs { std.sys.Random } fails { pi.core.Error } {
     Recorder { scope: pi.uuid()? }
+}
+
+/// The shared inert context for disabled telemetry.
+pub fn noop() -> Recorder { Recorder {} }
+
+/// Stateful wall-clock anchor for the monotonic span clock.
+@derive(Copy)
+pub struct ClockAnchor { anchor_ms: f64 = 0.0, anchored: bool = false }
+
+priv fn anchor_milliseconds(mut c: ClockAnchor) -> f64 needs { std.sys.Clock } {
+    let clock = std.sys.Clock.now().to_f64() / 1_000_000.0
+    let wall_ns = std.sys.Clock.wall().ns
+    let wall = if wall_ns <= 0 { 0.0 } else { (wall_ns / 1_000_000).to_f64() }
+    if !c.anchored || (c.anchor_ms + clock - wall).abs() > 10.0 {
+        c.anchor_ms = wall - clock
+        c.anchored = true
+    }
+    c.anchor_ms + clock
+}
+
+/// Milliseconds since the epoch, rounded to the microsecond.
+pub fn ClockAnchor.now(mut c: ClockAnchor) -> f64 needs { std.sys.Clock } {
+    (anchor_milliseconds(mut c) * 1000.0).round() / 1000.0
+}
+
+/// Microseconds since the epoch, rounded as span times are.
+pub fn ClockAnchor.now_us(mut c: ClockAnchor) -> u64 needs { std.sys.Clock } {
+    let us = (anchor_milliseconds(mut c) * 1000.0).round()
+    if us <= 0.0 { 0 } else { us.to_u64() }
+}
+
+/// The clock value of one span start; a Recorder keeps its anchor across spans.
+pub fn telemetry_now() -> f64 needs { std.sys.Clock } {
+    let clock = ClockAnchor {}
+    clock.now()
+}
+
+/// Round a monotonic nanosecond interval to the microsecond, as adapters record times.
+pub fn elapsed_micros(now: u64, start: u64) -> u64 {
+    if now <= start { return 0 }
+    ((now - start) + 500) / 1000
+}
+
+/// Encode a finite integral number without a fractional suffix, matching JSON numbers written by the reference.
+pub fn json_number(n: f64) -> std.json.Value {
+    if n.is_finite() && n.trunc() == n && n.abs() < 9.0e15 {
+        return std.json.Value.from_i64(n.to_i64())
+    }
+    pi.decimal(n)
+}
+
+priv fn number_id(text: str) -> Option<u64> {
+    let n = std.num.parse_u64(text) ?? 0
+    if n == 0 { .None } else { .Some(n) }
 }
 
 priv fn active(r: Recorder, ctx: Context) -> Option<u64> {
@@ -80,7 +161,7 @@ priv fn active(r: Recorder, ctx: Context) -> Option<u64> {
 }
 
 pub fn Recorder.start(
-    mut r: Recorder, name: str, attributes: std.json.Value = .Null, parent: Context = .Root, links: Vec<Link> = [],
+    mut r: Recorder, name: str, attributes: std.json.Value = .Null, parent: Context = .Root, links: Vec<SpanLink> = [],
 ) -> Context needs { std.sys.Clock } {
     if r.scope.is_empty() || parent is .Inert { return .Inert }
     if parent is .Live { .. } && active(r, parent) is .None { return .Inert }
@@ -89,9 +170,22 @@ pub fn Recorder.start(
     let source = parent.carrier()
     let trace = if source is .Some(c) { c.trace.clone() } else { "${r.scope}:$span" }
     let carrier = Carrier { scope: r.scope.clone(), span, trace }
+    let parent_local: Option<u64> = match parent {
+        .Live { index: parent_index, .. } => .Some(parent_index + 1),
+        .Extracted(c) => if c.scope == r.scope { number_id(c.span) } else { .None },
+        _ => .None,
+    }
+    let recorded_links = Vec.new<Link>()
+    for link in links {
+        if link.context.carrier() is .Some(c) {
+            recorded_links.push(Link { carrier: c, attributes: pi.merge(pi.obj([]), link.attributes) })
+        }
+    }
+    let start_us = r.clock.now_us()
     r.spans.push(Span {
-        name: name.clone(), parent: source, carrier: carrier.clone(), attributes: pi.merge(pi.obj([]), attributes),
-        start_us: (std.sys.Clock.wall().ns / 1000).to_u64(), tick: std.sys.Clock.now(), links: links.clone(),
+        name: name.clone(), parent: source, parent_local, carrier: carrier.clone(),
+        attributes: pi.merge(pi.obj([]), attributes),
+        start_us, tick: std.sys.Clock.now(), links: recorded_links,
     })
     .Live { index, carrier }
 }
@@ -102,7 +196,7 @@ pub fn Recorder.set(mut r: Recorder, ctx: Context, attributes: std.json.Value) {
 
 pub fn Recorder.event(mut r: Recorder, ctx: Context, name: str, attributes: std.json.Value = .Null) needs { std.sys.Clock } {
     if active(r, ctx) is .Some(i) {
-        let elapsed_us = (std.sys.Clock.now() - r.spans[i].tick) / 1000
+        let elapsed_us = elapsed_micros(std.sys.Clock.now(), r.spans[i].tick)
         r.spans[i].events.push(Event { name: name.clone(), elapsed_us, attributes: pi.merge(pi.obj([]), attributes) })
     }
 }
@@ -124,7 +218,7 @@ pub fn Recorder.finish(mut r: Recorder, ctx: Context, move status: Status = .Ok)
     if active(r, ctx) is .Some(i) {
         r.settled += 1
         r.spans[i].end_sequence = r.settled
-        r.spans[i].duration_us = (std.sys.Clock.now() - r.spans[i].tick) / 1000
+        r.spans[i].duration_us = elapsed_micros(std.sys.Clock.now(), r.spans[i].tick)
         if !r.spans[i].explicit_status { r.spans[i].status = status }
     }
 }
@@ -137,4 +231,31 @@ pub fn Recorder.record<T>(
         .Ok(value) => { r.finish(ctx); value }
         .Err(e) => { r.finish(ctx, .Failure { name: "Error", message: e.message.clone() }); fail e }
     }
+}
+
+/// Return detached normalized span snapshots in span-start order.
+pub fn Recorder.get_spans(r: Recorder) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    for i in 0..r.spans.len() {
+        let s = r.spans[i]
+        let events = Vec.new<std.json.Value>()
+        for e in s.events {
+            events.push(pi.obj([("name", .Str(e.name.clone())), ("attributes", e.attributes.clone())]))
+        }
+        let links = Vec.new<std.json.Value>()
+        for l in s.links {
+            links.push(pi.obj([("context", l.carrier.wire()), ("attributes", l.attributes.clone())]))
+        }
+        let parent_id: std.json.Value = match s.parent_local { .Some(n) => pi.number(n), .None => .Null }
+        let parent_context: std.json.Value = match s.parent { .Some(c) => c.wire(), .None => .Null }
+        let row = pi.obj([
+            ("id", pi.number(i + 1)), ("parentId", parent_id), ("context", s.carrier.wire()),
+            ("parentContext", parent_context), ("links", pi.array(move links)), ("name", .Str(s.name.clone())),
+            ("attributes", s.attributes.clone()), ("events", pi.array(move events)), ("status", s.status.wire()),
+            ("settled", .Bool(s.end_sequence != 0)),
+        ])
+        if s.end_sequence != 0 { row = pi.extend(move row, [("endSequence", pi.number(s.end_sequence))]) }
+        out.push(row)
+    }
+    out
 }
