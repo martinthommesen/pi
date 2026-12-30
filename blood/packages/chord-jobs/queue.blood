@@ -1,0 +1,97 @@
+namespace pi.jobs
+
+pub struct Queue {
+    owner: str,
+    priv claim: u64,
+    priv types: Map<str, Definition> = Map.new<str, Definition>(),
+    priv order: Vec<str> = [],
+    priv runs: Map<str, Run> = Map.new<str, Run>(),
+    priv graph: pi.state.Graph = pi.state.Graph.new(),
+    priv views: Map<str, u64> = Map.new<str, u64>(),
+    priv reports: Vec<std.json.Value> = [],
+    priv closed: bool = false,
+}
+
+/// Number of pending, active and finishing runs. Blocked work holds its key, but frees capacity.
+pub fn Queue.activity(q: Queue, job: str = "") -> u64 {
+    let total = 0u64
+    for id in q.order {
+        if q.runs.get_view(id) is .Some(run) && (job.is_empty() || run.job == job) && run.phase() != "blocked" { total += 1 }
+    }
+    total
+}
+
+pub fn Queue.get(q: Queue, id: str) -> view Run from { q } fails { pi.core.Error } {
+    if q.closed { fail released() }
+    let .Some(r) = q.runs.get_view(id) else { fail gone(id) }
+    r
+}
+
+priv fn summary(run: Run) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [("id", .Str(run.id.clone())), ("version", pi.field(run.data, "version"))]
+    let phase = run.phase()
+    if phase == "blocked" {
+        let reason = if run.blocked_version { "version" } else { "finish_failed" }
+        fields.push(("phase", .Str("blocked")))
+        fields.push(("reason", .Str(reason)))
+    } else {
+        fields.push(("phase", .Str(if phase == "finishing" { "finishing" } else { "running" })))
+        fields.push(("args", pi.field(run.data, "args")))
+        if pi.has(run.data, "key") { fields.push(("key", pi.field(run.data, "key"))) }
+        if !run.state.is_null() { fields.push(("state", run.state.clone())) }
+    }
+    pi.obj(move fields)
+}
+
+pub fn Queue.running(q: Queue, job: str) -> std.json.Value fails { pi.core.Error } {
+    if q.closed { fail released() }
+    let data = Vec.new<std.json.Value>()
+    for id in q.order {
+        if q.runs.get_view(id) is .Some(run) && run.job == job { data.push(summary(run)) }
+    }
+    pi.array(move data)
+}
+
+pub fn Queue.watch(mut q: Queue, name: str) -> u64 fails { pi.core.Error } {
+    if !q.types.contains(name) { fail invalid("Unknown job $name") }
+    let id = if q.views.lookup(name) is .Some(view_id) { view_id } else {
+        let initial = q.running(name)?
+        let key = q.graph.writable(move initial)
+        q.views.insert(name.clone(), key)
+        key
+    }
+    q.graph.watch(id)?
+}
+
+pub fn Queue.next_call(mut q: Queue, key: u64) -> Option<pi.state.Delivery> fails { pi.core.Error } {
+    q.graph.next_call(key)?
+}
+
+pub fn Queue.stop(mut q: Queue, key: u64) { q.graph.stop(key) }
+
+pub fn Queue.reports(mut q: Queue) -> Vec<std.json.Value> { std.mem.replace(mut q.reports, Vec.new<std.json.Value>()) }
+
+priv fn report(mut q: Queue, run: Run, code: str, message: str) {
+    q.reports.push(pi.obj([
+        ("code", .Str(code.clone())), ("message", .Str(message.clone())), ("job", .Str(run.job.clone())), ("id", .Str(run.id.clone())),
+    ]))
+}
+
+priv fn notify(mut q: Queue) fails { pi.core.Error } {
+    let writes = Vec.new<pi.state.Write>()
+    for name in q.views.keys() {
+        if q.views.lookup(name) is .Some(id) { writes.push(pi.state.set(id, q.running(name)?)) }
+    }
+    q.graph.commit(move writes)?
+}
+
+priv fn adopt(mut q: Queue, move run: Run) {
+    let id = run.id.clone()
+    if !q.runs.contains(id) { q.order.push(id.clone()) }
+    q.runs.insert(id, run)
+}
+
+priv fn drop_run(mut q: Queue, id: str) {
+    let _ = q.runs.remove(id)
+    q.order.retain(|candidate: str| -> bool { candidate != id })
+}

@@ -1,0 +1,57 @@
+namespace pi.jobs
+
+test "five crashes exhaust a reservation, version skew blocks before state decoding" {
+    provide { std.sys.Host } {
+        let s = pi.store.open()?
+        defer pi.store.Store.close(move s)
+        let q = open(mut s, "owner", [shell()?])?
+        let id = q.start(mut s, request("a"))?
+        for n in 0u64..5 {
+            let .Some(r) = q.reserve(mut s)? else { assert false; return }
+            assert pi.count(r.data, "restarts") == n
+            // Simulate losing the owner after its reservation persisted, before the shutdown writer ran.
+            s.release(q.claim)
+            q = open(mut s, "owner", [shell()?])?
+        }
+        assert q.finishing(0) == [id.clone()] && q.reports().len() == 1
+        let outcome = q.finish(mut s, id)?
+        assert pi.text(pi.field(outcome, "error"), "kind") == "restart_limit"
+        let other = q.start(mut s, request("a"))?
+        q.close(mut s)?
+        let blocked = open(mut s, "owner", [shell(.Rerun, 2)?])?
+        assert blocked.activity() == 0 && blocked.reserve(mut s)?.is_none()
+        assert pi.text(pi.items(blocked.running("shell")?)[0], "reason") == "version"
+        blocked.abort(mut s, other)?
+        assert blocked.reports().len() == 1 && s.records("owner", STATES)?.is_empty()
+        blocked.close(mut s)?
+    }
+}
+
+test "finishes back off, block on the fifth failure, retain keys and can be retried without running the handler again" {
+    provide { std.sys.Host } {
+        let s = pi.store.open()?
+        defer pi.store.Store.close(move s)
+        let q = open(mut s, "owner", [shell(.Memory)?])?
+        let id = q.start(mut s, request("a"))?
+        let _ = q.reserve(mut s)?
+        q.abort(mut s, id)?
+        q.settle(mut s, id, failed(.Str("cancelled")))?
+        let now = 0u64
+        for wait in [1000u64, 2000, 4000, 8000] {
+            assert q.finishing(now) == [id.clone()]
+            q.retry(mut s, id, "write failed", now)?
+            assert q.deadline() == .Some(now + wait)
+            now += wait
+            assert q.finishing(now - 1).is_empty()
+        }
+        q.retry(mut s, id, "write failed", now)?
+        assert q.activity() == 0 && q.reports().len() == 5
+        assert q.start(mut s, request("a"))? == id
+        assert q.get(id)?.phase() == "blocked"
+        q.retry_blocked(mut s, id)?
+        let result = q.finish(mut s, id)?
+        assert pi.text(pi.field(result, "error"), "reason") == "abort"
+        assert s.meta.seq == 0
+        q.close(mut s)?
+    }
+}

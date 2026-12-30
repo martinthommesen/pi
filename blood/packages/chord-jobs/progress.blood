@@ -1,0 +1,69 @@
+namespace pi.jobs
+
+/// A deferred update changes the live view immediately. The first deadline wins, even under a steady stream.
+pub fn Queue.progress(
+    mut q: Queue, mut s: pi.store.Store, id: str, move state: std.json.Value, now: u64, within_ms: u64 = 0,
+) needs { std.sys.Fs } fails { pi.core.Error } {
+    let r = q.get(id)?.to_owned()
+    if r.phase() != "running" { fail gone(id) }
+    let .Some(d) = q.types.get_view(r.job) else { fail gone(id) }
+    let .Some(doc) = d.options.state else { fail invalid("Job has no state") }
+    if pi.schema.equal(r.state, state) && !r.dirty { return }
+    let draft = doc.initial_draft(q.owner, id, doc_scope(STATES))?
+    draft.value = move state
+    let _ = draft.save(doc)?
+    r.state = draft.value.clone()
+    let due = std.u64.saturating_add(now, within_ms)
+    r.due = if r.dirty { pi.min(r.due, due) } else { due }
+    r.dirty = true
+    if pi.count(r.data, "restarts") > 0 { r.data = pi.extend(r.data.clone(), [("restarts", pi.number(0))]) }
+    if r.due <= now { update(mut q, mut s, move r, true)? }
+    else {
+        adopt(mut q, move r)
+        notify(mut q)?
+    }
+}
+
+pub fn Queue.deadline(q: Queue) -> Option<u64> {
+    let deadline: Option<u64> = .None
+    for id in q.order {
+        let .Some(r) = q.runs.get_view(id) else { continue }
+        if r.dirty { deadline = .Some(pi.min(r.due, deadline ?? r.due)) }
+        if r.phase() == "finishing" && r.retry_at != 0 { deadline = .Some(pi.min(r.retry_at, deadline ?? r.retry_at)) }
+    }
+    deadline
+}
+
+/// Commit all due changes together. Failure leaves the held values and deadlines intact.
+pub fn Queue.flush(mut q: Queue, mut s: pi.store.Store, now: u64) needs { std.sys.Fs } fails { pi.core.Error } {
+    if q.closed { fail released() }
+    let writes = Vec.new<std.json.Value>()
+    let items = Vec.new<Run>()
+    for id in q.order {
+        let r = q.get(id)?.to_owned()
+        if !r.dirty || r.due > now { continue }
+        save_state(q, mut s, r, mut writes)?
+        save_record(q, mut s, r, mut writes)?
+        r.dirty = false
+        items.push(r)
+    }
+    persist(mut s, writes)?
+    for run in move items { adopt(mut q, move run) }
+}
+
+/// Mark a running invocation aborted. Its handler can still publish final output or return a successful result.
+pub fn Queue.abort(mut q: Queue, mut s: pi.store.Store, id: str) needs { std.sys.Fs } fails { pi.core.Error } {
+    if q.closed { fail released() }
+    let .Some(r) = q.runs.lookup(id) else { return }
+    if r.phase() == "blocked" {
+        let writes = Vec.new<std.json.Value>()
+        erase(q, mut s, r, mut writes)?
+        persist(mut s, writes)?
+        drop_run(mut q, id)
+        report(mut q, r, "job_dropped", "Blocked job cancelled")
+        notify(mut q)?
+    } else if r.phase() != "finishing" && !r.aborted() {
+        r.data = pi.extend(r.data.clone(), [("abort", .Bool(true))])
+        update(mut q, mut s, move r)?
+    }
+}

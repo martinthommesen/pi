@@ -1,0 +1,11 @@
+Package {
+    name: "pi.jobs"
+    deps: [
+        Dep { name: "pi.core" }
+        Dep { name: "pi.contract" }
+        Dep { name: "pi.schema" }
+        Dep { name: "pi.state" }
+        Dep { name: "pi.store", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "schedule", caps: [.Clock], source: .Blood }
+    ]
+}

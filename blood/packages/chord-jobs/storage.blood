@@ -1,0 +1,145 @@
+// Records and per-run state are ordinary Chord documents in separate namespaces.
+namespace pi.jobs
+
+priv const JOBS: str = "chord.jobs"
+priv const STATES: str = "chord.job-states"
+
+priv fn record_doc(name: str) -> pi.store.Document fails { pi.core.Error } {
+    let d = pi.store.document(name, 1, .Bool(true), pi.obj([]), true)?
+    d.fingerprint = "chord.job-run.1"
+    d
+}
+
+priv fn doc_scope(name: str) -> pi.store.DocumentScope { pi.store.DocumentScope { name: name.clone() } }
+
+priv fn save_record(q: Queue, mut s: pi.store.Store, r: Run, mut writes: Vec<std.json.Value>)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let .Some(d) = q.types.get_view(r.job) else { fail gone(r.id) }
+    if d.options.resume == .Memory { return }
+    let draft = s.draft(d.record, q.owner, r.id, doc_scope(JOBS))?
+    draft.value = r.data.clone()
+    writes.push(draft.save(d.record)?)
+}
+
+priv fn save_state(q: Queue, mut s: pi.store.Store, r: Run, mut writes: Vec<std.json.Value>)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let .Some(d) = q.types.get_view(r.job) else { fail gone(r.id) }
+    let .Some(doc) = d.options.state else { return }
+    let draft = if d.options.resume == .Memory { doc.initial_draft(q.owner, r.id, doc_scope(STATES))? }
+        else { s.draft(doc, q.owner, r.id, doc_scope(STATES))? }
+    draft.value = r.state.clone()
+    let write = draft.save(doc)?
+    if d.options.resume != .Memory { writes.push(write) }
+}
+
+priv fn erase(q: Queue, mut s: pi.store.Store, r: Run, mut writes: Vec<std.json.Value>) needs { std.sys.Fs } fails { pi.core.Error } {
+    if !r.blocked_version && q.types.get_view(r.job) is .Some(d) && d.options.resume == .Memory { return }
+    for ns in [JOBS, STATES] {
+        let address = pi.store.Address { owner: q.owner.clone(), kind: r.job.clone(), key: r.id.clone(), scope: ns.clone() }
+        let record = s.find(address)?
+        if record.is_null() { continue }
+        let draft = pi.store.Draft {
+            address, id: pi.count(record, "id"), revision: pi.count(record, "revision"), value: .Null,
+        }
+        writes.push(draft.retire())
+    }
+}
+
+priv fn persist(mut s: pi.store.Store, writes: Vec<std.json.Value>) needs { std.sys.Fs } fails { pi.core.Error } {
+    if !writes.is_empty() { let _ = s.commit(writes)? }
+}
+
+priv fn update(mut q: Queue, mut s: pi.store.Store, move run: Run, flush: bool = false)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let writes = Vec.new<std.json.Value>()
+    if flush && run.dirty {
+        save_state(q, mut s, run, mut writes)?
+        run.dirty = false
+    }
+    save_record(q, mut s, run, mut writes)?
+    persist(mut s, writes)?
+    adopt(mut q, move run)
+    notify(mut q)?
+}
+
+/// Claim one owner's job records. Only after recovery succeeds may the application reserve runs.
+pub fn open(mut s: pi.store.Store, owner: str, move definitions: Vec<Definition>) -> Queue
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    if !pi.contract.valid_name(owner) { fail invalid("Invalid job owner $owner") }
+    let types = Map.new<str, Definition>()
+    for d in move definitions {
+        let name = d.name.clone()
+        if types.contains(name) { fail invalid("Duplicate job $name") }
+        types.insert(name, d)
+    }
+    let claim = s.claim(owner, [
+        .Documents { owner: owner.clone(), scope: JOBS },
+        .Documents { owner: owner.clone(), scope: STATES },
+    ])?
+    let q = Queue { owner: owner.clone(), claim, types }
+    if (try recover(mut q, mut s)) is .Err(e) { s.release(claim); fail e }
+    q
+}
+
+priv fn recover(mut q: Queue, mut s: pi.store.Store) needs { std.sys.Fs } fails { pi.core.Error } {
+    let writes = Vec.new<std.json.Value>()
+    for record in s.records(q.owner, JOBS)? {
+        let job = pi.text(record, "kind")
+        let id = pi.text(record, "key")
+        if id.is_empty() || q.runs.contains(id) { fail invalid("Invalid stored run id") }
+        let d = record_doc(job)?
+        let stored = s.draft(d, q.owner, id, doc_scope(JOBS))?
+        let data = stored.value.clone()
+        let run = Run { id: id.clone(), job: job.clone(), data: data.clone(), resuming: true }
+        if q.types.get_view(job) is .Some(def) && def.options.resume != .Memory && pi.count(data, "version") == def.version &&
+            pi.text(data, "fingerprint") == def.fingerprint {
+            if !def.check.check(pi.field(data, "args")) { fail invalid("Invalid stored job arguments") }
+            if def.options.state is .Some(doc) {
+                let state = s.draft(doc, q.owner, id, doc_scope(STATES))?
+                run.state = state.value.clone()
+            }
+        } else {
+            run.blocked_version = true
+            adopt(mut q, move run)
+            continue
+        }
+        let phase = run.phase()
+        if phase == "running" || phase == "stopped" {
+            let n = pi.count(data, "restarts") + if phase == "running" { 1u64 } else { 0u64 }
+            run.data = pi.extend(data.clone(), [("phase", .Str("pending")), ("restarts", pi.number(n))])
+            if n >= 5 {
+                let error = pi.obj([("kind", .Str("restart_limit")), ("restarts", pi.number(n))])
+                run.data = pi.extend(run.data.clone(), [("phase", .Str("finishing")), ("outcome", failed(move error))])
+                report(mut q, run, "job_interrupted", "The job was interrupted five times")
+            }
+            save_record(q, mut s, run, mut writes)?
+        } else if phase != "pending" && phase != "finishing" && phase != "blocked" { fail invalid("Unknown stored job phase") }
+        adopt(mut q, move run)
+    }
+    persist(mut s, writes)?
+}
+
+/// Stop cleanly, flushing deferred state. A clean interruption does not count as a crash.
+pub fn Queue.close(mut q: Queue, mut s: pi.store.Store) needs { std.sys.Fs } fails { pi.core.Error } {
+    if q.closed { return }
+    let writes = Vec.new<std.json.Value>()
+    for id in q.order {
+        let r = q.get(id)?.to_owned()
+        if r.blocked_version { continue }
+        if r.dirty { save_state(q, mut s, r, mut writes)? }
+        if r.phase() == "running" {
+            r.data = pi.extend(r.data.clone(), [("phase", .Str("stopped"))])
+            save_record(q, mut s, r, mut writes)?
+        }
+    }
+    persist(mut s, writes)?
+    for id in q.views.keys() { if q.views.lookup(id) is .Some(source) { q.graph.release(source) } }
+    q.closed = true
+    q.order.clear()
+    q.runs = Map.new<str, Run>()
+    s.release(q.claim)
+}

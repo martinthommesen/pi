@@ -1,0 +1,78 @@
+namespace pi.jobs
+
+priv fn shell(resume: Resume = .Rerun, version: u64 = 1) -> Definition fails { pi.core.Error } {
+    let schema = std.json.Value.parse(r#"{"type":"object","properties":{"cmd":{"type":"string"}},"required":["cmd"],"additionalProperties":false}"#) ?? .Null
+    let state = pi.store.document("shell.state", 1, .Bool(true), pi.obj([("output", .Str(""))]))?
+    define("shell", version, schema, .Bool(true), Options { concurrency: 1, resume, state: .Some(state) })?
+}
+
+priv fn request(key: str) -> Request {
+    Request { job: "shell", args: pi.obj([("cmd", .Str("ls"))]), key: .Some(key.clone()) }
+}
+
+test "atomic starts deduplicate, count pending work and roll back with an invalid sibling write" {
+    provide { std.sys.Host } {
+        let s = pi.store.open()?
+        defer pi.store.Store.close(move s)
+        let q = open(mut s, "pi.worker", [shell()?])?
+        let w = q.watch("shell")?
+        assert q.next_call(w)? is .Some(.Initial(x)) && pi.items(x).len == 0
+        assert (try q.transact(mut s, [request("a")], [pi.store.put("unknown", .Null)])).is_err()
+        assert s.meta.seq == 0 && q.activity() == 0
+        assert (try q.transact(mut s, [request("a"), request("b")])).is_err()
+        let ids = q.transact(mut s, [request("a"), request("a")])?
+        let id = ids[0].clone()
+        assert ids.len() == 2 && ids[1] == id && id.len == 36 && id.byte(14) == 55
+        assert q.next_call(w)? is .Some(.Value { value, .. }) && pi.items(value).len == 1
+        assert q.start(mut s, request("a"))? == id && s.meta.seq == 1
+        assert (try q.start(mut s, Request { job: "shell", args: pi.obj([]), key: .Some("a") })).is_err()
+        assert q.reserve(mut s)? is .Some(r) && r.id == id && q.reserve(mut s)?.is_none()
+        assert s.meta.seq == 2
+        q.progress(mut s, id, pi.obj([("output", .Str("partial"))]), 5, 100)?
+        q.progress(mut s, id, pi.obj([("output", .Str("full"))]), 25, 100)?
+        assert q.deadline() == .Some(105) && s.meta.seq == 2
+        q.flush(mut s, 104)?
+        assert s.meta.seq == 2
+        q.flush(mut s, 105)?
+        assert s.meta.seq == 3 && q.deadline().is_none()
+        q.abort(mut s, id)?
+        assert q.get(id)?.aborted()
+        q.progress(mut s, id, pi.obj([("output", .Str("final"))]), 200, 500)?
+        q.settle(mut s, id, done(pi.number(7)))?
+        let .Some(outcome) = q.get(id)?.outcome() else { assert false; return }
+        assert pi.count(outcome, "result") == 7 && pi.text(pi.field(outcome, "state"), "output") == "final"
+        let chain = q.transact(mut s, [request("a")], [], id)?
+        assert chain[0] != id && q.activity() == 1 && s.records("pi.worker", JOBS)?.len() == 1
+        q.close(mut s)?
+        assert q.next_call(w)? is .Some(.End)
+        q.stop(w)
+    }
+}
+
+test "a clean close resumes or abandons, and an abort survives the restart" {
+    provide { std.sys.Host } {
+        let s = pi.store.open()?
+        defer pi.store.Store.close(move s)
+        let q = open(mut s, "owner", [shell()?])?
+        let id = q.start(mut s, request("a"))?
+        let _ = q.reserve(mut s)?
+        q.progress(mut s, id, pi.obj([("output", .Str("saved"))]), 10, 2000)?
+        q.close(mut s)?
+        let resumed = open(mut s, "owner", [shell()?])?
+        let .Some(run) = resumed.reserve(mut s)? else { assert false; return }
+        assert run.id == id && pi.count(run.data, "restarts") == 0 && pi.text(run.state, "output") == "saved"
+        resumed.abort(mut s, id)?
+        resumed.close(mut s)?
+        let after = open(mut s, "owner", [shell()?])?
+        assert after.reserve(mut s)?.is_none()
+        assert pi.text(pi.field(after.finish(mut s, id)?, "error"), "reason") == "abort"
+        let other = after.start(mut s, request("b"))?
+        let _ = after.reserve(mut s)?
+        after.close(mut s)?
+        let abandoned = open(mut s, "owner", [shell(.Abandon)?])?
+        assert abandoned.reserve(mut s)?.is_none()
+        assert pi.text(pi.field(abandoned.finish(mut s, other)?, "error"), "reason") == "restart"
+        assert s.records("owner", JOBS)?.is_empty() && s.records("owner", STATES)?.is_empty()
+        abandoned.close(mut s)?
+    }
+}

@@ -1,0 +1,70 @@
+namespace pi.jobs
+
+/// Settle the invocation, including any held state, before running its finish handler.
+pub fn Queue.settle(mut q: Queue, mut s: pi.store.Store, id: str, move outcome: std.json.Value)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let r = q.get(id)?.to_owned()
+    if r.phase() != "running" { fail gone(id) }
+    let kind = pi.text(outcome, "kind")
+    if !(kind == "done" && pi.has(outcome, "result")) && !(kind == "failed" && pi.has(outcome, "error")) {
+        fail invalid("Invalid job outcome")
+    }
+    if kind == "failed" && r.aborted() { outcome = aborted("abort") }
+    r.data = pi.extend(r.data.clone(), [("phase", .Str("finishing")), ("outcome", outcome)])
+    update(mut q, mut s, r.clone(), true)?
+    if kind == "failed" && !r.aborted() { report(mut q, r, "job_failed", "Job handler failed") }
+}
+
+pub fn Queue.finishing(q: Queue, now: u64) -> Vec<str> {
+    let ready = Vec.new<str>()
+    for id in q.order {
+        if q.runs.get_view(id) is .Some(r) && r.phase() == "finishing" && r.retry_at <= now { ready.push(id.clone()) }
+    }
+    ready
+}
+
+/// Complete cleanup and any side effects as one commit. The caller retains the returned result for late waiters.
+pub fn Queue.finish(mut q: Queue, mut s: pi.store.Store, id: str, move writes: Vec<std.json.Value> = [])
+    -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let r = q.get(id)?
+    if r.phase() != "finishing" { fail gone(id) }
+    let .Some(outcome) = r.outcome() else { fail invalid("Missing outcome") }
+    erase(q, mut s, r, mut writes)?
+    persist(mut s, writes)?
+    drop_run(mut q, id)
+    notify(mut q)?
+    outcome
+}
+
+/// Schedule a failed finish for retry. Five consecutive failures leave the run blocked, keeping its key and state.
+pub fn Queue.retry(mut q: Queue, mut s: pi.store.Store, id: str, message: str, now: u64)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let r = q.get(id)?.to_owned()
+    if r.phase() != "finishing" || now < r.retry_at { fail gone(id) }
+    let failures = pi.count(r.data, "finishFailures") + 1
+    r.data = pi.extend(r.data.clone(), [("finishFailures", pi.number(failures))])
+    if failures >= 5 {
+        r.data = pi.extend(r.data.clone(), [("phase", .Str("blocked")), ("blocked", .Str("finish_failed"))])
+    } else {
+        let driver = schedule.exponential(schedule.secs(1)).start()
+        let wait = 0u64
+        for _ in 0..failures {
+            if driver.step(0, 0, .None) is .Continue { delay_ns, .. } { wait = delay_ns / 1000000 }
+        }
+        r.retry_at = std.u64.saturating_add(now, pi.min(60000, wait))
+    }
+    update(mut q, mut s, r.clone())?
+    report(mut q, r, "job_finish_failed", message)
+}
+
+/// A new attempt may retry a blocked finish without re-running the job.
+pub fn Queue.retry_blocked(mut q: Queue, mut s: pi.store.Store, id: str) needs { std.sys.Fs } fails { pi.core.Error } {
+    let r = q.get(id)?.to_owned()
+    if r.blocked_version || r.phase() != "blocked" { fail gone(id) }
+    r.data = pi.extend(pi.without(r.data, ["blocked"]), [("phase", .Str("finishing")), ("finishFailures", pi.number(0))])
+    r.retry_at = 0
+    update(mut q, mut s, move r)?
+}

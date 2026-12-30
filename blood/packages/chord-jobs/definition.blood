@@ -1,0 +1,93 @@
+// A queue owns the jobs of one local object. Run and finish work execute outside the store's transaction.
+namespace pi.jobs
+
+@derive(Copy, Eq)
+pub enum Resume { Memory, Rerun, Abandon }
+
+pub struct Options {
+    concurrency: u64 = pi.store.MAX,
+    state: Option<pi.store.Document> = .None,
+    resume: Resume = .Memory,
+}
+
+pub struct Definition {
+    name: str,
+    version: u64,
+    fingerprint: str,
+    options: Options,
+    priv check: pi.schema.Validator,
+    priv record: pi.store.Document,
+}
+
+pub fn define(name: str, version: u64, args: std.json.Value, result: std.json.Value, options: Options = Options {})
+    -> Definition fails { pi.core.Error }
+{
+    if !pi.contract.valid_name(name) || version == 0 || version > pi.store.MAX || options.concurrency == 0 || options.concurrency > pi.store.MAX {
+        fail invalid("Invalid job declaration $name")
+    }
+    let input = pi.contract.snapshot(args, "$name.args", true)?
+    let output = pi.contract.snapshot(result, "$name.result")?
+    if input.bytes || (options.resume != .Memory && output.bytes) { fail invalid("A stored job value must be JSON") }
+    let state: std.json.Value = if options.state is .Some(doc) {
+        if doc.keyed { fail invalid("Job state must be a singleton") }
+        .Str(doc.fingerprint.clone())
+    } else { .Null }
+    let hash = pi.contract.hash64(pi.obj([("args", input.normal.clone()), ("result", output.normal.clone()), ("state", state)]).encode())
+    let record = record_doc(name)?
+    let settings = options.clone()
+    if options.state is .Some(d) {
+        let keyed = d.clone()
+        keyed.name = name.clone()
+        keyed.keyed = true
+        settings.state = .Some(keyed)
+    }
+    Definition { name: name.clone(), version, fingerprint: hash, options: settings, check: pi.schema.compile(args)?, record }
+}
+
+pub struct Request {
+    job: str,
+    args: std.json.Value,
+    key: Option<str> = .None,
+    trace: std.json.Value = .Null,
+}
+
+pub struct Run {
+    id: str,
+    job: str,
+    data: std.json.Value,
+    state: std.json.Value = .Null,
+    priv dirty: bool = false,
+    priv due: u64 = 0,
+    priv retry_at: u64 = 0,
+    priv resuming: bool = false,
+    priv blocked_version: bool = false,
+}
+
+pub fn Run.phase(r: Run) -> str {
+    if r.blocked_version { return "blocked" }
+    pi.text(r.data, "phase")
+}
+
+pub fn Run.aborted(r: Run) -> bool { pi.flag(r.data, "abort") }
+
+pub fn Run.outcome(r: Run) -> Option<std.json.Value> {
+    let stored = pi.field(r.data, "outcome")
+    if stored.is_null() { return .None }
+    let fields = Vec.new<(str, std.json.Value)>()
+    fields.push(("id", .Str(r.id.clone())))
+    fields.push(("args", pi.field(r.data, "args")))
+    if !r.state.is_null() { fields.push(("state", r.state.clone())) }
+    .Some(pi.extend(move stored, move fields))
+}
+
+pub fn done(move result: std.json.Value) -> std.json.Value { pi.obj([("kind", .Str("done")), ("result", result)]) }
+
+pub fn failed(move error: std.json.Value) -> std.json.Value { pi.obj([("kind", .Str("failed")), ("error", error)]) }
+
+priv fn aborted(reason: str) -> std.json.Value {
+    failed(pi.obj([("kind", .Str("aborted")), ("reason", .Str(reason.clone()))]))
+}
+
+priv fn invalid(message: str) -> pi.core.Error { pi.core.Error { code: "invalid", message: message.clone() } }
+priv fn gone(id: str) -> pi.core.Error { pi.core.Error { code: "gone", message: "No live job $id" } }
+priv fn released() -> pi.core.Error { pi.core.Error { code: "released", message: "Job owner has ended" } }

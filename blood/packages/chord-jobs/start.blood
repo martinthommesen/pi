@@ -1,0 +1,93 @@
+namespace pi.jobs
+
+priv fn new_run(d: Definition, req: Request) -> Run needs { std.sys.Random, std.sys.Clock } fails { pi.core.Error } {
+    let .Ok(uuid) = try std.Uuid.v7() else { fail invalid("Cannot generate job id") }
+    let record = pi.obj([
+        ("version", pi.number(d.version)), ("fingerprint", .Str(d.fingerprint.clone())), ("args", req.args.clone()),
+        ("phase", .Str("pending")), ("restarts", pi.number(0)), ("finishFailures", pi.number(0)),
+    ])
+    if req.key is .Some(key) { record = pi.extend(move record, [("key", .Str(key.clone()))]) }
+    if !req.trace.is_null() { record = pi.extend(move record, [("trace", req.trace.clone())]) }
+    let state = if d.options.state is .Some(doc) { doc.initial.clone() } else { std.json.Value.Null }
+    Run { id: uuid.text(), job: req.job.clone(), data: record, state }
+}
+
+priv fn duplicate(r: Run, req: Request) -> bool {
+    if r.job != req.job { return false }
+    if req.key is .Some(k) && pi.has(r.data, "key") { return pi.text(r.data, "key") == k }
+    false
+}
+
+priv fn plan(q: Queue, staged: Vec<Run>, req: Request, ending: str) -> Option<str> fails { pi.core.Error } {
+    let .Some(d) = q.types.get_view(req.job) else { fail invalid("Undeclared job ${req.job}") }
+    if !d.check.check(req.args) { fail invalid("Invalid job arguments for ${req.job}") }
+    let count = 0u64
+    for id in q.order {
+        if id == ending { continue }
+        let r = q.get(id)?
+        if duplicate(r, req) { return .Some(id.clone()) }
+        if r.job == req.job && r.phase() != "blocked" { count += 1 }
+    }
+    for r in staged {
+        if duplicate(r, req) { return .Some(r.id.clone()) }
+        if r.job == req.job { count += 1 }
+    }
+    if count >= d.options.concurrency { fail pi.core.Error { code: "busy", message: "Concurrency limit for ${req.job}" } }
+    .None
+}
+
+/// Commit starts, ordinary writes and an optional finishing run's cleanup together. The finishing key is reusable.
+pub fn Queue.transact(
+    mut q: Queue, mut s: pi.store.Store, requests: Vec<Request>, move writes: Vec<std.json.Value> = [], ending: str = "",
+) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { pi.core.Error } {
+    if q.closed { fail released() }
+    if !ending.is_empty() {
+        let r = q.get(ending)?
+        if r.phase() != "finishing" { fail gone(ending) }
+        erase(q, mut s, r, mut writes)?
+    }
+    let ids = Vec.new<str>()
+    let staged = Vec.new<Run>()
+    for request in requests {
+        if plan(q, staged, request, ending)? is .Some(id) { ids.push(id); continue }
+        let .Some(d) = q.types.get_view(request.job) else { fail invalid("Missing job") }
+        let run = new_run(d, request)?
+        save_record(q, mut s, run, mut writes)?
+        save_state(q, mut s, run, mut writes)?
+        ids.push(run.id.clone())
+        staged.push(run)
+    }
+    persist(mut s, writes)?
+    if !ending.is_empty() { drop_run(mut q, ending) }
+    for run in move staged { adopt(mut q, move run) }
+    notify(mut q)?
+    ids
+}
+
+pub fn Queue.start(mut q: Queue, mut s: pi.store.Store, move request: Request)
+    -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { pi.core.Error }
+{
+    let ids = q.transact(mut s, [request])?
+    ids[0].clone()
+}
+
+/// Persist the reservation before the caller runs any side effects.
+pub fn Queue.reserve(mut q: Queue, mut s: pi.store.Store) -> Option<Run> needs { std.sys.Fs } fails { pi.core.Error } {
+    if q.closed { fail released() }
+    for id in q.order.clone() {
+        let r = q.get(id)?.to_owned()
+        if r.phase() != "pending" { continue }
+        let .Some(d) = q.types.get_view(r.job) else { continue }
+        if r.resuming && (r.aborted() || d.options.resume == .Abandon) {
+            let reason = if r.aborted() { "abort" } else { "restart" }
+            r.data = pi.extend(r.data.clone(), [("phase", .Str("finishing")), ("outcome", aborted(reason))])
+            update(mut q, mut s, move r)?
+            continue
+        }
+        r.data = pi.extend(r.data.clone(), [("phase", .Str("running"))])
+        r.resuming = false
+        update(mut q, mut s, r.clone())?
+        return .Some(r)
+    }
+    .None
+}
