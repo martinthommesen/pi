@@ -1,0 +1,298 @@
+// Git's rename similarity scoring and matching, ported from diffcore-delta and diffcore-rename.
+namespace pi.vcs
+
+pub const RENAME_SCORE_MAX: u64 = 60000
+priv const RENAME_MIN_SCORE: u64 = 30000
+
+priv const RENAME_BASENAME_MIN: u64 = 45000
+priv const RENAME_LIMIT: u64 = 1000
+priv const CANDIDATES_PER_DST: u64 = 4
+priv const HASH_BASE: u64 = 107927
+
+pub struct RenameFile {
+    pub path: str,
+    pub mode: u32,
+    pub data: Vec<u8>,
+}
+
+@derive(Copy)
+pub struct RenamePair {
+    pub src: u64,
+    pub dst: u64,
+    pub score: u64,
+}
+
+@derive(Copy)
+priv struct ScoreCand {
+    src: u64,
+    dst: u64,
+    score: u64,
+    name: u64,
+    order: u64,
+}
+
+// Git treats a NUL in the first 8000 bytes as binary for rename scoring and patch headers.
+pub fn looks_binary(data: [u8]) -> bool {
+    let window = if data.len < 8000u64 { data.len } else { 8000u64 }
+    std.bytes.find_byte(data, 0u64, window, 0u8) < window
+}
+
+priv fn is_regular(mode: u32) -> bool {
+    (mode & 0xF000u32) == 0x8000u32
+}
+
+priv fn basename(path: str) -> str {
+    let start = 0u64
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 { start = i + 1u64 }
+    }
+    path[start..path.len()].clone()
+}
+
+priv fn basename_same(a: str, b: str) -> bool {
+    basename(a) == basename(b)
+}
+
+priv fn hash_value(accum1: u32, accum2: u32) -> u32 {
+    let product = (accum2.to_u64() * 0x61u64) & 0xffffffffu64
+    let sum = (accum1.to_u64() + product) & 0xffffffffu64
+    (sum % HASH_BASE).to_u32()
+}
+
+// Split a blob into LF-terminated or 64-byte spans, ignoring CR in CRLF text, and count bytes per hash.
+priv fn hash_chars(data: [u8]) -> Map<u32, u64> {
+    let counts = Map.new<u32, u64>()
+    let is_text = !looks_binary(data)
+    let n = 0u64
+    let accum1 = 0u32
+    let accum2 = 0u32
+    let i = 0u64
+    while i < data.len {
+        let c = data[i]
+        i += 1u64
+        if is_text && c == 13u8 && i < data.len && data[i] == 10u8 { continue }
+        let old1 = accum1
+        let left1 = ((accum1.to_u64() << 7u64) & 0xffffffffu64).to_u32()
+        let right2 = (accum2.to_u64() >> 25u64).to_u32()
+        accum1 = left1 ^ right2
+        let left2 = ((accum2.to_u64() << 7u64) & 0xffffffffu64).to_u32()
+        let right1 = (old1.to_u64() >> 25u64).to_u32()
+        accum2 = left2 ^ right1
+        accum1 = ((accum1.to_u64() + c.to_u64()) & 0xffffffffu64).to_u32()
+        n += 1u64
+        if n < 64u64 && c != 10u8 { continue }
+        let hashval = hash_value(accum1, accum2)
+        let count = counts.lookup(hashval) ?? 0u64
+        counts.insert(hashval, count + n)
+        n = 0u64
+        accum1 = 0u32
+        accum2 = 0u32
+    }
+    if n > 0u64 {
+        let hashval = hash_value(accum1, accum2)
+        let count = counts.lookup(hashval) ?? 0u64
+        counts.insert(hashval, count + n)
+    }
+    counts
+}
+
+priv fn copied_bytes(src: Map<u32, u64>, dst: Map<u32, u64>) -> u64 {
+    let total = 0u64
+    for hashval in src.keys() {
+        let source_count = src.lookup(hashval) ?? 0u64
+        if dst.lookup(hashval) is .Some(dest_count) {
+            total += pi.min(source_count, dest_count)
+        }
+    }
+    total
+}
+
+// Git's exact-or-50%-similar rename decision for one pair, with its score when accepted.
+pub fn rename_score(src_data: [u8], dst_data: [u8], src_mode: u32, dst_mode: u32) -> Option<u64> {
+    if same_exact(src_data, dst_data, src_mode, dst_mode) { return Option.Some(RENAME_SCORE_MAX) }
+    if !is_regular(src_mode) || !is_regular(dst_mode) { return Option.None }
+    let score = estimate(
+        src_data, dst_data, src_mode, dst_mode,
+        hash_chars(src_data), hash_chars(dst_data), RENAME_MIN_SCORE,
+    )
+    if score < RENAME_MIN_SCORE { return Option.None }
+    Option.Some(score)
+}
+
+// The similarity score in [0, 60000], with Git's size prefilter and regular-file restriction.
+pub fn similarity_score(
+    src_data: [u8], dst_data: [u8], src_mode: u32, dst_mode: u32, minimum_score: u64,
+) -> u64 {
+    estimate(
+        src_data, dst_data, src_mode, dst_mode,
+        hash_chars(src_data), hash_chars(dst_data), minimum_score,
+    )
+}
+
+priv fn estimate(
+    src_data: [u8], dst_data: [u8], src_mode: u32, dst_mode: u32,
+    src_counts: Map<u32, u64>, dst_counts: Map<u32, u64>, minimum_score: u64,
+) -> u64 {
+    if !is_regular(src_mode) || !is_regular(dst_mode) { return 0u64 }
+    let src_size = src_data.len
+    let dst_size = dst_data.len
+    let max_size = pi.max(src_size, dst_size)
+    let base_size = pi.min(src_size, dst_size)
+    let delta_size = max_size - base_size
+    if max_size * (RENAME_SCORE_MAX - minimum_score) < delta_size * RENAME_SCORE_MAX {
+        return 0u64
+    }
+    if dst_size == 0u64 { return 0u64 }
+    let copied = copied_bytes(src_counts, dst_counts)
+    copied * RENAME_SCORE_MAX / max_size
+}
+
+priv fn same_exact(src_data: [u8], dst_data: [u8], src_mode: u32, dst_mode: u32) -> bool {
+    if !std.bytes.eq(src_data, dst_data) { return false }
+    if is_regular(src_mode) && is_regular(dst_mode) { return true }
+    src_mode == dst_mode
+}
+
+// Match deletions to additions using Git's exact, unique-basename, then greedy similarity phases.
+pub fn match_renames(sources: Vec<RenameFile>, dests: Vec<RenameFile>) -> Vec<RenamePair> {
+    let pairs = Vec.new<RenamePair>()
+    let used_src = Vec.new<bool>()
+    for _ in 0..sources.len() { used_src.push(false) }
+    let used_dst = Vec.new<bool>()
+    for _ in 0..dests.len() { used_dst.push(false) }
+
+    for d in 0..dests.len() {
+        let best_src: Option<u64> = Option.None
+        let best_score = -1i64
+        for s in 0..sources.len() {
+            if used_src[s] || !same_exact(
+                sources[s].data.view_of(), dests[d].data.view_of(), sources[s].mode, dests[d].mode,
+            ) { continue }
+            let name = if basename_same(sources[s].path, dests[d].path) { 1i64 } else { 0i64 }
+            if name > best_score {
+                best_score = name
+                best_src = Option.Some(s)
+            }
+        }
+        if best_src is .Some(s) {
+            used_src[s] = true
+            used_dst[d] = true
+            pairs.push(RenamePair { src: s, dst: d, score: RENAME_SCORE_MAX })
+        }
+    }
+
+    let remaining_src = 0u64
+    for s in 0..sources.len() { if !used_src[s] { remaining_src += 1u64 } }
+    let remaining_dst = 0u64
+    for d in 0..dests.len() { if !used_dst[d] { remaining_dst += 1u64 } }
+    if remaining_src == 0u64 || remaining_dst == 0u64 { return pairs }
+
+    let src_counts = Vec.new<Map<u32, u64>>()
+    for s in 0..sources.len() {
+        if used_src[s] { src_counts.push(Map.new<u32, u64>()) }
+        else { src_counts.push(hash_chars(sources[s].data.view_of())) }
+    }
+    let dst_counts = Vec.new<Map<u32, u64>>()
+    for d in 0..dests.len() {
+        if used_dst[d] { dst_counts.push(Map.new<u32, u64>()) }
+        else { dst_counts.push(hash_chars(dests[d].data.view_of())) }
+    }
+
+    // Unique basenames get a cheaper 75% pass before the full similarity matrix.
+    let src_base = Map.new<str, u64>()
+    for s in 0..sources.len() {
+        if used_src[s] { continue }
+        let base = basename(sources[s].path)
+        if src_base.lookup(base.clone()) is .Some(_) {
+            src_base.insert(base, u64.MAX)
+        } else {
+            src_base.insert(base, s)
+        }
+    }
+    let dst_base = Map.new<str, u64>()
+    for d in 0..dests.len() {
+        if used_dst[d] { continue }
+        let base = basename(dests[d].path)
+        if dst_base.lookup(base.clone()) is .Some(_) {
+            dst_base.insert(base, u64.MAX)
+        } else {
+            dst_base.insert(base, d)
+        }
+    }
+    for s in 0..sources.len() {
+        if used_src[s] { continue }
+        let base = basename(sources[s].path)
+        let si = src_base.lookup(base.clone()) ?? u64.MAX
+        let di = dst_base.lookup(base.clone()) ?? u64.MAX
+        if si == u64.MAX || di == u64.MAX || si != s { continue }
+        let d = di
+        if used_dst[d] { continue }
+        let score = estimate(
+            sources[s].data.view_of(), dests[d].data.view_of(),
+            sources[s].mode, dests[d].mode,
+            src_counts[s], dst_counts[d], RENAME_BASENAME_MIN,
+        )
+        if score < RENAME_BASENAME_MIN { continue }
+        used_src[s] = true
+        used_dst[d] = true
+        pairs.push(RenamePair { src: s, dst: d, score })
+    }
+
+    remaining_src = 0u64
+    for s in 0..sources.len() { if !used_src[s] { remaining_src += 1u64 } }
+    remaining_dst = 0u64
+    for d in 0..dests.len() { if !used_dst[d] { remaining_dst += 1u64 } }
+    if remaining_src == 0u64 || remaining_dst == 0u64 { return pairs }
+    // Git skips inexact detection when the matrix exceeds rename_limit squared; its
+    // per-side check is implied by this product rule.
+    if remaining_src * remaining_dst > RENAME_LIMIT * RENAME_LIMIT { return pairs }
+
+    let matrix = Vec.new<ScoreCand>()
+    let order = 0u64
+    for d in 0..dests.len() {
+        if used_dst[d] { continue }
+        let slots = Vec.new<ScoreCand>()
+        for s in 0..sources.len() {
+            if used_src[s] { continue }
+            let score = estimate(
+                sources[s].data.view_of(), dests[d].data.view_of(),
+                sources[s].mode, dests[d].mode,
+                src_counts[s], dst_counts[d], RENAME_MIN_SCORE,
+            )
+            let name = if basename_same(sources[s].path, dests[d].path) { 1u64 } else { 0u64 }
+            let cand = ScoreCand { src: s, dst: d, score, name, order: 0u64 }
+            if slots.len() < CANDIDATES_PER_DST {
+                slots.push(cand)
+            } else {
+                let worst = 0u64
+                for i in 1..CANDIDATES_PER_DST {
+                    if slots[i].score < slots[worst].score
+                        || (slots[i].score == slots[worst].score && slots[i].name < slots[worst].name) {
+                        worst = i
+                    }
+                }
+                let current = slots[worst]
+                if score > current.score || (score == current.score && name > current.name) {
+                    slots[worst] = cand
+                }
+            }
+        }
+        for c in slots {
+            matrix.push(ScoreCand { src: c.src, dst: c.dst, score: c.score, name: c.name, order })
+            order += 1u64
+        }
+    }
+    matrix.sort_by { a, b =>
+        if a.score != b.score { b.score.cmp(a.score) }
+        else if a.name != b.name { b.name.cmp(a.name) }
+        else { a.order.cmp(b.order) }
+    }
+    for c in matrix {
+        if c.score < RENAME_MIN_SCORE { break }
+        if used_dst[c.dst] || used_src[c.src] { continue }
+        used_dst[c.dst] = true
+        used_src[c.src] = true
+        pairs.push(RenamePair { src: c.src, dst: c.dst, score: c.score })
+    }
+    pairs
+}
