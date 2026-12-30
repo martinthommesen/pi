@@ -1,0 +1,83 @@
+namespace pi.worker
+
+priv fn setting_call(w: pi.things.World, mut db: pi.store.Store, session: str, verb: str, args: std.json.Value, c: u64 = 1)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let name = "$SESSION_PREFIX$verb"
+    let call = pi.harness.Call { name: name.clone(), args: args.clone(), id: 2, conversation: c, call_id: "r" }
+    let value = session_tool(w, mut db, session, call)?
+    for spec in catalog(SESSION_TOOLS)? {
+        if pi.text(spec, "name") == name {
+            assert pi.schema.compile(pi.field(spec, "structuredOutputSchema"))?.check(value)
+            return value
+        }
+    }
+    fail invalid("Missing session tool")
+}
+
+test "session tools keep settings scoped and validate a whole change before writing" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = pi.things.open(mut db, 80)?
+        w.models.insert("fixture", ["echo"])
+        let project = make_project(w, mut db, "Test")?
+        let s = make_session(w, mut db, project)?
+        let other = make_session(w, mut db, project)?
+        let own = setting_call(w, mut db, s, "config", pi.obj([]))?
+        assert pi.text(own, "name") == "Job"
+        assert (try setting_call(w, mut db, s, "config", one("session", other))).is_err()
+        let bad = std.json.Value.parse(r#"{"name":"partial","model":{"provider":"fiction","model":"x","thinking":"high"}}"#)?
+        let before = db.meta.seq
+        assert (try setting_call(w, mut db, s, "configure", bad)).is_err()
+        assert (try setting_call(w, mut db, s, "configure", pi.obj([]))).is_err()
+        assert db.meta.seq == before && pi.text(w.place(db, s)?, "name") == "Job"
+        let next = std.json.Value.parse(r#"{"name":"Changed","location":null,"model":{"provider":"fixture","model":"echo","thinking":"high"},"thinking":"low"}"#)?
+        let settings = setting_call(w, mut db, s, "configure", next)?
+        assert pi.text(pi.field(settings, "model"), "thinking") == "low"
+        assert pi.field(settings, "location").is_null() && pi.text(settings, "name") == "Changed"
+        let high = setting_call(w, mut db, s, "configure", one("thinking", "high"))?
+        assert pi.text(pi.field(high, "model"), "thinking") == "high"
+        give(w, mut db, project, pi.things.agent(s), "admin")?
+        let make = pi.obj([("workspace", .Str(project)), ("name", .Str("New")), ("shared", .Bool(true))])
+        let made = setting_call(w, mut db, s, "make", make)?
+        let change = pi.extend(made.clone(), [("shared", .Bool(false)), ("name", .Str("Review"))])
+        let changed = setting_call(w, mut db, s, "configure", change)?
+        assert !pi.flag(changed, "shared") && pi.text(changed, "name") == "Review"
+        assert pi.text(setting_call(w, mut db, s, "config", pi.obj([]))?, "name") == "Changed"
+    }
+}
+
+priv fn end_marked(mut s: pi.durable.Session, ok: bool) needs { std.sys.Fs } fails { pi.core.Error } {
+    let id = pi.count(pi.field(s.snapshot(pi.durable.builtin("pi.live", 1))?, "run"), "taskId")
+    let _ = s.reserve(id, 90)?
+    let tx = s.begin(id)?
+    if ok {
+        let answer = tx.append(mut s, 1, one("kind", "answer"))?
+        tx.end_run(mut s, id, .Answer(pi.count(answer, "id")), 91)?
+    } else { tx.end_run(mut s, id, .Failure { reason: "aborted", detail: "" }, 91)? }
+    let _ = s.commit(move tx)?
+}
+
+test "archive marks survive the call but only a settled answer freezes a session, once" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        let w = pi.things.open(mut db, 80)?
+        let project = make_project(w, mut db, "Test")?
+        let s = make_session(w, mut db, project)?
+        let pool = empty()
+        defer Pool.close(move pool)
+        let i = start(mut pool, w, db, s)?
+        assert (try archive_on_answer(mut pool.workers[i], w, db, 1)).is_err()
+        for ok in [false, true] {
+            let _ = pool.workers[i].h.session.submit(1, pi.obj([("type", .Str("input")), ("content", .Str("archive me"))]), 86)?
+            for _ in 0..2 { let _ = archive_on_answer(mut pool.workers[i], w, db, 1)? }
+            assert !finish_archive(mut pool.workers[i], w, mut db)?
+            end_marked(mut pool.workers[i].h.session, ok)?
+            assert finish_archive(mut pool.workers[i], w, mut db)? == ok
+            assert live(w, db, s)? != ok
+            assert !finish_archive(mut pool.workers[i], w, mut db)?
+        }
+    }
+}

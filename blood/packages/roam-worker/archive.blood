@@ -1,0 +1,48 @@
+// The submission settles atomically with the final answer. Its recorded outcome survives a worker restart.
+namespace pi.worker
+
+priv fn archive_doc() -> pi.durable.Doc {
+    pi.durable.Doc { kind: "pi.sessions.archive-mark", scope: .Session, initial: pi.obj([]) }
+}
+
+priv fn archive_on_answer(mut worker: Worker, w: pi.things.World, db: pi.store.Store, c: u64)
+    -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
+{
+    if !top_level(w, db, worker.session, c)? || w.role(db, pi.things.agent(worker.session), worker.session)? < pi.things.EDITOR {
+        fail denied()
+    }
+    let current = pi.field(worker.h.session.snapshot(pi.durable.builtin("pi.live", c))?, "run")
+    let input = pi.field(current, "inputs").at(0) ?? .Null
+    if pi.count(current, "first") == 0 || input.as_u64().is_none() { fail invalid("No active run") }
+    let doc = archive_doc()
+    let tx = worker.h.session.begin()?
+    let marks = tx.doc(mut worker.h.session, doc)?
+    let next = pi.extend(move marks, [("$c", input.clone())])
+    tx.set_doc(mut worker.h.session, doc, move next)?
+    let _ = worker.h.session.commit(move tx)?
+    one("archives", "when this run ends")
+}
+
+priv fn finish_archive(mut worker: Worker, w: pi.things.World, mut db: pi.store.Store)
+    -> bool needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let doc = archive_doc()
+    let marks = worker.h.session.snapshot(doc)?
+    let pending = Vec.new<(str, std.json.Value)>()
+    let answered = false
+    for key in pi.keys(marks) {
+        let id = pi.count(marks, key)
+        let submission = worker.h.session.db.store.lookup("submission", id)?
+        match pi.text(submission, "status") {
+            "placed" => pending.push((key.clone(), pi.number(id)))
+            "done" => { if pi.count(submission, "answer") != 0 { answered = true } }
+            _ => {}
+        }
+    }
+    if pending.len() == pi.keys(marks).len { return false }
+    // Retire the mark before freezing. Restoring this session cannot trigger it a second time.
+    let tx = worker.h.session.begin()?
+    tx.set_doc(mut worker.h.session, doc, pi.obj(move pending))?
+    let _ = worker.h.session.commit(move tx)?
+    answered && w.archive_own(mut db, worker.session)?
+}

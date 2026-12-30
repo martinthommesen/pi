@@ -1,0 +1,79 @@
+namespace pi.worker
+
+priv const SESSION_PREFIX: str = "pi__sessions__session__"
+
+priv fn top_level(w: pi.things.World, db: pi.store.Store, session: str, c: u64) -> bool fails { pi.core.Error } {
+    let id = w.fixed(db, session, pi.things.AGENT)?
+    pi.text(w.agents.settings(db, id, "$c")?, "name").is_empty()
+}
+
+priv fn resolve_machine(w: pi.things.World, db: pi.store.Store, p: std.json.Value, target: str, to: std.json.Value, current: std.json.Value)
+    -> std.json.Value fails { pi.core.Error }
+{
+    if to.is_null() { return .Null }
+    let machine = pi.text(to, "machine", pi.text(current, "machine"))
+    if machine.is_empty() { fail invalid("Give a machine when working nowhere") }
+    let matched = Vec.new<str>()
+    for item in w.items(db, p, target, "pi.environments.machine")? {
+        let id = pi.text(item, "thing")
+        if machine == id { return pi.extend(to.clone(), [("machine", .Str(id))]) }
+        if machine == pi.text(item, "name") { matched.push(id) }
+    }
+    if matched.len() != 1 { fail invalid("Give a machine id or a unique name") }
+    pi.extend(to.clone(), [("machine", .Str(matched[0].clone()))])
+}
+
+priv fn session_config(w: pi.things.World, db: pi.store.Store, target: str, id: str, c: str)
+    -> std.json.Value fails { pi.core.Error }
+{
+    let row = w.place(db, target)?
+    let view = pi.text(row, "view")
+    let opening: std.json.Value = if view.is_empty() || pi.flag(row, "opensApp") { .Null } else { .Str(view) }
+    let config = w.agents.desired(db, id, c)?
+    pi.obj([
+        ("name", pi.field(row, "name")), ("model", pi.field(config, "model")), ("location", pi.field(config, "location")),
+        ("shared", .Bool(!pi.flag(row, "private"))), ("opensWith", opening),
+    ])
+}
+
+priv fn session_tool(w: pi.things.World, mut db: pi.store.Store, session: str, call: pi.harness.Call)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let verb = call.name[SESSION_PREFIX.len..call.name.len]
+    let args = call.args
+    let p = pi.things.agent(session)
+    if verb == "make" {
+        let input = pi.without(args, ["workspace", "name"])
+        let spec = pi.obj([("kind", .Str(pi.things.SESSION.clone())), ("name", pi.field(args, "name")), ("input", input)])
+        let result = w.make(mut db, p, pi.text(args, "workspace"), spec, true)?
+        return one("session", pi.text(result, "workspace"))
+    }
+    let target = pi.text(args, "session", session)
+    if !live(w, db, target)? || w.role(db, p, target)? == 0 { fail denied() }
+    let id = w.fixed(db, target, pi.things.AGENT)?
+    if !w.answer(db, p, target, id)?.ticks.contains("read") { fail denied() }
+    let other = target != session
+    let c = if other { pi.text(w.agents.row(db, id)?, "main") } else { "${call.conversation}" }
+    let current = session_config(w, db, target, id, c)?
+    if verb == "config" { return current }
+    if verb != "configure" { fail invalid("Unknown session operation") }
+    if other || pi.has(args, "name") || pi.has(args, "shared") || pi.has(args, "opensWith") {
+        if !top_level(w, db, session, call.conversation)? { fail denied() }
+    }
+    let edit = args.clone()
+    if pi.has(args, "thinking") {
+        let model = if pi.has(args, "model") { pi.field(args, "model") } else { pi.field(current, "model") }
+        if !model.is_null() {
+            let next = pi.extend(move model, [("thinking", pi.field(args, "thinking"))])
+            edit = pi.extend(move edit, [("model", next)])
+        } else if !pi.has(args, "model") { fail invalid("No model to change the thinking level of") }
+    }
+    if pi.has(args, "location") {
+        let at = resolve_machine(w, db, p, target, pi.field(args, "location"), pi.field(current, "location"))?
+        edit = pi.extend(move edit, [("location", at)])
+    }
+    w.edit_session(mut db, p, target, c, edit)?
+    let note = if other { "Settings written for session $target. Changes apply on its next tool call or request." }
+        else { "Settings written. Changes apply on your next tool call or request." }
+    pi.extend(session_config(w, db, target, id, c)?, [("note", .Str(note))])
+}

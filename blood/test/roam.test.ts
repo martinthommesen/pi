@@ -480,6 +480,8 @@ it(
 			if (requests.length === 1) {
 				const code = `const file=await tools.read({path:"sample.txt"});
 text(file);store("answer", 6*7);
+text(await tools.pi__sessions__session__config({}));
+text(await tools.pi__sessions__session__configure({thinking:"off"}));
 text(await api("pi__markdown_documents__document"));
 const {document}=await tools.pi__markdown_documents__document__make({name:"Review",markdown:"First"});
 await tools.pi__markdown_documents__document__edit({document,edits:[{old:"First",new:"Edited by agent"}]});
@@ -594,6 +596,7 @@ text(await tools.pi__things__workspace__ask({question:"Which branch?",choices:["
 				const result = requests[1]?.messages.find((m) => m.role === "tool");
 				assert.match(JSON.stringify(result), /unique-local-file/);
 				assert.match(JSON.stringify(result), /42/);
+				assert.match(JSON.stringify(result), /Settings written/);
 				assert.match(JSON.stringify(result), /pi__markdown_documents__document__read/);
 				assert.match(JSON.stringify(result), /Edited by agent/);
 				assert.match(JSON.stringify(result), /Draft note/);

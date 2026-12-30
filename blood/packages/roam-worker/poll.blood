@@ -69,6 +69,11 @@ pub fn Pool.poll(mut pool: Pool, w: pi.things.World, mut db: pi.store.Store, mut
         pool.workers[i].h.poll()?
         dispatch(mut pool.workers[i], w, mut db, mut pool.shown)?
         if publish(mut pool.workers[i], w, mut db)? { pool.changed = true }
+        if finish_archive(mut pool.workers[i], w, mut db)? {
+            pool.changed = true
+            i += 1
+            continue
+        }
         let busy = pool.workers[i].h.busy()
         if busy { pool.busy = true }
         if held.contains(id) || busy || pi.has(pi.field(pool.workers[i].last, "run"), "work") || pool.workers[i].h.session.deadline()?.is_some() {

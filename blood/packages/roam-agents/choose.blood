@@ -83,27 +83,32 @@ pub fn Registry.change(r: Registry, db: pi.store.Store, id: str, person: str, me
             }
             writes.push(pi.store.update(CONVERSATIONS, key(id, c), pi.obj([("archived", bit(archived))])))
         }
-        "setModel" | "moveLocation" | "setCompaction" | "setTools" => {
+        "setModel" | "moveLocation" | "setCompaction" | "setTools" | "setChoices" => {
             if !c.is_empty() && !main && name.is_empty() && seen.is_null() { fail invalid("Unknown conversation") }
-            let field = match method {
-                "setModel" => "model"
-                "setCompaction" => "compaction"
-                "setTools" => "tools"
-                _ => "location"
+            let fields: Vec<str> = match method {
+                "setModel" => ["model"]
+                "setCompaction" => ["compaction"]
+                "setTools" => ["tools"]
+                "setChoices" => pi.keys(pick(args, ["model", "location"])).to_vec()
+                _ => ["location"]
             }
-            let value = pi.field(args, field)
-            if field == "location" { remember(r, db, person, value, now, mut writes)? }
-            if (c.is_empty() || main) && (field == "location" || field == "model") {
-                let index = if field == "model" { "provider" } else { "machine" }
-                row = pi.extend(move row, [(index.clone(), .Str(pi.text(value, index))), (field.clone(), value.clone())])
-                writes.push(pi.store.put(AGENTS, row.clone()))
+            let changed = false
+            for field in fields {
+                let value = pi.field(args, field)
+                if field == "location" { remember(r, db, person, value, now, mut writes)? }
+                if (c.is_empty() || main) && (field == "location" || field == "model") {
+                    let index = if field == "model" { "provider" } else { "machine" }
+                    row = pi.extend(move row, [(index.clone(), .Str(pi.text(value, index))), (field.clone(), value.clone())])
+                    changed = true
+                }
+                if !c.is_empty() {
+                    if field == "model" && value.is_null() && !name.is_empty() { value = pi.field(row, "model") }
+                    old = if field == "location" && value.is_null() { pi.without(old, ["location"]) }
+                        else { pi.extend(move old, [(field.clone(), value)]) }
+                }
             }
-            if !c.is_empty() {
-                if field == "model" && value.is_null() && !name.is_empty() { value = pi.field(row, "model") }
-                let data = if field == "location" && value.is_null() { pi.without(old, ["location"]) }
-                    else { pi.extend(move old, [(field.clone(), value)]) }
-                writes.push(save(row, c, data))
-            }
+            if changed { writes.push(pi.store.put(AGENTS, row.clone())) }
+            if !c.is_empty() { writes.push(save(row, c, old)) }
         }
         _ => fail invalid("Unknown agent method $method")
     }

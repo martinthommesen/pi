@@ -1,0 +1,52 @@
+namespace pi.things
+
+priv fn session_context(name: str, p: std.json.Value, params: std.json.Value) -> pi.host.Context {
+    pi.host.Context { name: name.clone(), principal: p.clone(), params: params.clone(), identity: "" }
+}
+
+/// Validate each field with the same methods a client uses. Commit both the workspace and agent settings together.
+pub fn World.edit_session(w: World, mut db: pi.store.Store, p: std.json.Value, id: str, c: str, edit: std.json.Value)
+    needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let workspace = one("workspace", id)
+    let ctx = session_context(WORKSPACE, p, workspace)
+    let thing = w.fixed(db, id, AGENT)?
+    let a = session_context(AGENT, p, pi.extend(workspace.clone(), [("thing", .Str(thing.clone()))]))
+    let writes = Vec.new<std.json.Value>()
+    for k in ["name", "shared", "opensWith"] {
+        if !pi.has(edit, k) { continue }
+        let (method, args) = match k {
+            "name" => ("setName", pick(edit, ["name"]))
+            "shared" => ("setPrivate", pi.obj([("private", .Bool(!pi.flag(edit, k)))]))
+            _ => {
+                let value: std.json.Value = if pi.field(edit, k).is_null() { .Null } else {
+                    pi.obj([("kind", .Str("view")), ("view", pi.field(edit, k))])
+                }
+                ("setOpensWith", pi.obj([("opensWith", value)]))
+            }
+        }
+        w.authorize(db, ctx, method, args)?
+        let _ = workspace_change(w, db, p, id, method, args, mut writes)?
+    }
+    if !writes.is_empty() { writes.push(touch(id, w.now)) }
+    let choices = one("conversation", c)
+    for k in ["model", "location"] {
+        if !pi.has(edit, k) { continue }
+        let args = pi.extend(one("conversation", c), [(k.clone(), pi.field(edit, k))])
+        w.authorize(db, a, if k == "model" { "setModel" } else { "moveLocation" }, args)?
+        choices = pi.extend(move choices, [(k.clone(), pi.field(edit, k))])
+    }
+    if pi.keys(choices).len > 1 { let _ = change_agent(w, db, p, thing, "setChoices", choices, mut writes)? }
+    if writes.is_empty() { fail invalid("Give a name, shared, opensWith, model, thinking or location") }
+    let _ = db.commit(writes)?
+}
+
+/// A completed run may archive its own session without authority over the parent.
+pub fn World.archive_own(w: World, mut db: pi.store.Store, session: str) -> bool needs { std.sys.Fs } fails { pi.core.Error } {
+    let row = w.place(db, session)?
+    if !live(row) || pi.text(row, "kind") != SESSION || w.role(db, agent(session), session)? < EDITOR { return false }
+    let writes = Vec.new<std.json.Value>()
+    archive(w, db, row, true, mut writes)?
+    let _ = db.commit(writes)?
+    true
+}

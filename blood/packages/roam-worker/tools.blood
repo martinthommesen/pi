@@ -18,6 +18,10 @@ priv fn groups() -> Vec<Group> {
             description: "List workspaces and things you can reach. Your role there determines what you may change. Ask people questions or request access and items. An answer arrives as a message.",
         },
         Group {
+            kind: "pi.sessions.session-tools", name: "pi__sessions__session", source: SESSION_TOOLS,
+            description: "Create a session, read or change settings, or archive your own session when asked.",
+        },
+        Group {
             kind: "pi.markdown-documents.tools", name: "pi__markdown_documents__document", source: DOCUMENT_TOOLS,
             description: "Shared Markdown documents. People can edit while you work. Prefer exact edits for small changes.",
         },
@@ -146,6 +150,7 @@ priv fn document_tool(w: pi.things.World, mut db: pi.store.Store, session: str, 
 priv fn execute(w: pi.things.World, mut db: pi.store.Store, session: str, call: pi.harness.Call)
     -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
 {
+    if call.name.starts_with(SESSION_PREFIX) { return session_tool(w, mut db, session, call)? }
     if call.name.starts_with(DOCUMENT_PREFIX) { return document_tool(w, mut db, session, call)? }
     if call.name.starts_with(WORKSPACE_TOOLS) {
         let verb = call.name[WORKSPACE_TOOLS.len..call.name.len]
@@ -169,7 +174,9 @@ priv fn dispatch(mut worker: Worker, w: pi.things.World, mut db: pi.store.Store,
 {
     for call in worker.h.calls() {
         if !worker.h.permits(call.id)? { continue }
-        let result = match try execute(w, mut db, worker.session, call) {
+        let reply = if call.name == "${SESSION_PREFIX}archive" { try archive_on_answer(mut worker, w, db, call.conversation) }
+            else { try execute(w, mut db, worker.session, call) }
+        let result = match reply {
             .Ok(value) => {
                 if call.name == "${WORKSPACE_TOOLS}open" { shown.push((worker.session.clone(), pi.text(call.args, "thing"))) }
                 output(value.encode(), value)
