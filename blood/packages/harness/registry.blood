@@ -16,6 +16,7 @@ pub struct Extension {
     tasks: Vec<Definition> = [],
     signals: Vec<pi.durable.Signal> = [],
     tools: Vec<Tool> = [],
+    namespaces: Vec<std.json.Value> = [],
     sections: Vec<Section> = [],
     hooks: Vec<Hook> = [],
     on_run_end: Option<fn(mut std.json.Value, pi.durable.Session, std.json.Value, std.json.Value)> = .None,
@@ -163,6 +164,7 @@ pub fn Registry.resolve(registry: Registry, config: std.json.Value, servers: pi.
     let sections = Vec.new<(str, std.json.Value)>()
     let agent = Agent { settings: config.clone(), sections: .Null }
     let all = Vec.new<Tool>()
+    let groups = Vec.new<std.json.Value>()
     for name in extension_names(registry, selected) {
         for e in registry.extensions {
             if e.name != name { continue }
@@ -171,6 +173,7 @@ pub fn Registry.resolve(registry: Registry, config: std.json.Value, servers: pi.
                 sections.push((section.key.clone(), .Str(text)))
             }
             all.append_cloned(e.tools)
+            groups.append_cloned(e.namespaces)
             agent.hooks.append_cloned(e.hooks)
             break
         }
@@ -195,6 +198,12 @@ pub fn Registry.resolve(registry: Registry, config: std.json.Value, servers: pi.
         if t.nested { agent.nested.push(t.definition.clone()) }
         if t.model && !t.deferred { available.push(name.clone()) }
         agent.tools.push(t)
+    }
+    for group in groups {
+        let prefix = "${pi.text(group, "name")}__"
+        for tool in agent.nested {
+            if pi.text(tool, "name").starts_with(prefix) { agent.namespaces.push(group.clone()); break }
+        }
     }
     // Hide instructions for servers outside the conversation's allowlist.
     if mcp {

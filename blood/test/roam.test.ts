@@ -427,8 +427,13 @@ it(
 			res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
 			res.write(event({ role: "assistant" }));
 			if (requests.length === 1) {
-				const code =
-					'const file=await tools.read({path:"sample.txt"});text(file);store("answer", 6*7);text(await tools.pi__things__workspace__ask({question:"Which branch?",choices:["alpha","beta"]}));return load("answer")';
+				const code = `const file=await tools.read({path:"sample.txt"});
+text(file);store("answer", 6*7);
+text(await api("pi__markdown_documents__document"));
+const {document}=await tools.pi__markdown_documents__document__make({name:"Review",markdown:"First"});
+await tools.pi__markdown_documents__document__edit({document,edits:[{old:"First",new:"Edited by agent"}]});
+text(await tools.pi__markdown_documents__document__read({document}));
+text(await tools.pi__things__workspace__ask({question:"Which branch?",choices:["alpha","beta"]}));return load("answer")`;
 				res.write(
 					event({
 						tool_calls: [
@@ -524,6 +529,19 @@ it(
 				const result = requests[1]?.messages.find((m) => m.role === "tool");
 				assert.match(JSON.stringify(result), /unique-local-file/);
 				assert.match(JSON.stringify(result), /42/);
+				assert.match(JSON.stringify(result), /pi__markdown_documents__document__read/);
+				assert.match(JSON.stringify(result), /Edited by agent/);
+				const docs = await client.get(ThingsList, { workspace, from: "here", kind: DocumentKind.name }, context, {
+					follow: "all",
+				});
+				const doc = withTicks(
+					await client.get(DocumentKind.contract, { workspace, thing: docs.list.value.rows[0]!.thing }, context),
+					"read",
+				);
+				assert.ok(doc);
+				assert.deepEqual(await doc.readText({}, context), { markdown: "Edited by agent" });
+				doc.release();
+				docs.release();
 				assert.match(JSON.stringify(result), /open/);
 				const inbox = await client.get(RequestInbox, {}, context, { follow: "all" });
 				const question = (await inbox.actionablePage({ limit: 2 }, context)).rows[0]!;

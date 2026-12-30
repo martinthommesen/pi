@@ -2,35 +2,65 @@
 namespace pi.worker
 
 priv const WORKSPACE_TOOLS: str = "pi__things__workspace__"
+priv const DOCUMENT_PREFIX: str = "pi__markdown_documents__document__"
+
+priv struct Group {
+    kind: str,
+    name: str,
+    source: str,
+    description: str,
+}
+
+priv fn groups() -> Vec<Group> {
+    [
+        Group {
+            kind: "pi.harness.places", name: "pi__things__workspace", source: REQUEST_TOOLS,
+            description: "Ask people questions, request access or items and check earlier requests. An answer arrives as a message.",
+        },
+        Group {
+            kind: "pi.markdown-documents.tools", name: "pi__markdown_documents__document", source: DOCUMENT_TOOLS,
+            description: "Shared Markdown documents. People can edit while you work. Prefer exact edits for small changes.",
+        },
+    ]
+}
 
 priv fn catalog(source: str) -> Vec<std.json.Value> fails { pi.core.Error } {
     let .Ok(rows) = try std.json.Value.parse(source) else { fail invalid("Invalid tool table") }
     pi.items(rows).to_vec()
 }
 
-priv fn add_tools(mut tools: Vec<str>, w: pi.things.World, db: pi.store.Store, session: str, requested: std.json.Value, kind: str, source: str)
+priv fn add_tools(mut tools: Vec<str>, w: pi.things.World, db: pi.store.Store, session: str, requested: std.json.Value, group: Group)
     fails { pi.core.Error }
 {
-    let config = enabled(w, db, session, kind)?
+    let config = enabled(w, db, session, group.kind)?
     if config.is_null() || !pi.flag(config, "enabled", true) { return }
     let off = pi.string_list(pi.field(config, "disabled"))
     let allow = pi.string_list(requested)
-    for row in catalog(source)? {
+    if requested.is_array() && !allow.contains(group.name) { return }
+    for row in catalog(group.source)? {
         let name = pi.text(row, "name")
         let words = name.split("__")
         if words.is_empty() || off.contains(words[words.len() - 1]) { continue }
-        if !requested.is_array() || allow.contains(name) { tools.push(name) }
+        tools.push(name)
     }
 }
 
 priv fn extension() -> pi.harness.Extension fails { pi.core.Error } {
     let tools = Vec.new<pi.harness.Tool>()
-    for row in catalog(REQUEST_TOOLS)? {
-        let name = pi.text(row, "name")
-        let def = pi.tools.definition(name, pi.text(row, "description"), pi.field(row, "parameters"))
-        tools.push(pi.harness.Tool { definition: def, hosted: true, safe: true, output_schema: pi.field(row, "structuredOutputSchema") })
+    let namespaces = Vec.new<std.json.Value>()
+    for group in groups() {
+        namespaces.push(pi.obj([
+            ("name", .Str(group.name.clone())), ("description", .Str(group.description.clone())), ("instructions", .Str(group.description.clone())),
+        ]))
+        for row in catalog(group.source)? {
+            let name = pi.text(row, "name")
+            let def = pi.tools.definition(name, pi.text(row, "description"), pi.field(row, "parameters"))
+            let safe = pi.text(row, "replay") == "safe" || name == "${WORKSPACE_TOOLS}ask" || name == "${WORKSPACE_TOOLS}request" ||
+                name == "${WORKSPACE_TOOLS}ask_elevation" || name == "${WORKSPACE_TOOLS}withdraw"
+            tools.push(pi.harness.Tool { definition: def, hosted: true, safe, model: false, output_schema: pi.field(row, "structuredOutputSchema") })
+        }
     }
-    pi.harness.Extension { name: "roam", tools }
+    pi.harness.Extension { name: "roam", tools, namespaces }
 }
 
 priv fn tool_context(name: str, p: std.json.Value, params: std.json.Value) -> pi.host.Context {
@@ -86,6 +116,41 @@ priv fn request_tool(w: pi.things.World, mut db: pi.store.Store, session: str, c
     w.invoke(mut db, write, "raise", ask)?
 }
 
+priv fn document_tool(w: pi.things.World, mut db: pi.store.Store, session: str, call: pi.harness.Call)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    let verb = call.name[DOCUMENT_PREFIX.len..call.name.len]
+    let args = call.args
+    let p = pi.things.agent(session)
+    if verb == "make" {
+        let data = pi.without(args, ["workspace", "name"])
+        let request = pi.obj([("kind", .Str(pi.things.MARKDOWN.clone())), ("name", pi.field(args, "name")), ("input", data)])
+        let made = w.make(mut db, p, pi.text(args, "workspace", session), request, false)?
+        return one("document", pi.text(made, "thing"))
+    }
+    let id = pi.text(args, "document")
+    let home = w.home(db, id)?
+    if home.is_empty() { fail denied() }
+    let params = pi.obj([("thing", .Str(id)), ("workspace", .Str(home))])
+    let ctx = tool_context(pi.things.MARKDOWN, p, params)
+    let method = match verb {
+        "write" => "writeText"
+        "read" => "readText"
+        "edit" => "edit"
+        _ => fail invalid("Unknown document tool")
+    }
+    let result = w.invoke(mut db, ctx, method, pi.without(args, ["document"]))?
+    if verb == "read" { result } else { pi.obj([]) }
+}
+
+priv fn execute(w: pi.things.World, mut db: pi.store.Store, session: str, call: pi.harness.Call)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    if call.name.starts_with(DOCUMENT_PREFIX) { return document_tool(w, mut db, session, call)? }
+    if call.name.starts_with(WORKSPACE_TOOLS) { return request_tool(w, mut db, session, call)? }
+    fail invalid("Unknown session tool")
+}
+
 priv fn output(text: str, data: std.json.Value = .Null) -> pi.harness.ToolResult {
     let value = pi.obj([("content", pi.array([pi.ai.text_block(text)]))])
     if !data.is_null() { value = pi.extend(value, [("structuredContent", data.clone())]) }
@@ -97,7 +162,7 @@ priv fn dispatch(mut worker: Worker, w: pi.things.World, mut db: pi.store.Store)
 {
     for call in worker.h.calls() {
         if !worker.h.permits(call.id)? { continue }
-        let result = match try request_tool(w, mut db, worker.session, call) {
+        let result = match try execute(w, mut db, worker.session, call) {
             .Ok(value) => output(value.encode(), value)
             .Err(why) => output(why.message)
         }

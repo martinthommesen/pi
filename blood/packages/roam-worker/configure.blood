@@ -22,10 +22,11 @@ priv fn toolbox(w: pi.things.World, db: pi.store.Store, session: str, requested:
         }
     }
     let mode = enabled(w, db, session, "pi.harness.codemode")?
-    if !mode.is_null() && pi.flag(mode, "enabled") && (!requested.is_array() || allow.contains("codemode")) {
-        tools.push("codemode")
+    if !mode.is_null() && pi.flag(mode, "enabled") {
+        let before = tools.len()
+        for group in groups() { add_tools(mut tools, w, db, session, requested, group)? }
+        if !requested.is_array() || allow.contains("codemode") || tools.len() > before { tools.push("codemode") }
     }
-    add_tools(mut tools, w, db, session, requested, "pi.harness.places", REQUEST_TOOLS)?
     pi.strings(tools)
 }
 
@@ -62,7 +63,19 @@ priv fn configuration(w: pi.things.World, db: pi.store.Store, session: str, id: 
     let choice = w.agents.desired(db, id, c)?
     let place = location(w, db, session, pi.field(choice, "location"))?
     let tools = toolbox(w, db, session, pi.field(choice, "tools"), !place.is_null())?
-    let config = pi.obj([("tools", tools), ("instructions", .Str(prompt(w, db, session)?))])
+    let instructions = prompt(w, db, session)?
+    let names = pi.string_list(tools)
+    if names.contains("codemode") {
+        for group in groups() {
+            for name in names {
+                if name.starts_with("${group.name}__") {
+                    instructions.push("\n${group.description} In PsychoScript call api(\"${group.name}\") for the available tools.")
+                    break
+                }
+            }
+        }
+    }
+    let config = pi.obj([("tools", tools), ("instructions", .Str(instructions))])
     if !place.is_null() { config = pi.extend(move config, [("cwd", pi.field(place, "folder"))]) }
     let model = pi.field(choice, "model")
     let provider = pi.text(model, "provider")
