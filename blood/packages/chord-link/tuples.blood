@@ -1,0 +1,264 @@
+// The readable tuples are for inspecting and testing the same link protocol.
+namespace pi.link
+
+/// Read one complete text message, including its optional trailing segment bytes.
+pub fn read_text(bytes: [u8], trusted: bool = false) -> Message fails { pi.core.Error } {
+    let end = std.bytes.find_byte(bytes, 0, bytes.len, 10)
+    let root = json(bytes[0..end])?
+    let start = if end == bytes.len { end } else { end + 1 }
+    let rest = bytes[start..bytes.len]
+    let result = if (root.at(0) ?? .Null).as_str() == .Some("@") {
+        arity(root, 3, 3)?
+        let fields = pi.items(root)
+        let m = from_fields(fields[2], rest)?
+        m.origin = positive(fields[1])?
+        m
+    } else { from_fields(root, rest)? }
+    if !trusted { check(result)? }
+    result
+}
+
+priv fn from_fields(value: std.json.Value, rest: [u8]) -> Message fails { pi.core.Error } {
+    arity(value, 1, 14)?
+    let f = pi.items(value)
+    let tag = string(f[0])?
+    if tag != "c" && tag != "r" && rest.len != 0 { fail protocol("Payload required for segments") }
+    let trace: std.json.Value = .Null
+    let body: Body = match tag {
+        "h" => {
+            arity(value, 3, 4)?
+            .Hello(Hello { protocol: index(f[1])?, incarnation: uuid_text(f[2])?, calls: if f.len == 4 { positive(f[3])? } else { 0 } })
+        }
+        "H" => {
+            arity(value, 7, 14)?
+            if f.len > 11 { trace = f[11].clone() }
+            .Hold(read_hold(value)?)
+        }
+        "R" => { arity(value, 2, 2)?; .Release(index(f[1])?) }
+        "x" => { arity(value, 2, 2)?; .Abort(index(f[1])?) }
+        "l" => { arity(value, 2, 2)?; .Loading(index(f[1])?) }
+        "F" => {
+            arity(value, 4, 4)?
+            .Follow { hold: index(f[1])?, follows: FollowSet { members: indexes(f[2])?, n: index(f[3])? } }
+        }
+        "c" => {
+            arity(value, 4, 8)?
+            if f.len > 6 { trace = f[6].clone() }
+            if f.len == 8 && f[7].as_bool() != .Some(true) { fail protocol("Invalid old flag") }
+            .Call(Call { call: index(f[1])?, hold: index(f[2])?, method: index(f[3])?, args: read_payload(value, 4, rest)?, old: f.len == 8 })
+        }
+        "r" => {
+            arity(value, 2, 4)?
+            .Result { call: index(f[1])?, value: read_payload(value, 2, rest)? }
+        }
+        "e" => { arity(value, 3, 3)?; .Error { call: index(f[1])?, error: f[2].clone() } }
+        "g" => { arity(value, 3, 3)?; .Gone { hold: index(f[1])?, error: f[2].clone() } }
+        "b" => { arity(value, 2, 2)?; .Bound(read_bound(f[1])?) }
+        "s" => { arity(value, 2, 2)?; .State(read_state(f[1])?) }
+        "f" => {
+            arity(value, 4, 5)?
+            let cause: Cause = match string(f[2])? {
+                "b" => .Broken
+                "w" => .Waiting
+                "t" => .Transient
+                "d" => .Denied
+                _ => fail protocol("Invalid failure cause")
+            }
+            let retry_in: Option<u64> = if f.len == 5 { Option.Some(index(f[4])?) } else { .None }
+            .Failed(Failure { hold: index(f[1])?, cause, error: f[3].clone(), retry_in })
+        }
+        "T" => { arity(value, 3, 3)?; .Retry { hold: index(f[1])?, hops: index(f[2])? } }
+        "a" => { arity(value, 1, 2)?; .Ack(if f.len == 2 { positive(f[1])? } else { 0 }) }
+        "C" => { arity(value, 1, 1)?; .Closed }
+        "p" => { arity(value, 1, 1)?; .Ping }
+        "P" => { arity(value, 1, 1)?; .Pong }
+        "V" => { arity(value, 2, 2)?; .Revoke(f[1].clone()) }
+        "A" => { arity(value, 3, 3)?; .Principal { holds: indexes(f[1])?, principal: f[2].clone() } }
+        "E" => {
+            arity(value, 2, 2)?
+            list(f[1])?
+            let out = Vec.new<Event>()
+            for item in pi.items(f[1]) {
+                arity(item, 4, 4)?
+                let e = pi.items(item)
+                out.push(Event { hold: index(e[0])?, member: index(e[1])?, at: index(e[2])?, value: read_tagged(e[3])? })
+            }
+            .Event(out)
+        }
+        _ => fail protocol("Unknown text message kind")
+    }
+    Message { body, trace }
+}
+
+priv fn read_hold(value: std.json.Value) -> Hold fails { pi.core.Error } {
+    let f = pi.items(value)
+    arity(f[6], 2, 2)?
+    let addr = pi.items(f[6])
+    let h = Hold {
+        hold: index(f[1])?, name: string(f[2])?, version: index(f[3])?, fingerprint: lower_hex(f[4], 16)?,
+        params: read_tagged(f[5])?, address: Address { kind: string(addr[0])?, params: addr[1].clone() },
+    }
+    if f.len > 7 { h.principal = f[7].clone() }
+    if f.len > 8 && !f[8].is_null() { h.incarnation = uuid_text(f[8])? }
+    if f.len > 9 && !f[9].is_null() {
+        list(f[9])?
+        let ids = Vec.new<str>()
+        for item in pi.items(f[9]) { ids.push(uuid_text(item)?) }
+        h.chain = .Some(ids)
+    }
+    if f.len > 10 && !f[10].is_null() { h.limit = .Some(index(f[10])?) }
+    if f.len > 12 && !f[12].is_null() {
+        arity(f[12], 2, 2)?
+        let pair = pi.items(f[12])
+        h.follows = .Some(FollowSet { members: indexes(pair[0])?, n: index(pair[1])? })
+    }
+    if f.len > 13 && !f[13].is_null() {
+        if f[13].as_bool() != .Some(true) { fail protocol("Invalid rebind flag") }
+        h.rebind = true
+    }
+    h
+}
+
+priv fn read_payload(value: std.json.Value, offset: u64, rest: [u8]) -> Payload fails { pi.core.Error } {
+    let f = pi.items(value)
+    let data = Payload {}
+    let fixed = f.len > 6
+    if f.len > offset && !(fixed && f[offset].is_null()) { data.part = .Some(read_tagged(f[offset])?) }
+    let pos = 0u64
+    if f.len > offset + 1 && !(fixed && f[offset + 1].is_null()) {
+        if data.part.is_none() { fail protocol("Segments without a part") }
+        let blobs = Vec.new<Vec<u8>>()
+        for size in indexes(f[offset + 1])? {
+            if size > rest.len - pos { fail protocol("Truncated segment") }
+            blobs.push(std.slice.to_vec(rest[pos..pos + size]))
+            pos += size
+        }
+        data.segments = .Some(blobs)
+    }
+    if pos != rest.len { fail protocol("Segment lengths do not match the frame") }
+    data
+}
+
+priv fn read_tagged(value: std.json.Value) -> Part fails { pi.core.Error } {
+    arity(value, 2, 2)?
+    let pair = pi.items(value)
+    match index(pair[0])? {
+        0 => part(pair[1], false)
+        1 => {
+            let encoded = string(pair[1])?
+            let .Ok(bytes) = try std.enc.base64_decode_vec(encoded, .Standard) else { fail protocol("Invalid base64 part") }
+            Part { bytes, deflated: true }
+        }
+        _ => fail protocol("Unknown part codec")
+    }
+}
+
+priv fn read_bound(entries: std.json.Value) -> Vec<Bound> fails { pi.core.Error } {
+    list(entries)?
+    let result = Vec.new<Bound>()
+    for entry in pi.items(entries) {
+        arity(entry, 3, 5)?
+        let f = pi.items(entry)
+        let h = Bound { hold: index(f[0])?, granted: indexes(f[1])?, members: read_members(f[2])? }
+        if f.len > 3 { h.failed = read_failed(f[3])? }
+        if f.len > 4 { h.follows = .Some(index(f[4])?) }
+        result.push(h)
+    }
+    result
+}
+
+priv fn read_state(entries: std.json.Value) -> Vec<State> fails { pi.core.Error } {
+    list(entries)?
+    let result = Vec.new<State>()
+    for entry in pi.items(entries) {
+        arity(entry, 2, 5)?
+        let f = pi.items(entry)
+        let h = State { hold: index(f[0])?, members: read_members(f[1])? }
+        if f.len > 2 { h.failed = read_failed(f[2])? }
+        if f.len > 3 { h.retired = indexes(f[3])? }
+        if f.len > 4 {
+            list(f[4])?
+            for pair in pi.items(f[4]) {
+                arity(pair, 2, 2)?
+                let fields = pi.items(pair)
+                h.fresh.push(Fresh { member: index(fields[0])?, n: index(fields[1])? })
+            }
+        }
+        result.push(h)
+    }
+    result
+}
+
+priv fn read_members(entries: std.json.Value) -> Vec<Member> fails { pi.core.Error } {
+    list(entries)?
+    let result = Vec.new<Member>()
+    for pair in pi.items(entries) {
+        arity(pair, 2, 2)?
+        let f = pi.items(pair)
+        result.push(Member { member: index(f[0])?, value: read_tagged(f[1])? })
+    }
+    result
+}
+
+priv fn read_failed(entries: std.json.Value) -> Vec<FailedMember> fails { pi.core.Error } {
+    list(entries)?
+    let result = Vec.new<FailedMember>()
+    for pair in pi.items(entries) {
+        arity(pair, 2, 2)?
+        let f = pi.items(pair)
+        result.push(FailedMember { member: index(f[0])?, error: f[1].clone() })
+    }
+    result
+}
+
+priv fn list(value: std.json.Value) fails { pi.core.Error } {
+    if !value.is_array() { fail protocol("Expected a list") }
+}
+
+priv fn arity(value: std.json.Value, min: u64, max: u64) fails { pi.core.Error } {
+    let n = pi.items(value).len
+    if n < min || n > max { fail protocol("Wrong number of tuple fields") }
+}
+
+priv fn string(value: std.json.Value) -> str fails { pi.core.Error } {
+    let .Some(s) = value.as_str() else { fail protocol("Expected a string") }
+    s
+}
+
+priv fn lower_hex(value: std.json.Value, digits: u64) -> str fails { pi.core.Error } {
+    let s = string(value)?
+    if s.len != digits { fail protocol("Wrong number of hexadecimal digits") }
+    for i in 0..s.len {
+        let b = s.byte(i)
+        if !std.text.is_ascii_digit(b) && (b < 97 || b > 102) { fail protocol("Invalid lowercase hex digit") }
+    }
+    s
+}
+
+priv fn uuid_text(value: std.json.Value) -> str fails { pi.core.Error } {
+    let s = string(value)?
+    if s.len != 36 || s.byte(8) != 45 || s.byte(13) != 45 || s.byte(18) != 45 || s.byte(23) != 45 {
+        fail protocol("Invalid incarnation")
+    }
+    let _ = lower_hex(.Str(s.replace("-", "")), 32)?
+    s
+}
+
+priv fn index(value: std.json.Value) -> u64 fails { pi.core.Error } {
+    let .Some(n) = value.as_u64() else { fail protocol("Expected an unsigned integer") }
+    if n > MAX_INDEX { fail protocol("Index outside the safe integer range") }
+    n
+}
+
+priv fn positive(value: std.json.Value) -> u64 fails { pi.core.Error } {
+    let n = index(value)?
+    if n == 0 { fail protocol("Expected a positive integer") }
+    n
+}
+
+priv fn indexes(values: std.json.Value) -> Vec<u64> fails { pi.core.Error } {
+    list(values)?
+    let out = Vec.new<u64>()
+    for v in pi.items(values) { out.push(index(v)?) }
+    out
+}

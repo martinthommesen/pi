@@ -43,6 +43,7 @@ def main():
     build("pi.stored.main", "pi-store")
     build("pi.durabled.main", "pi-durable")
     build("pi.eval.main", "pi-evals")
+    build("pi.chord_cli.main", "pi-chord")
     with tempfile.TemporaryDirectory() as folder:
         version = subprocess.check_output([pi, "--version"], text=True, cwd=folder, timeout=10)
         if version.strip() != "1.12.0":

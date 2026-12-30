@@ -1,0 +1,6 @@
+Package {
+    name: "pi.link"
+    deps: [
+        Dep { name: "pi.core" }
+    ]
+}

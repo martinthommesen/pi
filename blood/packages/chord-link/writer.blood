@@ -1,0 +1,169 @@
+// One binary frame, without an outer length. Byte 0 contains the kind and its three flags.
+namespace pi.link
+
+priv struct Writer { data: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+/// Encode a message using the binary codec.
+pub fn binary(m: Message) -> Vec<u8> fails { pi.core.Error } {
+    let w = Writer {}
+    let kind = tag(m.body)
+    if m.origin != 0 { kind |= 128 }
+    if !m.trace.is_null() { kind |= 64 }
+    w.data.push_byte(kind)
+    if m.origin != 0 { w.n(m.origin) }
+    if !m.trace.is_null() { w.str_value(m.trace.encode()) }
+    match m.body {
+        .Hello(h) => { w.n(h.protocol); w.hex(h.incarnation, 16)?; w.n(h.calls) }
+        .Hold(h) => w.hold(h)?
+        .Release(id) | .Loading(id) | .Abort(id) => w.n(id)
+        .Call(c) => {
+            w.n(c.call)
+            w.n(c.hold)
+            w.n(c.method)
+            w.payload(c.args)
+        }
+        .Bound(holds) => {
+            w.n(holds.len())
+            for h in holds {
+                w.n(h.hold)
+                w.indexes(h.granted)
+                w.members(h.members)
+                w.n(h.failed.len() * 2 + bit(h.follows.is_some(), 1))
+                w.failures(h.failed)
+                if h.follows is .Some(n) { w.n(n) }
+            }
+        }
+        .State(holds) => {
+            w.n(holds.len())
+            for h in holds {
+                w.n(h.hold)
+                w.members(h.members)
+                w.n(h.failed.len() * 4 + bit(!h.retired.is_empty(), 1) + bit(!h.fresh.is_empty(), 2))
+                w.failures(h.failed)
+                if !h.retired.is_empty() { w.indexes(h.retired) }
+                if !h.fresh.is_empty() {
+                    w.n(h.fresh.len())
+                    for f in h.fresh { w.n(f.member); w.n(f.n) }
+                }
+            }
+        }
+        .Failed(f) => {
+            w.n(f.hold)
+            w.data.push_byte(match f.cause { .Transient => 0, .Broken => 1, .Waiting => 2, .Denied => 3 })
+            w.str_value(f.error.encode())
+            if f.retry_in is .Some(delay) { w.n(delay + 1) } else { w.n(0) }
+        }
+        .Result { call, value } => { w.n(call); w.payload(value) }
+        .Error { call, error } => { w.n(call); w.str_value(error.encode()) }
+        .Gone { hold, error } => { w.n(hold); w.str_value(error.encode()) }
+        .Retry { hold, hops } => { w.n(hold); w.n(hops) }
+        .Ack(events) => { if events > 0 { w.n(events) } }
+        .Closed | .Ping | .Pong => ()
+        .Revoke(value) => w.str_value(value.encode())
+        .Event(events) => {
+            w.n(events.len())
+            for e in events { w.n(e.hold); w.n(e.member); w.n(e.at); w.part(e.value) }
+        }
+        .Follow { hold, follows } => { w.n(hold); w.indexes(follows.members); w.n(follows.n) }
+        .Principal { holds, principal } => { w.indexes(holds); w.str_value(principal.encode()) }
+    }
+    w.data.into_vec()
+}
+
+priv fn tag(body: Body) -> u8 {
+    match body {
+        .Hello(_) => 0
+        .Hold(_) => 1
+        .Release(_) => 2
+        .Call(c) => if c.old { 35 } else { 3 }
+        .Abort(_) => 4
+        .Bound(_) => 5
+        .State(_) => 6
+        .Failed(_) => 7
+        .Result { .. } => 8
+        .Error { .. } => 9
+        .Gone { .. } => 10
+        .Retry { .. } => 11
+        .Loading(_) => 12
+        .Ack(n) => if n == 0 { 13 } else { 45 }
+        .Closed => 14
+        .Ping => 15
+        .Pong => 16
+        .Revoke(_) => 17
+        .Event(_) => 18
+        .Follow { .. } => 19
+        .Principal { .. } => 20
+    }
+}
+
+priv fn bit(yes: bool, value: u64) -> u64 { if yes { value } else { 0 } }
+
+priv fn Writer.hold(mut w: Writer, h: Hold) fails { pi.core.Error } {
+    w.n(h.hold)
+    w.str_value(h.name)
+    w.n(h.version)
+    w.hex(h.fingerprint, 8)?
+    w.part(h.params)
+    w.str_value(h.address.kind)
+    w.str_value(h.address.params.encode())
+    let flags = bit(!h.principal.is_null(), 1) + bit(!h.incarnation.is_empty(), 2) + bit(h.chain.is_some(), 4)
+    flags += bit(h.limit.is_some(), 8) + bit(h.follows.is_some(), 16) + bit(h.rebind, 32)
+    w.data.push_byte(flags.to_u8())
+    if !h.principal.is_null() { w.str_value(h.principal.encode()) }
+    if !h.incarnation.is_empty() { w.hex(h.incarnation, 16)? }
+    if h.chain is .Some(ids) {
+        w.n(ids.len())
+        for id in ids { w.hex(id, 16)? }
+    }
+    if h.limit is .Some(limit) { w.n(limit) }
+    if h.follows is .Some(f) { w.indexes(f.members); w.n(f.n) }
+}
+
+priv fn Writer.hex(mut w: Writer, text: str, length: u64) fails { pi.core.Error } {
+    let s = if length == 16 { text.replace("-", "") } else { text.clone() }
+    if s.len != length * 2 || (try w.data.push_hex_decoded(s)).is_err() { fail protocol("Invalid hexadecimal field") }
+}
+
+priv fn Writer.n(mut w: Writer, value: u64) {
+    let n = value
+    while n >= 128 {
+        w.data.push_byte((128 + n % 128).to_u8())
+        n /= 128
+    }
+    w.data.push_byte(n.to_u8())
+}
+
+priv fn Writer.str_value(mut w: Writer, value: str) {
+    w.n(value.len)
+    w.data.push_str(value)
+}
+
+priv fn Writer.indexes(mut w: Writer, numbers: Vec<u64>) {
+    w.n(numbers.len())
+    for index in numbers { w.n(index) }
+}
+
+priv fn Writer.part(mut w: Writer, p: Part) {
+    w.n(p.bytes.len() * 2 + bit(p.deflated, 1))
+    w.data.push_bytes(p.bytes.view_of())
+}
+
+priv fn Writer.payload(mut w: Writer, p: Payload) {
+    let .Some(value) = p.part else { w.n(0); return }
+    w.n(1 + bit(p.segments.is_some(), 2))
+    w.part(value)
+    if p.segments is .Some(segments) {
+        w.n(segments.len())
+        for bytes in segments { w.n(bytes.len()) }
+        for bytes in segments { w.data.push_bytes(bytes.view_of()) }
+    }
+}
+
+priv fn Writer.members(mut w: Writer, values: Vec<Member>) {
+    w.n(values.len())
+    for item in values { w.n(item.member); w.part(item.value) }
+}
+
+priv fn Writer.failures(mut w: Writer, values: Vec<FailedMember>) {
+    for item in values { w.n(item.member); w.str_value(item.error.encode()) }
+}

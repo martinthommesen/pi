@@ -1,0 +1,78 @@
+// Parts stay opaque through relays. Only the endpoint interpreting the value pays for opening it.
+namespace pi.link
+
+@derive(Copy)
+pub struct Limits {
+    part: u64 = 16777216,
+    decoded: u64 = 67108864,
+}
+
+pub struct Part {
+    bytes: Vec<u8>,
+    deflated: bool = false,
+}
+
+pub struct Payload {
+    part: Option<Part> = .None,
+    segments: Option<Vec<Vec<u8>>> = .None,
+}
+
+/// Compress JSON above 16 KiB at its origin only when the result is smaller.
+pub fn part(value: std.json.Value, compress: bool = true) -> Part {
+    let json = value.encode()
+    if compress && json.len > 16384 {
+        let encoded = std.compress.deflate.deflate_level(json, 1)
+        if encoded.len() < json.len { return Part { bytes: encoded, deflated: true } }
+    }
+    let bytes: [u8] = json
+    Part { bytes: std.slice.to_vec(bytes) }
+}
+
+/// Wrap a JSON value as a method argument or return value.
+pub fn payload(value: std.json.Value, compress: bool = true) -> Payload {
+    Payload { part: .Some(part(value, compress)) }
+}
+
+/// Reject both kinds of size violation before parsing. Inflation stops at the decoded bound.
+pub fn Part.open(p: Part, limits: Limits = Limits {}) -> std.json.Value fails { pi.core.Error } {
+    if p.bytes.len() > limits.part { fail oversized("wire", limits.part) }
+    if !p.deflated {
+        if p.bytes.len() > limits.decoded { fail oversized("decoded", limits.decoded) }
+        return json(p.bytes.view_of())?
+    }
+    match try std.compress.deflate.inflate_raw(p.bytes.view_of(), limits.decoded) {
+        .Ok(bytes) => json(bytes.view_of())?
+        .Err(.OutputTooLarge) => fail oversized("decoded", limits.decoded)
+        .Err(_) => fail protocol("Invalid raw DEFLATE data")
+    }
+}
+
+/// Keep segment references in the JSON tree and the corresponding bytes in the payload.
+pub fn Payload.open(p: Payload, limits: Limits = Limits {}) -> std.json.Value fails { pi.core.Error } {
+    let .Some(data) = p.part else { return .Null }
+    let value = data.open(limits)?
+    if p.segments is .Some(blobs) { references(value, blobs.len())? }
+    value
+}
+
+priv fn oversized(unit: str, limit: u64) -> pi.core.Error {
+    pi.core.Error { code: "too_large", message: "Part exceeds $unit limit of $limit bytes" }
+}
+
+priv fn json(bytes: [u8]) -> std.json.Value fails { pi.core.Error } {
+    let .Ok(value) = try std.json.Value.parse_bytes(bytes) else { fail protocol("Invalid UTF-8 JSON") }
+    value
+}
+
+priv fn references(value: std.json.Value, count: u64) fails { pi.core.Error } {
+    if pi.has(value, "$$bytes") {
+        if pi.keys(value).len != 1 || pi.count(value, "$$bytes", count) >= count {
+            fail protocol("Malformed byte segment reference")
+        }
+        return
+    }
+    for item in pi.items(value) { references(item, count)? }
+    for name in pi.keys(value) {
+        if value.get_view(name) is .Some(item) { references(item, count)? }
+    }
+}

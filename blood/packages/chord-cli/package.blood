@@ -1,0 +1,9 @@
+Package {
+    name: "pi.chord_cli"
+    entry: "pi.chord_cli.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "pi.core" }
+        Dep { name: "pi.link" }
+    ]
+}

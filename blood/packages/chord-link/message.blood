@@ -1,0 +1,133 @@
+// Chord protocol 6. A relay can route the envelope without opening a single value.
+namespace pi.link
+
+pub const VERSION: u64 = 6
+pub const MAX_INDEX: u64 = 9007199254740991
+
+pub struct Message {
+    body: Body,
+    origin: u64 = 0,
+    trace: std.json.Value = .Null,
+}
+
+pub enum Body {
+    Hello { hello: Hello },
+    Hold { request: Hold },
+    Release { hold: u64 },
+    Call { request: Call },
+    Abort { call: u64 },
+    Bound { holds: Vec<Bound> },
+    State { holds: Vec<State> },
+    Failed { failure: Failure },
+    Result { call: u64, value: Payload },
+    Error { call: u64, error: std.json.Value },
+    Gone { hold: u64, error: std.json.Value },
+    Retry { hold: u64, hops: u64 },
+    Loading { hold: u64 },
+    Ack { events: u64 },
+    Closed,
+    Ping,
+    Pong,
+    Revoke { revocation: std.json.Value },
+    Event { events: Vec<Event> },
+    Follow { hold: u64, follows: FollowSet },
+    Principal { holds: Vec<u64>, principal: std.json.Value },
+}
+
+pub struct Hello {
+    protocol: u64 = VERSION,
+    incarnation: str,
+    calls: u64 = 0,
+}
+
+pub struct Address {
+    kind: str,
+    params: std.json.Value,
+}
+
+pub struct Hold {
+    hold: u64,
+    name: str,
+    version: u64,
+    fingerprint: str,
+    params: Part,
+    address: Address,
+    principal: std.json.Value = .Null,
+    incarnation: str = "",
+    chain: Option<Vec<str>> = .None,
+    limit: Option<u64> = .None,
+    follows: Option<FollowSet> = .None,
+    rebind: bool = false,
+}
+
+pub struct FollowSet {
+    members: Vec<u64> = [],
+    n: u64 = 0,
+}
+
+pub struct Call {
+    call: u64,
+    hold: u64,
+    method: u64,
+    args: Payload = Payload {},
+    old: bool = false,
+}
+
+pub struct Member {
+    member: u64,
+    value: Part,
+}
+
+pub struct FailedMember {
+    member: u64,
+    error: std.json.Value,
+}
+
+pub struct Bound {
+    hold: u64,
+    granted: Vec<u64> = [],
+    members: Vec<Member> = [],
+    failed: Vec<FailedMember> = [],
+    follows: Option<u64> = .None,
+}
+
+@derive(Copy)
+pub struct Fresh {
+    member: u64,
+    n: u64,
+}
+
+pub struct State {
+    hold: u64,
+    members: Vec<Member> = [],
+    failed: Vec<FailedMember> = [],
+    retired: Vec<u64> = [],
+    fresh: Vec<Fresh> = [],
+}
+
+pub struct Event {
+    hold: u64,
+    member: u64,
+    at: u64,
+    value: Part,
+}
+
+@derive(Copy)
+pub enum Cause { Transient, Broken, Waiting, Denied }
+
+pub struct Failure {
+    hold: u64,
+    cause: Cause,
+    error: std.json.Value,
+    retry_in: Option<u64> = .None,
+}
+
+/// Assign a downstream origin or use the link's own origin (zero).
+pub fn message(move body: Body, origin: u64 = 0) -> Message { Message { body, origin } }
+
+/// Keep stack traces and local causes out of the application error envelope.
+pub fn plugin(code: str, detail: str) -> std.json.Value {
+    pi.obj([("kind", .Str("plugin")), ("code", .Str(code.clone())), ("message", .Str(detail.clone()))])
+}
+
+priv fn protocol(reason: str) -> pi.core.Error { pi.core.Error { code: "protocol_error", message: reason.clone() } }

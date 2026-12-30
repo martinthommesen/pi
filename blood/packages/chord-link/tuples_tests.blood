@@ -1,0 +1,15 @@
+namespace pi.link
+
+test "the text wire checks tuple arity, envelope data, trace carriers and segment lengths" {
+    for frame in [
+        "null", "{}", "[]", r#"["R"]"#, r#"["p",0]"#, r#"["@",1,["@",2,["C"]]]"#,
+        r#"["@",3,["P"]]"#, r#"["C"]"#, r#"["a",0]"#, r#"["T",1,0]"#, r#"["T",2,17]"#, r#"["x",-1]"#,
+        r#"["R",9007199254740992]"#, r#"["A",[1],{}]"#, r#"["r",3,[2,1]]"#, r#"["r",3,[1,"*"]]"#,
+        r#"["r",2,[0,42],[1]]"#, "[\"r\",2,[0,0]]\nx", "[\"P\"]\nx", r#"["b",[[0,[],[[0]]]]]"#,
+        r#"["c",0,0,0,null,null,{"bad key":"x"}]"#, r#"["c",0,0,0,null,null,{"key":"\n"}]"#,
+        r#"["c",2,0,0,null,null,{"key":42}]"#, r#"["c",2,0,0,null,null,null,false]"#, r#"["h",6,"01234567"]"#,
+        r#"["e",0,{"kind":"plugin","code":"x","message":"error","stack":"private"}]"#,
+    ] { assert (try read_text(frame)).is_err() }
+    let notice = message(.Error { call: 9, error: plugin("busy", "later") })
+    assert binary(read_text(text(notice)?.view_of())?)? == binary(notice)?
+}

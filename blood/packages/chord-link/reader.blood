@@ -1,0 +1,229 @@
+// Decode one complete frame. Every count is bounded by the remaining bytes before iteration.
+namespace pi.link
+
+priv struct Reader {
+    data: Vec<u8>,
+    pos: u64 = 0,
+}
+
+/// Decode Chord's binary envelope. The caller decides whether this is a trusted process link.
+pub fn read_binary(move bytes: Vec<u8>, trusted: bool = false) -> Message fails { pi.core.Error } {
+    let r = Reader { data: bytes }
+    let flags = r.byte()?
+    let code = flags & 63
+    let origin = if flags & 128 != 0 { r.positive()? } else { 0u64 }
+    let trace = if flags & 64 != 0 { r.json_value()? } else { std.json.Value.Null }
+    if flags & 64 != 0 && trace.is_null() { fail protocol("Invalid trace carrier") }
+    let body: Body = match code {
+        0 => .Hello(Hello { protocol: r.n()?, incarnation: r.uuid()?, calls: r.n()? })
+        1 => .Hold(r.hold()?)
+        2 => .Release(r.n()?)
+        3 | 35 => .Call(Call { call: r.n()?, hold: r.n()?, method: r.n()?, args: r.payload()?, old: code == 35 })
+        4 => .Abort(r.n()?)
+        5 => .Bound(r.bound()?)
+        6 => .State(r.state()?)
+        7 => .Failed(r.failure()?)
+        8 => .Result { call: r.n()?, value: r.payload()? }
+        9 => .Error { call: r.n()?, error: r.json_value()? }
+        10 => .Gone { hold: r.n()?, error: r.json_value()? }
+        11 => .Retry { hold: r.n()?, hops: r.n()? }
+        12 => .Loading(r.n()?)
+        13 => .Ack(0)
+        45 => .Ack(r.positive()?)
+        14 => .Closed
+        15 => .Ping
+        16 => .Pong
+        17 => .Revoke(r.json_value()?)
+        18 => {
+            let entries = Vec.new<Event>()
+            let count = r.count()?
+            for _ in 0..count { entries.push(Event { hold: r.n()?, member: r.n()?, at: r.n()?, value: r.part()? }) }
+            .Event(entries)
+        }
+        19 => .Follow { hold: r.n()?, follows: r.follows()? }
+        20 => .Principal { holds: r.indexes()?, principal: r.json_value()? }
+        _ => fail protocol("Unknown binary message kind")
+    }
+    if r.pos != r.data.len() { fail protocol("Trailing bytes in Chord frame") }
+    let value = Message { body, origin, trace }
+    if !trusted { check(value)? }
+    value
+}
+
+priv fn Reader.hold(mut r: Reader) -> Hold fails { pi.core.Error } {
+    let request = Hold {
+        hold: r.n()?, name: r.text()?, version: r.n()?, fingerprint: r.hex(8)?, params: r.part()?,
+        address: Address { kind: r.text()?, params: r.json_value()? },
+    }
+    let flags = r.byte()?
+    if flags > 63 { fail protocol("Unknown hold flags") }
+    if flags & 1 != 0 {
+        request.principal = r.json_value()?
+        if request.principal.is_null() { fail protocol("Missing hold principal") }
+    }
+    if flags & 2 != 0 { request.incarnation = r.uuid()? }
+    if flags & 4 != 0 {
+        let chain = Vec.new<str>()
+        let count = r.count()?
+        for _ in 0..count { chain.push(r.uuid()?) }
+        request.chain = .Some(chain)
+    }
+    if flags & 8 != 0 { request.limit = .Some(r.n()?) }
+    if flags & 16 != 0 { request.follows = .Some(r.follows()?) }
+    request.rebind = flags & 32 != 0
+    request
+}
+
+priv fn Reader.bound(mut r: Reader) -> Vec<Bound> fails { pi.core.Error } {
+    let holds = Vec.new<Bound>()
+    let count = r.count()?
+    for _ in 0..count {
+        let h = Bound { hold: r.n()?, granted: r.indexes()?, members: r.members()? }
+        let flags = r.n()?
+        h.failed = r.failures(flags / 2)?
+        if flags & 1 != 0 { h.follows = .Some(r.n()?) }
+        holds.push(h)
+    }
+    holds
+}
+
+priv fn Reader.state(mut r: Reader) -> Vec<State> fails { pi.core.Error } {
+    let holds = Vec.new<State>()
+    let count = r.count()?
+    for _ in 0..count {
+        let h = State { hold: r.n()?, members: r.members()? }
+        let flags = r.n()?
+        h.failed = r.failures(flags / 4)?
+        if flags & 1 != 0 { h.retired = r.indexes()? }
+        if flags & 2 != 0 {
+            let fresh = r.count()?
+            for _ in 0..fresh { h.fresh.push(Fresh { member: r.n()?, n: r.n()? }) }
+        }
+        holds.push(h)
+    }
+    holds
+}
+
+priv fn Reader.members(mut r: Reader) -> Vec<Member> fails { pi.core.Error } {
+    let out = Vec.new<Member>()
+    let count = r.count()?
+    for _ in 0..count { out.push(Member { member: r.n()?, value: r.part()? }) }
+    out
+}
+
+priv fn Reader.failures(mut r: Reader, count: u64) -> Vec<FailedMember> fails { pi.core.Error } {
+    if count > r.data.len() - r.pos { fail protocol("Invalid failure count") }
+    let out = Vec.new<FailedMember>()
+    for _ in 0..count { out.push(FailedMember { member: r.n()?, error: r.json_value()? }) }
+    out
+}
+
+priv fn Reader.failure(mut r: Reader) -> Failure fails { pi.core.Error } {
+    let hold = r.n()?
+    let cause: Cause = match r.byte()? {
+        0 => .Transient
+        1 => .Broken
+        2 => .Waiting
+        3 => .Denied
+        _ => fail protocol("Unknown failure cause")
+    }
+    let error = r.json_value()?
+    let delay = r.n()?
+    Failure { hold, error, cause, retry_in: if delay == 0 { .None } else { .Some(delay - 1) } }
+}
+
+priv fn Reader.byte(mut r: Reader) -> u8 fails { pi.core.Error } {
+    if r.pos == r.data.len() { fail protocol("Truncated Chord frame") }
+    r.pos += 1
+    r.data[r.pos - 1]
+}
+
+priv fn Reader.n(mut r: Reader) -> u64 fails { pi.core.Error } {
+    let n = 0u64
+    let scale = 1u64
+    for _ in 0..8 {
+        let b = r.byte()?.to_u64()
+        n += (b & 127) * scale
+        if n > MAX_INDEX { break }
+        if b < 128 { return n }
+        scale *= 128
+    }
+    fail protocol("Varint outside the safe integer range")
+}
+
+priv fn Reader.positive(mut r: Reader) -> u64 fails { pi.core.Error } {
+    let n = r.n()?
+    if n == 0 { fail protocol("Expected a positive integer") }
+    n
+}
+
+priv fn Reader.count(mut r: Reader) -> u64 fails { pi.core.Error } {
+    let n = r.n()?
+    if n > r.data.len() - r.pos { fail protocol("Length exceeds remaining frame") }
+    n
+}
+
+priv fn Reader.take(mut r: Reader, n: u64) -> u64 fails { pi.core.Error } {
+    if n > r.data.len() - r.pos { fail protocol("Truncated Chord field") }
+    let start = r.pos
+    r.pos += n
+    start
+}
+
+priv fn Reader.text(mut r: Reader) -> str fails { pi.core.Error } {
+    let n = r.count()?
+    let start = r.take(n)?
+    let .Ok(s) = try std.text.from_utf8_slice(r.data.view_range(start, r.pos)) else { fail protocol("Invalid UTF-8") }
+    s
+}
+
+priv fn Reader.json_value(mut r: Reader) -> std.json.Value fails { pi.core.Error } {
+    let n = r.count()?
+    let start = r.take(n)?
+    json(r.data.view_range(start, r.pos))?
+}
+
+priv fn Reader.hex(mut r: Reader, n: u64) -> str fails { pi.core.Error } {
+    let start = r.take(n)?
+    std.enc.hex_str(r.data.view_range(start, r.pos))
+}
+
+priv fn Reader.uuid(mut r: Reader) -> str fails { pi.core.Error } {
+    let s = r.hex(16)?
+    "${s[0..8]}-${s[8..12]}-${s[12..16]}-${s[16..20]}-${s[20..32]}"
+}
+
+priv fn Reader.raw(mut r: Reader, n: u64) -> Vec<u8> fails { pi.core.Error } {
+    let start = r.take(n)?
+    std.slice.to_vec(r.data.view_range(start, r.pos))
+}
+
+priv fn Reader.part(mut r: Reader) -> Part fails { pi.core.Error } {
+    let n = r.n()?
+    Part { bytes: r.raw(n / 2)?, deflated: n % 2 == 1 }
+}
+
+priv fn Reader.payload(mut r: Reader) -> Payload fails { pi.core.Error } {
+    let flags = r.n()?
+    if flags == 0 { return Payload {} }
+    if flags != 1 && flags != 3 { fail protocol("Unknown payload flags") }
+    let data = Payload { part: .Some(r.part()?) }
+    if flags == 3 {
+        let sizes = r.indexes()?
+        let segments = Vec.new<Vec<u8>>()
+        for size in sizes { segments.push(r.raw(size)?) }
+        data.segments = .Some(segments)
+    }
+    data
+}
+
+priv fn Reader.indexes(mut r: Reader) -> Vec<u64> fails { pi.core.Error } {
+    let out = Vec.new<u64>()
+    let count = r.count()?
+    for _ in 0..count { out.push(r.n()?) }
+    out
+}
+
+priv fn Reader.follows(mut r: Reader) -> FollowSet fails { pi.core.Error } {
+    FollowSet { members: r.indexes()?, n: r.n()? }
+}

@@ -1,0 +1,54 @@
+namespace pi.link
+
+priv const LEFT: str = "01234567-89ab-7cde-8012-3456789abcde"
+priv const RIGHT: str = "01234567-89ab-7cde-8012-3456789abcdf"
+
+test "a greeting precedes queued messages and each fence waits for its own pong" {
+    for codec in [Codec.Binary, Codec.Text] {
+        let a = start(LEFT, 0, Options { codec, trusted: true })?
+        let b = start(RIGHT, 0, Options { codec, calls: 3 })?
+        a.send(message(.Release(9)))?
+        let first = a.take()
+        assert first.len() == 1 && b.receive(first[0].clone(), 1)?.is_none()
+        assert b.status is .Open(peer) && peer.calls == 0 && peer.incarnation == LEFT
+        assert a.receive(b.take()[0].clone(), 1)?.is_none()
+        assert a.status is .Open(remote) && remote.calls == 3 && remote.incarnation == RIGHT
+        let .Some(m) = b.receive(a.take()[0].clone(), 2)? else { assert false; return }
+        assert m.body is .Release(n) && n == 9
+        a.tick(15001)?
+        a.tick(16000)?
+        let ticket = a.fence()?
+        let pings = a.take()
+        assert pings.len() == 2 && ticket == 2
+        for ping in pings { assert b.receive(ping.clone(), 16001)?.is_none() }
+        let pongs = b.take()
+        assert pongs.len() == 2
+        assert a.receive(pongs[0].clone(), 16002)?.is_none() && !a.passed(ticket)
+        assert a.receive(pongs[1].clone(), 16003)?.is_none() && a.passed(ticket)
+        assert a.counts.sent == b.counts.received && a.counts.checks == 0 && b.counts.checks == 4
+        a.tick(100000, 83000)?
+        assert a.take().len() == 1
+        a.tick(115000)?
+        assert a.status is .Closed(.Heartbeat) && !a.passed(ticket)
+        a.close()
+        assert a.status is .Closed(.Heartbeat)
+    }
+}
+
+test "an invalid first frame, incompatible version or second hello ends the link before delivery" {
+    for frame in [r#"["x",2]"#, r#"["h",5,"01234567-89ab-7cde-8012-3456789abcde"]"#, ""] {
+        let c = start(LEFT, 0, Options { codec: .Text })?
+        let bytes: [u8] = frame
+        c.send(message(.Release(0)))?
+        assert (try c.receive(std.slice.to_vec(bytes), 1)).is_err()
+        assert c.status is .Closed(.Protocol) && c.take().is_empty()
+        assert c.receive([], 2)?.is_none()
+    }
+    let c = start(LEFT, 0)?
+    let greeting = c.take()[0].clone()
+    assert c.receive(greeting.clone(), 1)?.is_none()
+    assert (try c.receive(move greeting, 2)).is_err() && c.status is .Closed(.Protocol)
+    let d = start(RIGHT, 0)?
+    d.tick(30000)?
+    assert d.status is .Closed(.Heartbeat)
+}

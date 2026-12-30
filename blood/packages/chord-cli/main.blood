@@ -1,0 +1,23 @@
+// Inspect a complete Chord frame without launching a host.
+namespace pi.chord_cli
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    provide { std.os.Libc } {
+        try { run(std.os.args())? } catch {
+            pi.core.Error { message, .. } => { std.sys.Stdio.eprintln("pi-chord: ${pi.visible(message)}"); 1u8 }
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln(kind.message()); 1u8 }
+        }
+    }
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { pi.core.Error, std.sys.IoError } {
+    if args.len() != 1 || (args[0] != "decode" && args[0] != "encode") {
+        std.sys.Stdio.write_out("Usage: pi-chord decode | encode\nRead one Chord frame from stdin. Decode binary to text or encode text to binary, preserving byte segments.\n")?
+        return if args.is_empty() || args[0] == "--help" { 0 } else { 1 }
+    }
+    let bytes = std.sys.Stdio.read_all_bytes(67108864)?
+    let output = if args[0] == "encode" { pi.link.binary(pi.link.read_text(bytes.view_of())?)? }
+        else { pi.link.text(pi.link.read_binary(bytes.into_vec())?)? }
+    std.sys.Stdio.write_out(output.view_of())?
+    0
+}

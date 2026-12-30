@@ -1,0 +1,58 @@
+// The codecs establish the scalar types. Peers outside the trust boundary also satisfy Chord's envelope schema.
+namespace pi.link
+
+priv fn check(m: Message) fails { pi.core.Error } {
+    if !m.trace.is_null() {
+        match m.body {
+            .Hold(_) | .Call(_) => carrier(m.trace)?
+            _ => fail protocol("Unexpected trace carrier")
+        }
+    }
+    match m.body {
+        .Hello(_) | .Ping | .Pong | .Revoke(_) => {
+            if m.origin != 0 { fail protocol("Unexpected origin") }
+        }
+        .Closed => { if m.origin == 0 { fail protocol("Missing closed origin") } }
+        .Hold(h) => {
+            if h.version == 0 || std.text.char_count(h.name) > 256 || std.text.char_count(h.address.kind) > 256 {
+                fail protocol("Invalid type, host kind or version")
+            }
+            if !h.principal.is_null() { principal(h.principal)? }
+            if h.chain is .Some(ids) && ids.len() > 32 { fail protocol("Activation chain too long") }
+        }
+        .Principal { principal: actor, .. } => principal(actor)?
+        .Retry { hops, .. } => { if hops == 0 || hops > 16 { fail protocol("Invalid retry hop count") } }
+        .Error { error, .. } | .Gone { error, .. } => wire_error(error)?
+        .Failed(f) => wire_error(f.error)?
+        .Bound(holds) => { for h in holds { for f in h.failed { wire_error(f.error)? } } }
+        .State(holds) => { for h in holds { for f in h.failed { wire_error(f.error)? } } }
+        _ => ()
+    }
+}
+
+priv fn principal(value: std.json.Value) fails { pi.core.Error } {
+    if pi.field(value, "kind").as_str().is_none() { fail protocol("Invalid principal") }
+}
+
+priv fn wire_error(value: std.json.Value) fails { pi.core.Error } {
+    let size = pi.keys(value).len
+    if pi.text(value, "kind") == "chord" && size == 2 && pi.has(value, "error") { return }
+    if pi.text(value, "kind") == "plugin" && pi.field(value, "code").as_str().is_some() &&
+        pi.field(value, "message").as_str().is_some() && (size == 3 || (size == 4 && pi.has(value, "details"))) { return }
+    fail protocol("Malformed wire error")
+}
+
+priv fn carrier(trace: std.json.Value) fails { pi.core.Error } {
+    if !trace.is_object() || pi.keys(trace).len > 8 { fail protocol("Invalid trace carrier") }
+    for key in pi.keys(trace) {
+        if key.is_empty() || !printable(key, 33) { fail protocol("Invalid trace key") }
+        let .Some(value) = pi.field(trace, key).as_str() else { fail protocol("Invalid trace value") }
+        if !printable(value, 32) { fail protocol("Invalid trace value") }
+    }
+}
+
+priv fn printable(s: str, first: u8) -> bool {
+    if s.len > 256 { return false }
+    for i in 0..s.len { if s.byte(i) < first || s.byte(i) > 126 { return false } }
+    true
+}

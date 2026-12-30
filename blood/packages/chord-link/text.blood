@@ -1,0 +1,150 @@
+// Chord's debugging codec. Segments follow the UTF-8 tuple, separated by a single LF.
+namespace pi.link
+
+/// Encode one readable message, including the raw segments of a marked payload.
+pub fn text(m: Message) -> Vec<u8> fails { pi.core.Error } {
+    let value = tuple(m)?
+    if m.origin > 0 { value = pi.array([.Str("@"), pi.number(m.origin), value]) }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(value.encode())
+    match m.body {
+        .Call(c) => append_segments(mut bytes, c.args)
+        .Result { value: p, .. } => append_segments(mut bytes, p)
+        _ => ()
+    }
+    bytes.into_vec()
+}
+
+priv fn append_segments(mut bytes: std.bytes.Bytes, p: Payload) {
+    if p.segments is .Some(segments) {
+        bytes.push_byte(10)
+        for segment in segments { bytes.push_bytes(segment.view_of()) }
+    }
+}
+
+priv fn tuple(m: Message) -> std.json.Value fails { pi.core.Error } {
+    match m.body {
+        .Hello(h) => {
+            let fields: Vec<std.json.Value> = [.Str("h"), pi.number(h.protocol), .Str(h.incarnation.clone())]
+            if h.calls != 0 { fields.push(pi.number(h.calls)) }
+            pi.array(move fields)
+        }
+        .Hold(h) => hold_tuple(h, m.trace)?
+        .Follow { hold, follows } => pi.array([.Str("F"), pi.number(hold), numbers(follows.members), pi.number(follows.n)])
+        .Release(id) => pi.array([.Str("R"), pi.number(id)])
+        .Call(c) => {
+            let fields: Vec<std.json.Value> = [.Str("c"), pi.number(c.call), pi.number(c.hold), pi.number(c.method)]
+            let trace = !m.trace.is_null() || c.old
+            payload_fields(mut fields, c.args, trace)?
+            if trace { fields.push(m.trace.clone()) }
+            if c.old { fields.push(.Bool(true)) }
+            pi.array(move fields)
+        }
+        .Abort(id) => pi.array([.Str("x"), pi.number(id)])
+        .Bound(holds) => {
+            let entries = Vec.new<std.json.Value>()
+            for h in holds {
+                let fields: Vec<std.json.Value> = [pi.number(h.hold), numbers(h.granted), member_pairs(h.members)?]
+                let n = h.follows ?? 0u64
+                if !h.failed.is_empty() || n > 0 { fields.push(failed_pairs(h.failed)) }
+                if n > 0 { fields.push(pi.number(n)) }
+                entries.push(pi.array(move fields))
+            }
+            pi.array([.Str("b"), pi.array(move entries)])
+        }
+        .State(holds) => {
+            let entries = Vec.new<std.json.Value>()
+            for h in holds {
+                let fields: Vec<std.json.Value> = [pi.number(h.hold), member_pairs(h.members)?]
+                let lists = !h.retired.is_empty() || !h.fresh.is_empty()
+                if !h.failed.is_empty() || lists { fields.push(failed_pairs(h.failed)) }
+                if lists { fields.push(numbers(h.retired)) }
+                if !h.fresh.is_empty() {
+                    let fresh = Vec.new<std.json.Value>()
+                    for f in h.fresh { fresh.push(pi.array([pi.number(f.member), pi.number(f.n)])) }
+                    fields.push(pi.array(move fresh))
+                }
+                entries.push(pi.array(move fields))
+            }
+            pi.array([.Str("s"), pi.array(move entries)])
+        }
+        .Failed(f) => {
+            let letter = match f.cause { .Transient => "t", .Broken => "b", .Waiting => "w", .Denied => "d" }
+            let fields: Vec<std.json.Value> = [.Str("f"), pi.number(f.hold), .Str(letter), f.error.clone()]
+            if f.retry_in is .Some(delay) { fields.push(pi.number(delay)) }
+            pi.array(move fields)
+        }
+        .Result { call, value } => {
+            let fields: Vec<std.json.Value> = [.Str("r"), pi.number(call)]
+            payload_fields(mut fields, value, false)?
+            pi.array(move fields)
+        }
+        .Error { call, error } => pi.array([.Str("e"), pi.number(call), error.clone()])
+        .Gone { hold, error } => pi.array([.Str("g"), pi.number(hold), error.clone()])
+        .Retry { hold, hops } => pi.array([.Str("T"), pi.number(hold), pi.number(hops)])
+        .Loading(hold) => pi.array([.Str("l"), pi.number(hold)])
+        .Ack(n) => if n == 0 { pi.array([.Str("a")]) } else { pi.array([.Str("a"), pi.number(n)]) }
+        .Closed => pi.array([.Str("C")])
+        .Ping => pi.array([.Str("p")])
+        .Pong => pi.array([.Str("P")])
+        .Revoke(value) => pi.array([.Str("V"), value.clone()])
+        .Principal { holds, principal } => pi.array([.Str("A"), numbers(holds), principal.clone()])
+        .Event(events) => {
+            let entries = Vec.new<std.json.Value>()
+            for e in events { entries.push(pi.array([pi.number(e.hold), pi.number(e.member), pi.number(e.at), tagged(e.value)?])) }
+            pi.array([.Str("E"), pi.array(move entries)])
+        }
+    }
+}
+
+priv fn hold_tuple(h: Hold, trace: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    let fields: Vec<std.json.Value> = [
+        .Str("H"), pi.number(h.hold), .Str(h.name.clone()), pi.number(h.version), .Str(h.fingerprint.clone()),
+        tagged(h.params)?, pi.array([.Str(h.address.kind.clone()), h.address.params.clone()]),
+    ]
+    let options: Vec<std.json.Value> = [
+        h.principal.clone(), if h.incarnation.is_empty() { .Null } else { .Str(h.incarnation.clone()) },
+        if h.chain is .Some(ids) { pi.strings(ids) } else { .Null },
+        if h.limit is .Some(n) { pi.number(n) } else { .Null },
+        trace.clone(),
+        if h.follows is .Some(f) { pi.array([numbers(f.members), pi.number(f.n)]) } else { .Null },
+        if h.rebind { .Bool(true) } else { .Null },
+    ]
+    let n = options.len()
+    while n > 0 && options[n - 1].is_null() { n -= 1 }
+    for i in 0..n { fields.push(options[i].clone()) }
+    pi.array(move fields)
+}
+
+priv fn numbers(values: Vec<u64>) -> std.json.Value {
+    let out = Vec.new<std.json.Value>()
+    for n in values { out.push(pi.number(n)) }
+    pi.array(move out)
+}
+
+priv fn tagged(p: Part) -> std.json.Value fails { pi.core.Error } {
+    if p.deflated { return pi.array([pi.number(1), .Str(std.enc.base64_str(p.bytes.view_of(), .Standard))]) }
+    pi.array([pi.number(0), json(p.bytes.view_of())?])
+}
+
+priv fn payload_fields(mut out: Vec<std.json.Value>, p: Payload, fixed: bool) fails { pi.core.Error } {
+    if p.part is .Some(data) { out.push(tagged(data)?) }
+    else if fixed { out.push(.Null) }
+    if p.segments is .Some(segments) {
+        let lens = Vec.new<std.json.Value>()
+        for segment in segments { lens.push(pi.number(segment.len())) }
+        out.push(pi.array(move lens))
+    } else if fixed { out.push(.Null) }
+}
+
+priv fn member_pairs(items: Vec<Member>) -> std.json.Value fails { pi.core.Error } {
+    let out = Vec.new<std.json.Value>()
+    for item in items { out.push(pi.array([pi.number(item.member), tagged(item.value)?])) }
+    pi.array(move out)
+}
+
+priv fn failed_pairs(items: Vec<FailedMember>) -> std.json.Value {
+    let out = Vec.new<std.json.Value>()
+    for item in items { out.push(pi.array([pi.number(item.member), item.error.clone()])) }
+    pi.array(move out)
+}

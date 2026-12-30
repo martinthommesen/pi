@@ -1,0 +1,27 @@
+namespace pi.link
+
+test "size checks distinguish the wire from compressed output, and reject corrupt streams" {
+    let input = ""
+    for _ in 0..2000 { input.push("state change ") }
+    let p = part(.Str(input.clone()))
+    assert p.deflated && p.bytes.len() < 16384
+    assert p.open()?.as_str() == .Some(input.clone())
+    let .Err(wire) = try p.open(Limits { part: p.bytes.len() - 1 }) else { assert false; return }
+    assert wire.code == "too_large" && wire.message.contains("wire")
+    let .Err(decoded) = try p.open(Limits { decoded: input.len }) else { assert false; return }
+    assert decoded.code == "too_large" && decoded.message.contains("decoded")
+    assert (try (Part { bytes: [255], deflated: true }).open()).is_err()
+    assert (try (Part { bytes: [34, 255, 34] }).open()).is_err()
+}
+
+test "dollar bytes is ordinary data unless the payload carries segments" {
+    let v = std.json.Value.parse(r#"{"key":[{"$bytes":1}]}"#)?
+    let body = payload(v)
+    assert body.open()? == v
+    body.segments = .Some([[1, 2, 3]])
+    assert (try body.open()).is_err()
+    body.segments = .Some([[], [0, 254]])
+    assert body.open()? == v
+    body.part = .Some(part(std.json.Value.parse(r#"{"$bytes":0,"extra":null}"#)?))
+    assert (try body.open()).is_err()
+}

@@ -1,0 +1,135 @@
+// The transport moves whole frames. The owner feeds them one by one, finishing each dispatch before the next.
+namespace pi.link
+
+@derive(Copy)
+pub enum Codec { Binary, Text }
+
+@derive(Copy)
+pub enum Close { Local, Peer, Protocol, Heartbeat }
+
+pub enum Status { Greeting, Open { peer: Hello }, Closed { reason: Close } }
+
+@derive(Copy)
+pub struct Options {
+    codec: Codec = .Binary,
+    trusted: bool = false,
+    calls: u64 = 10000,
+    ping: u64 = 15000,
+    close: u64 = 30000,
+}
+
+@derive(Copy)
+pub struct Counts {
+    sent: u64 = 0,
+    received: u64 = 0,
+    checks: u64 = 0,
+}
+
+pub struct Channel {
+    status: Status = .Greeting,
+    counts: Counts = Counts {},
+    priv options: Options,
+    priv queued: Vec<Vec<u8>> = [],
+    priv outgoing: Vec<Vec<u8>> = [],
+    priv last: u64,
+    priv pinged: bool = false,
+    priv pings: u64 = 0,
+    priv pongs: u64 = 0,
+}
+
+/// Start a link. Only the greeting is available until the peer announces its version.
+pub fn start(incarnation: str, now: u64, options: Options = Options {}) -> Channel fails { pi.core.Error } {
+    let calls = if options.trusted { 0u64 } else { options.calls }
+    if !options.trusted && calls == 0 { fail protocol("An untrusted link needs a call window") }
+    let hello = Hello { incarnation: uuid_text(.Str(incarnation.clone()))?, calls }
+    let frame = encode(options.codec, message(.Hello(hello)))?
+    let c = Channel { options, last: now }
+    c.counts.sent = frame.len()
+    c.outgoing.push(frame)
+    c
+}
+
+/// Emit the queued frames in the order the transport must deliver them.
+pub fn Channel.take(mut c: Channel) -> Vec<Vec<u8>> { std.mem.replace(mut c.outgoing, Vec.new<Vec<u8>>()) }
+
+/// Send a message now or when the handshake completes. A closed link drops sends.
+pub fn Channel.send(mut c: Channel, m: Message) fails { pi.core.Error } {
+    if c.status is .Closed(_) { return }
+    let frame = encode(c.options.codec, m)?
+    c.counts.sent += frame.len()
+    if c.status is .Greeting { c.queued.push(frame) } else { c.outgoing.push(frame) }
+}
+
+/// Receive an entire frame. A framing or handshake failure closes the link before returning the error.
+pub fn Channel.receive(mut c: Channel, move frame: Vec<u8>, now: u64) -> Option<Message> fails { pi.core.Error } {
+    if c.status is .Closed(_) { return .None }
+    c.last = now
+    c.pinged = false
+    c.counts.received += frame.len()
+    if !c.options.trusted { c.counts.checks += 1 }
+    match try c.dispatch(move frame) {
+        .Ok(value) => value
+        .Err(e) => { c.close(.Protocol); fail e }
+    }
+}
+
+priv fn encode(codec: Codec, m: Message) -> Vec<u8> fails { pi.core.Error } {
+    match codec { .Binary => binary(m)?, .Text => text(m)? }
+}
+
+priv fn Channel.dispatch(mut c: Channel, move bytes: Vec<u8>) -> Option<Message> fails { pi.core.Error } {
+    let m = match c.options.codec {
+        .Binary => read_binary(move bytes, c.options.trusted)?
+        .Text => read_text(bytes.view_of(), c.options.trusted)?
+    }
+    if c.status is .Greeting {
+        let .Hello(peer) = m.body else { fail protocol("Expected hello as the first message") }
+        if peer.protocol != VERSION { fail protocol("Incompatible Chord protocol ${peer.protocol}, expected $VERSION") }
+        c.status = .Open(peer.clone())
+        for frame in move std.mem.replace(mut c.queued, Vec.new<Vec<u8>>()) { c.outgoing.push(frame) }
+        return .None
+    }
+    match m.body {
+        .Hello(_) => fail protocol("Unexpected second hello")
+        .Ping => c.send(message(.Pong))?
+        .Pong => { if c.pongs < c.pings { c.pongs += 1 } }
+        _ => return .Some(m)
+    }
+    .None
+}
+
+/// Return a fence ticket for the pong corresponding to this particular ping.
+pub fn Channel.fence(mut c: Channel) -> u64 fails { pi.core.Error } {
+    if c.status is .Closed(_) { fail protocol("Cannot fence a closed link") }
+    c.pings += 1
+    c.send(message(.Ping))?
+    c.pings
+}
+
+/// A fence cannot complete once the link closes.
+pub fn Channel.passed(c: Channel, ticket: u64) -> bool {
+    c.status is .Open(_) && ticket > 0 && ticket <= c.pongs
+}
+
+/// A suspended process may have unread messages. Ping it on resume and allow it time to answer.
+pub fn Channel.tick(mut c: Channel, now: u64, paused: u64 = 0) fails { pi.core.Error } {
+    if c.status is .Closed(_) { return }
+    let silent = now - pi.min(c.last, now)
+    if paused > 0 {
+        silent = pi.max(silent - pi.min(paused, silent), c.options.ping)
+        c.last = now - pi.min(now, silent)
+    }
+    if silent >= c.options.close { c.close(.Heartbeat) }
+    else if silent >= c.options.ping && !c.pinged && c.status is .Open(_) {
+        c.pinged = true
+        let _ = c.fence()?
+    }
+}
+
+/// Drop unsent frames on the first close and preserve its cause.
+pub fn Channel.close(mut c: Channel, reason: Close = .Local) {
+    if c.status is .Closed(_) { return }
+    c.status = .Closed(reason)
+    c.queued = []
+    c.outgoing = []
+}
