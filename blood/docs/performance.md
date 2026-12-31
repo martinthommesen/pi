@@ -199,10 +199,10 @@ locally. The native implementation still differs from the original in some areas
 
 ## CI command
 
-The existing workflow builds the Blood executables in `scripts/check.py` and sets up Node 22 for
-the reference compatibility tests. The original Roam server requires Node 26.15.1 or newer, so the
-benchmark job should select that Node version and build the reference bundle and Roam release
-after the Blood build. From the repository root (after the Blood toolchain and `bin/` are ready):
+The [Blood workflow](../../.github/workflows/blood.yml) builds the native executables with
+`scripts/check.py` and selects Node 26.15.1 for the reference compatibility tests. The paired
+benchmarks also need the reference bundle and Roam release. To run them separately, start at the
+repository root after the Blood toolchain and `blood/bin/` are ready:
 
 ```sh
 npm ci --ignore-scripts
@@ -214,6 +214,4 @@ python3 blood/scripts/bench_smoke_test.py --real
 python3 blood/scripts/benchmarks.py --runs 3 --warmup 1 --json perf.json
 ```
 
-For a workflow that keeps Node 22 for the rest of the job, add a separate `actions/setup-node`
-step with `node-version: "26.15.1"` before the reference build and benchmark steps; `pi-env` and
-the ConPTY files on Windows come from `scripts/check.py` as usual.
+On Windows, `scripts/check.py` supplies `pi-env` and the ConPTY files.
