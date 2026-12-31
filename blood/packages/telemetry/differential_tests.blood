@@ -17,6 +17,11 @@ priv fn fixture_attrs(op: std.json.Value) -> std.json.Value {
     if attrs.is_null() { pi.obj([]) } else { attrs.clone() }
 }
 
+priv fn roundtrip_json(value: std.json.Value) -> std.json.Value {
+    let .Ok(parsed) = try std.json.Value.parse(value.encode()) else { return .Null }
+    parsed
+}
+
 priv fn apply_op(
     mut r: Recorder, mut contexts: Map<str, Context>, op: std.json.Value, mut results: Vec<std.json.Value>,
 ) needs { std.sys.Clock } {
@@ -52,7 +57,13 @@ priv fn apply_op(
         },
         "extract" => {
             let source = contexts.get_cloned(pi.text(op, "source")) ?? .Root
-            let ctx = r.extract(source.inject())
+            let carrier = source.inject()
+            if !carrier.is_null() { carrier = roundtrip_json(carrier) }
+            let ctx = r.extract(carrier)
+            contexts.insert(pi.text(op, "as"), ctx)
+        }
+        "extractRaw" => {
+            let ctx = r.extract(pi.field(op, "carrier"))
             contexts.insert(pi.text(op, "as"), ctx)
         }
         "extractSpan" => {
@@ -61,6 +72,7 @@ priv fn apply_op(
             if carrier.is_object() {
                 carrier = pi.extend(move carrier, [("pi-memory-span", .Str(pi.text(op, "span")))])
             }
+            if !carrier.is_null() { carrier = roundtrip_json(carrier) }
             let ctx = r.extract(carrier)
             contexts.insert(pi.text(op, "as"), ctx)
         }
@@ -197,19 +209,28 @@ priv fn schema_output(fixture: std.json.Value, clock: ClockAnchor) -> std.json.V
             },
             "extract" => {
                 let source = contexts.get_cloned(pi.text(op, "source")) ?? .Root
-                let ctx = r.extract(source.inject())
+                let carrier = source.inject()
+                if !carrier.is_null() { carrier = roundtrip_json(carrier) }
+                let ctx = r.extract(carrier)
                 contexts.insert(pi.text(op, "as"), ctx)
             },
             _ => {}
         }
     }
+    let metric_rows = Vec.new<std.json.Value>()
     for op in pi.items(pi.field(section, "metrics")) {
         let ctx: Context = if pi.has(op, "context") {
             contexts.get_cloned(pi.text(op, "context")) ?? .Root
         } else { .Root }
         schema.measure(mut r, pi.text(op, "name"), pi.real(op, "value"), fixture_attrs(op), ctx)?
+        let rows = r.find_metrics(MetricQuery { name: pi.text(op, "name") })
+        metric_rows.push(pi.array(move rows))
     }
-    pi.obj([("spans", pi.array(r.get_spans())), ("metrics", pi.array(r.get_metrics()))])
+    pi.obj([
+        ("spans", pi.array(r.get_spans())), ("metrics", pi.array(r.get_metrics())),
+        ("traces", r.find_traces(Query { limit: 1000 })?.wire()),
+        ("metricQueries", pi.array(move metric_rows)),
+    ])
 }
 
 test "differential fixtures against the reference client" {
@@ -229,6 +250,7 @@ test "differential fixtures against the reference client" {
         let shared = ClockAnchor {}
         let contexts = Map.new<str, Context>()
         let results = Vec.new<std.json.Value>()
+        let schema = pi.obj([])
         provide { std.sys.Clock.Test } {
             std.sys.Clock.Test.reset()
             std.sys.Clock.Test.set_step(std.time.Duration { ns: 0 })
@@ -251,13 +273,20 @@ test "differential fixtures against the reference client" {
                     }
                 }
             }
+            schema = schema_output(fixture, shared)?
         }
         let trace_ids = pi.field(fixture, "traceIds")
         let stored = Vec.new<StoredSpan>()
-        for span in pi.items(pi.field(fixture, "renderSpans")) { stored.push(StoredSpan.read(span)?) }
+        let stored_roundtrip = Vec.new<std.json.Value>()
+        let raw_render = Vec.new<std.json.Value>()
+        for span in pi.items(pi.field(fixture, "renderSpans")) {
+            let parsed = StoredSpan.read(span)?
+            stored_roundtrip.push(parsed.wire())
+            stored.push(parsed)
+            raw_render.push(span.clone())
+        }
         let ordered_value = std.json.Value.parse(pi.text(fixture, "orderedRenderJson"))?
         let ordered = StoredSpan.read(ordered_value)?
-        let schema = schema_output(fixture, shared)?
         let output = pi.obj([
             ("recorders", pi.obj([
                 ("origin", recorder_output(origin, fixture, pi.string_list(pi.field(trace_ids, "origin")))?),
@@ -266,6 +295,8 @@ test "differential fixtures against the reference client" {
             ])),
             ("results", pi.array(move results)),
             ("storedRender", .Str(render_stored_trace(stored))),
+            ("wireRender", .Str(render_wire_trace(raw_render)?)),
+            ("storedRoundTrip", pi.array(move stored_roundtrip)),
             ("orderedRender", .Str(render_stored_trace([ordered]))),
             ("schema", schema),
         ])

@@ -1,6 +1,6 @@
 // Compare the native telemetry recorder, metrics, store queries and renderer with Pi's reference package.
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -29,8 +29,7 @@ import {
 import { renderTrace } from "../../packages/telemetry/src/render.ts";
 
 const bloodDir = resolve(import.meta.dirname, "..");
-const pinned = join(homedir(), ".blood", "bin", process.platform === "win32" ? "blood.exe" : "blood");
-const blood = process.env.BLOOD_BIN ?? (existsSync(pinned) ? pinned : process.platform === "win32" ? "blood.exe" : "blood");
+const executable = process.platform === "win32" ? "blood.exe" : "blood";
 const folders: string[] = [];
 
 afterEach(() => {
@@ -63,6 +62,7 @@ interface FixtureOperation {
 	context?: string;
 	typed?: boolean;
 	message?: string;
+	carrier?: unknown;
 }
 
 interface FixtureQuery {
@@ -154,6 +154,15 @@ function fixture(): Fixture {
 		status: { status: "ok" as const },
 	};
 	const hostile = "\u001b]0;PWNED\u0007\u001b[2J";
+	const numericFuzz: Record<string, number> = {};
+	let numericSeed = 0x12345678;
+	for (let index = 0; index < 16; index++) {
+		numericSeed = (Math.imul(numericSeed, 1664525) + 1013904223) >>> 0;
+		const mantissa = 1 + (numericSeed % 1024) / 1024;
+		const exponent = (numericSeed % 1000) - 500;
+		const value = mantissa * 2 ** exponent;
+		if (Number.isFinite(value) && value !== 0) numericFuzz[`f${index}`] = value;
+	}
 	const renderSpans: StoredSpan[] = [
 		{
 			...base,
@@ -226,9 +235,51 @@ function fixture(): Fixture {
 				rounded: 0.1 + 0.2,
 				max: 1.7976931348623157e308,
 				tiny: 5e-324,
+				negSmall: -1e-7,
+				negHuge: -1e21,
+				ten: 10,
+				tenth: 0.1,
+				tinyAbove: 1.0000000000000002e-6,
+				nearOne: 0.9999999999999999,
+				exact: 9007199254740991,
+				list: [1e-7, 1e21, -1e-7, -0, 1e-6, 1e16, 0.1 + 0.2],
+				...numericFuzz,
 			},
 			events: [{ name: "precision", timeMs: 1.234e-6, attributes: { value: 1e-5 } }],
 		},
+		{
+			...base,
+			id: "rounding",
+			name: "rounding",
+			startedMs: 7000,
+			endedMs: 6999.9995,
+			attributes: { text: "line\n\t\"\\\u0000\u000b\u001f" },
+			events: [
+				{ name: "negTie", timeMs: -0.0005, attributes: {} },
+				{ name: "negOddTie", timeMs: -0.0015, attributes: {} },
+				{ name: "neg", timeMs: -0.0006, attributes: {} },
+				{ name: "posTie", timeMs: 0.0005, attributes: {} },
+			],
+		},
+		{
+			...base,
+			id: "controls",
+			name: "name\u0000\u0001\u000b\u001f\u007f\u0080\u009f",
+			startedMs: 7100,
+			endedMs: 7110,
+			attributes: {
+				"key\u0000\u0001\u000b\u001f\u007f\u0080\u009f": "value\u0000\u0001\u000b\u001f\u007f\u0080\u009f",
+				nested: {
+					"10": "ten",
+					"2": "two",
+					z: null,
+					a: [1, true, null, "s", { "1": "one", "0": "zero", y: false }],
+					empty: [],
+					blank: {},
+				},
+			},
+			status: { status: "error", error: { name: "err\u000b", message: "msg\u001f\u007f\u009b" } },
+		} as unknown as StoredSpan,
 		{
 			...base,
 			id: "hostile",
@@ -240,6 +291,12 @@ function fixture(): Fixture {
 			links: [{ traceId: hostile, spanId: `span\u009b${hostile}`, attributes: {} }],
 			status: { status: "error", error: { name: `error${hostile}`, message: `message\u007f${hostile}` } },
 		},
+		{ ...base, id: "dup-time", name: "dup-time-first", startedMs: 6100, endedMs: 6120 },
+		{ ...base, id: "dup-time", name: "dup-time-last", startedMs: 6050, endedMs: 6070 },
+		{ ...base, id: "self-parent", parentId: "self-parent", name: "self-parent", startedMs: 6200, endedMs: 6210 },
+		{ ...base, id: "cycle-a", parentId: "cycle-b", name: "cycle-a", startedMs: 6300, endedMs: 6310 },
+		{ ...base, id: "cycle-b", parentId: "cycle-a", name: "cycle-b", startedMs: 6300, endedMs: 6310 },
+		{ ...base, id: "dup-child", parentId: "dup", name: "dup-child", startedMs: 2010, endedMs: 2015 },
 	];
 	const orderedAttributes = {
 		"2": "two",
@@ -250,8 +307,14 @@ function fixture(): Fixture {
 		"4294967294": "max-index",
 		"4294967295": "out-of-range",
 		"-1": "negative",
-		nested: { "2": "n2", "1": "n1", x: "nx", "10": "n10" },
-	};
+		"0": "zero",
+		"00": "double-zero",
+		"+1": "plus-one",
+		"1.0": "decimal",
+		" 1": "spaced",
+		"": "empty",
+		nested: { "2": "n2", "1": "n1", x: "nx", "10": "n10", list: [1, null, "s"] },
+	} as unknown as SpanAttributes;
 	const orderedRenderSpan = {
 		...base,
 		id: "ordered",
@@ -262,7 +325,7 @@ function fixture(): Fixture {
 	} as unknown as StoredSpan;
 	// Scramble array indices only: both renderers must receive the same insertion order for other keys.
 	const orderedUnsorted =
-		'{"10":"ten","2":"two","a":"letter","1":"one","01":"leading","4294967294":"max-index","4294967295":"out-of-range","-1":"negative","nested":{"x":"nx","10":"n10","2":"n2","1":"n1"}}';
+		'{"10":"ten","2":"two","a":"letter","1":"one","01":"leading","4294967294":"max-index","4294967295":"out-of-range","-1":"negative","0":"zero","00":"double-zero","+1":"plus-one","1.0":"decimal"," 1":"spaced","":"empty","nested":{"x":"nx","10":"n10","2":"n2","1":"n1","list":[1,null,"s"]}}';
 	const orderedRenderJson = JSON.stringify(orderedRenderSpan).replace(
 		JSON.stringify(orderedAttributes),
 		orderedUnsorted,
@@ -437,6 +500,60 @@ function fixture(): Fixture {
 			{ op: "extractSpan", rec: "origin", as: "opaque.inf", source: "root", span: "1e309" },
 			{ op: "start", rec: "origin", as: "opaque.child.inf", name: "opaque.inf", parent: "opaque.inf", attributes: null },
 			{ op: "finish", rec: "origin", ctx: "opaque.child.inf" },
+			{
+				op: "extractRaw",
+				rec: "origin",
+				as: "raw.missing",
+				carrier: { "pi-memory-scope": "external", "pi-memory-span": "1" },
+			},
+			{ op: "inject", rec: "origin", ctx: "raw.missing" },
+			{ op: "start", rec: "origin", as: "raw.missing.child", name: "raw.missing.child", parent: "raw.missing" },
+			{ op: "finish", rec: "origin", ctx: "raw.missing.child" },
+			{
+				op: "extractRaw",
+				rec: "origin",
+				as: "raw.types",
+				carrier: { "pi-memory-scope": "external", "pi-memory-span": 1, "pi-memory-trace": "external:1" },
+			},
+			{ op: "inject", rec: "origin", ctx: "raw.types" },
+			{
+				op: "extractRaw",
+				rec: "origin",
+				as: "raw.extra",
+				carrier: {
+					"pi-memory-scope": "z-external",
+					"pi-memory-span": "7",
+					"pi-memory-trace": "z-external:7",
+					extra: "ignored",
+				},
+			},
+			{ op: "inject", rec: "origin", ctx: "raw.extra" },
+			{ op: "start", rec: "origin", as: "raw.extra.child", name: "raw.extra.child", parent: "raw.extra" },
+			{ op: "finish", rec: "origin", ctx: "raw.extra.child" },
+			{
+				op: "extractRaw",
+				rec: "origin",
+				as: "raw.empty",
+				carrier: { "pi-memory-scope": "", "pi-memory-span": "", "pi-memory-trace": "" },
+			},
+			{ op: "inject", rec: "origin", ctx: "raw.empty" },
+			{ op: "start", rec: "origin", as: "raw.empty.child", name: "raw.empty.child", parent: "raw.empty" },
+			{ op: "finish", rec: "origin", ctx: "raw.empty.child" },
+			{ op: "extractRaw", rec: "origin", as: "raw.null", carrier: null },
+			{ op: "inject", rec: "origin", ctx: "raw.null" },
+			{ op: "extractRaw", rec: "origin", as: "raw.array", carrier: [] },
+			{ op: "inject", rec: "origin", ctx: "raw.array" },
+			{
+				op: "extractRaw",
+				rec: "noop",
+				as: "noop.raw",
+				carrier: {
+					"pi-memory-scope": "external",
+					"pi-memory-span": "7",
+					"pi-memory-trace": "external:7",
+				},
+			},
+			{ op: "inject", rec: "noop", ctx: "noop.raw" },
 			{ op: "inject", rec: "origin", ctx: "root" },
 			{ op: "inject", rec: "noop", ctx: "root" },
 			{ op: "record", rec: "noop", name: "noop.work", value: 9, attributes: { x: 1 } },
@@ -525,11 +642,15 @@ function fixture(): Fixture {
 			{ startMin: 1000.25 },
 			{ startMax: 1000.25 },
 			{ cursor: "", limit: 10 },
+			{ cursor: "not-json", limit: 10 },
+			{ attributes: { overwrite: "middle", count: "1" }, limit: 10 },
 			{ errors: true, limit: 1 },
 		],
 		metricQueries: [
 			{ name: "hits", startMin: 0, startMax: 0, attributes: { method: "read", valid: true } },
 			{ name: "hits", attributes: { method: "read", valid: true } },
+			{ name: "hits", startMin: 20000, startMax: 20000 },
+			{ name: "hits", attributes: {} },
 			{ name: "duration", attributes: { method: "read" } },
 			{ name: "active" },
 			{ name: "typed.empty" },
@@ -627,6 +748,8 @@ interface ReferenceOutput {
 	recorders: Record<RecorderName, unknown>;
 	results: unknown[];
 	storedRender: string;
+	wireRender: string;
+	storedRoundTrip: StoredSpan[];
 	orderedRender: string;
 	schema: unknown;
 }
@@ -712,6 +835,14 @@ async function reference(fixtureData: Fixture, clock: { ns: number }): Promise<u
 			case "extract": {
 				const source = contexts.get(op.source ?? "");
 				const carrier = source === undefined ? undefined : recorders.origin.inject(source);
+				const wire =
+					carrier === undefined ? undefined : (JSON.parse(JSON.stringify(carrier)) as TelemetryCarrier);
+				contexts.set(op.as ?? "", recorder.propagation.extract(wire));
+				break;
+			}
+			case "extractRaw": {
+				const carrier =
+					op.carrier === null || op.carrier === undefined ? undefined : (op.carrier as TelemetryCarrier);
 				contexts.set(op.as ?? "", recorder.propagation.extract(carrier));
 				break;
 			}
@@ -721,7 +852,9 @@ async function reference(fixtureData: Fixture, clock: { ns: number }): Promise<u
 				const carrier =
 					base === undefined
 						? undefined
-						: { ...base, "pi-memory-span": op.span ?? "" };
+						: (JSON.parse(
+								JSON.stringify({ ...base, "pi-memory-span": op.span ?? "" }),
+							) as TelemetryCarrier);
 				contexts.set(op.as ?? "", recorder.propagation.extract(carrier));
 				break;
 			}
@@ -815,7 +948,9 @@ async function reference(fixtureData: Fixture, clock: { ns: number }): Promise<u
 			case "extract": {
 				const source = schemaContexts.get(op.source ?? "");
 				const carrier = source === undefined ? undefined : schemaRecorder.inject(source);
-				schemaContexts.set(op.as ?? "", schemaRecorder.propagation.extract(carrier));
+				const wire =
+					carrier === undefined ? undefined : (JSON.parse(JSON.stringify(carrier)) as TelemetryCarrier);
+				schemaContexts.set(op.as ?? "", schemaRecorder.propagation.extract(wire));
 				break;
 			}
 		}
@@ -828,10 +963,10 @@ async function reference(fixtureData: Fixture, clock: { ns: number }): Promise<u
 		}
 		if (!definition) throw new Error(`Missing schema metric ${op.name}`);
 		const options: InstrumentOptions & { boundaries?: readonly number[] } = { description: definition.description };
-		if ("unit" in definition) options.unit = definition.unit;
+		if (definition.unit !== undefined) options.unit = definition.unit;
 		const attributes = normalizeAttributes(op.attributes);
 		if (definition.kind === "histogram") {
-			if ("boundaries" in definition) options.boundaries = definition.boundaries;
+			if (definition.boundaries !== undefined) options.boundaries = definition.boundaries;
 			const context = op.context === undefined ? undefined : schemaContexts.get(op.context);
 			schemaRecorder.metrics.histogram(op.name, options).record(op.value, attributes, context);
 		} else if (definition.kind === "upDownCounter") {
@@ -892,9 +1027,15 @@ async function reference(fixtureData: Fixture, clock: { ns: number }): Promise<u
 		};
 	};
 
+	const schemaMetricQueries = [];
+	for (const op of fixtureData.schema.metrics) {
+		schemaMetricQueries.push(await schemaRecorder.findMetrics({ name: op.name }));
+	}
 	const schemaOutput = {
 		spans: schemaRecorder.getSpans(),
 		metrics: schemaRecorder.getMetrics(),
+		traces: await schemaRecorder.findTraces({ limit: 1000 }),
+		metricQueries: schemaMetricQueries,
 	};
 	const output: ReferenceOutput = {
 		recorders: {
@@ -904,23 +1045,33 @@ async function reference(fixtureData: Fixture, clock: { ns: number }): Promise<u
 		},
 		results,
 		storedRender: renderTrace(fixtureData.renderSpans),
+		wireRender: renderTrace(fixtureData.renderSpans),
+		storedRoundTrip: fixtureData.renderSpans,
 		orderedRender: renderTrace([fixtureData.orderedRenderSpan]),
 		schema: schemaOutput,
 	};
 	return normalize(output, scopes);
 }
 
-function runBlood(input: string, output: string, env: NodeJS.ProcessEnv = {}) {
-	return spawnSync(
-		blood,
-		["--frozen", "test", "packages/telemetry/differential_tests.blood", "--timeout", "120"],
-		{
-			cwd: bloodDir,
-			env: { ...process.env, BLOOD_NO_VERDICT_CACHE: "1", ...env },
-			encoding: "utf8",
-			timeout: 420_000,
+function runBlood(input: string, output: string) {
+	const args = ["--frozen", "test", "packages/telemetry/differential_tests.blood", "--timeout", "120"];
+	const options = {
+		cwd: bloodDir,
+		env: {
+			...process.env,
+			BLOOD_NO_VERDICT_CACHE: "1",
+			PI_TELEMETRY_DIFF_INPUT: input,
+			PI_TELEMETRY_DIFF_OUTPUT: output,
 		},
-	);
+		encoding: "utf8" as const,
+		timeout: 420_000,
+	};
+	// Use the same compiler as the rest of the suite, even if a newer launcher is installed under HOME.
+	const result = spawnSync(process.env.BLOOD_BIN ?? executable, args, options);
+	if (!process.env.BLOOD_BIN && (result.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
+		return spawnSync(join(homedir(), ".blood", "bin", executable), args, options);
+	}
+	return result;
 }
 
 it("matches the reference memory recorder, metrics, store queries and renderer", async () => {
@@ -937,10 +1088,7 @@ it("matches the reference memory recorder, metrics, store queries and renderer",
 	const inputText = JSON.stringify(fixtureData, (_key, value) => (value === undefined ? null : value));
 	expect(inputText).toContain('"ignored":null');
 	writeFileSync(input, inputText);
-	const result = runBlood(input, output, {
-		PI_TELEMETRY_DIFF_INPUT: input,
-		PI_TELEMETRY_DIFF_OUTPUT: output,
-	});
+	const result = runBlood(input, output);
 	expect(result.status, result.stderr || result.stdout || result.error?.message).toBe(0);
 	expect(JSON.parse(readFileSync(output, "utf8"))).toEqual(JSON.parse(JSON.stringify(expected)));
 }, 450_000);
@@ -950,9 +1098,8 @@ it("fails when only part of the differential fixture environment is set", () => 
 	folders.push(folder);
 	const input = join(folder, "fixture.json");
 	writeFileSync(input, "{}");
-	const result = runBlood(input, join(folder, "output.json"), {
-		PI_TELEMETRY_DIFF_INPUT: input,
-		PI_TELEMETRY_DIFF_OUTPUT: "",
-	});
-	expect(result.status, result.stderr || result.stdout).not.toBe(0);
+	const result = runBlood(input, "");
+	expect(result.error).toBeUndefined();
+	expect(result.status).not.toBe(0);
+	expect(result.stdout + result.stderr).toContain("failed=1");
 }, 450_000);

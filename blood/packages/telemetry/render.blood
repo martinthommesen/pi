@@ -42,8 +42,7 @@ priv fn suffix(attributes: std.json.Value) -> str {
 }
 
 priv fn ms(value: f64) -> str {
-    let rounded = (value * 1000.0).round() / 1000.0
-    json_number_text(rounded)
+    json_number_text(round_microseconds(value) / 1000.0)
 }
 
 pub fn render_stored_trace(spans: Vec<StoredSpan>) -> str {

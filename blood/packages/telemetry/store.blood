@@ -99,10 +99,11 @@ pub fn StoredSpan.wire(s: StoredSpan) -> std.json.Value {
     }
     let links = Vec.new<std.json.Value>()
     for link in s.links {
-        links.push(pi.obj([
+        let row = pi.obj([
             ("traceId", .Str(link.trace_id.clone())), ("spanId", .Str(link.span_id.clone())),
-            ("attributes", link.attributes.clone()),
-        ]))
+        ])
+        if !link.attributes.is_null() { row = pi.extend(move row, [("attributes", link.attributes.clone())]) }
+        links.push(row)
     }
     let row = pi.obj([("id", .Str(s.id.clone())), ("traceId", .Str(s.trace_id.clone()))])
     if s.parent_id is .Some(parent) { row = pi.extend(move row, [("parentId", .Str(parent.clone()))]) }
@@ -122,8 +123,10 @@ pub fn StoredSpan.read(v: std.json.Value) -> StoredSpan fails { pi.core.Error } 
         let .Some(event_name) = pi.field(e, "name").as_str() else {
             fail pi.core.Error { message: "Missing stored event name" }
         }
+        let attrs = pi.field(e, "attributes")
+        let event_attributes = if attrs.is_object() { ordered_object(attrs) } else { pi.obj([]) }
         events.push(StoredEvent {
-            name: event_name, time_ms: pi.real(e, "timeMs"), attributes: pi.field(e, "attributes"),
+            name: event_name, time_ms: pi.real(e, "timeMs"), attributes: event_attributes,
         })
     }
     let links = Vec.new<StoredLink>()
@@ -134,7 +137,9 @@ pub fn StoredSpan.read(v: std.json.Value) -> StoredSpan fails { pi.core.Error } 
         let .Some(span) = pi.field(link, "spanId").as_str() else {
             fail pi.core.Error { message: "Missing stored link span" }
         }
-        links.push(StoredLink { trace_id: trace, span_id: span, attributes: pi.field(link, "attributes") })
+        let attrs = pi.field(link, "attributes")
+        let link_attributes: std.json.Value = if attrs.is_object() { ordered_object(attrs) } else { .Null }
+        links.push(StoredLink { trace_id: trace, span_id: span, attributes: link_attributes })
     }
     StoredSpan {
         id, trace_id, parent_id: pi.field(v, "parentId").as_str(), name,

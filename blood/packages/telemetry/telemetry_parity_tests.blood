@@ -1,6 +1,8 @@
 namespace pi.telemetry
 
 test "wall clock and monotonic durations round to the microsecond" {
+    assert elapsed_micros(500, 1) == 0 && elapsed_micros(501, 1) == 1
+    assert elapsed_micros(u64.MAX, 0) == 18446744073709552
     provide { std.sys.Clock.Test } {
         std.sys.Clock.Test.reset()
         std.sys.Clock.Test.set_step(std.time.Duration { ns: 0 })
@@ -264,7 +266,7 @@ test "trace queries, pagination, wire export and detached stored snapshots" {
         let seen = Set.new<str>()
         loop {
             let page = r.find_traces(q)?
-            assert pi.count(page.wire(), "traces") >= 0
+            assert pi.items(pi.field(page.wire(), "traces")).len() == page.traces.len()
             for trace in page.traces {
                 assert !seen.contains(trace.id)
                 seen.insert(trace.id.clone())
@@ -545,6 +547,152 @@ test "JSON number and string formatting match JSON.stringify for rendering" {
         events: [StoredEvent { name: "small", time_ms: 1.234e-6, attributes: pi.obj([("value", pi.decimal(1.0e-5))]) }],
     }
     assert render_stored_trace([span]) == "root big=10000000000000000 huge=1e+21 small=1e-7 micro=0.000001 neg=0 rounded=0.30000000000000004 (10ms)\n  · small value=0.00001 (+0ms)"
+}
+
+test "negative stored times use ECMAScript rounding and wire omits absent link attributes" {
+    let span = StoredSpan {
+        id: "root", trace_id: "t", name: "root", started_ms: 0.0, ended_ms: -0.0005,
+        attributes: pi.obj([]),
+        events: [
+            StoredEvent { name: "negTie", time_ms: -0.0005, attributes: pi.obj([]) },
+            StoredEvent { name: "negOddTie", time_ms: -0.0015, attributes: pi.obj([]) },
+            StoredEvent { name: "neg", time_ms: -0.0006, attributes: pi.obj([]) },
+            StoredEvent { name: "posTie", time_ms: 0.0005, attributes: pi.obj([]) },
+        ],
+    }
+    assert render_stored_trace([span]) == std.text.join([
+        "root (0ms)", "  · negTie (+0ms)", "  · negOddTie (+-0.001ms)", "  · neg (+-0.001ms)", "  · posTie (+0.001ms)",
+    ], "\n")
+    let linked = StoredSpan {
+        id: "root", trace_id: "t", name: "root", started_ms: 0.0, ended_ms: 1.0, attributes: pi.obj([]),
+        links: [
+            StoredLink { trace_id: "a", span_id: "b", attributes: .Null },
+            StoredLink { trace_id: "c", span_id: "d", attributes: pi.obj([("reason", .Str("x"))]) },
+        ],
+    }
+    let wire = linked.wire()
+    let wire_links = pi.items(pi.field(wire, "links"))
+    assert !pi.has(wire_links[0], "attributes")
+    assert pi.text(pi.field(wire_links[1], "attributes"), "reason") == "x"
+    let read = StoredSpan.read(wire)?
+    assert !pi.has(pi.items(pi.field(read.wire(), "links"))[0], "attributes")
+    let sparse = StoredSpan.read(std.json.Value.parse(
+        r#"{"id":"i","traceId":"t","name":"x","events":[{"name":"e","timeMs":1}],"links":[{"traceId":"t","spanId":"s"}],"status":{"status":"ok"}}"#,
+    )?)?
+    let sparse_wire = sparse.wire()
+    assert pi.schema.equal(pi.field(pi.items(pi.field(sparse_wire, "events"))[0], "attributes"), pi.obj([]))
+    assert !pi.has(pi.items(pi.field(sparse_wire, "links"))[0], "attributes")
+    assert (try Status.read(pi.obj([("status", .Str("bogus"))]))).is_err()
+    assert (try Status.read(.Null)).is_err()
+    assert Status.read(pi.obj([("status", .Str("error")), ("error", .Null)]))? is .Error
+    assert Status.read(pi.obj([
+        ("status", .Str("error")), ("error", pi.obj([("name", .Str("N")), ("message", .Str("M"))])),
+    ]))? is .Failure { .. }
+    for bad in [
+        r#"{"traceId":"t","name":"x","events":[],"links":[],"status":{"status":"ok"}}"#,
+        r#"{"id":"i","name":"x","events":[],"links":[],"status":{"status":"ok"}}"#,
+        r#"{"id":"i","traceId":"t","events":[],"links":[],"status":{"status":"ok"}}"#,
+        r#"{"id":"i","traceId":"t","name":"x","events":[{}],"links":[],"status":{"status":"ok"}}"#,
+        r#"{"id":"i","traceId":"t","name":"x","events":[],"links":[{"spanId":"s"}],"status":{"status":"ok"}}"#,
+        r#"{"id":"i","traceId":"t","name":"x","events":[],"links":[{"traceId":"t"}],"status":{"status":"ok"}}"#,
+        r#"{"id":"i","traceId":"t","name":"x","events":[],"links":[],"status":{"status":"bogus"}}"#,
+    ] {
+        assert (try StoredSpan.read(std.json.Value.parse(bad)?)).is_err()
+    }
+}
+
+test "schema rejects malformed definitions and treats null optional attributes as absent" {
+    provide { std.sys.Clock.Fixed } {
+        let good = std.json.Value.parse(r#"{
+            "version":1,
+            "spans":{"work":{
+                "parents":{"kind":"any"},
+                "startAttributes":{"kind":{"type":"string","required":true},"note":{"type":"string"}},
+                "endAttributes":{"ok":{"type":"boolean","required":true}},
+                "events":{"evt":{"attributes":{"flag":{"type":"boolean"},"need":{"type":"string","required":true}}}}
+            }},
+            "metrics":{
+                "h":{"kind":"histogram","description":"H","boundaries":[-2,0,2],"attributes":{"tag":{"type":"string"}}},
+                "c":{"kind":"counter","description":"C","attributes":{}}
+            }
+        }"#)?
+        let schema = bind([good.clone()])?
+        assert (try bind([good.clone(), good])).is_err()
+        for bad in [
+            r#"{"version":1,"spans":{},"metrics":{"m":{"kind":"gauge","description":"M","attributes":{}}}}"#,
+            r#"{"version":1,"spans":{},"metrics":{"m":{"kind":"counter","description":"M","boundaries":[],"attributes":{}}}}"#,
+            r#"{"version":1,"spans":{},"metrics":{"m":{"kind":"histogram","description":"M","boundaries":[1,1],"attributes":{}}}}"#,
+            r#"{"version":1,"spans":{},"metrics":{"m":{"kind":"histogram","description":"M","boundaries":[2,1],"attributes":{}}}}"#,
+            r#"{"version":1,"spans":{},"metrics":{"m":{"kind":"histogram","description":"M","boundaries":"no","attributes":{}}}}"#,
+            r#"{"version":1,"spans":{},"metrics":{"m":{"kind":"counter","description":"M","attributes":{"x":{"type":"date"}}}}}"#,
+            r#"{"version":1,"spans":{},"metrics":{"m":{"kind":"counter","description":"M","attributes":{"x":{"type":"string","cardinality":"high"}}}}}"#,
+            r#"{"version":1,"spans":{"s":{"parents":{"kind":"any"},"startAttributes":{"x":{"type":"bad"}},"endAttributes":{},"events":{}}},"metrics":{}}"#,
+        ] {
+            assert (try bind([std.json.Value.parse(bad)?])).is_err()
+        }
+        let r = Recorder { scope: "scope" }
+        let span = schema.start(mut r, "work", pi.obj([("kind", .Str("read")), ("note", .Null)]))?
+        schema.set(mut r, span, pi.obj([("ok", .Bool(true)), ("ignored", .Null)]))?
+        schema.event(mut r, span, "evt", pi.obj([("need", .Str("x")), ("flag", .Null)]))?
+        assert (try schema.event(mut r, span, "evt", pi.obj([("need", .Null)]))).is_err()
+        schema.measure(mut r, "h", -1.5, pi.obj([("tag", .Null)]), span)?
+        r.finish(span)
+        let row = r.get_spans()[0]
+        assert !pi.has(pi.field(row, "attributes"), "note")
+        assert pi.schema.equal(pi.field(row, "attributes"), pi.obj([("kind", .Str("read")), ("ok", .Bool(true))]))
+        let event_attrs = pi.field(pi.items(pi.field(row, "events"))[0], "attributes")
+        assert pi.schema.equal(event_attrs, pi.obj([("need", .Str("x"))]))
+        assert pi.field(r.get_metrics()[0], "attributes").is_object()
+        assert pi.keys(pi.field(r.get_metrics()[0], "attributes")).is_empty()
+        assert pi.real(r.get_metrics()[0], "value") == -1.5
+        let noop = Recorder {}
+        let inert_span = schema.start(mut noop, "missing", pi.obj([]), .Root)?
+        assert inert_span is .Inert
+        schema.event(mut noop, .Inert, "missing", pi.obj([]))?
+        schema.set(mut noop, .Inert, pi.obj([("unknown", .Bool(true))]))?
+        schema.measure(mut noop, "missing", -1.0, pi.obj([]))?
+        assert noop.get_spans().is_empty() && noop.get_metrics().is_empty()
+    }
+}
+
+test "recorder extraction, exemplars and noop propagation cover invalid carriers and live spans" {
+    provide { std.sys.Clock.Fixed } {
+        let r = Recorder { scope: "scope" }
+        assert r.extract(.Null) is .Root
+        assert r.extract(pi.obj([("unknown", .Str("format"))])) is .Root
+        assert r.extract(pi.obj([
+            ("pi-memory-scope", .Str("s")), ("pi-memory-span", pi.number(1)),
+            ("pi-memory-trace", .Str("s:1")),
+        ])) is .Root
+        let extracted = r.extract(pi.obj([
+            ("pi-memory-scope", .Str("external")), ("pi-memory-span", .Str("7")),
+            ("pi-memory-trace", .Str("external:7")), ("extra", .Bool(true)),
+        ]))
+        assert pi.schema.equal(r.inject(extracted), pi.obj([
+            ("pi-memory-scope", .Str("external")), ("pi-memory-span", .Str("7")),
+            ("pi-memory-trace", .Str("external:7")),
+        ]))
+        let foreign = Recorder { scope: "foreign" }
+        let foreign_span = foreign.start("foreign")
+        let bounds: Vec<f64> = [1.0, 2.0]
+        let h = histogram("h", HistogramOptions { boundaries: .Some(bounds) })
+        r.measure(h, 1.0, pi.obj([]), foreign_span)
+        foreign.finish(foreign_span)
+        r.measure(h, 2.0, pi.obj([]), foreign_span)
+        r.measure(h, 3.0, pi.obj([]), extracted)
+        let snapshots = r.get_metrics()
+        assert snapshots.len() == 3
+        assert pi.schema.equal(pi.field(snapshots[0], "context"), foreign_span.inject())
+        assert pi.schema.equal(pi.field(snapshots[1], "context"), foreign_span.inject())
+        assert pi.schema.equal(pi.field(snapshots[2], "context"), r.inject(extracted))
+        let noop = noop()
+        assert noop.extract(extracted.inject()) is .Inert
+        assert noop.inject(extracted).is_null()
+        assert noop_context() is .Inert && noop_extract(extracted.inject()) is .Inert && noop_inject(.Root).is_null()
+        let disabled = Recorder {}
+        assert disabled.extract(pi.obj([("unknown", .Str("format"))])) is .Inert
+        assert disabled.inject(.Live { index: 0, carrier: Carrier { scope: "s", span: "1", trace: "s:1" } }).is_null()
+    }
 }
 
 test "trace cursor uses JSON.stringify formatting and explicit shared clock anchors" {

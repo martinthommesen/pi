@@ -118,14 +118,21 @@ priv fn anchor_milliseconds(mut c: ClockAnchor) -> f64 needs { std.sys.Clock } {
     c.anchor_ms + clock
 }
 
-/// Milliseconds since the epoch, rounded to the microsecond.
+priv fn round_microseconds(ms: f64) -> f64 {
+    // ECMAScript Math.round breaks ties toward positive infinity, including negative stored times.
+    let scaled = ms * 1000.0
+    let floor = scaled.floor()
+    if scaled - floor < 0.5 { floor } else { floor + 1.0 }
+}
+
+/// Milliseconds since the epoch, rounded to the microsecond as ECMAScript Math.round does.
 pub fn ClockAnchor.now(mut c: ClockAnchor) -> f64 needs { std.sys.Clock } {
-    (anchor_milliseconds(mut c) * 1000.0).round() / 1000.0
+    round_microseconds(anchor_milliseconds(mut c)) / 1000.0
 }
 
 /// Microseconds since the epoch, rounded as span times are.
 pub fn ClockAnchor.now_us(mut c: ClockAnchor) -> u64 needs { std.sys.Clock } {
-    let us = (anchor_milliseconds(mut c) * 1000.0).round()
+    let us = round_microseconds(anchor_milliseconds(mut c))
     if us <= 0.0 { 0 } else { us.to_u64() }
 }
 
@@ -138,7 +145,8 @@ pub fn telemetry_now() -> f64 needs { std.sys.Clock } {
 /// Round a monotonic nanosecond interval to the microsecond, as adapters record times.
 pub fn elapsed_micros(now: u64, start: u64) -> u64 {
     if now <= start { return 0 }
-    ((now - start) + 500) / 1000
+    let elapsed = now - start
+    if elapsed % 1000 < 500 { elapsed / 1000 } else { elapsed / 1000 + 1 }
 }
 
 /// ECMAScript array-index property key: canonical decimal 0..4294967294.
