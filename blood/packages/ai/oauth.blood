@@ -48,14 +48,26 @@ priv fn oauth_error(message: str) -> pi.core.Error {
 }
 
 // --- terminal interaction ---
-pub fn interaction(scripted: bool = false, browser: bool = true) -> Interaction {
-    Interaction { scripted, browser }
+@derive(Copy)
+pub struct InteractionMode {
+    pub scripted: bool = false,
+    pub browser: bool = true,
 }
 
+pub fn interaction() -> Interaction {
+    Interaction {}
+}
+
+pub fn interaction_with(mode: InteractionMode) -> Interaction {
+    Interaction { scripted: mode.scripted, browser: mode.browser }
+}
 
 pub fn Interaction.write(mut i: Interaction, line: str) needs { std.sys.Stdio } {
     if i.scripted { i.lines.push(line.clone()); return }
-    let _ = try std.sys.Stdio.write_out("$line\n")
+    match try std.sys.Stdio.write_out("$line\n") {
+        .Ok(_) => ()
+        .Err(e) => std.sys.Stdio.eprintln("Failed to write output: ${e.kind.message()}")
+    }
 }
 
 pub fn Interaction.error(mut i: Interaction, line: str) needs { std.sys.Stdio } {
@@ -76,7 +88,10 @@ pub fn Interaction.question(mut i: Interaction, message: str) -> str
     if i.scripted { return next_answer(mut i, message)? }
     if i.cancelled { fail oauth_error("Login cancelled") }
     i.questions.push(message.clone())
-    let _ = try std.sys.Stdio.write_out(message)
+    match try std.sys.Stdio.write_out(message) {
+        .Ok(_) => ()
+        .Err(_) => fail oauth_error("Failed to write prompt")
+    }
     loop {
         let nl = std.bytes.find_byte(i.input.view_of(), 0, i.input.len(), 10)
         if nl < i.input.len() {
@@ -94,14 +109,24 @@ pub fn Interaction.question(mut i: Interaction, message: str) -> str
 }
 
 pub fn Interaction.secret(mut i: Interaction, message: str) -> str
-    needs { std.sys.Stdio } fails { pi.core.Error }
+    needs { std.sys.Stdio, std.sys.Tty } fails { pi.core.Error }
 {
-    // Scripted terminals use the shared answer queue. Live terminals read a line; the prompt
-    // still hides the value from output. Raw no-echo input remains a platform terminal concern.
-    Interaction.question(mut i, message)?
+    if i.scripted { return next_answer(mut i, message)? }
+    if i.cancelled { fail oauth_error("Login cancelled") }
+    i.questions.push(message.clone())
+    let bytes = match try std.sys.Tty.prompt_no_echo(message, 1048576) {
+        .Ok(value) => value
+        .Err(e) => {
+            if e.kind == .UnexpectedEof || e.kind == (.Other { code: 4 }) { fail oauth_error("Login cancelled") }
+            fail oauth_error("Failed to read secret input: ${e.kind.message()}")
+        }
+    }
+    let value = std.text.from_utf8_lossy(bytes.view_of()).clone()
+    bytes.zeroize()
+    value
 }
 
-priv fn open_browser(url: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+priv fn open_browser(url: str) needs { std.sys.Process } {
     let program = if std.os.target() is .MacOs { "open" }
                   else if std.os.target() is .Windows { "rundll32" }
                   else { "xdg-open" }
@@ -111,11 +136,15 @@ priv fn open_browser(url: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs 
     let cmd = std.sys.Command {
         program, args, cwd: ".", stdout: .Null, stderr: .Null, timeout_ns: 1000000000,
     }
-    let _ = try std.sys.run_bytes(cmd, 4096)
+    // Opening the browser is best-effort; the sign-in URL is already printed.
+    match try std.sys.run_bytes(cmd, 4096) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
 }
 
 pub fn Interaction.open_url(mut i: Interaction, url: str)
-    needs { std.sys.Process, std.sys.Env, std.sys.Fs }
+    needs { std.sys.Process }
 {
     if trusted_http_url(url) is .None { return }
     i.opened.push(url.clone())
@@ -182,7 +211,7 @@ pub fn Interaction.select(mut i: Interaction, message: str, options: Vec<SelectO
 }
 
 pub fn Interaction.notify_auth_url(mut i: Interaction, url: str, instructions: str)
-    needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs }
+    needs { std.sys.Stdio, std.sys.Process }
 {
     i.write("Open this URL to sign in:\n  ${display_url(url)}")
     if !instructions.is_empty() { i.write(instructions) }
@@ -202,7 +231,7 @@ pub fn Interaction.notify_auth_url(mut i: Interaction, url: str, instructions: s
 }
 
 pub fn Interaction.notify_device_code(mut i: Interaction, user_code: str, uri: str, open_browser: bool)
-    needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs }
+    needs { std.sys.Stdio, std.sys.Process }
 {
     i.write("Open ${display_url(uri)} and enter code: $user_code")
     let target = trusted_http_url(uri)
@@ -361,7 +390,7 @@ priv fn json_post(url: str, body: std.json.Value, timeout_ms: u64 = 30000) -> Ht
     let headers = Vec.new<(str, str)>()
     headers.push(("Content-Type", "application/json"))
     headers.push(("Accept", "application/json"))
-    http_json("POST", url, headers.clone(), body.encode(), timeout_ms)?
+    http_json("POST", url, headers, body.encode(), timeout_ms)?
 }
 
 priv fn form_post(url: str, fields: Vec<(str, str)>, extra: Vec<(str, str)> = [], timeout_ms: u64 = 30000) -> HttpResponse
@@ -371,7 +400,7 @@ priv fn form_post(url: str, fields: Vec<(str, str)>, extra: Vec<(str, str)> = []
     headers.push(("Content-Type", "application/x-www-form-urlencoded"))
     headers.push(("Accept", "application/json"))
     for pair in extra { headers.push((pair.0.clone(), pair.1.clone())) }
-    http_json("POST", url, headers.clone(), form_encode(fields), timeout_ms)?
+    http_json("POST", url, headers, form_encode(fields), timeout_ms)?
 }
 
 priv fn get_json(url: str, headers: Vec<(str, str)>, timeout_ms: u64 = 30000) -> HttpResponse
@@ -380,7 +409,7 @@ priv fn get_json(url: str, headers: Vec<(str, str)>, timeout_ms: u64 = 30000) ->
     let all = Vec.new<(str, str)>()
     all.push(("Accept", "application/json"))
     for pair in headers { all.push((pair.0.clone(), pair.1.clone())) }
-    http_json("GET", url, all.clone(), "", timeout_ms)?
+    http_json("GET", url, all, "", timeout_ms)?
 }
 
 priv fn error_detail(body: std.json.Value) -> str {
@@ -444,7 +473,10 @@ priv fn start_callback(provider_name: str, host: str, port: u16, path: str, redi
         .Ok(value) => value
         .Err(_) => port
     }
-    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    if (try std.sys.Net.set_nonblocking(listener, true)).is_err() {
+        std.sys.Net.close_quiet(move listener)
+        fail oauth_error("$provider_name sign-in could not listen on port $port")
+    }
     let host_text = if redirect_host.contains(":") { "[$redirect_host]" } else { redirect_host }
     let redirect_uri = "http://$host_text:$bound$path"
     CallbackServer {
@@ -475,7 +507,11 @@ priv fn send_page(fd: std.os.Fd, status: u16, reason: str, html: str) needs { st
     let out = std.bytes.Bytes.with_capacity(head.len + body.len())
     out.push_str(head)
     out.push_bytes(body.view_of())
-    let _ = try std.sys.Net.send(fd, out.view_of())
+    // The browser may close the connection before reading the whole page.
+    match try std.sys.Net.send(fd, out.view_of()) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
 }
 
 priv fn read_http_request(fd: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock } {
@@ -505,7 +541,7 @@ priv fn try_accept_callback(mut server: CallbackServer) -> Option<CallbackOutcom
 {
     let .Ok(client) = try std.sys.Net.accept_nonblocking(server.listener) else { return Option.None }
     defer std.sys.Net.close_quiet(move client)
-    let _ = try std.sys.Net.set_nonblocking(client, true)
+    if (try std.sys.Net.set_nonblocking(client, true)).is_err() { return Option.None }
     let raw = read_http_request(client)
     if raw.is_empty() { return Option.None }
     let lines = raw.split("\n")
@@ -545,7 +581,7 @@ priv fn try_accept_callback(mut server: CallbackServer) -> Option<CallbackOutcom
     Option.Some(CallbackOutcome { kind: "callback", input: "http://$authority$target" })
 }
 
-priv fn read_stdin_line(mut interaction: Interaction) -> Option<CallbackOutcome> needs { std.sys.Stdio } fails { pi.core.Error } {
+priv fn read_stdin_line(mut interaction: Interaction) -> Option<CallbackOutcome> needs { std.sys.Stdio } {
     let nl = std.bytes.find_byte(interaction.input.view_of(), 0, interaction.input.len(), 10)
     if nl == interaction.input.len() {
         let n = match try std.sys.Stdio.read_in(mut interaction.input) {
@@ -563,18 +599,36 @@ priv fn read_stdin_line(mut interaction: Interaction) -> Option<CallbackOutcome>
 }
 
 priv fn wait_callback(mut server: CallbackServer, mut interaction: Interaction, prompt_message: str, placeholder: str, timeout_ms: u64)
-    -> CallbackOutcome needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Fs }
+    -> CallbackOutcome needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll }
     fails { pi.core.Error }
 {
     let prompt = "$prompt_message${if placeholder.is_empty() { "" } else { " ($placeholder)" }}: "
-    let _ = try std.sys.Stdio.write_out(prompt)
+    if interaction.scripted {
+        interaction.questions.push(prompt.clone())
+    } else {
+        match try std.sys.Stdio.write_out(prompt) {
+            .Ok(_) => ()
+            .Err(_) => fail oauth_error("Failed to write prompt")
+        }
+    }
     let deadline = std.sys.Clock.now() + timeout_ms * 1000000
     if !(std.os.target() is .Windows) {
         let .Ok(poller) = try std.sys.Poll.open() else { fail oauth_error("Cannot wait for sign-in") }
-        defer { let _ = try std.sys.Poll.close(mut poller) }
+        defer {
+            match try std.sys.Poll.close(mut poller) {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+        }
         let listener_raw = server.listener.borrow().raw_fd()
-        let _ = try std.sys.Poll.register(mut poller, listener_raw, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))
-        let _ = try std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))
+        if (try std.sys.Poll.register(mut poller, listener_raw, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).is_err() {
+            fail oauth_error("Cannot wait for sign-in")
+        }
+        if !interaction.scripted {
+            if (try std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))).is_err() {
+                fail oauth_error("Cannot wait for sign-in")
+            }
+        }
         while std.sys.Clock.now() < deadline {
             if interaction.cancelled { fail oauth_error("Login cancelled") }
             let events = Vec.new<std.sys.PollEvent>()
@@ -589,7 +643,7 @@ priv fn wait_callback(mut server: CallbackServer, mut interaction: Interaction, 
                 if event.token.raw == 2 { stdin_ready = true }
             }
             if stdin_ready {
-                if (read_stdin_line(mut interaction)?) is .Some(result) { return result }
+                if (read_stdin_line(mut interaction)) is .Some(result) { return result }
             }
             if listener_ready {
                 if (try_accept_callback(mut server)?) is .Some(result) { return result }
@@ -608,7 +662,7 @@ priv fn wait_callback(mut server: CallbackServer, mut interaction: Interaction, 
 priv fn wait_callback_or_manual(
     move server: Option<CallbackServer>, mut interaction: Interaction, prompt_message: str, placeholder: str, timeout_ms: u64,
 ) -> CallbackOutcome
-    needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Fs }
+    needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll }
     fails { pi.core.Error }
 {
     match move server {
@@ -647,13 +701,22 @@ priv fn slow_down_interval(current_ms: u64, server_seconds: Option<u64>) -> u64 
 priv const ANTHROPIC_CLIENT_ID: str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 priv const ANTHROPIC_SCOPES: str = "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload"
 
-priv fn anthropic_exchange(code: str, state: str, verifier: str, redirect_uri: str, token_url: str) -> std.json.Value
+priv struct AnthropicExchange {
+    code: str,
+    state: str,
+    verifier: str,
+    redirect_uri: str,
+    token_url: str,
+}
+
+priv fn anthropic_exchange(req: AnthropicExchange) -> std.json.Value
     needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock } fails { pi.core.Error }
 {
+    let token_url = req.token_url
     let response = json_post(token_url, pi.obj([
         ("grant_type", .Str("authorization_code")), ("client_id", .Str(ANTHROPIC_CLIENT_ID)),
-        ("code", .Str(code.clone())), ("state", .Str(state.clone())), ("redirect_uri", .Str(redirect_uri.clone())),
-        ("code_verifier", .Str(verifier.clone())),
+        ("code", .Str(req.code.clone())), ("state", .Str(req.state.clone())), ("redirect_uri", .Str(req.redirect_uri.clone())),
+        ("code_verifier", .Str(req.verifier.clone())),
     ]))?
     if response.status < 200 || response.status >= 300 {
         fail oauth_error("Token exchange request failed. url=$token_url; status=${response.status}; body=${response.text}")
@@ -669,7 +732,7 @@ priv fn anthropic_exchange(code: str, state: str, verifier: str, redirect_uri: s
 }
 
 priv fn anthropic_login(mut interaction: Interaction, base: str) -> std.json.Value
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.os.Libc }
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll }
     fails { pi.core.Error }
 {
     let token_url = if base.is_empty() { "https://platform.claude.com/v1/oauth/token" } else { "$base/v1/oauth/token" }
@@ -692,7 +755,10 @@ priv fn anthropic_login(mut interaction: Interaction, base: str) -> std.json.Val
         if !state.is_empty() && state != pkce.verifier { fail oauth_error("OAuth state mismatch") }
         if code.is_empty() { fail oauth_error("Missing authorization code") }
         interaction.notify_progress("Exchanging authorization code for tokens...")
-        return anthropic_exchange(code, if state.is_empty() { pkce.verifier.clone() } else { state }, pkce.verifier, copy_redirect, token_url)?
+        return anthropic_exchange(AnthropicExchange {
+            code, state: if state.is_empty() { pkce.verifier.clone() } else { state },
+            verifier: pkce.verifier, redirect_uri: copy_redirect, token_url,
+        })?
     }
     let host = pi.env.variable("PI_OAUTH_CALLBACK_HOST", "127.0.0.1")
     let server: Option<CallbackServer> = if interaction.scripted { Option.None } else {
@@ -716,7 +782,10 @@ priv fn anthropic_login(mut interaction: Interaction, base: str) -> std.json.Val
     if !parsed_state.is_empty() && parsed_state != pkce.verifier { fail oauth_error("OAuth state mismatch") }
     if code.is_empty() { fail oauth_error("Missing authorization code") }
     interaction.notify_progress("Exchanging authorization code for tokens...")
-    anthropic_exchange(code, if parsed_state.is_empty() { pkce.verifier.clone() } else { parsed_state }, pkce.verifier, redirect_uri, token_url)?
+    anthropic_exchange(AnthropicExchange {
+        code, state: if parsed_state.is_empty() { pkce.verifier.clone() } else { parsed_state },
+        verifier: pkce.verifier, redirect_uri, token_url,
+    })?
 }
 
 priv fn anthropic_refresh(credential: std.json.Value, base: str) -> std.json.Value
@@ -761,7 +830,7 @@ priv fn openrouter_exchange(code: str, verifier: str, base: str) -> std.json.Val
 }
 
 priv fn openrouter_login(mut interaction: Interaction, base: str) -> std.json.Value
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.os.Libc }
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll }
     fails { pi.core.Error }
 {
     let authorize_url = if base.is_empty() { "https://openrouter.ai/auth" } else { "$base/auth" }
@@ -816,13 +885,20 @@ priv fn codex_token_credentials(token: std.json.Value, operation: str) -> std.js
     ])
 }
 
-priv fn codex_exchange(code: str, verifier: str, redirect_uri: str, base: str) -> std.json.Value
+priv struct CodexExchange {
+    code: str,
+    verifier: str,
+    redirect_uri: str,
+    base: str,
+}
+
+priv fn codex_exchange(req: CodexExchange) -> std.json.Value
     needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock } fails { pi.core.Error }
 {
-    let token_url = if base.is_empty() { "https://auth.openai.com/oauth/token" } else { "$base/oauth/token" }
+    let token_url = if req.base.is_empty() { "https://auth.openai.com/oauth/token" } else { "${req.base}/oauth/token" }
     let response = form_post(token_url, [
-        ("grant_type", "authorization_code"), ("client_id", CODEX_CLIENT_ID), ("code", code.clone()),
-        ("code_verifier", verifier.clone()), ("redirect_uri", redirect_uri.clone()),
+        ("grant_type", "authorization_code"), ("client_id", CODEX_CLIENT_ID), ("code", req.code.clone()),
+        ("code_verifier", req.verifier.clone()), ("redirect_uri", req.redirect_uri.clone()),
     ])?
     if response.status < 200 || response.status >= 300 {
         fail oauth_error("OpenAI Codex token exchange failed (${response.status}): ${response.text}")
@@ -842,7 +918,7 @@ priv fn codex_exchange(code: str, verifier: str, redirect_uri: str, base: str) -
 }
 
 priv fn codex_login_device(mut interaction: Interaction, base: str) -> std.json.Value
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.os.Libc }
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock }
     fails { pi.core.Error }
 {
     let base_url = if base.is_empty() { "https://auth.openai.com" } else { base }
@@ -879,7 +955,9 @@ priv fn codex_login_device(mut interaction: Interaction, base: str) -> std.json.
                 if code.is_empty() || verifier.is_empty() {
                     fail oauth_error("Invalid OpenAI Codex device auth token response: ${poll.text}")
                 }
-                return codex_exchange(code, verifier, "$base_url/deviceauth/callback", base)?
+                return codex_exchange(CodexExchange {
+                    code, verifier, redirect_uri: "$base_url/deviceauth/callback", base: base.clone(),
+                })?
             }
         }
         if poll.status == 403 || poll.status == 404 { continue }
@@ -892,7 +970,7 @@ priv fn codex_login_device(mut interaction: Interaction, base: str) -> std.json.
 }
 
 priv fn codex_login(mut interaction: Interaction, base: str) -> std.json.Value
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.os.Libc }
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll }
     fails { pi.core.Error }
 {
     let base_url = if base.is_empty() { "https://auth.openai.com" } else { base }
@@ -922,7 +1000,7 @@ priv fn codex_login(mut interaction: Interaction, base: str) -> std.json.Value
     let (code, parsed_state) = parse_redirect_input(result.input)
     if !parsed_state.is_empty() && parsed_state != state { fail oauth_error("State mismatch") }
     if code.is_empty() { fail oauth_error("Missing authorization code") }
-    codex_exchange(code, pkce.verifier, redirect_uri, base)?
+    codex_exchange(CodexExchange { code, verifier: pkce.verifier, redirect_uri, base: base.clone() })?
 }
 
 priv fn codex_refresh(credential: std.json.Value, base: str) -> std.json.Value
@@ -987,16 +1065,23 @@ priv fn chatgpt_token_request(base: str, fields: Vec<(str, str)>) -> HttpRespons
     response
 }
 
-priv fn chatgpt_exchange(code: str, verifier: str, client_id: str, base: str) -> std.json.Value
+priv struct ChatgptExchange {
+    code: str,
+    verifier: str,
+    client_id: str,
+    base: str,
+}
+
+priv fn chatgpt_exchange(req: ChatgptExchange) -> std.json.Value
     needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock } fails { pi.core.Error }
 {
-    let response = chatgpt_token_request(base, [
-        ("grant_type", "authorization_code"), ("client_id", client_id.clone()), ("code", code.clone()),
-        ("code_verifier", verifier.clone()), ("redirect_uri", CHATGPT_REDIRECT_URI), ("resource", CHATGPT_RESOURCE),
+    let response = chatgpt_token_request(req.base, [
+        ("grant_type", "authorization_code"), ("client_id", req.client_id.clone()), ("code", req.code.clone()),
+        ("code_verifier", req.verifier.clone()), ("redirect_uri", CHATGPT_REDIRECT_URI), ("resource", CHATGPT_RESOURCE),
     ])?
     let id_token = pi.text(response.body, "id_token").trim().clone()
     if id_token.is_empty() { fail oauth_error("OpenAI OAuth token response did not contain an ID token") }
-    chatgpt_credential(response.body, client_id)?
+    chatgpt_credential(response.body, req.client_id)?
 }
 
 priv fn chatgpt_authorization(input: str, expected_state: str, manual: bool) -> (str, str) fails { pi.core.Error } {
@@ -1025,7 +1110,7 @@ priv fn chatgpt_authorization(input: str, expected_state: str, manual: bool) -> 
 }
 
 priv fn chatgpt_login(mut interaction: Interaction, base: str) -> std.json.Value
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.os.Libc }
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll }
     fails { pi.core.Error }
 {
     let device = std.text.ascii_lower_str(interaction.device_id)
@@ -1052,7 +1137,7 @@ priv fn chatgpt_login(mut interaction: Interaction, base: str) -> std.json.Value
     let result = wait_callback_or_manual(move server, mut interaction, "Complete login in your browser, or paste the final redirect URL here:", CHATGPT_REDIRECT_URI, 300000)?
     let (code, client_id) = chatgpt_authorization(result.input, state, result.kind == "manual")?
     interaction.notify_progress("Exchanging authorization code for tokens...")
-    chatgpt_exchange(code, pkce.verifier, client_id, base)?
+    chatgpt_exchange(ChatgptExchange { code, verifier: pkce.verifier, client_id, base: base.clone() })?
 }
 
 priv fn chatgpt_refresh(credential: std.json.Value, base: str) -> std.json.Value
@@ -1182,7 +1267,7 @@ priv fn copilot_fetch_models(token: str, enterprise: str, base: str) -> std.json
 }
 
 priv fn copilot_login(mut interaction: Interaction, base: str) -> std.json.Value
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.os.Libc }
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock }
     fails { pi.core.Error }
 {
     let answer = interaction.question("GitHub Enterprise URL/domain (blank for github.com) (company.ghe.com): ")?
@@ -1284,7 +1369,7 @@ priv fn kimi_token_credentials(body: std.json.Value, operation: str) -> std.json
 }
 
 priv fn kimi_login(mut interaction: Interaction, base: str) -> std.json.Value
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.os.Libc }
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock }
     fails { pi.core.Error }
 {
     let host = kimi_host(base)
@@ -1422,7 +1507,7 @@ priv fn meta_mint(identity_token: str, base: str) -> std.json.Value
 }
 
 priv fn meta_login(mut interaction: Interaction, base: str) -> std.json.Value
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.os.Libc }
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock }
     fails { pi.core.Error }
 {
     let root = if base.is_empty() { "https://auth.meta.com" } else { base }
@@ -1492,7 +1577,7 @@ priv fn xai_failure(action: str, response: HttpResponse) -> str {
 }
 
 priv fn xai_login(mut interaction: Interaction, base: str) -> std.json.Value
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.os.Libc }
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock }
     fails { pi.core.Error }
 {
     let root = if base.is_empty() { "https://auth.x.ai" } else { base }
@@ -1633,7 +1718,7 @@ priv fn radius_device(gateway: str, info: ProviderInfo) -> std.json.Value
 }
 
 priv fn radius_login(mut interaction: Interaction, info: ProviderInfo, base: str) -> std.json.Value
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.os.Libc }
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll }
     fails { pi.core.Error }
 {
     let gateway = radius_gateway(base, info.gateway)
@@ -1719,7 +1804,7 @@ priv fn radius_refresh(credential: std.json.Value, info: ProviderInfo, base: str
 // --- dispatch ---
 
 pub fn oauth_login_with(provider_id: str, info: ProviderInfo, mut interaction: Interaction, base: str = "") -> std.json.Value
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.os.Libc }
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll }
     fails { pi.core.Error }
 {
     interaction.provider_id = provider_id.clone()
@@ -1739,14 +1824,14 @@ pub fn oauth_login_with(provider_id: str, info: ProviderInfo, mut interaction: I
 }
 
 pub fn oauth_login(provider_id: str, info: ProviderInfo, mut interaction: Interaction) -> std.json.Value
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.os.Libc }
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll }
     fails { pi.core.Error }
 {
     oauth_login_with(provider_id, info, mut interaction, "")?
 }
 
 pub fn oauth_refresh_with(provider_id: str, credential: std.json.Value, base: str = "") -> std.json.Value
-    needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { pi.core.Error }
+    needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock } fails { pi.core.Error }
 {
     match provider_id {
         "anthropic" => anthropic_refresh(credential, base)?
@@ -1767,7 +1852,7 @@ pub fn oauth_refresh_with(provider_id: str, credential: std.json.Value, base: st
 }
 
 pub fn oauth_refresh(provider_id: str, credential: std.json.Value) -> std.json.Value
-    needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { pi.core.Error }
+    needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock } fails { pi.core.Error }
 {
     oauth_refresh_with(provider_id, credential, "")?
 }

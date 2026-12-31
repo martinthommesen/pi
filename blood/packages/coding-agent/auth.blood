@@ -27,7 +27,7 @@ priv fn auth_usage() -> str {
     "Usage:\n  pi auth login <provider> [--api-key] [--no-browser]\n  pi auth logout <provider>\n  pi auth print-api-key [--provider <provider>] [--model <model>]\n  pi auth print-bearer-token [--provider <provider>] [--model <model>] [--min-expiry <duration>]\n  pi auth check [--provider <provider>] [--model <model>] [--json] [--credentials] [--no-refresh]\n\nLog in to and out of model providers, print their credentials for external clients, or check that they are ready.\nCredentials are stored in ~/.pi/agent/auth.json.\n\nCommands:\n  login <provider>        Sign in with an account in the browser, or save an API key, then exit\n  logout <provider>       Remove the stored credentials; environment variables and models.json stay\n  print-api-key           Print the resolved API key\n  print-bearer-token      Print a resolved OAuth bearer token (refreshes if expired)\n  check                   Print ready, not_ready, or invalid; exit with 0, 1, or 2\n\nOptions for print-api-key, print-bearer-token, and check (at least one is required):\n  --provider <provider>   Resolve credentials for a provider\n  --model <model>         Resolve credentials from a model\n\nOptions for login:\n  --api-key               Save an API key instead of signing in with an account\n  --no-browser            Do not open a browser; use another sign-in method, e.g. device code\n\nOther options:\n  --min-expiry <duration> Minimum remaining token lifetime for print-bearer-token, e.g. 30m or 1h\n  --json                  Print the check result as JSON\n  --credentials           Emit the credential from check, or include it in JSON output\n  --no-refresh            Do not refresh expired OAuth credentials during check\n"
 }
 
-pub fn auth_agent_dir(raw: Vec<str>, cwd: str) -> str needs { std.sys.Env, std.sys.Fs } fails { pi.core.Error } {
+pub fn auth_agent_dir(raw: Vec<str>, cwd: str) -> str needs { std.sys.Env } fails { pi.core.Error } {
     let found = ""
     let i = 0u64
     while i < raw.len() {
@@ -41,7 +41,7 @@ pub fn auth_agent_dir(raw: Vec<str>, cwd: str) -> str needs { std.sys.Env, std.s
 }
 
 pub fn auth_main(raw: Vec<str>, dir: str, cwd: str) -> u8
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll, std.os.Libc }
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll, std.os.Libc }
     fails { pi.core.Error, std.sys.IoError }
 {
     let args = Vec.new<str>()
@@ -190,7 +190,6 @@ priv fn resolve_model_provider(
         split_rest = pair.after.clone()
     }
     let exact = Vec.new<pi.ai.Model>()
-    let named = Vec.new<pi.ai.Model>()
     for model in constrained {
         let id = std.text.ascii_lower_str(model.id)
         if id == lower || (!split_rest.is_empty() && std.text.ascii_lower_str(model.provider) == split_provider && id == split_rest) {
@@ -235,7 +234,7 @@ priv fn resolve_model_provider(
         if names.len() >= 8 { break }
         if !names.contains(model.provider) {
             if !names.is_empty() { names.push(", ") }
-            names.push(model.provider.clone())
+            names.push(model.provider)
         }
     }
     .Err("Model \"$cli_model\" is ambiguous across providers: $names. Use --provider or provider/model.")
@@ -358,7 +357,7 @@ priv fn bearer_token_for(provider: str, path: str, min_expiry_ms: u64, refresh: 
         return .Err("Provider \"$provider\" is not configured with an OAuth bearer token")
     }
     if !refresh { return .Ok(pi.text(raw, "access")) }
-    let updated = match try pi.ai.auth_refresh_oauth(path, provider, min_expiry_ms, true, true) {
+    let updated = match try pi.ai.auth_refresh_oauth(path, provider, pi.ai.OAuthRefreshOptions { min_validity_ms: min_expiry_ms, explicit_min: true }) {
         .Ok(value) => value
         .Err(e) => return .Err(e.message)
     }
@@ -381,7 +380,7 @@ priv fn check_provider_status(
             let provider_info = info ?? return AuthResult { status: "not_ready", provider, reason: "credentials_not_configured" }
             if !provider_info.oauth { return AuthResult { status: "not_ready", provider, reason: "credentials_not_configured" } }
             let credential = if refresh {
-                let updated = pi.ai.auth_refresh_oauth(path, provider, min_expiry_ms, false, true)?
+                let updated = pi.ai.auth_refresh_oauth(path, provider, pi.ai.OAuthRefreshOptions { min_validity_ms: min_expiry_ms })?
                 if updated.is_null() { return AuthResult { status: "not_ready", provider, reason: "credentials_not_configured" } }
                 pi.text(updated, "access")
             } else { pi.text(raw, "access") }
@@ -522,7 +521,7 @@ priv fn auth_query_cli(command: str, rest: Vec<str>, dir: str, cwd: str) -> u8
     fails { pi.core.Error, std.sys.IoError }
 {
     let kind = command.clone()
-    let parsed = parse_auth_flags(kind.clone(), rest)
+    let parsed = parse_auth_flags(kind, rest)
     let flags = match parsed {
         .Ok(value) => value
         .Err(message) => {
@@ -536,7 +535,7 @@ priv fn auth_query_cli(command: str, rest: Vec<str>, dir: str, cwd: str) -> u8
         std.sys.Stdio.eprintln("Use \"pi --help\" or \"${auth_command_usage(kind)}\".")
         return 1
     }
-    let validated = validate_query_flags(kind.clone(), flags.clone())
+    let validated = validate_query_flags(kind, flags)
     let (cli_provider, cli_model) = match validated {
         .Ok(pair) => pair
         .Err(message) => {
@@ -547,20 +546,25 @@ priv fn auth_query_cli(command: str, rest: Vec<str>, dir: str, cwd: str) -> u8
     if kind == "check" {
         return auth_check_cli(dir, cli_provider, cli_model, flags)?
     }
-    auth_print_cli(kind, dir, cli_provider, cli_model, flags.min_expiry_ms)?
+    flags.provider = cli_provider
+    flags.model = cli_model
+    auth_print_cli(kind, dir, flags)?
 }
 
-priv fn auth_print_cli(kind: str, dir: str, cli_provider: str, cli_model: str, min_expiry_ms: u64) -> u8
+priv fn auth_print_cli(kind: str, dir: str, flags: AuthFlags) -> u8
     needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.os.Libc }
     fails { pi.core.Error, std.sys.IoError }
 {
+    let cli_provider = flags.provider
+    let cli_model = flags.model
+    let min_expiry_ms = flags.min_expiry_ms
     let providers = load_models(dir)?
-    let auth = load_auth(dir, providers.clone())?
-    let catalog = load_catalog(dir, providers.clone())?
+    let auth = load_auth(dir, providers)?
+    let catalog = load_catalog(dir, providers)?
     let path = auth_path_for(dir)
     let targets = Vec.new<(str, pi.ai.ProviderInfo, std.json.Value)>()
     if !cli_provider.is_empty() {
-        let info = match provider_info_for(cli_provider.clone(), providers.clone()) {
+        let info = match provider_info_for(cli_provider, providers) {
             .Some(value) => value
             .None => {
                 std.sys.Stdio.eprintln("Error: Unknown provider \"$cli_provider\". Use --list-models to see available providers.")
@@ -568,11 +572,11 @@ priv fn auth_print_cli(kind: str, dir: str, cli_provider: str, cli_model: str, m
             }
         }
         if !cli_model.is_empty() {
-            match resolve_model_provider(cli_provider.clone(), cli_model.clone(), catalog.clone(), auth.clone()) {
+            match resolve_model_provider(cli_provider, cli_model, catalog, auth) {
                 .Ok(provider) => {
                     if provider != info.id {
                         // A provider/id reference may name another provider; follow the resolved model.
-                        let resolved_info = provider_info_for(provider.clone(), providers.clone()) ?? info
+                        let resolved_info = provider_info_for(provider, providers) ?? info
                         targets.push((provider.clone(), resolved_info, pi.field(providers, provider)))
                     } else {
                         targets.push((provider, info, pi.field(providers, cli_provider)))
@@ -587,14 +591,14 @@ priv fn auth_print_cli(kind: str, dir: str, cli_provider: str, cli_model: str, m
             targets.push((cli_provider.clone(), info, pi.field(providers, cli_provider)))
         }
     } else {
-        let stored = pi.ai.auth_list(path.clone())?
+        let stored = pi.ai.auth_list(path)?
         let stored_ids = Set.new<str>()
         for item in stored { stored_ids.insert(item.provider_id.clone()) }
-        for info in all_provider_infos(providers.clone()) {
+        for info in all_provider_infos(providers) {
             let has_stored = stored_ids.contains(info.id)
             let has_config = pi.has(providers, info.id) && (pi.has(pi.field(providers, info.id), "apiKey") || info.oauth)
-            if !has_stored && !has_config && env_api_key(info.id.clone(), info.clone()) is .None { continue }
-            match resolve_model_provider(info.id.clone(), cli_model.clone(), catalog.clone(), auth.clone()) {
+            if !has_stored && !has_config && env_api_key(info.id, info) is .None { continue }
+            match resolve_model_provider(info.id, cli_model, catalog, auth) {
                 .Ok(provider) => {
                     if provider == info.id {
                         targets.push((provider.clone(), info.clone(), pi.field(providers, provider)))
@@ -614,9 +618,9 @@ priv fn auth_print_cli(kind: str, dir: str, cli_provider: str, cli_model: str, m
         let info = target.1
         let config = target.2
         if kind == "print-api-key" {
-            let raw_kind = stored_kind(path.clone(), provider.clone())?
+            let raw_kind = stored_kind(path, provider)?
             if raw_kind == "oauth" { continue }
-            match print_api_key_for(provider.clone(), info.clone(), config.clone(), path.clone()) {
+            match print_api_key_for(provider, info, config, path) {
                 .Ok(value) => if !value.is_empty() { credentials.push((provider.clone(), value)) }
                 .Err(message) => {
                     if !cli_provider.is_empty() && credentials.is_empty() {
@@ -626,9 +630,9 @@ priv fn auth_print_cli(kind: str, dir: str, cli_provider: str, cli_model: str, m
                 }
             }
         } else {
-            let raw_kind = stored_kind(path.clone(), provider.clone())?
+            let raw_kind = stored_kind(path, provider)?
             if raw_kind != "oauth" { continue }
-            match bearer_token_for(provider.clone(), path.clone(), min_expiry_ms, true) {
+            match bearer_token_for(provider, path, min_expiry_ms, true) {
                 .Ok(value) => credentials.push((provider.clone(), value))
                 .Err(message) => {
                     std.sys.Stdio.eprintln("Error: $message")
@@ -644,7 +648,7 @@ priv fn auth_print_cli(kind: str, dir: str, cli_provider: str, cli_model: str, m
     if credentials.is_empty() {
         let first = if !cli_provider.is_empty() { cli_provider } else { "" }
         if !first.is_empty() {
-            let raw_kind = stored_kind(path.clone(), first.clone())?
+            let raw_kind = stored_kind(path, first)?
             if kind == "print-api-key" && raw_kind == "oauth" {
                 std.sys.Stdio.eprintln("Error: Provider \"$first\" is configured with OAuth, not an API key")
                 return 1
@@ -661,7 +665,7 @@ priv fn auth_print_cli(kind: str, dir: str, cli_provider: str, cli_model: str, m
     let names = ""
     for item in credentials {
         if !names.is_empty() { names.push(", ") }
-        names.push(item.0.clone())
+        names.push(item.0)
     }
     std.sys.Stdio.eprintln("Error: Multiple configured providers matched ($names). Specify --provider.")
     1
@@ -669,24 +673,24 @@ priv fn auth_print_cli(kind: str, dir: str, cli_provider: str, cli_model: str, m
 
 priv fn auth_check_cli(dir: str, cli_provider: str, cli_model: str, flags: AuthFlags) -> u8
     needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.os.Libc }
-    fails { pi.core.Error, std.sys.IoError }
+    fails { std.sys.IoError }
 {
     let requested_provider = if cli_provider.is_empty() { cli_model.clone() } else { cli_provider.clone() }
     let outcome = try {
         let providers = load_models(dir)?
-        let auth = load_auth(dir, providers.clone())?
-        let catalog = load_catalog(dir, providers.clone())?
+        let auth = load_auth(dir, providers)?
+        let catalog = load_catalog(dir, providers)?
         let path = auth_path_for(dir)
         let provider = if !cli_model.is_empty() {
-            match resolve_model_provider(cli_provider.clone(), cli_model.clone(), catalog.clone(), auth.clone()) {
+            match resolve_model_provider(cli_provider, cli_model, catalog, auth) {
                 .Ok(value) => value
                 .Err(_) => return check_output(AuthResult { status: "invalid", provider: requested_provider.clone(), reason: "invalid_state" }, flags, dir)?
             }
         } else { cli_provider.clone() }
-        let info = provider_info_for(provider.clone(), providers.clone())
-        let config = pi.field(providers, provider.clone())
+        let info = provider_info_for(provider, providers)
+        let config = pi.field(providers, provider)
         let min_expiry = if flags.no_refresh { 0u64 } else { 0u64 }
-        match try check_provider_status(provider.clone(), info, config, path.clone(), !flags.no_refresh, min_expiry) {
+        match try check_provider_status(provider.clone(), info, config, path, !flags.no_refresh, min_expiry) {
             .Ok(value) => value
             .Err(_) => AuthResult { status: "invalid", provider: provider.clone(), reason: "invalid_state" }
         }
@@ -698,7 +702,7 @@ priv fn auth_check_cli(dir: str, cli_provider: str, cli_model: str, flags: AuthF
     if flags.credentials && mut_result.status == "ready" {
         let credential = if mut_result.auth_type == "oauth" && !flags.no_refresh {
             // Refresh once more if needed so the emitted credential is current.
-            match try pi.ai.auth_refresh_oauth(auth_path_for(dir), mut_result.provider.clone(), 0, false, true) {
+            match try pi.ai.auth_refresh_oauth(auth_path_for(dir), mut_result.provider.clone(), pi.ai.OAuthRefreshOptions {}) {
                 .Ok(value) => if value.is_null() { "" } else { pi.text(value, "access") }
                 .Err(_) => ""
             }
@@ -736,9 +740,9 @@ priv fn check_output(result: AuthResult, flags: AuthFlags, dir: str) -> u8 needs
 
 // --- login ---
 
-priv fn get_or_create_device_id(dir: str) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Env } fails { pi.core.Error } {
+priv fn get_or_create_device_id(dir: str) -> str needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error } {
     let path = pi.env.join(dir, "settings.json")
-    let settings = pi.env.read_json(path.clone())?
+    let settings = pi.env.read_json(path)?
     let existing = pi.text(settings, "deviceId")
     if !existing.is_empty() { return existing }
     let id = pi.uuid()?
@@ -748,10 +752,10 @@ priv fn get_or_create_device_id(dir: str) -> str needs { std.sys.Fs, std.sys.Ran
 }
 
 priv fn radius_mcp_config(provider: pi.ai.ProviderInfo, dir: str, cwd: str, mut interaction: pi.ai.Interaction)
-    needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Env }
+    needs { std.sys.Fs, std.sys.Random, std.sys.Stdio }
 {
     let mcp_path = pi.env.join(dir, "mcp.json")
-    let prior = match try pi.env.read_json(mcp_path.clone()) {
+    let prior = match try pi.env.read_json(mcp_path) {
         .Ok(value) => value
         .Err(e) => {
             interaction.error("Could not update $mcp_path: ${e.message}")
@@ -761,8 +765,7 @@ priv fn radius_mcp_config(provider: pi.ai.ProviderInfo, dir: str, cwd: str, mut 
     let servers = pi.field(prior, "mcpServers")
     let target_url = "https://radius.pi.dev/mcp"
     let existing_name = ""
-    let replaced = false
-    for name in pi.keys(servers) {
+    let replaced = for name in pi.keys(servers) {
         let entry = pi.field(servers, name)
         let url = pi.text(entry, "url")
         let normalized = url
@@ -770,12 +773,11 @@ priv fn radius_mcp_config(provider: pi.ai.ProviderInfo, dir: str, cwd: str, mut 
         if normalized != target_url { continue }
         existing_name = name.clone()
         if pi.text(pi.field(entry, "auth"), "provider") == provider.id { return }
-        replaced = true
-        break
-    }
+        break true
+    } else { false }
     let name = existing_name.clone()
     let config = if replaced {
-        let entry = pi.field(servers, existing_name.clone())
+        let entry = pi.field(servers, existing_name)
         let cleaned = pi.without(entry, ["oauth"])
         pi.extend(cleaned, [("auth", pi.obj([("provider", .Str(provider.id.clone()))]))])
     } else {
@@ -784,10 +786,9 @@ priv fn radius_mcp_config(provider: pi.ai.ProviderInfo, dir: str, cwd: str, mut 
             let suffix = 1u64
             loop {
                 let server_namespace = name.replace("-", "_")
-                let clash = false
-                for other in pi.keys(servers) {
-                    if other.replace("-", "_") == server_namespace { clash = true; break }
-                }
+                let clash = for other in pi.keys(servers) {
+                    if other.replace("-", "_") == server_namespace { break true }
+                } else { false }
                 if !clash { break }
                 suffix += 1
                 name = if suffix == 2 { "radius-mcp" } else { "radius-mcp-${suffix - 1}" }
@@ -795,7 +796,7 @@ priv fn radius_mcp_config(provider: pi.ai.ProviderInfo, dir: str, cwd: str, mut 
         }
         pi.obj([("url", .Str(target_url)), ("auth", pi.obj([("provider", .Str(provider.id.clone()))]))])
     }
-    match try pi.mcp.update(mcp_path.clone(), name.clone(), config) {
+    match try pi.mcp.update(mcp_path, name, config) {
         .Ok(_) => {
             let verb = if replaced { "Updated" } else { "Added" }
             interaction.write("$verb MCP server \"$name\" in $mcp_path using the ${provider.name} login.")
@@ -805,7 +806,7 @@ priv fn radius_mcp_config(provider: pi.ai.ProviderInfo, dir: str, cwd: str, mut 
 }
 
 priv fn api_key_login(provider: pi.ai.ProviderInfo, mut interaction: pi.ai.Interaction) -> std.json.Value
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } fails { pi.core.Error }
+    needs { std.sys.Stdio, std.sys.Tty } fails { pi.core.Error }
 {
     let kind = provider.login_kind
     if kind == "cloudflare-workers" || kind == "cloudflare-gateway" {
@@ -871,10 +872,10 @@ priv fn api_key_login(provider: pi.ai.ProviderInfo, mut interaction: pi.ai.Inter
 }
 
 priv fn auth_login_cli(args: Vec<str>, dir: str, cwd: str) -> u8
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll, std.os.Libc }
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll, std.os.Libc }
     fails { pi.core.Error }
 {
-    let interaction = pi.ai.interaction(false, true)
+    let interaction = pi.ai.interaction()
     let provider_ref = ""
     let api_key = false
     for arg in args {
@@ -895,19 +896,19 @@ priv fn auth_login_cli(args: Vec<str>, dir: str, cwd: str) -> u8
         return 1
     }
     let providers = load_models(dir)?
-    let provider = match match_provider(provider_ref.clone(), providers.clone()) {
+    let provider = match match_provider(provider_ref, providers) {
         .Some(info) => info
         .None => {
             let ids = Vec.new<str>()
-            for info in all_provider_infos(providers.clone()) {
+            for info in all_provider_infos(providers) {
                 if info.oauth || info.login_api_key { ids.push(info.id.clone()) }
             }
             let names = ""
             for id in ids {
                 if !names.is_empty() { names.push(", ") }
-                names.push(id.clone())
+                names.push(id)
             }
-            interaction.error("Unknown provider \"${pi.visible(provider_ref.clone())}\".")
+            interaction.error("Unknown provider \"${pi.visible(provider_ref)}\".")
             interaction.error("Providers: $names")
             return 1
         }
@@ -928,14 +929,13 @@ priv fn auth_login_cli(args: Vec<str>, dir: str, cwd: str) -> u8
         interaction.error("${provider.name} is configured outside pi ($method).")
         return 1
     }
-    auth_login_core(provider, auth_type, api_key, mut interaction, dir, cwd)?
+    auth_login_core(provider, auth_type, api_key, mut interaction, dir, cwd)
 }
 
 pub fn auth_login_core(
     provider: pi.ai.ProviderInfo, auth_type: str, api_key: bool, mut interaction: pi.ai.Interaction, dir: str, cwd: str,
 ) -> u8
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll, std.os.Libc }
-    fails { pi.core.Error }
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll, std.os.Libc }
 {
     interaction.auth_type = auth_type.clone()
     interaction.provider_id = provider.id.clone()
@@ -974,7 +974,7 @@ pub fn auth_login_core(
         }
     }
     let path = auth_path_for(dir)
-    match try pi.ai.auth_put(path.clone(), provider.id.clone(), credential) {
+    match try pi.ai.auth_put(path, provider.id, credential) {
         .Ok(_) => ()
         .Err(e) => {
             interaction.error("Failed to log in to ${provider.name}: ${e.message}")
@@ -992,10 +992,10 @@ pub fn auth_login_core(
 // --- logout ---
 
 priv fn auth_logout_cli(args: Vec<str>, dir: str, cwd: str) -> u8
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs }
+    needs { std.sys.Stdio, std.sys.Fs }
     fails { pi.core.Error }
 {
-    let interaction = pi.ai.interaction(false, true)
+    let interaction = pi.ai.interaction()
     if args.len() != 1 || args[0].starts_with("-") {
         interaction.error("Usage: pi auth logout <provider>")
         return 1
@@ -1015,7 +1015,7 @@ priv fn auth_logout_cli(args: Vec<str>, dir: str, cwd: str) -> u8
             return 1
         }
     }
-    let provider = match_provider(provider_ref.clone(), providers.clone())
+    let provider = match_provider(provider_ref, providers)
     let provider_id = if provider is .Some(info) { info.id } else { provider_ref.clone() }
     let credential_id = ""
     let credential_kind = ""
@@ -1027,7 +1027,7 @@ priv fn auth_logout_cli(args: Vec<str>, dir: str, cwd: str) -> u8
         }
     }
     if provider is .None && credential_id.is_empty() {
-        interaction.error("Unknown provider \"${pi.visible(provider_ref.clone())}\".")
+        interaction.error("Unknown provider \"${pi.visible(provider_ref)}\".")
         let ids = Vec.new<str>()
         for item in pi.ai.auth_list(auth_path_for(dir))? { ids.push(item.provider_id.clone()) }
         // Sort ids for stable output.
@@ -1040,18 +1040,18 @@ priv fn auth_logout_cli(args: Vec<str>, dir: str, cwd: str) -> u8
         let names = ""
         for id in sorted {
             if !names.is_empty() { names.push(", ") }
-            names.push(id.clone())
+            names.push(id)
         }
         if names.is_empty() { interaction.error("Stored credentials: none") }
         else { interaction.error("Stored credentials: $names") }
         return 1
     }
-    let provider_name = provider_name_of(provider_id.clone(), providers)
+    let provider_name = provider_name_of(provider_id, providers)
     if credential_id.is_empty() {
         interaction.write("No stored credentials for $provider_name. Environment variables and models.json config are unchanged.")
         return 0
     }
-    match try pi.ai.auth_delete(auth_path_for(dir), credential_id.clone()) {
+    match try pi.ai.auth_delete(auth_path_for(dir), credential_id) {
         .Ok(_) => ()
         .Err(e) => {
             interaction.error("Logout failed: ${e.message}")

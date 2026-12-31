@@ -69,41 +69,46 @@ pub fn Credentials.available(c: Credentials, provider: str) -> bool needs { std.
 
 priv fn var_letter(c: u8) -> bool { c == 95 || std.text.is_ascii_alpha(c) }
 
-pub fn interpolate(value: str) -> str needs { std.sys.Env } fails { pi.core.Error } {
+/// Resolve a configuration template, giving the credential's own variables precedence over the process.
+pub fn interpolate(value: str, env: std.json.Value = .Null) -> str needs { std.sys.Env } fails { pi.core.Error } {
     let out = ""
-    let start: u64 = 0
     let i: u64 = 0
     while i < value.len {
-        if value.byte(i) != 36 || i + 1 == value.len { i += 1; continue }
-        out.push(value[start..i])
-        i += 1
-        let c = value.byte(i)
-        if c == 33 || c == 36 {
+        let dollar = std.text.find_byte_in(value, i, value.len, 36)
+        out.push(value[i..dollar])
+        if dollar == value.len { break }
+        i = dollar + 1
+        if i == value.len { out.push("$"); break }
+        let next = value.byte(i)
+        if next == 33 || next == 36 {
             out.push(value[i..i + 1])
             i += 1
-            start = i
             continue
         }
-        let braces = c == 123
-        if braces { i += 1 }
-        if i >= value.len || !var_letter(value.byte(i)) { fail settings_error("Expected an environment variable after $$") }
-        let at = i
-        while i < value.len && (var_letter(value.byte(i)) || std.text.is_ascii_digit(value.byte(i))) { i += 1 }
-        let key = value[at..i].clone()
-        if braces {
-            if i >= value.len || value.byte(i) != 125 { fail settings_error("Unclosed variable $key") }
+        let key = ""
+        if next == 123 {
+            let close = std.text.find_byte_in(value, i + 1, value.len, 125)
+            if close == value.len { out.push("$"); continue }
+            key = value[i + 1..close].clone()
+            i = close + 1
+            if !valid_env_name(key) { out.push(value[dollar..i]); continue }
+        } else if var_letter(next) {
+            let start = i
             i += 1
+            while i < value.len && (var_letter(value.byte(i)) || std.text.is_ascii_digit(value.byte(i))) { i += 1 }
+            key = value[start..i].clone()
+        } else {
+            out.push("$")
+            continue
         }
-        let .Some(text) = std.sys.Env.var(key) else { fail settings_error("Missing environment variable $key") }
+        let .Some(text) = env_value(key, env) else { fail settings_error("Missing environment variable $key") }
         out.push(text)
-        start = i
     }
-    out.push(value[start..value.len])
     out
 }
 
-pub fn resolve_secret(value: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { pi.core.Error } {
-    if !value.starts_with("!") { return interpolate(value)? }
+pub fn resolve_secret(value: str, env: std.json.Value = .Null) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { pi.core.Error } {
+    if !value.starts_with("!") { return interpolate(value, env)? }
     let cmd = pi.env.command(pi.obj([("command", .Str(value[1..value.len].clone())), ("timeoutMs", pi.number(10000))]))?
     let failure = settings_error("Credential command failed")
     let .Ok(r) = try std.sys.run_bytes(cmd, 65536) else { fail failure }
@@ -116,13 +121,17 @@ pub fn Credentials.resolve(c: Credentials, m: Model) -> Access needs { std.sys.P
     if m.provider == c.runtime_provider && c.resolved is .Some(access) { return access.clone() }
     let a = key_of(c, m.provider)
     if a.source == "oauth" && !c.dir.is_empty() {
-        let fresh = auth_refresh_oauth(auth_path(c.dir), m.provider, 0, false, true)?
+        let fresh = auth_refresh_oauth(auth_path(c.dir), m.provider, OAuthRefreshOptions {})?
         if fresh.is_object() {
             a.key = pi.text(fresh, "access")
             a.account = pi.text(fresh, "accountId")
         }
     }
-    if a.source == "auth.json" || a.source == "models.json" { a.key = resolve_secret(a.key)? }
+    if a.source == "auth.json" {
+        a.key = resolve_secret(a.key, pi.field(pi.field(c.stored, m.provider), "env"))?
+    } else if a.source == "models.json" {
+        a.key = resolve_secret(a.key)?
+    }
     let h = pi.merge(pi.field(pi.field(c.providers, m.provider), "headers"), m.headers)
     let fields = Vec.new<(str, std.json.Value)>()
     for name in pi.keys(h) {
@@ -282,7 +291,10 @@ priv fn write_map_fd(fd: std.os.Fd, value: std.json.Value) needs { std.sys.Fs } 
     if (try std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())).is_err() {
         fail auth_error("Failed to write auth.json")
     }
-    let _ = try std.sys.Fs.sync(fd, .Stable)
+    match try std.sys.Fs.sync(fd, .Stable) {
+        .Ok(_) => ()
+        .Err(_) => fail auth_error("Failed to write auth.json")
+    }
 }
 
 /// Store one credential, merging into the current file under an exclusive file lock.
@@ -328,47 +340,9 @@ priv fn valid_env_name(name: str) -> bool {
 pub fn resolve_config_value(value: str, env: std.json.Value = .Null) -> Option<str>
     needs { std.sys.Process, std.sys.Env, std.sys.Fs }
 {
-    if value.starts_with("!") {
-        let spec = pi.obj([("command", .Str(value[1..value.len].clone())), ("timeoutMs", pi.number(10000))])
-        let .Ok(cmd) = try pi.env.command(spec) else { return Option.None }
-        let .Ok(r) = try std.sys.run_bytes(cmd, 65536) else { return Option.None }
-        if r.timed_out || r.truncated || pi.env.exit_code(r.status) != 0 { return Option.None }
-        let text = std.text.from_utf8_lossy(r.stdout.view_of()).trim().clone()
-        if text.is_empty() { return Option.None }
-        return Option.Some(text)
-    }
-    let out = ""
-    let i = 0u64
-    while i < value.len {
-        let c = value.byte(i)
-        if c != 36 { out.push(value[i..i + 1].clone()); i += 1; continue }
-        if i + 1 >= value.len { out.push("$"); i += 1; continue }
-        let next = value.byte(i + 1)
-        if next == 36 || next == 33 { out.push(value[i + 1..i + 2].clone()); i += 2; continue }
-        if next == 123 {
-            let close = std.text.find_byte_in(value, i + 2, value.len, 125)
-            if close >= value.len { out.push("$"); i += 1; continue }
-            let name = value[i + 2..close].clone()
-            if !valid_env_name(name) { out.push(value[i..close + 1].clone()); i = close + 1; continue }
-            let .Some(resolved) = env_value(name, env) else { return Option.None }
-            out.push(resolved)
-            i = close + 1
-            continue
-        }
-        if var_letter(next) {
-            let at = i + 1
-            let j = at
-            while j < value.len && (var_letter(value.byte(j)) || std.text.is_ascii_digit(value.byte(j))) { j += 1 }
-            let name = value[at..j].clone()
-            let .Some(resolved) = env_value(name, env) else { return Option.None }
-            out.push(resolved)
-            i = j
-            continue
-        }
-        out.push("$")
-        i += 1
-    }
-    Option.Some(out)
+    let .Ok(text) = try resolve_secret(value, env) else { return .None }
+    if text.is_empty() && value.starts_with("!") { return .None }
+    .Some(text)
 }
 
 /// Resolve a stored API key credential (templates and !commands included).
@@ -391,15 +365,22 @@ priv fn oauth_expires_soon(credential: std.json.Value, window_ms: u64) -> bool n
     pi.now().to_f64() + window_ms.to_f64() >= expires
 }
 
+@derive(Copy)
+pub struct OAuthRefreshOptions {
+    pub min_validity_ms: u64 = 0,
+    pub explicit_min: bool = false,
+    pub allow_refresh: bool = true,
+}
+
 /// Return a stored OAuth credential, refreshing it under the auth.json lock when it is inside the validity window.
 /// `explicit_min` makes a refreshed token that still expires inside `min_validity_ms` an error.
-pub fn auth_refresh_oauth(path: str, provider: str, min_validity_ms: u64, explicit_min: bool, allow_refresh: bool) -> std.json.Value
+pub fn auth_refresh_oauth(path: str, provider: str, options: OAuthRefreshOptions = OAuthRefreshOptions {}) -> std.json.Value
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env } fails { pi.core.Error }
 {
     let raw = auth_read_raw(path, provider)?
     if raw.is_null() || pi.text(raw, "type") != "oauth" { return .Null }
-    if !allow_refresh { return raw }
-    let window = pi.max(300000u64, min_validity_ms)
+    if !options.allow_refresh { return raw }
+    let window = pi.max(300000u64, options.min_validity_ms)
     if !oauth_expires_soon(raw, window) { return raw }
     let .Some(fd) = lock_auth(path, false)? else { return .Null }
     defer std.sys.Fs.close_quiet(move fd)
@@ -413,9 +394,9 @@ pub fn auth_refresh_oauth(path: str, provider: str, min_validity_ms: u64, explic
     }
     let next = pi.extend(current_map, [(provider.clone(), updated.clone())])
     write_map_fd(fd, next)?
-    if explicit_min {
+    if options.explicit_min {
         let expires = pi.field(updated, "expires").as_f64() ?? 0.0
-        if pi.now().to_f64() + min_validity_ms.to_f64() >= expires {
+        if pi.now().to_f64() + options.min_validity_ms.to_f64() >= expires {
             fail auth_error("OAuth refresh returned a token that expires too soon for $provider")
         }
     }

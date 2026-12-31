@@ -1,0 +1,488 @@
+// Dedicated OAuth loopback callback, login exchange and refresh tests against local fixture providers.
+namespace pi.ai
+
+priv struct OauthFakeReply {
+    status: u64,
+    body: str,
+}
+
+priv fn oauth_fake_content_length(head: str) -> u64 {
+    for line in head.split("\r\n") {
+        if (try std.text.split_once(line, ":")) is .Ok(pair) &&
+            std.text.eq_ignore_ascii_case(pair.before.trim(), "Content-Length") {
+            return std.num.parse_u64(pair.after.trim()) ?? 0
+        }
+    }
+    0
+}
+
+priv fn oauth_fake_read_request(client: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    while true {
+        let n = std.sys.Net.recv_upto(client, mut data, 65536)?
+        if n == 0 { break }
+        let text = std.text.from_utf8_lossy(data.view_of())
+        if (try std.text.find(text, "\r\n\r\n")) is .Ok(end) {
+            let length = oauth_fake_content_length(text[0..end].clone())
+            if text.len >= end + 4 + length { return text.clone() }
+        }
+    }
+    std.text.from_utf8_lossy(data.view_of()).clone()
+}
+
+priv fn oauth_fake_send(client: std.os.Fd, reply: OauthFakeReply) needs { std.sys.Net } fails { std.sys.IoError } {
+    let head = "HTTP/1.1 ${reply.status} OK\r\nContent-Type: application/json\r\nContent-Length: ${reply.body.len}\r\nConnection: close\r\n\r\n"
+    let payload = std.bytes.Bytes.with_capacity(head.len + reply.body.len)
+    payload.push_str(head)
+    payload.push_str(reply.body)
+    let sent = 0u64
+    while sent < payload.len() {
+        let written = match try std.sys.Net.send_from(client, payload, sent) {
+            .Ok(value) => value
+            .Err(e) => fail e
+        }
+        if written == 0 { break }
+        sent += written
+    }
+}
+
+priv fn oauth_fake_serve(raw: i32, replies: Vec<OauthFakeReply>) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move listener) }
+    let requests = Vec.new<str>()
+    for reply in replies {
+        let client = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move client)
+        let request = oauth_fake_read_request(client)?
+        requests.push(request)
+        oauth_fake_send(client, reply)?
+    }
+    requests
+}
+
+priv fn oauth_request_body(request: str) -> str {
+    let end = std.text.find(request, "\r\n\r\n") ?? 0
+    request[end + 4..request.len].clone()
+}
+
+priv fn oauth_read_all(client: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    while true {
+        let n = std.sys.Net.recv_upto(client, mut data, 65536)?
+        if n == 0 { break }
+    }
+    std.text.from_utf8_lossy(data.view_of()).clone()
+}
+
+priv fn oauth_callback_request(mut server: CallbackServer, target: str)
+    -> (Result<Option<CallbackOutcome>, pi.core.Error>, str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError }
+{
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(server.port), .None)?
+    defer std.sys.Net.close_quiet(move client)
+    let request = "GET $target HTTP/1.1\r\nHost: 127.0.0.1:${server.port}\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(client, request)?
+    let result = try { try_accept_callback(mut server)? }
+    let response = oauth_read_all(client)?
+    (result, response)
+}
+
+priv fn oauth_fake_refresh(provider: str, credential: std.json.Value, status: u64, body: str)
+    -> (Result<std.json.Value, pi.core.Error>, Vec<str>)
+    needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let raw = listener.borrow().raw_fd()
+    let result: Result<std.json.Value, pi.core.Error> = .Ok(.Null)
+    let requests = Vec.new<str>()
+    scope {
+        let server = fork {
+            oauth_fake_serve(raw, [OauthFakeReply { status, body: body.clone() }])?
+        }
+        result = try oauth_refresh_with(provider, credential, "http://127.0.0.1:$port")
+        requests = match std.tasks.Task.join(move server) {
+            .Ok(value) => value
+            .Err(_) => { assert false; Vec.new<str>() }
+        }
+    }
+    (result, requests)
+}
+
+priv fn oauth_expect_ok(result: Result<std.json.Value, pi.core.Error>) -> std.json.Value {
+    match result {
+        .Ok(value) => value.clone()
+        .Err(error) => { assert false && error.message.is_empty(); std.json.Value.Null }
+    }
+}
+
+priv fn oauth_expect_err(result: Result<std.json.Value, pi.core.Error>) -> str {
+    match result {
+        .Ok(_) => { assert false; "" }
+        .Err(error) => error.message.clone()
+    }
+}
+
+priv fn oauth_error_message<T>(result: Result<T, pi.core.Error>) -> str {
+    match result {
+        .Ok(_) => { assert false; "" }
+        .Err(error) => error.message.clone()
+    }
+}
+
+priv fn oauth_no_callback(result: Result<Option<CallbackOutcome>, pi.core.Error>) -> bool {
+    match result {
+        .Ok(value) => value.is_none()
+        .Err(error) => { assert false && error.message.is_empty(); false }
+    }
+}
+
+test "OAuth loopback callback serves pages, rejects bad routes and completes a waiting sign-in" {
+    provide { std.sys.Host } {
+        let server = start_callback("Example", "127.0.0.1", 0, "/callback", "127.0.0.1", .Some("state-1"))?
+        defer callback_close(move server)
+        assert server.redirect_uri == "http://127.0.0.1:${server.port}/callback"
+
+        let (wrong_path, wrong_path_page) = oauth_callback_request(mut server, "/other")?
+        assert oauth_no_callback(wrong_path)
+        assert wrong_path_page.starts_with("HTTP/1.1 404 Not Found") && wrong_path_page.contains("Callback route not found.")
+
+        let (wrong_state, wrong_state_page) = oauth_callback_request(mut server, "/callback?code=c&state=wrong")?
+        assert oauth_no_callback(wrong_state)
+        assert wrong_state_page.starts_with("HTTP/1.1 400 Bad Request") && wrong_state_page.contains("State mismatch.")
+
+        let (missing, missing_page) = oauth_callback_request(mut server, "/callback?state=state-1")?
+        assert oauth_no_callback(missing)
+        assert missing_page.starts_with("HTTP/1.1 400 Bad Request") && missing_page.contains("Missing authorization code.")
+
+        let (denied, denied_page) = oauth_callback_request(mut server, "/callback?error=access_denied&error_description=Denied&state=state-1")?
+        match denied {
+            .Ok(_) => assert false
+            .Err(error) => assert error.message == "Example authorization failed: Denied"
+        }
+        assert denied_page.starts_with("HTTP/1.1 400 Bad Request") && denied_page.contains("Denied")
+
+        let (accepted, page) = oauth_callback_request(mut server, "/callback?code=the-code&state=state-1")?
+        let outcome = match accepted {
+            .Ok(Some(value)) => value
+            _ => { assert false; return }
+        }
+        assert outcome.kind == "callback"
+        assert outcome.input == "http://127.0.0.1:${server.port}/callback?code=the-code&state=state-1"
+        assert page.starts_with("HTTP/1.1 200 OK") && page.contains("Authentication successful")
+        assert page.contains("Signed in to Example.") && page.contains("fill=\"#F09082\"")
+        assert authorization_code_from_redirect(outcome.input, "Example", .Some("state-1"))? == "the-code"
+
+        let waiting = start_callback("Example", "127.0.0.1", 0, "/callback", "127.0.0.1", .Some("state-2"))?
+        defer callback_close(move waiting)
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(waiting.port), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.send(client, "GET /callback?code=wait-code&state=state-2 HTTP/1.1\r\nHost: 127.0.0.1:${waiting.port}\r\nConnection: close\r\n\r\n")?
+        let interaction = interaction_with(InteractionMode { scripted: true })
+        let waited = wait_callback(mut waiting, mut interaction, "Complete login", "", 5000)?
+        assert waited.kind == "callback" && waited.input.contains("code=wait-code")
+        assert interaction.questions.len() == 1 && interaction.questions[0] == "Complete login: "
+        let waited_page = oauth_read_all(client)?
+        assert waited_page.starts_with("HTTP/1.1 200 OK") && waited_page.contains("Signed in to Example.")
+    }
+}
+
+test "OAuth redirect parsing and authorization code validation follow the browser contract" {
+    assert parse_redirect_input("https://example.test/cb?code=a%20b&state=s") == ("a b", "s")
+    assert parse_redirect_input("the-code#the-state") == ("the-code", "the-state")
+    assert parse_redirect_input("code=abc&state=xyz") == ("abc", "xyz")
+    assert parse_redirect_input("  ") == ("", "")
+    let mismatch = try authorization_code_from_redirect("https://example.test/cb?code=c&state=wrong", "Example", .Some("state"))
+    assert oauth_error_message(mismatch) == "State mismatch"
+    let failed = try authorization_code_from_redirect("https://example.test/cb?error=denied&error_description=No%20access", "Example", .None)
+    assert oauth_error_message(failed) == "Example authorization failed: No access"
+    let missing = try authorization_code_from_redirect("https://example.test/cb?state=s", "Example", .None)
+    assert oauth_error_message(missing) == "Missing authorization code"
+    let invalid = try authorization_code_from_redirect("not a url", "Example", .None)
+    assert oauth_error_message(invalid) == "Expected the full address from the browser's address bar"
+}
+
+test "OAuth login exchanges pasted codes with local Anthropic and OpenRouter providers" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let anthropic_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move anthropic_listener)
+        let anthropic_port = std.sys.Net.local_port(anthropic_listener)?
+        let anthropic_base = "http://127.0.0.1:$anthropic_port"
+        let anthropic_raw = anthropic_listener.borrow().raw_fd()
+        let anthropic_result: Result<std.json.Value, pi.core.Error> = .Ok(.Null)
+        let anthropic_requests = Vec.new<str>()
+        let anthropic_interaction = interaction_with(InteractionMode { scripted: true })
+        anthropic_interaction.answers.push("auth-code")
+        scope {
+            let anthropic_server = fork {
+                oauth_fake_serve(anthropic_raw, [OauthFakeReply {
+                    status: 200,
+                    body: pi.obj([
+                        ("access_token", .Str("access-token")), ("refresh_token", .Str("refresh-token")),
+                        ("expires_in", pi.number(3600)),
+                    ]).encode(),
+                }])?
+            }
+            anthropic_result = try oauth_login_with(
+                "anthropic", ProviderInfo { id: "anthropic", name: "Anthropic" }, mut anthropic_interaction, anthropic_base,
+            )
+            anthropic_requests = match std.tasks.Task.join(move anthropic_server) {
+                .Ok(value) => value
+                .Err(_) => { assert false; Vec.new<str>() }
+            }
+        }
+        let anthropic = anthropic_result?
+        assert anthropic_requests.len() == 1
+        assert anthropic_requests[0].starts_with("POST /v1/oauth/token HTTP/1.1")
+        let anthropic_body = oauth_request_body(anthropic_requests[0])
+        assert anthropic_body.contains("\"grant_type\":\"authorization_code\"")
+        assert anthropic_body.contains("\"code\":\"auth-code\"")
+        assert anthropic_body.contains("\"redirect_uri\":\"http://localhost:53692/callback\"")
+        assert anthropic_body.contains("\"code_verifier\":\"")
+        assert pi.text(anthropic, "access") == "access-token"
+        assert pi.text(anthropic, "refresh") == "refresh-token"
+        assert pi.real(anthropic, "expires") > pi.now().to_f64()
+        assert anthropic_interaction.opened.len() == 1
+        let auth_url = anthropic_interaction.opened[0]
+        assert auth_url.starts_with("$anthropic_base/oauth/authorize?")
+        assert auth_url.contains("code_challenge_method=S256")
+        assert auth_url.contains("redirect_uri=http%3A%2F%2Flocalhost%3A53692%2Fcallback")
+        assert anthropic_interaction.lines.contains("Exchanging authorization code for tokens...")
+
+        // Exchange failures surface the provider response.
+        let bad_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move bad_listener)
+        let bad_port = std.sys.Net.local_port(bad_listener)?
+        let bad_base = "http://127.0.0.1:$bad_port"
+        let bad_raw = bad_listener.borrow().raw_fd()
+        let failed: Result<std.json.Value, pi.core.Error> = .Ok(.Null)
+        let bad_requests = Vec.new<str>()
+        let bad_interaction = interaction_with(InteractionMode { scripted: true })
+        bad_interaction.answers.push("bad-code")
+        scope {
+            let bad_server = fork {
+                oauth_fake_serve(bad_raw, [OauthFakeReply {
+                    status: 400,
+                    body: r#"{"error":"invalid_grant","error_description":"bad code"}"#,
+                }])?
+            }
+            failed = try oauth_login_with(
+                "anthropic", ProviderInfo { id: "anthropic", name: "Anthropic" }, mut bad_interaction, bad_base,
+            )
+            bad_requests = match std.tasks.Task.join(move bad_server) {
+                .Ok(value) => value
+                .Err(_) => { assert false; Vec.new<str>() }
+            }
+        }
+        assert bad_requests.len() == 1
+        match failed {
+            .Ok(_) => assert false
+            .Err(error) => {
+                assert error.message.contains("Token exchange request failed")
+                assert error.message.contains("status=400")
+                assert error.message.contains("bad code")
+            }
+        }
+
+        let router_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move router_listener)
+        let router_port = std.sys.Net.local_port(router_listener)?
+        let router_base = "http://127.0.0.1:$router_port"
+        let router_raw = router_listener.borrow().raw_fd()
+        let router_result: Result<std.json.Value, pi.core.Error> = .Ok(.Null)
+        let router_requests = Vec.new<str>()
+        let router_interaction = interaction_with(InteractionMode { scripted: true })
+        router_interaction.answers.push("or-code")
+        scope {
+            let router_server = fork {
+                oauth_fake_serve(router_raw, [OauthFakeReply {
+                    status: 200,
+                    body: pi.obj([("key", .Str("sk-or-test"))]).encode(),
+                }])?
+            }
+            router_result = try oauth_login_with(
+                "openrouter", ProviderInfo { id: "openrouter", name: "OpenRouter" }, mut router_interaction, router_base,
+            )
+            router_requests = match std.tasks.Task.join(move router_server) {
+                .Ok(value) => value
+                .Err(_) => { assert false; Vec.new<str>() }
+            }
+        }
+        let router = router_result?
+        assert router_requests.len() == 1
+        assert router_requests[0].starts_with("POST /api/v1/auth/keys HTTP/1.1")
+        let router_body = oauth_request_body(router_requests[0])
+        assert router_body.contains("\"code\":\"or-code\"")
+        assert router_body.contains("\"code_challenge_method\":\"S256\"")
+        assert router_body.contains("\"code_verifier\":\"")
+        assert pi.text(router, "type") == "oauth" && pi.text(router, "access") == "sk-or-test"
+        assert pi.text(router, "refresh").is_empty() && pi.count(router, "expires") == 9007199254740991
+        assert router_interaction.opened.len() == 1
+        assert router_interaction.opened[0].starts_with("$router_base/auth?")
+        assert router_interaction.opened[0].contains("code_challenge_method=S256")
+        assert router_interaction.opened[0].contains("callback_url=http%3A%2F%2F127.0.0.1%3A0%2Foauth%2Fcallback%2F")
+    }
+}
+
+test "OAuth refresh rotates tokens for built-in providers against local providers and reports errors" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // Anthropic
+        let anthropic_old = pi.obj([
+            ("type", .Str("oauth")), ("access", .Str("old-access")),
+            ("refresh", .Str("old-refresh")), ("expires", pi.number(0u64)),
+        ])
+        let (result, requests) = oauth_fake_refresh("anthropic", anthropic_old, 200, pi.obj([
+            ("access_token", .Str("new-access")), ("refresh_token", .Str("new-refresh")),
+            ("expires_in", pi.number(3600)),
+        ]).encode())?
+        let anthropic = oauth_expect_ok(result)
+        assert pi.text(anthropic, "access") == "new-access" && pi.text(anthropic, "refresh") == "new-refresh"
+        assert pi.real(anthropic, "expires") > pi.now().to_f64()
+        assert requests.len() == 1 && requests[0].starts_with("POST /v1/oauth/token HTTP/1.1")
+        let body = oauth_request_body(requests[0])
+        assert body.contains("\"grant_type\":\"refresh_token\"") && body.contains("\"refresh_token\":\"old-refresh\"")
+        assert !body.contains("scope")
+
+        // OpenAI Codex keeps the account id extracted from the rotated JWT.
+        let payload = r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acct_test"}}"#
+        let token = "e30.${std.enc.base64_str(std.bytes.of_str(payload).view_of(), .UrlNoPad)}.sig"
+        let codex_old = pi.obj([
+            ("type", .Str("oauth")), ("access", .Str("old-access")),
+            ("refresh", .Str("old-refresh")), ("expires", pi.number(0u64)),
+        ])
+        let (result, requests) = oauth_fake_refresh("openai-codex", codex_old, 200, pi.obj([
+            ("access_token", .Str(token.clone())), ("refresh_token", .Str("new-refresh")),
+            ("expires_in", pi.number(3600)),
+        ]).encode())?
+        let codex = oauth_expect_ok(result)
+        assert pi.text(codex, "access") == token && pi.text(codex, "refresh") == "new-refresh"
+        assert pi.text(codex, "accountId") == "acct_test"
+        assert requests.len() == 1 && requests[0].starts_with("POST /oauth/token HTTP/1.1")
+        let body = oauth_request_body(requests[0])
+        assert body.contains("grant_type=refresh_token") && body.contains("refresh_token=old-refresh")
+        assert body.contains("client_id=app_EMoamEEZ73f0CkXaXp7hrann")
+
+        // OpenAI ChatGPT keeps its issued client ID and granted scopes.
+        let chatgpt_old = pi.obj([
+            ("type", .Str("oauth")), ("access", .Str("old-access")), ("refresh", .Str("old-refresh")),
+            ("expires", pi.number(0u64)), ("clientId", .Str("oaiapp_test")),
+        ])
+        let (result, requests) = oauth_fake_refresh("openai", chatgpt_old, 200, pi.obj([
+            ("access_token", .Str("new-access")), ("refresh_token", .Str("new-refresh")),
+            ("expires_in", pi.number(3600)),
+            ("scope", .Str("openid profile email offline_access resource.invoke chatgpt.tokens.use.direct")),
+        ]).encode())?
+        let chatgpt = oauth_expect_ok(result)
+        assert pi.text(chatgpt, "access") == "new-access" && pi.text(chatgpt, "refresh") == "new-refresh"
+        assert pi.text(chatgpt, "clientId") == "oaiapp_test"
+        assert pi.items(pi.field(chatgpt, "scopes")).len() == 6
+        assert requests.len() == 1 && requests[0].starts_with("POST /api/accounts/oauth/token HTTP/1.1")
+        let body = oauth_request_body(requests[0])
+        assert body.contains("grant_type=refresh_token") && body.contains("client_id=oaiapp_test")
+        assert body.contains("resource=https%3A%2F%2Fapi.openai.com%2Fv1") && !body.contains("scope=")
+        let (result, requests) = oauth_fake_refresh("openai", chatgpt_old, 200, pi.obj([
+            ("access_token", .Str("new-access")), ("refresh_token", .Str("new-refresh")),
+            ("expires_in", pi.number(3600)), ("scope", .Str("openid profile")),
+        ]).encode())?
+        assert requests.len() == 1
+        assert oauth_expect_err(result).contains("did not include chatgpt.tokens.use.direct")
+        let (result, requests) = oauth_fake_refresh("openai", chatgpt_old, 200, pi.obj([
+            ("access_token", .Str("new-access")), ("expires_in", pi.number(3600)),
+            ("scope", .Str("chatgpt.tokens.use.direct")),
+        ]).encode())?
+        assert requests.len() == 1
+        assert oauth_expect_err(result).contains("invalid refresh_token")
+
+        // xAI keeps an unrotated refresh token, defaults the lifetime and surfaces upstream errors.
+        let xai_old = pi.obj([
+            ("type", .Str("oauth")), ("access", .Str("old-access")),
+            ("refresh", .Str("keep-refresh")), ("expires", pi.number(0u64)),
+        ])
+        let (result, requests) = oauth_fake_refresh("xai", xai_old, 200, pi.obj([
+            ("access_token", .Str("new-access")),
+        ]).encode())?
+        let xai = oauth_expect_ok(result)
+        assert pi.text(xai, "access") == "new-access" && pi.text(xai, "refresh") == "keep-refresh"
+        assert pi.real(xai, "expires") > pi.now().to_f64() + 3000000.0
+        assert requests.len() == 1 && requests[0].starts_with("POST /oauth2/token HTTP/1.1")
+        let body = oauth_request_body(requests[0])
+        assert body.contains("grant_type=refresh_token") && body.contains("refresh_token=keep-refresh")
+        let (result, requests) = oauth_fake_refresh("xai", xai_old, 400, pi.obj([
+            ("error", .Str("invalid_grant")), ("error_description", .Str("refresh token revoked")),
+        ]).encode())?
+        assert requests.len() == 1
+        assert oauth_expect_err(result) == "xAI OAuth token refresh failed (HTTP 400): invalid_grant: refresh token revoked"
+
+        // Radius refreshes through the gateway and refuses another gateway's credential without a request.
+        let radius_old = pi.obj([
+            ("type", .Str("oauth")), ("access", .Str("old-access")),
+            ("refresh", .Str("old-refresh")), ("expires", pi.number(0u64)),
+        ])
+        let (result, requests) = oauth_fake_refresh("radius", radius_old, 200, pi.obj([
+            ("access_token", .Str("new-access")), ("refresh_token", .Str("new-refresh")),
+            ("expires_in", pi.number(3600)), ("scope", .Str("gateway offline_access")),
+        ]).encode())?
+        let radius = oauth_expect_ok(result)
+        assert pi.text(radius, "access") == "new-access" && pi.text(radius, "refresh") == "new-refresh"
+        assert pi.text(radius, "gateway").starts_with("http://127.0.0.1:")
+        assert pi.text(radius, "scope") == "gateway offline_access"
+        assert requests.len() == 1 && requests[0].starts_with("POST /v1/oauth/token HTTP/1.1")
+        let body = oauth_request_body(requests[0])
+        assert body.contains("grant_type=refresh_token") && body.contains("client_id=pi-gateway")
+        assert body.contains("refresh_token=old-refresh")
+        let foreign = pi.obj([
+            ("type", .Str("oauth")), ("access", .Str("old-access")),
+            ("refresh", .Str("secret-refresh")), ("expires", pi.number(0u64)),
+            ("gateway", .Str("https://other.example")),
+        ])
+        let foreign_result = try oauth_refresh_with("radius", foreign, "http://127.0.0.1:1")
+        let foreign_message = oauth_expect_err(foreign_result)
+        assert foreign_message.contains("This Radius sign-in is from https://other.example")
+        assert foreign_message.contains("Sign in to Radius again.")
+
+        // Meta re-mints the API key from the stored identity token and reports expired sessions.
+        let meta_old = pi.obj([
+            ("type", .Str("oauth")), ("access", .Str("LLM|old-key")),
+            ("refresh", .Str("identity-token")), ("expires", pi.number(1u64)),
+        ])
+        let (result, requests) = oauth_fake_refresh("meta", meta_old, 200, pi.obj([
+            ("api_key", .Str("LLM|new-key")),
+        ]).encode())?
+        let meta = oauth_expect_ok(result)
+        assert pi.text(meta, "access") == "LLM|new-key" && pi.text(meta, "refresh") == "identity-token"
+        assert pi.real(meta, "expires") > pi.now().to_f64() + 86000000.0
+        assert requests.len() == 1 && requests[0].starts_with("POST /muse-code/key HTTP/1.1")
+        assert requests[0].contains("Authorization: Bearer identity-token")
+        assert requests[0].contains("x-api-version: 1.0.0")
+        let (result, requests) = oauth_fake_refresh("meta", meta_old, 401, pi.obj([("error", .Str("expired"))]).encode())?
+        assert requests.len() == 1
+        let meta_error = oauth_expect_err(result)
+        assert meta_error.contains("Meta session expired (status 401)") && meta_error.contains("/login meta")
+
+        // Kimi refreshes with the device client id.
+        let kimi_old = pi.obj([
+            ("type", .Str("oauth")), ("access", .Str("old-access")),
+            ("refresh", .Str("old-refresh")), ("expires", pi.number(0u64)),
+        ])
+        let (result, requests) = oauth_fake_refresh("kimi-coding", kimi_old, 200, pi.obj([
+            ("access_token", .Str("new-access")), ("refresh_token", .Str("new-refresh")),
+            ("expires_in", pi.number(3600)),
+        ]).encode())?
+        let kimi = oauth_expect_ok(result)
+        assert pi.text(kimi, "access") == "new-access" && pi.text(kimi, "refresh") == "new-refresh"
+        assert requests.len() == 1 && requests[0].starts_with("POST /api/oauth/token HTTP/1.1")
+        let body = oauth_request_body(requests[0])
+        assert body.contains("grant_type=refresh_token") && body.contains("refresh_token=old-refresh")
+
+        // OpenRouter's key credential is permanent; unsupported providers fail cleanly.
+        let router = pi.obj([
+            ("type", .Str("oauth")), ("access", .Str("sk-or-test")),
+            ("refresh", .Str("")), ("expires", pi.number(9007199254740991u64)),
+        ])
+        let unchanged = oauth_refresh_with("openrouter", router, "http://127.0.0.1:1")?
+        assert pi.text(unchanged, "access") == "sk-or-test"
+        let unknown = try oauth_refresh_with("unknown-provider", pi.obj([]), "")
+        assert oauth_expect_err(unknown).contains("has no OAuth refresh")
+    }
+}

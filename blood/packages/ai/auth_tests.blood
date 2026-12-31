@@ -1,0 +1,298 @@
+// Dedicated auth.json persistence, resolution and OAuth refresh tests. All servers and keys are local fixtures.
+namespace pi.ai
+
+priv fn auth_temp_dir(tag: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let raw = std.sys.Random.bytes(8)?
+    let dir = pi.env.join(std.sys.temp_dir(), "pi-auth-$tag-${std.enc.hex_str(raw.view_of())}")
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    dir
+}
+
+priv fn auth_cleanup(path: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.remove_tree(path)).is_err() { assert false }
+}
+
+priv fn auth_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, text)?
+}
+
+priv fn auth_read(path: str) -> str needs { std.sys.Fs } fails { pi.core.Error } {
+    pi.env.read_text(path)?
+}
+
+priv fn auth_exists(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.exists(path) {
+        .Ok(value) => value
+        .Err(_) => false
+    }
+}
+
+priv fn auth_expect_failure<T>(result: Result<T, pi.core.Error>, part: str) {
+    match result {
+        .Ok(_) => assert false
+        .Err(error) => {
+            assert error.code == "auth"
+            assert error.message.contains(part)
+        }
+    }
+}
+
+priv fn auth_fake_kimi_refresh(path: str, reply: OauthFakeReply, options: OAuthRefreshOptions)
+    -> (Result<std.json.Value, pi.core.Error>, Vec<str>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Env.TestControl, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    std.sys.Env.Test.set("KIMI_CODE_OAUTH_HOST", "http://127.0.0.1:$port")
+    let raw = listener.borrow().raw_fd()
+    let result: Result<std.json.Value, pi.core.Error> = .Ok(.Null)
+    let requests = Vec.new<str>()
+    scope {
+        let server = fork { oauth_fake_serve(raw, [reply.clone()])? }
+        result = try auth_refresh_oauth(path, "kimi-coding", options)
+        requests = match std.tasks.Task.join(move server) {
+            .Ok(value) => value
+            .Err(_) => { assert false; Vec.new<str>() }
+        }
+    }
+    (result, requests)
+}
+
+test "auth.json persists, merges and deletes credentials under lock without exposing secrets" {
+    provide { std.sys.Host } {
+        let dir = auth_temp_dir("store")?
+        defer auth_cleanup(dir)
+        let path = auth_path(dir)
+        assert !auth_exists(path)
+        assert pi.keys(auth_read_map(path)?).is_empty()
+        assert auth_read_raw(path, "openai")?.is_null()
+
+        auth_put(path, "openai", pi.obj([("type", .Str("api_key")), ("key", .Str("sk-first"))]))?
+        assert auth_read_raw(path, "openai")?.is_object()
+        assert pi.text(auth_read_raw(path, "openai")?, "key") == "sk-first"
+        let listed = auth_list(path)?
+        assert listed.len() == 1 && listed[0].provider_id == "openai" && listed[0].kind == "api_key"
+
+        auth_put(path, "anthropic", pi.obj([
+            ("type", .Str("oauth")), ("access", .Str("access-1")),
+            ("refresh", .Str("refresh-1")), ("expires", pi.number(4102444800000u64)),
+        ]))?
+        auth_put(path, "openai", pi.obj([("type", .Str("api_key")), ("key", .Str("sk-second"))]))?
+        let map = auth_read_map(path)?
+        assert pi.keys(map).len() == 2
+        assert pi.text(pi.field(map, "openai"), "key") == "sk-second"
+        assert pi.text(pi.field(map, "anthropic"), "access") == "access-1"
+
+        // External edits stay intact when one credential changes.
+        auth_write(path, r#"{"external":{"type":"api_key","key":"external-key"}}"#)?
+        auth_put(path, "openai", pi.obj([("type", .Str("api_key")), ("key", .Str("sk-third"))]))?
+        let merged = auth_read_map(path)?
+        assert pi.keys(merged).len() == 2
+        assert pi.text(pi.field(merged, "external"), "key") == "external-key"
+        assert pi.text(pi.field(merged, "openai"), "key") == "sk-third"
+
+        auth_delete(path, "openai")?
+        assert auth_read_raw(path, "openai")?.is_null()
+        assert pi.text(auth_read_raw(path, "external")?, "key") == "external-key"
+        auth_delete(path, "missing")?
+        assert pi.text(auth_read_raw(path, "external")?, "key") == "external-key"
+        assert !auth_read(path)?.contains("sk-")
+
+        if !(std.os.target() is .Windows) {
+            let info = std.sys.Fs.stat(path)?
+            assert (info.mode & 0o777u16) == 0o600u16
+        }
+    }
+}
+
+test "invalid auth.json and credentials are rejected without overwriting the file" {
+    provide { std.sys.Host } {
+        let dir = auth_temp_dir("invalid")?
+        defer auth_cleanup(dir)
+        let path = auth_path(dir)
+
+        auth_write(path, "{invalid-json")?
+        auth_expect_failure(try auth_read_map(path), "Failed to read auth.json: Invalid JSON")
+        assert auth_read(path)? == "{invalid-json"
+
+        auth_write(path, "[]")?
+        auth_expect_failure(try auth_read_map(path), "Invalid auth.json: expected an object")
+
+        auth_write(path, r#"{"openai":{"type":"oauth","access":"a"}}"#)?
+        auth_expect_failure(try auth_read_map(path), "Invalid auth.json credential for provider \"openai\"")
+
+        auth_write(path, r#"{"bedrock":{"type":"api_key","env":{"AWS_PROFILE":5}}}"#)?
+        auth_expect_failure(try auth_read_map(path), "Invalid auth.json credential for provider \"bedrock\"")
+
+        // A rejected write leaves the existing file untouched, and does not create a missing file.
+        let missing = pi.env.join(dir, "new-auth.json")
+        auth_expect_failure(
+            try auth_put(missing, "bad", pi.obj([("type", .Str("oauth"))])),
+            "Invalid auth.json credential for provider \"bad\"",
+        )
+        assert !auth_exists(missing)
+
+        auth_write(path, r#"{"keep":{"type":"api_key","key":"kept"}}"#)?
+        auth_expect_failure(
+            try auth_put(path, "bad", pi.obj([("type", .Str("unknown"))])),
+            "Invalid auth.json credential for provider \"bad\"",
+        )
+        assert pi.text(auth_read_raw(path, "keep")?, "key") == "kept"
+
+        // BOM and env-only API-key credentials are accepted.
+        auth_write(path, "\u{feff}{\"bedrock\":{\"type\":\"api_key\",\"env\":{\"AWS_PROFILE\":\"dev\"}}}")?
+        assert pi.text(pi.field(auth_read_raw(path, "bedrock")?, "env"), "AWS_PROFILE") == "dev"
+    }
+}
+
+test "credential resolution respects precedence, templates and commands" {
+    provide { std.sys.Host } {
+        let dir = auth_temp_dir("resolve")?
+        defer auth_cleanup(dir)
+        let path = auth_path(dir)
+        auth_write(pi.env.join(dir, "models.json"), r#"{"providers":{"openai":{"apiKey":"models-key"},"anthropic":{"apiKey":"$PI_AUTH_TEMPLATE"}}}"#)?
+
+        let literal = pi.obj([("type", .Str("api_key")), ("key", .Str("stored-key"))])
+        assert stored_api_key(literal, true) == .Some("stored-key")
+        let template = pi.obj([
+            ("type", .Str("api_key")), ("key", .Str(r#"$KEY_A/${KEY_B}/$$LITERAL"#)),
+            ("env", pi.obj([("KEY_A", .Str("scoped")), ("KEY_B", .Str("value"))])),
+        ])
+        assert stored_api_key(template, true) == .Some("scoped/value/$$LITERAL")
+        let scoped = Credentials { stored: pi.obj([("local", template)]) }
+        let local = Model { id: "demo", provider: "local", api: "openai-completions", base_url: "http://127.0.0.1" }
+        assert scoped.resolve(local)?.key == "scoped/value/$$LITERAL"
+        assert resolve_config_value(r#"日本語/${bad-name}/$2/$!literal/${unclosed"#) == .Some(r#"日本語/${bad-name}/$2/!literal/${unclosed"#)
+        let missing = pi.obj([("type", .Str("api_key")), ("key", .Str(r#"$PI_AUTH_MISSING_VARIABLE"#))])
+        assert stored_api_key(missing, true) == .None
+        let command = pi.obj([("type", .Str("api_key")), ("key", .Str("!printf command-key"))])
+        assert stored_api_key(command, false) == .Some("!printf command-key")
+        assert stored_api_key(command, true) == .Some("command-key")
+        assert stored_api_key(pi.obj([("type", .Str("oauth"))]), true) == .None
+
+        auth_put(path, "openai", pi.obj([("type", .Str("api_key")), ("key", .Str("stored-wins"))]))?
+        auth_put(path, "anthropic", pi.obj([
+            ("type", .Str("api_key")), ("key", .Str("from-stored")),
+        ]))?
+        auth_put(path, "google", pi.obj([
+            ("type", .Str("oauth")), ("access", .Str("oauth-access")),
+            ("refresh", .Str("r")), ("expires", pi.number(4102444800000u64)),
+        ]))?
+
+        let c = credentials(dir, "runtime-key", "groq")?
+        assert c.source("openai") == "auth.json" && c.available("openai")
+        assert c.source("anthropic") == "auth.json"
+        assert c.source("google") == "oauth"
+        assert c.source("groq") == "runtime" && c.source("openai") != "runtime"
+        assert c.source("unknown") == ""
+
+        let model = Model { id: "demo", provider: "anthropic", api: "openai-completions", base_url: "http://127.0.0.1" }
+        let access = c.resolve(model)?
+        assert access.key == "from-stored" && access.source == "auth.json"
+        let oauth_model = Model { id: "demo", provider: "google", api: "openai-completions", base_url: "http://127.0.0.1" }
+        let oauth_access = c.resolve(oauth_model)?
+        assert oauth_access.key == "oauth-access" && oauth_access.bearer
+
+        let models_dir = auth_temp_dir("models")?
+        defer auth_cleanup(models_dir)
+        auth_write(pi.env.join(models_dir, "models.json"), r#"{"providers":{"openai":{"apiKey":"models-key"}}}"#)?
+        let no_store = credentials(models_dir, "", "openai")?
+        assert no_store.source("openai") == "models.json"
+        let model_from_config = Model { id: "demo", provider: "openai", api: "openai-completions", base_url: "http://127.0.0.1" }
+        assert no_store.resolve(model_from_config)?.key == "models-key"
+        let missing_key = Model { id: "demo", provider: "none", api: "openai-completions", base_url: "http://127.0.0.1" }
+        assert (try no_store.resolve(missing_key)).is_err()
+    }
+}
+
+test "auth_refresh_oauth refreshes expired tokens once under the lock and persists rotated credentials" {
+    provide {
+        std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live,
+        std.sys.Env.Test, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let dir = auth_temp_dir("refresh")?
+        defer auth_cleanup(dir)
+        let path = auth_path(dir)
+        let old = pi.obj([
+            ("type", .Str("oauth")), ("access", .Str("old-access")),
+            ("refresh", .Str("old-refresh")), ("expires", pi.number(0u64)),
+        ])
+        auth_put(path, "kimi-coding", old)?
+        auth_put(path, "keep", pi.obj([("type", .Str("api_key")), ("key", .Str("kept"))]))?
+
+        let (refreshed_result, requests) = auth_fake_kimi_refresh(path, OauthFakeReply {
+            status: 200,
+            body: r#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600}"#,
+        }, OAuthRefreshOptions {})?
+        let refreshed = refreshed_result?
+        assert requests.len() == 1
+        assert requests[0].starts_with("POST /api/oauth/token HTTP/1.1")
+        let body = oauth_request_body(requests[0])
+        assert body.contains("grant_type=refresh_token") && body.contains("refresh_token=old-refresh")
+        assert pi.text(refreshed, "access") == "new-access"
+        assert pi.text(refreshed, "refresh") == "new-refresh"
+        assert pi.real(refreshed, "expires") > pi.now().to_f64() + 3000000.0
+        let stored = auth_read_map(path)?
+        assert pi.text(pi.field(stored, "kimi-coding"), "access") == "new-access"
+        assert pi.text(pi.field(stored, "kimi-coding"), "refresh") == "new-refresh"
+        assert pi.text(pi.field(stored, "keep"), "key") == "kept"
+
+        // A fresh token is returned without contacting the provider.
+        std.sys.Env.Test.set("KIMI_CODE_OAUTH_HOST", "http://127.0.0.1:1")
+        let cached = auth_refresh_oauth(path, "kimi-coding", OAuthRefreshOptions {})?
+        assert pi.text(cached, "access") == "new-access"
+        assert pi.text(cached, "refresh") == "new-refresh"
+
+        // Without refresh permission an expired token is returned unchanged.
+        auth_put(path, "kimi-coding", old)?
+        let unchanged = auth_refresh_oauth(path, "kimi-coding", OAuthRefreshOptions { allow_refresh: false })?
+        assert pi.text(unchanged, "access") == "old-access"
+        assert auth_refresh_oauth(path, "missing", OAuthRefreshOptions {})?.is_null()
+    }
+}
+
+test "auth_refresh_oauth keeps stored credentials on failure and enforces explicit minimum validity" {
+    provide {
+        std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live,
+        std.sys.Env.Test, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let dir = auth_temp_dir("refresh-errors")?
+        defer auth_cleanup(dir)
+        let path = auth_path(dir)
+        auth_put(path, "kimi-coding", pi.obj([
+            ("type", .Str("oauth")), ("access", .Str("old-access")),
+            ("refresh", .Str("old-refresh")), ("expires", pi.number(0u64)),
+        ]))?
+
+        let (failure, requests) = auth_fake_kimi_refresh(path, OauthFakeReply {
+            status: 401,
+            body: r#"{"error":"invalid_grant","error_description":"refresh token revoked"}"#,
+        }, OAuthRefreshOptions {})?
+        assert requests.len() == 1
+        match failure {
+            .Ok(_) => assert false
+            .Err(error) => {
+                assert error.code == "auth"
+                assert error.message.contains("OAuth refresh failed for kimi-coding")
+                assert error.message.contains("Kimi Code token refresh unauthorized")
+            }
+        }
+        assert pi.text(auth_read_raw(path, "kimi-coding")?, "access") == "old-access"
+
+        let (too_soon, requests2) = auth_fake_kimi_refresh(path, OauthFakeReply {
+            status: 200,
+            body: r#"{"access_token":"short-access","refresh_token":"short-refresh","expires_in":10}"#,
+        }, OAuthRefreshOptions { min_validity_ms: 300000, explicit_min: true })?
+        assert requests2.len() == 1
+        match too_soon {
+            .Ok(_) => assert false
+            .Err(error) => {
+                assert error.code == "auth"
+                assert error.message == "OAuth refresh returned a token that expires too soon for kimi-coding"
+            }
+        }
+        assert pi.text(auth_read_raw(path, "kimi-coding")?, "access") == "short-access"
+    }
+}
