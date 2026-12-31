@@ -26,6 +26,53 @@ pub linear struct Desk {
     priv workspace_revision: u64,
     priv conversation_object: u64,
     priv conversation_revision: u64,
+    priv models: u64,
+    priv model_source: u64,
+    priv model_workspace: str,
+    priv model_agents: str,
+    priv models_state: str,
+    priv models_detail: str,
+    priv model_source_state: str,
+    priv model_source_detail: str,
+    priv models_object: u64,
+    priv models_revision: u64,
+    priv model_source_object: u64,
+    priv model_source_revision: u64,
+    priv model_providers: Vec<str>,
+    priv model_providers_dirty: bool,
+    priv model_rows: Vec<ModelOption>,
+    priv model_fetched: bool,
+    priv model_listing: u64,
+    priv model_error: str,
+    priv models_status: str,
+    priv models_status_detail: str,
+    priv models_dirty: bool,
+    priv choice: u64,
+    priv choice_state: str,
+    priv choice_detail: str,
+    priv choice_object: u64,
+    priv choice_revision: u64,
+    priv choice_dirty: bool,
+    priv agent: u64,
+    priv agent_state: str,
+    priv agent_detail: str,
+    priv agent_object: u64,
+    priv agent_revision: u64,
+    priv setting: u64,
+    priv setting_session: str,
+    priv theme: u64,
+    priv theme_state: str,
+    priv theme_detail: str,
+    priv theme_object: u64,
+    priv theme_revision: u64,
+    priv detail_ref: u64,
+    priv detail_state: str,
+    priv detail_error: str,
+    priv detail_object: u64,
+    priv detail_revision: u64,
+    priv pref_setting: u64,
+    priv pref_setting_key: str,
+    priv prefs_dirty: bool,
     priv submitting_session: str,
     priv aborting_session: str,
     priv taking_item: u64,
@@ -37,6 +84,8 @@ pub linear struct Desk {
     pub workspace_id: str,
     pub session_id: str,
 }
+
+priv const MODELS_NAME: str = "pi.providers.session-models"
 
 priv fn describe(e: pi.core.Error) -> str {
     if e.message.is_empty() { e.code.clone() } else { e.message.clone() }
@@ -54,6 +103,19 @@ pub fn Desk.open(dir: str, agent_dir: str) -> Desk
         server, owner, now, me: 0u64, workspace: 0u64, conversation: 0u64,
         making: 0u64, submitting: 0u64, aborting: 0u64, taking: 0u64,
         workspace_object: 0u64, workspace_revision: 0u64, conversation_object: 0u64, conversation_revision: 0u64,
+        models: 0u64, model_source: 0u64, model_workspace: "", model_agents: "",
+        models_state: "none", models_detail: "", model_source_state: "none", model_source_detail: "",
+        models_object: 0u64, models_revision: 0u64, model_source_object: 0u64, model_source_revision: 0u64,
+        model_providers: Vec.new<str>(), model_providers_dirty: false, model_rows: Vec.new<ModelOption>(),
+        model_fetched: false, model_listing: 0u64, model_error: "", models_status: "loading", models_status_detail: "",
+        models_dirty: true,
+        choice: 0u64, choice_state: "none", choice_detail: "", choice_object: 0u64, choice_revision: 0u64,
+        choice_dirty: true,
+        agent: 0u64, agent_state: "none", agent_detail: "", agent_object: 0u64, agent_revision: 0u64,
+        setting: 0u64, setting_session: "",
+        theme: 0u64, theme_state: "none", theme_detail: "", theme_object: 0u64, theme_revision: 0u64,
+        detail_ref: 0u64, detail_state: "none", detail_error: "", detail_object: 0u64, detail_revision: 0u64,
+        pref_setting: 0u64, pref_setting_key: "", prefs_dirty: true,
         submitting_session: "", aborting_session: "", taking_item: 0u64, taking_session: "",
         retiring: Vec.new<u64>(), done: Vec.new<Done>(),
         dirty: true, failure: "", workspace_id: "", session_id: "",
@@ -67,6 +129,27 @@ pub fn Desk.take_changed(mut d: Desk) -> bool {
     changed
 }
 
+/// Whether the offered model list changed since the last call; resets the mark.
+pub fn Desk.take_models_changed(mut d: Desk) -> bool {
+    let changed = d.models_dirty
+    d.models_dirty = false
+    changed
+}
+
+/// Whether the conversation's saved model choice or Configure right changed; resets the mark.
+pub fn Desk.take_choice_changed(mut d: Desk) -> bool {
+    let changed = d.choice_dirty
+    d.choice_dirty = false
+    changed
+}
+
+/// Whether the Pi's preferences changed since the last call; resets the mark.
+pub fn Desk.take_prefs_changed(mut d: Desk) -> bool {
+    let changed = d.prefs_dirty
+    d.prefs_dirty = false
+    changed
+}
+
 /// The local owner's display name once the identity is held.
 pub fn Desk.owner_name(d: Desk) -> str {
     if d.me == 0u64 { return "" }
@@ -76,7 +159,7 @@ pub fn Desk.owner_name(d: Desk) -> str {
 }
 
 priv fn settle_retiring(mut d: Desk) {
-    if d.making != 0u64 || d.submitting != 0u64 || d.aborting != 0u64 || d.taking != 0u64 { return }
+    if d.making != 0u64 || d.submitting != 0u64 || d.aborting != 0u64 || d.taking != 0u64 || d.setting != 0u64 { return }
     if d.retiring.is_empty() { return }
     for ref in std.mem.replace(mut d.retiring, Vec.new<u64>()) { d.server.host.release(ref) }
 }
@@ -138,6 +221,48 @@ priv fn collect(mut d: Desk) {
             d.dirty = true
         }
     }
+    if d.model_listing != 0u64 {
+        if d.server.host.result(d.model_listing) is .Some(result) {
+            d.model_listing = 0u64
+            match result {
+                .Ok(value) => {
+                    d.model_rows = parse_models(value.json, d.model_providers.clone())
+                    d.model_error = ""
+                }
+                .Err(e) => { d.model_error = describe(e) }
+            }
+            d.model_fetched = true
+            d.models_dirty = true
+            d.dirty = true
+            refresh_model_status(mut d)
+        }
+    }
+    if d.setting != 0u64 {
+        if d.server.host.result(d.setting) is .Some(result) {
+            d.setting = 0u64
+            let session = d.setting_session.clone()
+            d.setting_session = ""
+            match result {
+                .Ok(_) => { d.done.push(Done { kind: .SetModel, ok: true, detail: "", id: session, item: 0u64 }) }
+                .Err(e) => { d.done.push(Done { kind: .SetModel, ok: false, detail: describe(e), id: session, item: 0u64 }) }
+            }
+            d.dirty = true
+            d.choice_dirty = true
+        }
+    }
+    if d.pref_setting != 0u64 {
+        if d.server.host.result(d.pref_setting) is .Some(result) {
+            d.pref_setting = 0u64
+            let key = d.pref_setting_key.clone()
+            d.pref_setting_key = ""
+            match result {
+                .Ok(_) => { d.done.push(Done { kind: .SetPref, ok: true, detail: "", id: key, item: 0u64 }) }
+                .Err(e) => { d.done.push(Done { kind: .SetPref, ok: false, detail: describe(e), id: key, item: 0u64 }) }
+            }
+            d.prefs_dirty = true
+            d.dirty = true
+        }
+    }
     settle_retiring(mut d)
 }
 
@@ -146,6 +271,327 @@ priv fn failure(status: pi.host.Status) -> Option<str> {
         .Failed { error, .. } | .Ended { error } => .Some(describe(error))
         .Loading | .Live => .None
     }
+}
+
+priv fn hold_state(h: pi.host.Host, id: u64) -> (str, str) {
+    if id == 0u64 { return ("none", "") }
+    match h.status(id) {
+        .Loading => ("loading", "")
+        .Live => ("live", "")
+        .Failed { cause, error, .. } => match cause {
+            .Denied => ("unavailable", describe(error))
+            .Waiting => ("loading", "")
+            _ => ("failed", describe(error))
+        }
+        .Ended(error) => ("unavailable", describe(error))
+    }
+}
+
+priv fn watch_ref(h: pi.host.Host, id: u64, state: str, detail: str, object: u64, revision: u64)
+    -> (bool, str, str, u64, u64)
+{
+    let (next_state, next_detail) = hold_state(h, id)
+    let changed = next_state != state || next_detail != detail
+    if next_state == "live" {
+        let stamped: Option<(u64, u64)> = try { Option.Some<(u64, u64)>(h.stamp(id)?) } catch { pi.core.Error { .. } => Option.None }
+        match stamped {
+            .Some(next) => {
+                if next.0 != object || next.1 != revision {
+                    return (true, next_state, next_detail, next.0, next.1)
+                }
+            }
+            .None => { return (true, "failed", "The held object ended", 0u64, 0u64) }
+        }
+    } else if object != 0u64 || revision != 0u64 {
+        changed = true
+    }
+    let live = next_state == "live"
+    (changed, next_state, next_detail, if live { object } else { 0u64 }, if live { revision } else { 0u64 })
+}
+
+priv fn model_status(d: Desk) -> (str, str) {
+    if d.models == 0u64 { return ("loading", "") }
+    if d.models_state != "live" {
+        if d.models_state == "loading" || d.models_state == "none" { return ("loading", "") }
+        return (d.models_state.clone(), d.models_detail.clone())
+    }
+    if d.model_source != 0u64 && d.model_source_state != "live" {
+        if d.model_source_state == "loading" || d.model_source_state == "none" { return ("loading", "") }
+        return (d.model_source_state.clone(), d.model_source_detail.clone())
+    }
+    if !d.model_error.is_empty() { return ("failed", d.model_error.clone()) }
+    if !d.model_fetched || d.model_listing != 0u64 { return ("loading", "") }
+    ("ready", "")
+}
+
+priv fn refresh_model_status(mut d: Desk) {
+    let (status, detail) = model_status(d)
+    if status != d.models_status || detail != d.models_status_detail {
+        d.models_status = status
+        d.models_status_detail = detail
+        d.models_dirty = true
+        d.dirty = true
+    }
+}
+
+priv fn same_providers(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn stop_model_listing(mut d: Desk) {
+    if d.model_listing != 0u64 {
+        let call = d.model_listing
+        d.model_listing = 0u64
+        d.server.host.abort(call)
+        let _ = d.server.host.result(call)
+    }
+}
+
+priv fn release_models(mut d: Desk) {
+    stop_model_listing(mut d)
+    if d.model_source != 0u64 {
+        d.server.host.release(d.model_source)
+        d.model_source = 0u64
+    }
+    if d.models != 0u64 {
+        d.server.host.release(d.models)
+        d.models = 0u64
+    }
+    d.model_workspace = ""
+    d.model_agents = ""
+    d.models_state = "none"
+    d.models_detail = ""
+    d.model_source_state = "none"
+    d.model_source_detail = ""
+    d.models_object = 0u64
+    d.models_revision = 0u64
+    d.model_source_object = 0u64
+    d.model_source_revision = 0u64
+    d.model_providers = Vec.new<str>()
+    d.model_providers_dirty = false
+    d.model_rows = Vec.new<ModelOption>()
+    d.model_fetched = false
+    d.model_error = ""
+    d.models_status = "loading"
+    d.models_status_detail = ""
+}
+
+priv fn hold_models(mut d: Desk, workspace: str, agents: str) -> Result<(), str> {
+    release_models(mut d)
+    try {
+        let params = pi.obj([("workspace", .Str(workspace.clone())), ("agents", .Str(agents.clone()))])
+        let owner = d.server.host.hold(pi.host.Request {
+            name: MODELS_NAME.clone(), principal: d.owner.clone(), params: params.clone(),
+        })?
+        d.server.host.follow(owner, ["listed"])?
+        let server_principal = pi.obj([("kind", .Str("server"))])
+        let source = d.server.host.hold(pi.host.Request {
+            name: MODELS_NAME.clone(), principal: server_principal, params,
+        })?
+        d.server.host.follow(source, ["listed"])?
+        d.models = owner
+        d.model_source = source
+        d.model_workspace = workspace.clone()
+        d.model_agents = agents.clone()
+        d.model_providers_dirty = true
+        d.models_dirty = true
+        d.dirty = true
+    } catch {
+        e => {
+            release_models(mut d)
+            return .Err(describe(e))
+        }
+    }
+    .Ok(())
+}
+
+/// Fetches the offered rows once per provider list, retaining them while rights or session context stay unchanged.
+priv fn ensure_models(mut d: Desk) {
+    if d.models == 0u64 || d.models_state != "live" { return }
+    if d.model_providers_dirty {
+        let state: Option<std.json.Value> = try { Option.Some<std.json.Value>(d.server.host.snapshot(d.models)?.state) } catch { pi.core.Error { .. } => Option.None }
+        if state is .Some(snapshot) {
+            let providers = Vec.new<str>()
+            for id in pi.string_list(pi.field(snapshot, "providers")) { providers.push(id.clone()) }
+            d.model_providers_dirty = false
+            if !same_providers(d.model_providers.clone(), providers.clone()) {
+                stop_model_listing(mut d)
+                d.model_providers = providers
+                d.model_rows = Vec.new<ModelOption>()
+                d.model_fetched = false
+                d.model_error = ""
+                d.models_dirty = true
+                d.dirty = true
+            }
+        }
+    }
+    if d.model_source == 0u64 || d.model_source_state != "live" { return }
+    if d.model_fetched || d.model_listing != 0u64 { return }
+    if d.model_providers.is_empty() {
+        d.model_rows = Vec.new<ModelOption>()
+        d.model_fetched = true
+        d.models_dirty = true
+        d.dirty = true
+        refresh_model_status(mut d)
+        return
+    }
+    let args = pi.host.Value { json: pi.obj([("query", .Str(""))]) }
+    let called: Option<u64> = try { Option.Some<u64>(d.server.host.call(d.model_source, "list", move args)?) } catch { pi.core.Error { .. } => Option.None }
+    match called {
+        .Some(call) => { d.model_listing = call }
+        .None => {
+            d.model_error = "Could not list the available models"
+            d.model_fetched = true
+            d.models_dirty = true
+            d.dirty = true
+            refresh_model_status(mut d)
+        }
+    }
+}
+
+priv fn parse_models(value: std.json.Value, providers: Vec<str>) -> Vec<ModelOption> {
+    let out = Vec.new<ModelOption>()
+    for id in providers {
+        let found = false
+        for row in pi.items(value) {
+            if found || pi.text(row, "provider") != id { continue }
+            found = true
+            let named = pi.text(row, "name")
+            let alternate = pi.text(row, "providerName")
+            let provider_name = if !named.is_empty() { named }
+                else if !alternate.is_empty() { alternate }
+                else { pi.text(row, "provider") }
+            for m in pi.items(pi.field(row, "models")) {
+                let model_id = pi.text(m, "model")
+                if model_id.is_empty() { continue }
+                let name = pi.text(m, "name", model_id.clone())
+                let levels = pi.string_list(pi.field(m, "thinkingLevels"))
+                if levels.is_empty() { levels.push("off") }
+                let label = "${name} (${provider_name})"
+                out.push(ModelOption {
+                    provider: id.clone(), provider_name: provider_name.clone(), model: model_id, name, label,
+                    reasoning: pi.flag(m, "reasoning"), levels,
+                })
+            }
+        }
+    }
+    move out
+}
+
+/// Holds the owner's theme and transcript detail preferences.
+pub fn Desk.hold_prefs(mut d: Desk) -> Result<(), str> {
+    try {
+        if d.theme == 0u64 {
+            d.theme = d.server.host.hold(pi.host.Request {
+                name: pi.preferences.NAME.clone(), principal: d.owner.clone(),
+                params: pi.obj([("key", .Str(pi.preferences.THEME.clone()))]),
+            })?
+        }
+        if d.detail_ref == 0u64 {
+            d.detail_ref = d.server.host.hold(pi.host.Request {
+                name: pi.preferences.NAME.clone(), principal: d.owner.clone(),
+                params: pi.obj([("key", .Str(pi.preferences.DETAIL.clone()))]),
+            })?
+        }
+        d.prefs_dirty = true
+        d.dirty = true
+    } catch {
+        e => return .Err(describe(e))
+    }
+    .Ok(())
+}
+
+priv fn pref_problem(state: str, detail: str) -> (str, str) {
+    if state == "loading" || state == "none" { return ("loading", "") }
+    if state == "live" { return ("ready", "") }
+    (state.clone(), detail.clone())
+}
+
+priv fn prefs_status(d: Desk) -> (str, str) {
+    let (theme_status, theme_detail) = pref_problem(d.theme_state.clone(), d.theme_detail.clone())
+    if theme_status != "ready" { return (theme_status, theme_detail) }
+    pref_problem(d.detail_state.clone(), d.detail_error.clone())
+}
+
+priv fn pref_current(d: Desk, id: u64) -> Option<(u64, std.json.Value)> {
+    if id == 0u64 || !(d.server.host.status(id) is .Live) { return .None }
+    let state = try { d.server.host.snapshot(id)?.state } catch { pi.core.Error { .. } => return .None }
+    let current = pi.field(state, "current")
+    if current.is_null() { return .None }
+    .Some((pi.count(current, "version"), pi.field(current, "value")))
+}
+
+/// The owner's preferences: theme and transcript detail, with whether this connection may change them.
+pub fn Desk.prefs_view(d: Desk) -> Option<PrefsView> {
+    if d.theme == 0u64 || d.detail_ref == 0u64 { return .None }
+    let (status, detail) = prefs_status(d)
+    let theme = "system"
+    let level = 2u64
+    if status == "ready" {
+        if pref_current(d, d.theme) is .Some(pair) {
+            if pair.1.as_str() is .Some(text) { theme = text.clone() }
+        }
+        if pref_current(d, d.detail_ref) is .Some(pair) {
+            if pair.1.as_u64() is .Some(value) && value >= 1u64 && value <= 4u64 { level = value }
+        }
+    }
+    let can_write = if status == "ready" {
+        let theme_ok = try { d.server.host.snapshot(d.theme)?.binding.methods.contains("set") } catch { pi.core.Error { .. } => false }
+        let detail_ok = try { d.server.host.snapshot(d.detail_ref)?.binding.methods.contains("set") } catch { pi.core.Error { .. } => false }
+        theme_ok && detail_ok
+    } else { false }
+    .Some(PrefsView {
+        status, detail, theme, detail_level: level, can_write,
+    })
+}
+
+/// Writes one of the owner's preferences (`pi.preferences.THEME` or `pi.preferences.DETAIL`).
+pub fn Desk.set_pref(mut d: Desk, key: str, value: std.json.Value) -> Result<(), str> {
+    try {
+        let target = if key == pi.preferences.THEME { d.theme }
+            else if key == pi.preferences.DETAIL { d.detail_ref }
+            else { fail pi.host.error("invalid/args", "Unknown preference") }
+        if target == 0u64 { fail pi.host.error("not_ready", "The settings are still loading") }
+        if d.pref_setting != 0u64 { fail pi.host.error("busy", "A setting is already being saved") }
+        if !(d.server.host.status(target) is .Live) { fail pi.host.error("unavailable", "The settings are not ready") }
+        let snapshot = d.server.host.snapshot(target)?
+        if !snapshot.binding.methods.contains("set") { fail pi.host.error("forbidden", "You may not change this setting") }
+        let version = pi.count(pi.field(snapshot.state, "current"), "version", 1u64)
+        let args = pi.host.Value { json: pi.obj([("version", pi.number(version)), ("value", value.clone())]) }
+        let call = d.server.host.call(target, "set", move args)?
+        d.pref_setting_key = key.clone()
+        d.pref_setting = call
+        d.dirty = true
+    } catch {
+        e => return .Err(describe(e))
+    }
+    .Ok(())
+}
+
+/// The local Pis under `root`: directories named like a Pi, plus `current`; `default` first.
+pub fn local_pis(root: str, current: str) -> Vec<PiEntry> needs { std.sys.Fs } {
+    let names = Vec.new<str>()
+    let entries = std.sys.Fs.list(root) ?? Vec.new<std.sys.DirEntry>()
+    for entry in entries {
+        if entry.kind == .Dir && pi.roam.valid_pi_name(entry.name.clone()) && !names.contains(entry.name) {
+            names.push(entry.name.clone())
+        }
+    }
+    if !current.is_empty() && !names.contains(current) { names.push(current.clone()) }
+    names.sort()
+    let out = Vec.new<PiEntry>()
+    if names.contains("default") {
+        out.push(PiEntry { name: "default", title: "default" })
+    }
+    for name in names {
+        if name == "default" { continue }
+        out.push(PiEntry { name: name.clone(), title: name.clone() })
+    }
+    move out
 }
 
 priv fn track(mut d: Desk) {
@@ -185,6 +631,70 @@ priv fn track(mut d: Desk) {
             .None => {}
         }
     }
+    let (models_changed, models_state, models_detail, models_object, models_revision) = watch_ref(
+        d.server.host, d.models, d.models_state.clone(), d.models_detail.clone(), d.models_object, d.models_revision)
+    if models_changed {
+        d.models_state = models_state
+        d.models_detail = models_detail
+        d.models_object = models_object
+        d.models_revision = models_revision
+        if d.models_state == "live" { d.model_providers_dirty = true }
+        d.models_dirty = true
+        d.dirty = true
+    }
+    let (source_changed, source_state, source_detail, source_object, source_revision) = watch_ref(
+        d.server.host, d.model_source, d.model_source_state.clone(), d.model_source_detail.clone(),
+        d.model_source_object, d.model_source_revision)
+    if source_changed {
+        d.model_source_state = source_state
+        d.model_source_detail = source_detail
+        d.model_source_object = source_object
+        d.model_source_revision = source_revision
+        d.models_dirty = true
+        d.dirty = true
+    }
+    let (choice_changed, choice_state, choice_detail, choice_object, choice_revision) = watch_ref(
+        d.server.host, d.choice, d.choice_state.clone(), d.choice_detail.clone(), d.choice_object, d.choice_revision)
+    if choice_changed {
+        d.choice_state = choice_state
+        d.choice_detail = choice_detail
+        d.choice_object = choice_object
+        d.choice_revision = choice_revision
+        d.choice_dirty = true
+        d.dirty = true
+    }
+    let (agent_changed, agent_state, agent_detail, agent_object, agent_revision) = watch_ref(
+        d.server.host, d.agent, d.agent_state.clone(), d.agent_detail.clone(), d.agent_object, d.agent_revision)
+    if agent_changed {
+        d.agent_state = agent_state
+        d.agent_detail = agent_detail
+        d.agent_object = agent_object
+        d.agent_revision = agent_revision
+        d.choice_dirty = true
+        d.dirty = true
+    }
+    let (theme_changed, theme_state, theme_detail, theme_object, theme_revision) = watch_ref(
+        d.server.host, d.theme, d.theme_state.clone(), d.theme_detail.clone(), d.theme_object, d.theme_revision)
+    if theme_changed {
+        d.theme_state = theme_state
+        d.theme_detail = theme_detail
+        d.theme_object = theme_object
+        d.theme_revision = theme_revision
+        d.prefs_dirty = true
+        d.dirty = true
+    }
+    let (detail_changed, detail_state, detail_error, detail_object, detail_revision) = watch_ref(
+        d.server.host, d.detail_ref, d.detail_state.clone(), d.detail_error.clone(), d.detail_object, d.detail_revision)
+    if detail_changed {
+        d.detail_state = detail_state
+        d.detail_error = detail_error
+        d.detail_object = detail_object
+        d.detail_revision = detail_revision
+        d.prefs_dirty = true
+        d.dirty = true
+    }
+    ensure_models(mut d)
+    refresh_model_status(mut d)
 }
 
 /// Advances the Pi's event loop once, marks followed-state changes and collects finished calls.
@@ -199,8 +709,8 @@ pub fn Desk.pump(mut d: Desk)
     collect(mut d)
 }
 
-/// Releases the window's conversation references on the Pi.
-pub fn Desk.release_session(mut d: Desk) {
+priv fn drop_session(mut d: Desk, restore_new: bool) {
+    if d.session_id.is_empty() && d.conversation == 0u64 && d.choice == 0u64 && d.agent == 0u64 { return }
     if d.conversation != 0u64 {
         if d.submitting != 0u64 || d.aborting != 0u64 || d.taking != 0u64 {
             d.retiring.push(d.conversation)
@@ -210,9 +720,36 @@ pub fn Desk.release_session(mut d: Desk) {
         d.conversation = 0u64
         d.conversation_object = 0u64
         d.conversation_revision = 0u64
-        d.session_id = ""
-        d.dirty = true
     }
+    if d.agent != 0u64 {
+        if d.setting != 0u64 { d.retiring.push(d.agent) } else { d.server.host.release(d.agent) }
+        d.agent = 0u64
+        d.agent_object = 0u64
+        d.agent_revision = 0u64
+        d.agent_state = "none"
+        d.agent_detail = ""
+    }
+    if d.choice != 0u64 {
+        d.server.host.release(d.choice)
+        d.choice = 0u64
+        d.choice_object = 0u64
+        d.choice_revision = 0u64
+        d.choice_state = "none"
+        d.choice_detail = ""
+    }
+    release_models(mut d)
+    d.session_id = ""
+    d.choice_dirty = true
+    d.models_dirty = true
+    d.dirty = true
+    if restore_new && d.workspace != 0u64 && !d.workspace_id.is_empty() {
+        let _ = hold_models(mut d, d.workspace_id.clone(), AGENTS_NEW)
+    }
+}
+
+/// Releases the window's conversation references on the Pi.
+pub fn Desk.release_session(mut d: Desk) {
+    drop_session(mut d, true)
 }
 
 /// Holds the owner's identity and the root workspace, following the root's children and activity.
@@ -224,6 +761,7 @@ pub fn Desk.hold_root(mut d: Desk) -> Result<(), str> {
             })?
             d.me = me
         }
+        d.hold_prefs()?
         if d.workspace == 0u64 { d.show_workspace("")? }
     } catch {
         e => return .Err(describe(e))
@@ -240,36 +778,80 @@ pub fn Desk.show_workspace(mut d: Desk, id: str) -> Result<(), str> {
         d.workspace = 0u64
         d.workspace_object = 0u64
         d.workspace_revision = 0u64
-        d.workspace_id = id.clone()
+        release_models(mut d)
+        let canonical = pi.text(d.server.world.place(d.server.db, id.clone())?, "workspace", id.clone())
+        d.workspace_id = if canonical.is_empty() { id.clone() } else { canonical.clone() }
         let ref = d.server.host.hold(pi.host.Request {
             name: pi.things.contract("pi.things.workspace")?.name.clone(), principal: d.owner.clone(),
             params: pi.obj([("workspace", .Str(id.clone()))]),
         })?
-        d.server.host.follow(ref, ["children", "activity"])?
         d.workspace = ref
+        d.server.host.follow(ref, ["children", "activity"])?
+        hold_models(mut d, d.workspace_id.clone(), AGENTS_NEW)?
         d.dirty = true
     } catch {
-        e => return .Err(describe(e))
+        e => {
+            if d.workspace != 0u64 {
+                if d.making != 0u64 { d.retiring.push(d.workspace) } else { d.server.host.release(d.workspace) }
+            }
+            d.workspace = 0u64
+            d.workspace_object = 0u64
+            d.workspace_revision = 0u64
+            d.workspace_id = ""
+            release_models(mut d)
+            d.dirty = true
+            return .Err(describe(e))
+        }
     }
     .Ok(())
 }
 
-/// Holds session `session`'s main conversation (`1`), following `returned`. Releases the previous conversation hold.
+/// Holds session `session`'s main conversation (`1`), its model choice and offered models, and Configure.
 pub fn Desk.open_session(mut d: Desk, session: str) -> Result<(), str> {
     try {
-        d.release_session()
+        drop_session(mut d, false)
         let params = pi.obj([("session", .Str(session.clone())), ("conversation", .Str(CONVERSATION.clone()))])
         let ref = d.server.host.hold(pi.host.Request {
             name: pi.sessions.contract(pi.sessions.CONVERSATION)?.name.clone(), principal: d.owner.clone(), params,
         })?
-        d.server.host.follow(ref, ["returned"])?
         d.conversation = ref
+        d.server.host.follow(ref, ["returned"])?
         d.conversation_object = 0u64
         d.conversation_revision = 0u64
         d.session_id = session.clone()
+        let agent_thing = d.server.world.fixed(d.server.db, session.clone(), pi.things.AGENT)?
+        if !agent_thing.is_empty() {
+            let choice_params = pi.obj([
+                ("session", .Str(session.clone())), ("conversation", .Str(CONVERSATION.clone())),
+            ])
+            let choice_ref = d.server.host.hold(pi.host.Request {
+                name: pi.sessions.contract(pi.sessions.CHOICE)?.name.clone(), principal: d.owner.clone(), params: choice_params,
+            })?
+            d.choice = choice_ref
+            d.choice_object = 0u64
+            d.choice_revision = 0u64
+            d.choice_state = "loading"
+            d.choice_detail = ""
+            let agent_params = pi.obj([("workspace", .Str(session.clone())), ("thing", .Str(agent_thing))])
+            let agent_ref = d.server.host.hold(pi.host.Request {
+                name: pi.things.thing_contract("pi.sessions.agent")?.name.clone(), principal: d.owner.clone(), params: agent_params,
+            })?
+            d.agent = agent_ref
+            d.server.host.follow(agent_ref, ["settings"])?
+            d.agent_object = 0u64
+            d.agent_revision = 0u64
+            d.agent_state = "loading"
+            d.agent_detail = ""
+        }
+        hold_models(mut d, session, AGENTS_OWN)?
+        d.choice_dirty = true
+        d.models_dirty = true
         d.dirty = true
     } catch {
-        e => return .Err(describe(e))
+        e => {
+            drop_session(mut d, false)
+            return .Err(describe(e))
+        }
     }
     .Ok(())
 }
@@ -291,6 +873,78 @@ pub fn Desk.session_view(d: Desk) -> Option<SessionView> {
     view.can_send = snapshot.binding.methods.contains("submit")
     view.can_stop = view.can_stop && snapshot.binding.methods.contains("abort")
     .Some(move view)
+}
+
+/// The offered model choices for the current session (`own`) or workspace (`new`).
+pub fn Desk.models_view(d: Desk) -> Option<ModelsView> {
+    if d.models == 0u64 { return .None }
+    let (status, detail) = model_status(d)
+    let rows = Vec.new<ModelOption>()
+    let labels = Vec.new<str>()
+    for row in d.model_rows {
+        let copy = row.clone()
+        labels.push(copy.label.clone())
+        rows.push(move copy)
+    }
+    .Some(ModelsView {
+        workspace: d.model_workspace.clone(), agents: d.model_agents.clone(), status, detail, rows, labels,
+    })
+}
+
+/// The open conversation's saved model choice and whether the local owner still holds Configure.
+pub fn Desk.choice_view(d: Desk) -> Option<ChoiceView> {
+    if d.session_id.is_empty() { return .None }
+    let status = if d.choice_state == "live" { "ready" }
+        else if d.choice_state == "none" || d.choice_state == "loading" { "loading" }
+        else { d.choice_state.clone() }
+    let model: Option<ModelChoice> = .None
+    if d.choice_state == "live" && d.choice != 0u64 {
+        let snapshot: Option<std.json.Value> = try { Option.Some<std.json.Value>(d.server.host.snapshot(d.choice)?.state) } catch { pi.core.Error { .. } => Option.None }
+        if snapshot is .Some(state) {
+            let saved = pi.field(state, "model")
+            if !saved.is_null() {
+                model = .Some(ModelChoice {
+                    provider: pi.text(saved, "provider"),
+                    model: pi.text(saved, "model"),
+                    thinking: pi.text(saved, "thinking", "off"),
+                })
+            }
+        }
+    }
+    let can_configure = if d.agent_state == "live" && d.agent != 0u64 {
+        let allowed: Option<bool> = try { Option.Some<bool>(d.server.host.snapshot(d.agent)?.binding.methods.contains("setModel")) } catch { pi.core.Error { .. } => Option.None }
+        allowed ?? false
+    } else { false }
+    .Some(ChoiceView {
+        session: d.session_id.clone(), conversation: CONVERSATION.clone(), status, detail: d.choice_detail.clone(),
+        model, can_configure,
+    })
+}
+
+/// Calls `setModel` on the held session's agent thing for its main conversation.
+pub fn Desk.set_model(mut d: Desk, session: str, choice: ModelChoice) -> Result<(), str> {
+    try {
+        if d.session_id.is_empty() || d.session_id != session { fail pi.host.error("not_ready", "The session is not open") }
+        if d.agent == 0u64 { fail pi.host.error("not_ready", "The session's agent is not open") }
+        if d.setting != 0u64 { fail pi.host.error("busy", "A model choice is already being saved") }
+        if !(d.server.host.status(d.agent) is .Live) { fail pi.host.error("unavailable", "The session's agent is not ready") }
+        let snapshot = d.server.host.snapshot(d.agent)?
+        if !snapshot.binding.methods.contains("setModel") { fail pi.host.error("forbidden", "You may not change this session's model") }
+        let chosen = pi.obj([
+            ("provider", .Str(choice.provider.clone())), ("model", .Str(choice.model.clone())),
+            ("thinking", .Str(choice.thinking.clone())),
+        ])
+        let args = pi.host.Value { json: pi.obj([
+            ("conversation", .Str(CONVERSATION.clone())), ("model", chosen),
+        ]) }
+        let call = d.server.host.call(d.agent, "setModel", move args)?
+        d.setting_session = session.clone()
+        d.setting = call
+        d.dirty = true
+    } catch {
+        e => return .Err(describe(e))
+    }
+    .Ok(())
 }
 
 pub fn parse_workspace(state: std.json.Value) -> WorkspaceInfo {

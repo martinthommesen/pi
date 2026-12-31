@@ -4,6 +4,66 @@ namespace pi.desktop
 pub const ROOT_NAME: str = "Root"
 pub const SESSION_KIND: str = "pi.sessions.session"
 pub const CONVERSATION: str = "1"
+pub const AGENTS_OWN: str = "own"
+pub const AGENTS_NEW: str = "new"
+pub const DEFAULT_THINKING: str = "medium"
+pub const THINKING_LEVELS: [str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+pub const THEMES: [str; 3] = ["system", "light", "dark"]
+pub const THEME_LABELS: [str; 3] = ["System", "Light", "Dark"]
+pub const DETAIL_LABELS: [str; 4] = ["1 · Compact", "2 · Normal", "3 · Detailed", "4 · Full"]
+
+/// One Pi the window may open: a named local Pi, or the explicit `--dir` folder with an empty name.
+pub struct PiEntry {
+    name: str,
+    title: str,
+}
+
+/// The owner's theme and transcript detail preferences and whether this connection may change them.
+pub struct PrefsView {
+    status: str,
+    detail: str,
+    theme: str,
+    detail_level: u64,
+    can_write: bool,
+}
+
+/// One model and thinking level chosen for a conversation or a new session.
+pub struct ModelChoice {
+    provider: str,
+    model: str,
+    thinking: str,
+}
+
+/// One chat model offered by the Pi's configured providers.
+pub struct ModelOption {
+    provider: str,
+    provider_name: str,
+    model: str,
+    name: str,
+    label: str,
+    reasoning: bool,
+    levels: Vec<str>,
+}
+
+/// The model choices a workspace or session currently offers.
+pub struct ModelsView {
+    workspace: str,
+    agents: str,
+    status: str,
+    detail: str,
+    rows: Vec<ModelOption>,
+    labels: Vec<str>,
+}
+
+/// The open conversation's saved model choice and whether the local owner may change it.
+pub struct ChoiceView {
+    session: str,
+    conversation: str,
+    status: str,
+    detail: str,
+    model: Option<ModelChoice>,
+    can_configure: bool,
+}
 
 /// One row in a workspace's child list: a project, a session or another workspace.
 pub struct ChildRow {
@@ -66,7 +126,7 @@ struct RestoredDraft {
 pub enum Stage { Starting, Connecting, Ready, Stopped, Failed }
 
 @derive(Copy, Eq, Show)
-pub enum EffectKind { Refresh, OpenWorkspace, OpenSession, CloseSession, CreateSession, Submit, Abort, Take, Restart }
+pub enum EffectKind { Refresh, OpenWorkspace, OpenSession, CloseSession, CreateSession, SetModel, SetPref, Submit, Abort, Take, Restart, SwitchPi }
 
 /// One request from the pure model to the host (the bridge).
 pub struct Effect {
@@ -75,6 +135,9 @@ pub struct Effect {
     text: str,
     item: u64,
     when_busy: str,
+    provider: str,
+    model: str,
+    thinking: str,
 }
 
 /// A breadcrumb: the workspace id (`""` is the root) and the name shown for it.
@@ -89,7 +152,24 @@ pub enum Msg {
     Status { stage: Stage, detail: str },
     Workspace { info: WorkspaceInfo },
     Session { view: SessionView },
+    Models { view: ModelsView },
+    Choice { view: ChoiceView },
+    Prefs { view: PrefsView },
+    Pis { entries: Vec<PiEntry> },
     Done { kind: EffectKind, ok: bool, detail: str, id: str, item: u64 },
+    ToggleModelMenu,
+    ToggleThinkingMenu,
+    PickModel { index: u64 },
+    PickThinking { index: u64 },
+    TogglePiMenu,
+    PickPi { index: u64 },
+    OpenSettings,
+    CloseSettings,
+    ToggleThemeMenu,
+    ToggleDetailMenu,
+    PickTheme { index: u64 },
+    PickDetail { index: u64 },
+    CloseMenus,
     Back,
     OpenWorkspace { id: str, name: str },
     OpenSession { workspace: str, name: str },
@@ -120,6 +200,26 @@ pub struct App {
     session_name: str = "",
     session: Option<SessionView> = .None,
     session_loading: bool = false,
+    pis: Vec<PiEntry> = [],
+    current_pi: str = "",
+    pi_menu_open: bool = false,
+    settings_open: bool = false,
+    prefs: Option<PrefsView> = .None,
+    theme_menu_open: bool = false,
+    detail_menu_open: bool = false,
+    pref_saving: str = "",
+    pending_theme: str = "",
+    pending_detail: u64 = 0u64,
+    models: Option<ModelsView> = .None,
+    choice: Option<ChoiceView> = .None,
+    new_choice: Option<ModelChoice> = .None,
+    new_choice_workspace: str = "",
+    model_menu_open: bool = false,
+    thinking_menu_open: bool = false,
+    model_saving: bool = false,
+    pending_choice: Option<ModelChoice> = .None,
+    pending_model_session: str = "",
+    pending_was_level: bool = false,
     draft: str = "",
     drafts: Vec<SavedDraft> = [],
     restored: Vec<RestoredDraft> = [],
@@ -135,8 +235,15 @@ pub struct App {
     outbox: Vec<Effect> = [],
 }
 
-fn ask(mut app: App, kind: EffectKind, id: str, text: str = "", item: u64 = 0u64, when_busy: str = "") {
-    app.outbox.push(Effect { kind, id: id.clone(), text: text.clone(), item, when_busy: when_busy.clone() })
+fn ask(mut app: App, kind: EffectKind, id: str, text: str = "", item: u64 = 0u64, when_busy: str = "",
+    choice: Option<ModelChoice> = Option.None) {
+    let (provider, model, thinking) = match choice {
+        .Some(chosen) => (chosen.provider.clone(), chosen.model.clone(), chosen.thinking.clone()),
+        .None => ("", "", ""),
+    }
+    app.outbox.push(Effect {
+        kind, id: id.clone(), text: text.clone(), item, when_busy: when_busy.clone(), provider, model, thinking,
+    })
 }
 
 priv fn save_draft(mut app: App, session: str, text: str) {
@@ -237,6 +344,20 @@ priv fn clear_session_state(mut app: App) {
     app.session_name = ""
     app.session = .None
     app.session_loading = false
+    app.models = .None
+    app.choice = .None
+    app.model_menu_open = false
+    app.thinking_menu_open = false
+    app.model_saving = false
+    app.pending_choice = .None
+    app.pending_model_session = ""
+    app.pending_was_level = false
+    app.settings_open = false
+    app.theme_menu_open = false
+    app.detail_menu_open = false
+    app.pref_saving = ""
+    app.pending_theme = ""
+    app.pending_detail = 0u64
     app.draft = ""
     app.take_queue = Vec.new<ReturnedItem>()
     app.seen_takes = Vec.new<u64>()
@@ -278,6 +399,24 @@ pub fn reset_for_restart(mut app: App, detail: str) {
     app.session_name = ""
     app.session = .None
     app.session_loading = false
+    app.models = .None
+    app.choice = .None
+    app.new_choice = .None
+    app.new_choice_workspace = ""
+    app.model_menu_open = false
+    app.thinking_menu_open = false
+    app.model_saving = false
+    app.pending_choice = .None
+    app.pending_model_session = ""
+    app.pending_was_level = false
+    app.pi_menu_open = false
+    app.settings_open = false
+    app.prefs = .None
+    app.theme_menu_open = false
+    app.detail_menu_open = false
+    app.pref_saving = ""
+    app.pending_theme = ""
+    app.pending_detail = 0u64
     app.draft = ""
     app.sending = false
     app.creating = false
@@ -299,6 +438,248 @@ pub fn can_make_session(info: WorkspaceInfo) -> bool {
     false
 }
 
+/// The theme shown in the window: a pending pick while saving, else the saved theme (`system` by default).
+pub fn shown_theme(app: App) -> str {
+    if app.pref_saving == pi.preferences.THEME && !app.pending_theme.is_empty() { return app.pending_theme.clone() }
+    match app.prefs {
+        .Some(view) => if view.status == "ready" { view.theme.clone() } else { "system" },
+        .None => "system",
+    }
+}
+
+/// The transcript detail shown: a pending pick while saving, else the saved level (`2` by default).
+pub fn shown_detail(app: App) -> u64 {
+    if app.pref_saving == pi.preferences.DETAIL && app.pending_detail >= 1u64 { return app.pending_detail }
+    match app.prefs {
+        .Some(view) => if view.status == "ready" { view.detail_level } else { 2u64 },
+        .None => 2u64,
+    }
+}
+
+/// Whether the window draws with the light palette; `system` currently follows the dark default.
+pub fn theme_is_light(app: App) -> bool { shown_theme(app) == "light" }
+
+/// The window title: the open screen, session or Pi.
+pub fn window_title(app: App) -> str {
+    if app.settings_open { return "Settings — Pi Roam" }
+    if !app.session_id.is_empty() && !app.session_name.is_empty() { return "${app.session_name} — Pi Roam" }
+    if !app.current_pi.is_empty() { return "Pi Roam — ${app.current_pi}" }
+    "Pi Roam"
+}
+
+/// The index of the shown theme among `THEMES`.
+pub fn theme_index(theme: str) -> u64 {
+    for i in 0..THEMES.len() {
+        if THEMES[i] == theme { return i }
+    }
+    0u64
+}
+
+/// A warning when the owner's settings could not be loaded or written.
+pub fn prefs_notice(app: App) -> str {
+    let .Some(view) = app.prefs else { return "" }
+    if view.status == "unavailable" {
+        if view.detail.is_empty() || view.detail == "denied" { return "The settings here aren't given to you." }
+        return "The settings here aren't given to you: ${view.detail}"
+    }
+    if view.status == "failed" {
+        if view.detail.is_empty() { return "Could not load the settings." }
+        return "Could not load the settings: ${view.detail}"
+    }
+    ""
+}
+
+/// The transcript rows shown at the current detail level.
+/// 1 hides tool calls and notices; 2 keeps tool calls with their answer; 3 and 4 put each tool call on its own row.
+pub fn visible_lines(app: App, lines: Vec<Line>) -> Vec<Line> {
+    let detail = shown_detail(app)
+    if detail == 2u64 { return lines.clone() }
+    let out = Vec.new<Line>()
+    for line in lines {
+        if detail <= 1u64 {
+            if line.role == "notice" { continue }
+            if line.role == "assistant" {
+                let kept = Vec.new<str>()
+                for part in line.text.split("\n") {
+                    if !part.starts_with("[tool] ") { kept.push(part.clone()) }
+                }
+                if kept.is_empty() { continue }
+                out.push(Line {
+                    key: line.key.clone(), role: line.role.clone(), author: line.author.clone(),
+                    text: std.text.join(kept, "\n"),
+                })
+            } else {
+                out.push(line.clone())
+            }
+            continue
+        }
+        if line.role != "assistant" {
+            out.push(line.clone())
+            continue
+        }
+        let kept = Vec.new<str>()
+        let tools = 0u64
+        for part in line.text.split("\n") {
+            if part.starts_with("[tool] ") {
+                if !kept.is_empty() {
+                    out.push(Line {
+                        key: "${line.key}-text-$tools", role: line.role.clone(), author: line.author.clone(),
+                        text: std.text.join(kept, "\n"),
+                    })
+                    kept = Vec.new<str>()
+                }
+                tools += 1u64
+                out.push(Line {
+                    key: "${line.key}-tool-$tools", role: "tool", author: "Tool", text: part[7..part.len].clone(),
+                })
+            } else {
+                kept.push(part.clone())
+            }
+        }
+        if !kept.is_empty() {
+            out.push(Line {
+                key: "${line.key}-text-$tools", role: line.role.clone(), author: line.author.clone(),
+                text: std.text.join(kept, "\n"),
+            })
+        }
+    }
+    move out
+}
+
+/// The index of `choice` among the offered models, field by field.
+pub fn find_model_index(models: ModelsView, choice: ModelChoice) -> Option<u64> {
+    for i in 0..models.rows.len() {
+        let row = models.rows[i]
+        if row.provider == choice.provider && row.model == choice.model { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether `choice` is still offered by `models`.
+pub fn model_offered(models: ModelsView, choice: ModelChoice) -> bool {
+    find_model_index(models, choice) is .Some(_)
+}
+
+/// The label shown for `choice`: its offered name and provider, else its model id.
+pub fn model_label(models: ModelsView, choice: ModelChoice) -> str {
+    if find_model_index(models, choice) is .Some(i) { return models.rows[i].label.clone() }
+    choice.model.clone()
+}
+
+/// The levels `choice` may run at, in the contract's order; every level for a model not offered.
+pub fn levels_for(models: ModelsView, choice: ModelChoice) -> Vec<str> {
+    if find_model_index(models, choice) is .Some(i) {
+        let row = models.rows[i]
+        if !row.reasoning { return Vec.new<str>() }
+        return row.levels.clone()
+    }
+    let all = Vec.new<str>()
+    for level in THINKING_LEVELS { all.push(level.clone()) }
+    all
+}
+
+/// The level a choice runs at among `levels`: its own, else the next higher, else the highest.
+pub fn level_run_at(wanted: str, levels: Vec<str>) -> str {
+    if levels.is_empty() { return "off" }
+    let asked = THINKING_LEVELS.len()
+    for i in 0..THINKING_LEVELS.len() {
+        if THINKING_LEVELS[i] == wanted { asked = i }
+    }
+    if asked >= THINKING_LEVELS.len() { return levels[0].clone() }
+    for i in 0..THINKING_LEVELS.len() {
+        if i < asked { continue }
+        if levels.contains(THINKING_LEVELS[i]) { return THINKING_LEVELS[i].clone() }
+    }
+    levels[levels.len() - 1u64].clone()
+}
+
+/// Whether `choice` has a thinking level to show: its model reasons, or is not offered.
+pub fn thinking_shown(models: Option<ModelsView>, choice: ModelChoice) -> bool {
+    let .Some(list) = models else { return true }
+    if find_model_index(list, choice) is .Some(i) { return list.rows[i].reasoning }
+    true
+}
+
+/// The thinking level shown for `choice`, clamped to the levels its offered model runs at.
+pub fn shown_thinking(models: Option<ModelsView>, choice: ModelChoice) -> str {
+    let .Some(list) = models else { return choice.thinking.clone() }
+    level_run_at(choice.thinking.clone(), levels_for(list, choice))
+}
+
+/// The first model the last offered provider lists, at the default level; none while loading or empty.
+pub fn first_offered(models: ModelsView) -> Option<ModelChoice> {
+    let n = models.rows.len()
+    if n == 0u64 { return .None }
+    let provider = models.rows[n - 1u64].provider.clone()
+    let at = n - 1u64
+    while at > 0u64 && models.rows[at - 1u64].provider == provider { at -= 1u64 }
+    let row = models.rows[at]
+    .Some(ModelChoice { provider: row.provider.clone(), model: row.model.clone(), thinking: DEFAULT_THINKING.clone() })
+}
+
+fn model_problem(status: str, detail: str) -> str {
+    if status == "unavailable" {
+        if detail.is_empty() || detail == "denied" { return "The models here aren't given to you." }
+        return detail.clone()
+    }
+    if status == "failed" {
+        if detail.is_empty() { return "Could not load the available models." }
+        return "Could not load the available models: $detail"
+    }
+    ""
+}
+
+/// The warning above an existing session's composer when its model cannot answer.
+pub fn session_model_notice(app: App) -> str {
+    let .Some(choice) = app.choice else { return "" }
+    if choice.status == "unavailable" {
+        if choice.detail.is_empty() || choice.detail == "denied" { return "This conversation's model choice isn't given to you." }
+        return "This conversation's model choice isn't given to you: ${choice.detail}"
+    }
+    if choice.status == "failed" {
+        if choice.detail.is_empty() { return "Could not load this conversation's model choice." }
+        return "Could not load this conversation's model choice: ${choice.detail}"
+    }
+    if choice.status != "ready" { return "" }
+    let .Some(models) = app.models else { return "" }
+    if models.status != "ready" { return model_problem(models.status, models.detail) }
+    match choice.model {
+        .None => if models.rows.is_empty() {
+            "No models are configured for this Pi. Add a provider and model to its agent settings."
+        } else { "No model is chosen yet. Messages get no answer until one is chosen." },
+        .Some(model) => if model_offered(models, model) { "" } else {
+            "${model.model} isn't offered here any more. Messages get no answer until another model is chosen."
+        }
+    }
+}
+
+/// The warning on a workspace's new-session controls when its model cannot be used.
+pub fn new_model_notice(app: App) -> str {
+    let .Some(models) = app.models else { return "" }
+    if models.status != "ready" { return model_problem(models.status, models.detail) }
+    match app.new_choice {
+        .None => if models.rows.is_empty() {
+            "No models are configured for this Pi. Add a provider and model to its agent settings."
+        } else { "" },
+        .Some(choice) => if model_offered(models, choice) { "" } else {
+            "${choice.model} isn't offered here any more. Choose another model."
+        }
+    }
+}
+
+fn same_model_choice(a: ModelChoice, b: ModelChoice) -> bool {
+    a.provider == b.provider && a.model == b.model && a.thinking == b.thinking
+}
+
+priv fn start_model_change(mut app: App, move choice: ModelChoice, was_level: bool) {
+    let session = app.session_id.clone()
+    app.model_saving = true
+    app.pending_was_level = was_level
+    app.pending_model_session = session.clone()
+    ask(mut app, .SetModel, session, "", 0u64, "", Option.Some(choice.clone()))
+    app.pending_choice = .Some(move choice)
+}
+
 /// Applies one message. Pure: every host action goes through `app.outbox`.
 pub fn update(mut app: App, move msg: Msg) {
     match move msg {
@@ -310,6 +691,10 @@ pub fn update(mut app: App, move msg: Msg) {
         }
         .Workspace { info } => {
             app.workspace_loading = false
+            if app.new_choice_workspace != info.id {
+                app.new_choice = .None
+                app.new_choice_workspace = info.id.clone()
+            }
             app.workspace_id = info.id.clone()
             app.workspace_name = info.name.clone()
             app.workspace = .Some(move info)
@@ -320,6 +705,70 @@ pub fn update(mut app: App, move msg: Msg) {
             for row in view.returned { queue_take(mut app, row.clone()) }
             pump_takes(mut app)
             app.session = .Some(move view)
+        }
+        .Models { view } => {
+            if app.session_id.is_empty() {
+                if view.agents != AGENTS_NEW || (!app.workspace_id.is_empty() && view.workspace != app.workspace_id) { return }
+            } else if view.agents != AGENTS_OWN || view.workspace != app.session_id { return }
+            if view.status != "ready" {
+                app.model_menu_open = false
+                app.thinking_menu_open = false
+            }
+            if app.session_id.is_empty() && view.workspace != app.new_choice_workspace {
+                app.new_choice = .None
+                app.new_choice_workspace = view.workspace.clone()
+            }
+            let first: Option<ModelChoice> = if app.session_id.is_empty() && app.new_choice.is_none() && view.status == "ready" {
+                first_offered(view)
+            } else { Option.None }
+            app.models = .Some(move view)
+            if app.session_id.is_empty() && app.new_choice.is_none() && first is .Some(_) {
+                app.new_choice = move first
+            }
+        }
+        .Choice { view } => {
+            if view.session != app.session_id { return }
+            if view.status != "ready" {
+                app.model_menu_open = false
+                app.thinking_menu_open = false
+            }
+            app.choice = .Some(move view)
+            if !app.model_saving {
+                app.pending_choice = .None
+                app.pending_model_session = ""
+                app.pending_was_level = false
+            } else if app.choice is .Some(current) {
+                let matched = match (current.model, app.pending_choice) {
+                    (.Some(saved), .Some(pending)) => same_model_choice(saved, pending),
+                    (.None, .None) => true,
+                    _ => false
+                }
+                if matched {
+                    app.pending_choice = .None
+                    app.pending_model_session = ""
+                    app.pending_was_level = false
+                }
+            }
+        }
+        .Prefs { view } => {
+            if view.status != "ready" {
+                app.theme_menu_open = false
+                app.detail_menu_open = false
+            }
+            let matches_theme = app.pending_theme == view.theme
+            let matches_detail = app.pending_detail == view.detail_level
+            app.prefs = .Some(move view)
+            if app.pref_saving == pi.preferences.THEME && matches_theme {
+                app.pending_theme = ""
+            } else if app.pref_saving == pi.preferences.DETAIL && matches_detail {
+                app.pending_detail = 0u64
+            } else if app.pref_saving.is_empty() {
+                app.pending_theme = ""
+                app.pending_detail = 0u64
+            }
+        }
+        .Pis { entries } => {
+            app.pis = move entries
         }
         .Done { kind, ok, detail, id, item } => {
             match kind {
@@ -367,6 +816,49 @@ pub fn update(mut app: App, move msg: Msg) {
                         app.notice = "Could not open the session: $detail"
                     }
                 }
+                .SetModel => {
+                    if id == app.pending_model_session {
+                        app.model_saving = false
+                        if ok {
+                            let matched = match app.pending_choice {
+                                .Some(pending) => match app.choice {
+                                    .Some(current) => match current.model {
+                                        .Some(saved) => same_model_choice(saved, pending),
+                                        .None => false,
+                                    },
+                                    .None => false,
+                                },
+                                .None => false,
+                            }
+                            if matched {
+                                app.pending_choice = .None
+                                app.pending_model_session = ""
+                                app.pending_was_level = false
+                            }
+                        } else {
+                            let was_level = app.pending_was_level
+                            app.pending_choice = .None
+                            app.pending_model_session = ""
+                            app.pending_was_level = false
+                            app.notice = if was_level {
+                                "Could not change the thinking level: $detail"
+                            } else { "Could not change the model: $detail" }
+                        }
+                    }
+                }
+                .SetPref => {
+                    if id == app.pref_saving {
+                        app.pref_saving = ""
+                        if !ok {
+                            let theme = id == pi.preferences.THEME
+                            app.pending_theme = ""
+                            app.pending_detail = 0u64
+                            app.notice = if theme {
+                                "Could not change the theme: $detail"
+                            } else { "Could not change the transcript detail: $detail" }
+                        }
+                    }
+                }
                 .Submit => {
                     app.sending = false
                     let session = app.pending_session.clone()
@@ -396,10 +888,157 @@ pub fn update(mut app: App, move msg: Msg) {
                         pump_takes(mut app)
                     }
                 }
-                .CloseSession | .Refresh | .Restart => {}
+                .CloseSession | .Refresh | .Restart | .SwitchPi => {}
             }
         }
+        .ToggleModelMenu => {
+            app.model_menu_open = !app.model_menu_open
+            app.thinking_menu_open = false
+            app.pi_menu_open = false
+            app.theme_menu_open = false
+            app.detail_menu_open = false
+        }
+        .ToggleThinkingMenu => {
+            app.thinking_menu_open = !app.thinking_menu_open
+            app.model_menu_open = false
+            app.pi_menu_open = false
+            app.theme_menu_open = false
+            app.detail_menu_open = false
+        }
+        .PickModel { index } => {
+            app.model_menu_open = false
+            app.thinking_menu_open = false
+            if app.model_saving { return }
+            let .Some(models) = app.models else { return }
+            if models.status != "ready" || index >= models.rows.len() { return }
+            let row = models.rows[index]
+            if app.session_id.is_empty() {
+                let thinking = match app.new_choice {
+                    .Some(current) => current.thinking.clone(),
+                    .None => DEFAULT_THINKING.clone(),
+                }
+                if app.new_choice is .Some(current) && current.provider == row.provider && current.model == row.model { return }
+                app.new_choice = .Some(ModelChoice { provider: row.provider.clone(), model: row.model.clone(), thinking })
+                return
+            }
+            let .Some(choice_view) = app.choice else { return }
+            if choice_view.status != "ready" || !choice_view.can_configure { return }
+            let thinking = match choice_view.model {
+                .Some(current) => current.thinking.clone(),
+                .None => DEFAULT_THINKING.clone(),
+            }
+            if choice_view.model is .Some(current) && current.provider == row.provider && current.model == row.model { return }
+            let next = ModelChoice { provider: row.provider.clone(), model: row.model.clone(), thinking }
+            start_model_change(mut app, move next, false)
+        }
+        .PickThinking { index } => {
+            app.model_menu_open = false
+            app.thinking_menu_open = false
+            if app.model_saving { return }
+            let .Some(models) = app.models else { return }
+            if models.status != "ready" { return }
+            if app.session_id.is_empty() {
+                let .Some(current) = app.new_choice else { return }
+                let levels = levels_for(models, current)
+                if index >= levels.len() { return }
+                let level = levels[index].clone()
+                if level == current.thinking { return }
+                app.new_choice = .Some(ModelChoice {
+                    provider: current.provider.clone(), model: current.model.clone(), thinking: level,
+                })
+                return
+            }
+            let .Some(choice_view) = app.choice else { return }
+            if choice_view.status != "ready" || !choice_view.can_configure { return }
+            let .Some(current) = choice_view.model else { return }
+            let levels = levels_for(models, current)
+            if index >= levels.len() { return }
+            let level = levels[index].clone()
+            if level == current.thinking { return }
+            let next = ModelChoice {
+                provider: current.provider.clone(), model: current.model.clone(), thinking: level,
+            }
+            start_model_change(mut app, move next, true)
+        }
+        .TogglePiMenu => {
+            app.pi_menu_open = !app.pi_menu_open
+            app.model_menu_open = false
+            app.thinking_menu_open = false
+            app.theme_menu_open = false
+            app.detail_menu_open = false
+        }
+        .PickPi { index } => {
+            app.pi_menu_open = false
+            if index >= app.pis.len() { return }
+            let entry = app.pis[index]
+            if entry.name == app.current_pi { return }
+            app.current_pi = entry.name.clone()
+            app.notice = ""
+            ask(mut app, .SwitchPi, entry.name)
+        }
+        .OpenSettings => {
+            app.settings_open = true
+            app.model_menu_open = false
+            app.thinking_menu_open = false
+            app.pi_menu_open = false
+            app.theme_menu_open = false
+            app.detail_menu_open = false
+        }
+        .CloseSettings => {
+            app.settings_open = false
+            app.theme_menu_open = false
+            app.detail_menu_open = false
+        }
+        .ToggleThemeMenu => {
+            app.theme_menu_open = !app.theme_menu_open
+            app.detail_menu_open = false
+            app.model_menu_open = false
+            app.thinking_menu_open = false
+            app.pi_menu_open = false
+        }
+        .ToggleDetailMenu => {
+            app.detail_menu_open = !app.detail_menu_open
+            app.theme_menu_open = false
+            app.model_menu_open = false
+            app.thinking_menu_open = false
+            app.pi_menu_open = false
+        }
+        .PickTheme { index } => {
+            app.theme_menu_open = false
+            if !app.pref_saving.is_empty() || index >= THEMES.len() { return }
+            let .Some(view) = app.prefs else { return }
+            if view.status != "ready" || !view.can_write { return }
+            let value = THEMES[index].clone()
+            if value == view.theme { return }
+            app.pref_saving = pi.preferences.THEME.clone()
+            app.pending_theme = value.clone()
+            ask(mut app, .SetPref, pi.preferences.THEME.clone(), value, 0u64)
+        }
+        .PickDetail { index } => {
+            app.detail_menu_open = false
+            if !app.pref_saving.is_empty() || index >= DETAIL_LABELS.len() { return }
+            let .Some(view) = app.prefs else { return }
+            if view.status != "ready" || !view.can_write { return }
+            let level = index + 1u64
+            if level == view.detail_level { return }
+            app.pref_saving = pi.preferences.DETAIL.clone()
+            app.pending_detail = level
+            ask(mut app, .SetPref, pi.preferences.DETAIL.clone(), "", level)
+        }
+        .CloseMenus => {
+            app.model_menu_open = false
+            app.thinking_menu_open = false
+            app.pi_menu_open = false
+            app.theme_menu_open = false
+            app.detail_menu_open = false
+        }
         .Back => {
+            if app.settings_open {
+                app.settings_open = false
+                app.theme_menu_open = false
+                app.detail_menu_open = false
+                return
+            }
             if !app.session_id.is_empty() {
                 clear_session_state(mut app)
                 ask(mut app, .CloseSession, "")
@@ -415,11 +1054,21 @@ pub fn update(mut app: App, move msg: Msg) {
             }
         }
         .OpenWorkspace { id, name } => {
+            app.settings_open = false
+            app.theme_menu_open = false
+            app.detail_menu_open = false
             if !app.session_id.is_empty() {
                 clear_session_state(mut app)
                 ask(mut app, .CloseSession, "")
             }
             if id != app.workspace_id || app.workspace.is_none() {
+                if id != app.workspace_id {
+                    app.new_choice = .None
+                    app.new_choice_workspace = id.clone()
+                    app.models = .None
+                }
+                app.model_menu_open = false
+                app.thinking_menu_open = false
                 app.workspace_fallback_id = app.workspace_id.clone()
                 app.workspace_fallback_name = app.workspace_name.clone()
                 app.trail.push(Crumb { id: app.workspace_id.clone(), name: app.workspace_name.clone() })
@@ -433,6 +1082,7 @@ pub fn update(mut app: App, move msg: Msg) {
         .OpenSession { workspace, name } => {
             let next_draft = saved_draft(app, workspace)
             clear_session_state(mut app)
+            app.settings_open = false
             app.session_id = workspace.clone()
             app.session_name = name.clone()
             app.session_loading = true
@@ -448,13 +1098,39 @@ pub fn update(mut app: App, move msg: Msg) {
         }
         .NewSession => {
             if app.creating || app.stage != .Ready { return }
+            app.settings_open = false
+            app.theme_menu_open = false
+            app.detail_menu_open = false
             if app.workspace is .Some(info) && !can_make_session(info) {
                 app.notice = "This workspace cannot make sessions"
                 return
             }
+            if app.new_choice is .Some(choice) {
+                let .Some(models) = app.models else {
+                    app.notice = "The offered models are still loading. Try again once they load."
+                    return
+                }
+                if models.agents != AGENTS_NEW || models.status != "ready" {
+                    app.notice = if models.status == "loading" {
+                        "The offered models are still loading. Try again once they load."
+                    } else { new_model_notice(app) }
+                    return
+                }
+                if !model_offered(models, choice) {
+                    app.notice = "${choice.model} isn't offered here any more. Choose another model."
+                    return
+                }
+            }
             app.creating = true
             app.notice = ""
-            ask(mut app, .CreateSession, app.workspace_id.clone(), "New session")
+            app.model_menu_open = false
+            app.thinking_menu_open = false
+            let workspace = app.workspace_id.clone()
+            let choice: Option<ModelChoice> = match app.new_choice {
+                .Some(chosen) => Option.Some(chosen.clone()),
+                .None => Option.None,
+            }
+            ask(mut app, .CreateSession, workspace, "New session", 0u64, "", choice)
         }
         .Draft { text } => {
             let next = move text

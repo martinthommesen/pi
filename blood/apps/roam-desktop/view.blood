@@ -1,6 +1,16 @@
 // The window: a rail of local workspaces and sessions, the open session's transcript, and its composer.
 namespace pi.desktop
 
+/// The palette the window draws with from the owner's theme preference.
+pub fn app_theme(app: App) -> ui.Theme {
+    if theme_is_light(app) { ui.Theme.light() } else { ui.Theme.dark() }
+}
+
+/// The tokens the `ui.kit` controls draw with, matching the owner's theme preference.
+pub fn app_tokens(app: App) -> ui.tokens.Theme {
+    if theme_is_light(app) { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+}
+
 pub fn kind_label(kind: str) -> str {
     if kind == SESSION_KIND { return "Session" }
     if kind == "pi.coding.project" { return "Project" }
@@ -85,7 +95,8 @@ priv fn notice_card(app: App, t: ui.Theme, mut v: ui.View<Msg>) {
 }
 
 priv fn sidebar(app: App, mut v: ui.View<Msg>) {
-    let t = ui.Theme.dark()
+    let t = app_theme(app)
+    let tokens = app_tokens(app)
     let title_style = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD) })
     let muted = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
     let section = v.style(ui.Style { color: .Some(t.subtle), font: ui.Font.sized(11.0, ui.FACE_MEDIUM) })
@@ -95,13 +106,28 @@ priv fn sidebar(app: App, mut v: ui.View<Msg>) {
         v.space()
         v.text("stage", stage_label(app), muted)
     }
+    if !app.pis.is_empty() {
+        let titles = Vec.new<str>()
+        let selected: Option<u64> = Option.None
+        for i in 0..app.pis.len() {
+            titles.push(app.pis[i].title.clone())
+            if app.pis[i].name == app.current_pi { selected = .Some(i) }
+        }
+        ui.kit.select(
+            mut v, "pi-picker", "Choose a Pi", titles.slice(0, titles.len()), selected, app.pi_menu_open, tokens,
+            Msg.TogglePiMenu, |i| Msg.PickPi { index: i },
+        )
+    }
     if !app.notice.is_empty() { notice_card(app, t, mut v) }
     v.row("nav", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-        if app.session_id.is_empty() && app.trail.is_empty() {
+        if app.session_id.is_empty() && app.trail.is_empty() && !app.settings_open {
             v.text("place", app.workspace_name, crumb_style)
         } else {
             v.button("back", "Back", Msg.Back)
-            v.text("place", if app.session_id.is_empty() { app.workspace_name } else { app.session_name }, crumb_style)
+            let place = if app.settings_open { "Settings" }
+                else if app.session_id.is_empty() { app.workspace_name.clone() }
+                else { app.session_name.clone() }
+            v.text("place", place, crumb_style)
         }
     }
     v.text("section", "WORKSPACES AND SESSIONS", section)
@@ -125,11 +151,159 @@ priv fn sidebar(app: App, mut v: ui.View<Msg>) {
         .None => false,
     }
     let label = if app.creating { "Creating…" } else { "New session" }
-    ui.kit.button(mut v, "new-session", label, ui.kit.ButtonStyle { kind: .Secondary, fill: true, disabled: !make }, .Dark, Msg.NewSession)
+    ui.kit.button(mut v, "new-session", label, ui.kit.ButtonStyle { kind: .Secondary, fill: true, disabled: !make }, tokens, Msg.NewSession)
+    ui.kit.button(mut v, "settings", "Settings", ui.kit.ButtonStyle { kind: .Secondary, fill: true }, tokens, Msg.OpenSettings)
+}
+
+priv fn model_controls(app: App, choice: Option<ModelChoice>, editable: bool, key: str, mut v: ui.View<Msg>) {
+    let t = app_theme(app)
+    let tokens = app_tokens(app)
+    let muted = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let saving = app.model_saving
+    if !editable {
+        let label = match (app.models, choice) {
+            (.Some(models), .Some(chosen)) => if models.status == "ready" { model_label(models, chosen) } else { chosen.model.clone() },
+            (.Some(_), .None) => "No model chosen",
+            (.None, .Some(chosen)) => chosen.model.clone(),
+            (.None, .None) => "No model chosen",
+        }
+        let line = label
+        if choice is .Some(chosen) && thinking_shown(app.models, chosen) {
+            line = "$line · thinking ${shown_thinking(app.models, chosen)}"
+        }
+        v.text("${key}-read", line, muted)
+        return
+    }
+    let .Some(models) = app.models else { return }
+    if models.status == "loading" {
+        v.text("${key}-loading", "Loading models…", muted)
+        return
+    }
+    if models.status != "ready" { return }
+    if models.rows.is_empty() {
+        v.text("${key}-empty", "No models available", muted)
+        return
+    }
+    let labels = models.labels.slice(0, models.labels.len())
+    let selected: Option<u64> = match choice {
+        .Some(chosen) => find_model_index(models, chosen),
+        .None => Option.None,
+    }
+    let placeholder = if saving { "Saving…" } else { "Choose a model" }
+    ui.kit.select(
+        mut v, "${key}-model", placeholder, labels, selected, app.model_menu_open && !saving, tokens,
+        Msg.ToggleModelMenu, |i| Msg.PickModel { index: i },
+    )
+    if choice is .Some(chosen) && thinking_shown(app.models, chosen) {
+        let levels = levels_for(models, chosen)
+        if !levels.is_empty() {
+            let shown = shown_thinking(app.models, chosen)
+            let selected_level: Option<u64> = Option.None
+            for i in 0..levels.len() {
+                if levels[i] == shown { selected_level = .Some(i) }
+            }
+            ui.kit.select(
+                mut v, "${key}-thinking", "Thinking", levels.slice(0, levels.len()), selected_level,
+                app.thinking_menu_open && !saving, tokens, Msg.ToggleThinkingMenu, |i| Msg.PickThinking { index: i },
+            )
+        }
+    }
+}
+
+priv fn model_warning(text: str, t: ui.Theme, mut v: ui.View<Msg>) {
+    let style = v.style(ui.Style { color: .Some(t.accent), font: ui.Font.sized(13.0, ui.FACE_MEDIUM) })
+    v.text("model-notice", text, style)
+}
+
+priv fn session_models(app: App, choice: ChoiceView, mut v: ui.View<Msg>) {
+    let t = app_theme(app)
+    let muted = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    if choice.status == "loading" {
+        v.text("model-loading", "Loading model choice…", muted)
+        return
+    }
+    let notice = session_model_notice(app)
+    if choice.status != "ready" {
+        if !notice.is_empty() { model_warning(notice, t, mut v) }
+        return
+    }
+    let shown: Option<ModelChoice> = match app.pending_choice {
+        .Some(pending) => Option.Some(pending.clone()),
+        .None => choice.model.clone(),
+    }
+    let editable = choice.can_configure
+    v.row("model-bar", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        model_controls(app, shown, editable, "session-model", mut v)
+    }
+    if !notice.is_empty() { model_warning(notice, t, mut v) }
+}
+
+priv fn new_session_models(app: App, mut v: ui.View<Msg>) {
+    let t = app_theme(app)
+    v.row("new-model-bar", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        model_controls(app, app.new_choice, true, "new-model", mut v)
+    }
+    let notice = new_model_notice(app)
+    if !notice.is_empty() { model_warning(notice, t, mut v) }
+}
+
+priv fn settings_pane(app: App, mut v: ui.View<Msg>) {
+    let t = app_theme(app)
+    let tokens = app_tokens(app)
+    let title_style = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD) })
+    let muted = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+    let label_style = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(14.0, ui.FACE_MEDIUM) })
+    v.col("settings", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
+        v.text("title", "Settings", title_style)
+        let owner = if app.owner.is_empty() { "Personal preferences for this Pi." } else { "Personal preferences for ${app.owner}." }
+        v.text("owner", owner, muted)
+        let .Some(prefs) = app.prefs else {
+            v.text("loading", "Loading settings…", muted)
+            return
+        }
+        if prefs.status == "loading" {
+            v.text("loading", "Loading settings…", muted)
+            return
+        }
+        let notice = prefs_notice(app)
+        if prefs.status != "ready" {
+            if !notice.is_empty() { model_warning(notice, t, mut v) }
+            return
+        }
+        let saving_theme = app.pref_saving == pi.preferences.THEME
+        let theme = shown_theme(app)
+        let theme_ix = theme_index(theme)
+        v.col("theme", ui.Box { gap: 6.0 }) { mut v =>
+            v.text("theme-label", "Appearance", label_style)
+            if prefs.can_write {
+                ui.kit.select(
+                    mut v, "theme-select", "Theme", THEME_LABELS[0..THEME_LABELS.len()], Option.Some(theme_ix),
+                    app.theme_menu_open && !saving_theme, tokens, Msg.ToggleThemeMenu, |i| Msg.PickTheme { index: i },
+                )
+            } else {
+                v.text("theme-read", THEME_LABELS[theme_ix], muted)
+            }
+        }
+        let saving_detail = app.pref_saving == pi.preferences.DETAIL
+        let detail = shown_detail(app)
+        let detail_ix = if detail >= 1u64 && detail <= 4u64 { detail - 1u64 } else { 1u64 }
+        v.col("detail", ui.Box { gap: 6.0 }) { mut v =>
+            v.text("detail-label", "Transcript detail", label_style)
+            if prefs.can_write {
+                ui.kit.select(
+                    mut v, "detail-select", "Detail", DETAIL_LABELS[0..DETAIL_LABELS.len()], Option.Some(detail_ix),
+                    app.detail_menu_open && !saving_detail, tokens, Msg.ToggleDetailMenu, |i| Msg.PickDetail { index: i },
+                )
+            } else {
+                v.text("detail-read", DETAIL_LABELS[detail_ix], muted)
+            }
+        }
+        v.text("detail-hint", "Compact hides tool calls and notices; Detailed and Full give each tool call its own row.", muted)
+    }
 }
 
 priv fn overview(app: App, mut v: ui.View<Msg>) {
-    let t = ui.Theme.dark()
+    let t = app_theme(app)
     let title_style = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD) })
     let muted = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
     let count = match app.workspace {
@@ -143,6 +317,14 @@ priv fn overview(app: App, mut v: ui.View<Msg>) {
             .None => "Workspace",
         }
         v.text("kind", "$kind · $count ${if count == 1u64 { "item" } else { "items" }}", muted)
+        let can_make = match app.workspace {
+            .Some(info) => can_make_session(info),
+            .None => false,
+        }
+        if can_make {
+            v.text("new-model-title", "New session model", muted)
+            new_session_models(app, mut v)
+        }
         v.space()
         v.text("hint", "Pick a session from the sidebar to read its transcript and talk to Pi, or start a new session here.", muted)
         v.space()
@@ -152,12 +334,13 @@ priv fn overview(app: App, mut v: ui.View<Msg>) {
 priv fn line_card(t: ui.Theme, ix: u64, line: Line, mut v: ui.View<Msg>) {
     let is_you = line.role == "you"
     let is_notice = line.role == "notice"
+    let is_tool = line.role == "tool"
     let bg = if is_you { ui.Color.over_srgb(t.bg, t.accent, 0.16) }
-        else if is_notice { t.bg }
+        else if is_notice || is_tool { t.bg }
         else { t.surface }
     let card = v.style(ui.Style {
         bg: .Some(bg), radius: 10.0, pad: ui.Insets.xy(14.0, 10.0),
-        border_w: if is_notice { 0.0 } else { 1.0 }, border: .Some(t.border),
+        border_w: if is_notice || is_tool { 0.0 } else { 1.0 }, border: .Some(t.border),
     })
     let who_style = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
     let body_style = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
@@ -167,10 +350,11 @@ priv fn line_card(t: ui.Theme, ix: u64, line: Line, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn transcript(session: SessionView, mut v: ui.View<Msg>) {
-    let t = ui.Theme.dark()
+priv fn transcript(app: App, session: SessionView, mut v: ui.View<Msg>) {
+    let t = app_theme(app)
     let muted = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
-    v.scroll_ctx("transcript", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }, session.lines) { mut v, lines =>
+    let shown = visible_lines(app, session.lines.clone())
+    v.scroll_ctx("transcript", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }, shown) { mut v, lines =>
         if lines.is_empty() {
             v.text("no-messages", "No messages yet. Say something to Pi below.", muted)
         }
@@ -181,7 +365,8 @@ priv fn transcript(session: SessionView, mut v: ui.View<Msg>) {
 }
 
 priv fn composer(app: App, session: SessionView, mut v: ui.View<Msg>) {
-    let t = ui.Theme.dark()
+    let t = app_theme(app)
+    let tokens = app_tokens(app)
     let field_style = v.style(ui.Style {
         bg: .Some(t.bg), radius: 8.0, border_w: 1.0, border: .Some(t.border),
         pad: ui.Insets.xy(10.0, 8.0), color: .Some(t.text),
@@ -191,12 +376,13 @@ priv fn composer(app: App, session: SessionView, mut v: ui.View<Msg>) {
     let label = if app.sending { "Sending…" } else { "Send" }
     v.row("composer", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
         v.field("draft", "Message Pi", draft, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, style: field_style }, |move text| Msg.Draft { text })
-        ui.kit.button(mut v, "send", label, ui.kit.ButtonStyle { kind: .Primary, disabled: blocked }, .Dark, Msg.Send)
+        ui.kit.button(mut v, "send", label, ui.kit.ButtonStyle { kind: .Primary, disabled: blocked }, tokens, Msg.Send)
     }
 }
 
 priv fn session_pane(app: App, session: SessionView, mut v: ui.View<Msg>) {
-    let t = ui.Theme.dark()
+    let t = app_theme(app)
+    let tokens = app_tokens(app)
     let title_style = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD) })
     let muted = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
     let failed = session.status == "failed"
@@ -210,7 +396,12 @@ priv fn session_pane(app: App, session: SessionView, mut v: ui.View<Msg>) {
         v.text("title", app.session_name, title_style)
         v.space()
         v.text("status", status, muted)
-        ui.kit.button(mut v, "stop", "Stop", ui.kit.ButtonStyle { kind: .Danger, disabled: !session.can_stop }, .Dark, Msg.Stop)
+        ui.kit.button(mut v, "stop", "Stop", ui.kit.ButtonStyle { kind: .Danger, disabled: !session.can_stop }, tokens, Msg.Stop)
+    }
+    if app.choice is .Some(choice) {
+        session_models(app, choice, mut v)
+    } else {
+        v.text("model-loading", "Loading model choice…", muted)
     }
     if failed {
         let hint = if session.detail == "No model is configured for this session" {
@@ -218,7 +409,7 @@ priv fn session_pane(app: App, session: SessionView, mut v: ui.View<Msg>) {
         } else { "The message is saved in the transcript. Try again or start a new session." }
         v.text("failure", hint, muted)
     }
-    transcript(session, mut v)
+    transcript(app, session, mut v)
     composer(app, session, mut v)
     v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.Send)
     v.key(ui.KeyIn.Enter, ui.Mods { cmd: true }, Msg.Send)
@@ -227,7 +418,8 @@ priv fn session_pane(app: App, session: SessionView, mut v: ui.View<Msg>) {
 }
 
 priv fn blocked_pane(app: App, mut v: ui.View<Msg>) {
-    let t = ui.Theme.dark()
+    let t = app_theme(app)
+    let tokens = app_tokens(app)
     let title_style = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD) })
     let muted = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
     let (title, detail) = match app.stage {
@@ -241,14 +433,14 @@ priv fn blocked_pane(app: App, mut v: ui.View<Msg>) {
         v.text("title", title, title_style)
         v.text("detail", detail, muted)
         if app.stage == .Failed || app.stage == .Stopped {
-            ui.kit.button(mut v, "retry", "Try again", ui.kit.ButtonStyle { kind: .Primary }, .Dark, Msg.Retry)
+            ui.kit.button(mut v, "retry", "Try again", ui.kit.ButtonStyle { kind: .Primary }, tokens, Msg.Retry)
         }
     }
 }
 
 /// Draws the whole window for `app`.
 pub fn draw(app: App, mut v: ui.View<Msg>) {
-    let t = ui.Theme.dark()
+    let t = app_theme(app)
     let page = v.style(ui.Style { bg: .Some(t.bg) })
     let side = v.style(ui.Style { bg: .Some(t.surface) })
     v.row("root", ui.Box { h: .Fill, gap: 0.0, style: page }) { mut v =>
@@ -258,6 +450,8 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
         v.col("main", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets.all(20.0) }) { mut v =>
             if app.stage != .Ready {
                 blocked_pane(app, mut v)
+            } else if app.settings_open {
+                settings_pane(app, mut v)
             } else if app.session_id.is_empty() {
                 overview(app, mut v)
             } else if app.session is .Some(view) {
@@ -267,5 +461,8 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
                 v.text("loading-session", "Opening the session…", muted)
             }
         }
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.CloseMenus)
+        v.key(ui.KeyIn.Char { ch: 44u32 }, ui.Mods { cmd: true }, Msg.OpenSettings)
+        v.key(ui.KeyIn.Char { ch: 44u32 }, ui.Mods { ctrl: true }, Msg.OpenSettings)
     }
 }

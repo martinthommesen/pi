@@ -26,6 +26,41 @@ priv fn line_view(text: str) -> SessionView {
     }
 }
 
+priv fn model_option(provider: str, model: str, name: str, reasoning: bool, levels: Vec<str>) -> ModelOption {
+    let label = "${name} (${provider})"
+    ModelOption {
+        provider: provider.clone(), provider_name: provider.clone(), model: model.clone(), name: name.clone(),
+        label, reasoning, levels: levels.clone(),
+    }
+}
+
+priv fn models_ready(workspace: str, agents: str, rows: Vec<ModelOption>) -> ModelsView {
+    let labels = Vec.new<str>()
+    for row in rows { labels.push(row.label.clone()) }
+    ModelsView { workspace: workspace.clone(), agents: agents.clone(), status: "ready", detail: "", rows: rows.clone(), labels }
+}
+
+priv fn models_failed(workspace: str, agents: str, status: str, detail: str) -> ModelsView {
+    ModelsView {
+        workspace: workspace.clone(), agents: agents.clone(), status: status.clone(), detail: detail.clone(),
+        rows: [], labels: [],
+    }
+}
+
+priv fn choice_ready(session: str, model: Option<ModelChoice>, can_configure: bool) -> ChoiceView {
+    ChoiceView {
+        session: session.clone(), conversation: CONVERSATION.clone(), status: "ready", detail: "",
+        model: model.clone(), can_configure,
+    }
+}
+
+priv fn catalog() -> ModelsView {
+    models_ready("s1", AGENTS_OWN, [
+        model_option("fixture", "echo", "Echo", false, ["off"]),
+        model_option("fixture", "think", "Thinker", true, ["off", "low", "high"]),
+    ])
+}
+
 priv fn kinds(effects: Vec<Effect>) -> Vec<EffectKind> {
     let out = Vec.new<EffectKind>()
     for e in effects { out.push(e.kind) }
@@ -380,4 +415,384 @@ test "session_from carries every returned row so none are silently dropped" {
     assert session.returned.len() == 2u64
     assert session.returned[0].item == 3u64 && session.returned[0].text == "first"
     assert session.returned[1].item == 4u64 && session.returned[1].text == "second"
+}
+
+test "model choices use the offered names, reasoning levels and clamping rule" {
+    let models = catalog()
+    let echo = ModelChoice { provider: "fixture", model: "echo", thinking: "high" }
+    let think = ModelChoice { provider: "fixture", model: "think", thinking: "max" }
+    assert model_offered(models, think) && model_label(models, think) == "Thinker (fixture)"
+    assert !thinking_shown(Option.Some(models.clone()), echo)
+    assert thinking_shown(Option.Some(models.clone()), think)
+    assert shown_thinking(Option.Some(models.clone()), think) == "high"
+    let levels = levels_for(models, think)
+    assert levels.len() == 3u64 && levels[0] == "off" && levels[2] == "high"
+    let gone = ModelChoice { provider: "gone", model: "old", thinking: "minimal" }
+    assert !model_offered(models, gone) && model_label(models, gone) == "old"
+    assert thinking_shown(Option.Some(models.clone()), gone)
+    assert levels_for(models, gone).len() == 7u64
+    assert shown_thinking(Option.Some(models.clone()), gone) == "minimal"
+    assert shown_thinking(Option.Some(models.clone()), ModelChoice {
+        provider: "gone", model: "old", thinking: "max",
+    }) == "max"
+    let first = first_offered(models)
+    assert first is .Some(chosen) && chosen.provider == "fixture" && chosen.model == "echo" && chosen.thinking == "medium"
+}
+
+test "picking a model shows it at once, sends setModel and restores the saved choice on refusal" {
+    let echo = ModelChoice { provider: "fixture", model: "echo", thinking: "off" }
+    let app = App {
+        stage: .Ready, session_id: "s1", session_name: "Debug", session: .Some(line_view("")),
+        models: .Some(catalog()), choice: .Some(choice_ready("s1", Option.Some(echo), true)),
+    }
+    update(mut app, .PickModel { index: 1u64 })
+    assert app.model_saving && app.pending_choice is .Some(picked) && picked.model == "think" && picked.thinking == "off"
+    let effects = std.mem.replace(mut app.outbox, Vec.new<Effect>())
+    assert effects.len() == 1u64 && effects[0].kind == .SetModel && effects[0].id == "s1"
+    assert effects[0].provider == "fixture" && effects[0].model == "think" && effects[0].thinking == "off"
+    update(mut app, .PickModel { index: 0u64 })
+    assert app.outbox.is_empty() && app.pending_choice is .Some(picked) && picked.model == "think"
+
+    update(mut app, .Done { kind: .SetModel, ok: true, detail: "", id: "s1", item: 0u64 })
+    assert !app.model_saving && app.pending_choice is .Some(_)
+    update(mut app, .Choice { view: choice_ready("s1", Option.Some(ModelChoice {
+        provider: "fixture", model: "think", thinking: "off",
+    }), true) })
+    assert app.pending_choice is .None
+
+    update(mut app, .PickThinking { index: 2u64 })
+    let effects = std.mem.replace(mut app.outbox, Vec.new<Effect>())
+    assert effects.len() == 1u64 && effects[0].kind == .SetModel && effects[0].thinking == "high"
+    assert app.pending_was_level
+    update(mut app, .Done { kind: .SetModel, ok: false, detail: "denied", id: "s1", item: 0u64 })
+    assert !app.model_saving && app.pending_choice is .None
+    assert app.notice == "Could not change the thinking level: denied"
+    let .Some(current) = app.choice else { assert false; return }
+    assert current.model is .Some(saved) && saved.model == "think" && saved.thinking == "off"
+}
+
+test "unavailable providers, empty catalogs and lost Configure are stated without offering a change" {
+    let gone = ModelChoice { provider: "gone", model: "old", thinking: "high" }
+    let app = App {
+        stage: .Ready, session_id: "s1", session_name: "Debug", session: .Some(line_view("")),
+        models: .Some(catalog()), choice: .Some(choice_ready("s1", Option.Some(gone), true)),
+    }
+    assert session_model_notice(app).contains("old isn't offered here any more")
+    update(mut app, .PickModel { index: 1u64 })
+    let effects = std.mem.replace(mut app.outbox, Vec.new<Effect>())
+    assert effects.len() == 1u64 && effects[0].kind == .SetModel && effects[0].model == "think" && effects[0].thinking == "high"
+
+    let empty = App {
+        stage: .Ready, session_id: "s1", session_name: "Debug", session: .Some(line_view("")),
+        models: .Some(models_ready("s1", AGENTS_OWN, [])), choice: .Some(choice_ready("s1", Option.None, true)),
+    }
+    assert session_model_notice(empty).contains("No models are configured")
+    let refused = App {
+        stage: .Ready, session_id: "s1", session_name: "Debug", session: .Some(line_view("")),
+        models: .Some(models_failed("s1", AGENTS_OWN, "unavailable", "denied")),
+        choice: .Some(choice_ready("s1", Option.None, true)),
+    }
+    assert session_model_notice(refused) == "The models here aren't given to you."
+    let read_only = App {
+        stage: .Ready, session_id: "s1", session_name: "Debug", session: .Some(line_view("")),
+        models: .Some(catalog()), choice: .Some(choice_ready("s1", Option.Some(ModelChoice {
+            provider: "fixture", model: "echo", thinking: "off",
+        }), false)),
+    }
+    update(mut read_only, .PickModel { index: 1u64 })
+    assert read_only.outbox.is_empty()
+}
+
+test "new sessions start from the offered default, keep picks and create with the chosen model" {
+    let app = App {
+        stage: .Ready, workspace_id: "root-1", workspace_name: "Root", workspace: .Some(root_info([])),
+    }
+    update(mut app, .Models { view: models_ready("root-1", AGENTS_NEW, [
+        model_option("fixture", "echo", "Echo", false, ["off"]),
+        model_option("fixture", "think", "Thinker", true, ["off", "low", "high"]),
+    ]) })
+    assert app.new_choice is .Some(first) && first.model == "echo" && first.thinking == "medium"
+    update(mut app, .PickModel { index: 1u64 })
+    assert app.new_choice is .Some(think) && think.model == "think" && think.thinking == "medium"
+    update(mut app, .PickThinking { index: 2u64 })
+    assert app.new_choice is .Some(high) && high.model == "think" && high.thinking == "high"
+    update(mut app, .PickModel { index: 0u64 })
+    assert app.new_choice is .Some(kept) && kept.model == "echo" && kept.thinking == "high"
+    update(mut app, .NewSession)
+    let effects = std.mem.replace(mut app.outbox, Vec.new<Effect>())
+    assert effects.len() == 1u64 && effects[0].kind == .CreateSession
+    assert effects[0].provider == "fixture" && effects[0].model == "echo" && effects[0].thinking == "high"
+
+    let gone = App {
+        stage: .Ready, workspace_id: "root-1", workspace_name: "Root", workspace: .Some(root_info([])),
+        models: .Some(models_ready("root-1", AGENTS_NEW, [model_option("fixture", "echo", "Echo", false, ["off"])])),
+        new_choice: .Some(ModelChoice { provider: "fixture", model: "gone", thinking: "off" }),
+    }
+    assert new_model_notice(gone).contains("gone isn't offered here any more")
+    update(mut gone, .NewSession)
+    assert !gone.creating && gone.outbox.is_empty() && gone.notice.contains("Choose another model")
+}
+
+test "models and choices from another session are ignored and a stale save result is dropped" {
+    let echo = ModelChoice { provider: "fixture", model: "echo", thinking: "off" }
+    let app = App {
+        stage: .Ready, session_id: "s1", session_name: "One", session: .Some(line_view("")),
+        models: .Some(catalog()), choice: .Some(choice_ready("s1", Option.Some(echo), true)),
+    }
+    update(mut app, .PickModel { index: 1u64 })
+    update(mut app, .Models { view: models_ready("s2", AGENTS_OWN, [
+        model_option("other", "alt", "Alt", false, ["off"]),
+    ]) })
+    update(mut app, .Choice { view: choice_ready("s2", Option.Some(ModelChoice {
+        provider: "other", model: "alt", thinking: "off",
+    }), false) })
+    assert app.models is .Some(view) && view.workspace == "s1"
+    let .Some(choice) = app.choice else { assert false; return }
+    assert choice.session == "s1" && choice.model is .Some(saved) && saved.model == "echo"
+
+    update(mut app, .OpenSession { workspace: "s2", name: "Two" })
+    assert app.session_id == "s2" && !app.model_saving && app.pending_choice is .None && app.choice is .None
+    update(mut app, .Done { kind: .SetModel, ok: false, detail: "denied", id: "s1", item: 0u64 })
+    assert app.notice == "" && !app.model_saving
+    update(mut app, .Choice { view: choice_ready("s2", Option.Some(ModelChoice {
+        provider: "other", model: "alt", thinking: "off",
+    }), true) })
+    let .Some(now) = app.choice else { assert false; return }
+    assert now.session == "s2" && now.model is .Some(saved) && saved.model == "alt"
+}
+
+test "the workspace window renders new-session model and thinking controls" {
+    let app = App {
+        stage: .Ready, workspace_id: "root-1", workspace_name: "Root", workspace: .Some(root_info([])),
+    }
+    update(mut app, .Models { view: models_ready("root-1", AGENTS_NEW, [
+        model_option("fixture", "echo", "Echo", false, ["off"]),
+        model_option("fixture", "think", "Thinker", true, ["off", "low", "high"]),
+    ]) })
+    let w = ui.Scene.open<Msg>(128, 1080.0, 720.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+    let model_key = ui.key("root").child("main").child("overview").child("new-model-bar").child("new-model-model")
+    w.input_with(mut app, .Activate { id: model_key.child("trigger").child("action") }, draw, on_view)
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut app, .Activate { id: model_key.child("menu").index(1u64).child("item") }, draw, on_view)
+    assert app.new_choice is .Some(think) && think.model == "think" && think.thinking == "medium"
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+    let thinking_key = ui.key("root").child("main").child("overview").child("new-model-bar").child("new-model-thinking")
+    w.input_with(mut app, .Activate { id: thinking_key.child("trigger").child("action") }, draw, on_view)
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut app, .Activate { id: thinking_key.child("menu").index(2u64).child("item") }, draw, on_view)
+    assert app.new_choice is .Some(chosen) && chosen.model == "think" && chosen.thinking == "high"
+    assert app.outbox.is_empty()
+}
+
+test "the window renders real model and thinking choices and sends the picked level" {
+    let echo = ModelChoice { provider: "fixture", model: "echo", thinking: "off" }
+    let app = App {
+        stage: .Ready, session_id: "s1", session_name: "Debug", session: .Some(line_view("")),
+        models: .Some(catalog()), choice: .Some(choice_ready("s1", Option.Some(echo), true)),
+    }
+    let w = ui.Scene.open<Msg>(128, 1080.0, 720.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+    let model_key = ui.key("root").child("main").child("model-bar").child("session-model-model")
+    let model_trigger = model_key.child("trigger").child("action")
+    w.input_with(mut app, .Activate { id: model_trigger }, draw, on_view)
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut app, .Activate { id: model_key.child("menu").index(1u64).child("item") }, draw, on_view)
+    assert app.model_saving && app.pending_choice is .Some(think) && think.model == "think" && think.thinking == "off"
+    let effects = std.mem.replace(mut app.outbox, Vec.new<Effect>())
+    assert effects.len() == 1u64 && effects[0].kind == .SetModel && effects[0].model == "think"
+
+    update(mut app, .Done { kind: .SetModel, ok: true, detail: "", id: "s1", item: 0u64 })
+    update(mut app, .Choice { view: choice_ready("s1", Option.Some(ModelChoice {
+        provider: "fixture", model: "think", thinking: "off",
+    }), true) })
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+    let thinking_key = ui.key("root").child("main").child("model-bar").child("session-model-thinking")
+    w.input_with(mut app, .Activate { id: thinking_key.child("trigger").child("action") }, draw, on_view)
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut app, .Activate { id: thinking_key.child("menu").index(2u64).child("item") }, draw, on_view)
+    assert app.pending_choice is .Some(chosen) && chosen.model == "think" && chosen.thinking == "high"
+    let effects = std.mem.replace(mut app.outbox, Vec.new<Effect>())
+    assert effects.len() == 1u64 && effects[0].kind == .SetModel && effects[0].thinking == "high"
+}
+
+test "settings show saved theme and detail, save picks and restore on refusal" {
+    let prefs = PrefsView { status: "ready", detail: "", theme: "system", detail_level: 2u64, can_write: true }
+    let app = App { stage: .Ready, owner: "Owner", prefs: .Some(prefs) }
+    assert shown_theme(app) == "system" && !theme_is_light(app) && shown_detail(app) == 2u64
+    assert window_title(app) == "Pi Roam"
+    update(mut app, .OpenSettings)
+    assert app.settings_open && window_title(app) == "Settings — Pi Roam"
+
+    update(mut app, .PickTheme { index: 1u64 })
+    assert app.pref_saving == pi.preferences.THEME && app.pending_theme == "light"
+    assert shown_theme(app) == "light" && theme_is_light(app)
+    let effects = std.mem.replace(mut app.outbox, Vec.new<Effect>())
+    assert effects.len() == 1u64 && effects[0].kind == .SetPref
+    assert effects[0].id == pi.preferences.THEME && effects[0].text == "light"
+    update(mut app, .PickDetail { index: 3u64 })
+    assert app.outbox.is_empty() && app.pending_detail == 0u64
+
+    update(mut app, .Done { kind: .SetPref, ok: false, detail: "denied", id: pi.preferences.THEME, item: 0u64 })
+    assert app.pref_saving == "" && app.pending_theme == "" && shown_theme(app) == "system"
+    assert app.notice == "Could not change the theme: denied"
+    update(mut app, .Dismiss)
+
+    update(mut app, .PickDetail { index: 3u64 })
+    assert app.pref_saving == pi.preferences.DETAIL && app.pending_detail == 4u64 && shown_detail(app) == 4u64
+    let effects = std.mem.replace(mut app.outbox, Vec.new<Effect>())
+    assert effects.len() == 1u64 && effects[0].kind == .SetPref
+    assert effects[0].id == pi.preferences.DETAIL && effects[0].item == 4u64
+    update(mut app, .Done { kind: .SetPref, ok: true, detail: "", id: pi.preferences.DETAIL, item: 0u64 })
+    assert app.pref_saving == ""
+    update(mut app, .Prefs { view: PrefsView {
+        status: "ready", detail: "", theme: "system", detail_level: 4u64, can_write: true,
+    } })
+    assert shown_detail(app) == 4u64
+
+    update(mut app, .Back)
+    assert !app.settings_open && app.outbox.is_empty()
+}
+
+test "read-only settings, unavailable settings and stale saves never change the shown values" {
+    let locked = App {
+        stage: .Ready,
+        prefs: .Some(PrefsView { status: "ready", detail: "", theme: "dark", detail_level: 1u64, can_write: false }),
+    }
+    update(mut locked, .PickTheme { index: 1u64 })
+    update(mut locked, .PickDetail { index: 2u64 })
+    assert locked.outbox.is_empty() && shown_theme(locked) == "dark" && shown_detail(locked) == 1u64
+
+    let loading = App { prefs: .Some(PrefsView { status: "loading", detail: "", theme: "system", detail_level: 2u64, can_write: false }) }
+    assert prefs_notice(loading) == ""
+    update(mut loading, .PickTheme { index: 1u64 })
+    assert loading.outbox.is_empty()
+
+    let failed = App { prefs: .Some(PrefsView { status: "failed", detail: "io", theme: "system", detail_level: 2u64, can_write: false }) }
+    assert prefs_notice(failed) == "Could not load the settings: io"
+    let denied = App { prefs: .Some(PrefsView { status: "unavailable", detail: "denied", theme: "system", detail_level: 2u64, can_write: false }) }
+    assert prefs_notice(denied) == "The settings here aren't given to you."
+
+    let app = App {
+        stage: .Ready,
+        prefs: .Some(PrefsView { status: "ready", detail: "", theme: "dark", detail_level: 2u64, can_write: true }),
+    }
+    update(mut app, .PickTheme { index: 0u64 })
+    assert app.pref_saving == pi.preferences.THEME && shown_theme(app) == "system"
+    update(mut app, .Prefs { view: PrefsView {
+        status: "ready", detail: "", theme: "dark", detail_level: 2u64, can_write: true,
+    } })
+    assert app.pending_theme == "system"
+    update(mut app, .Done { kind: .SetPref, ok: true, detail: "", id: pi.preferences.THEME, item: 0u64 })
+    update(mut app, .Prefs { view: PrefsView {
+        status: "ready", detail: "", theme: "system", detail_level: 2u64, can_write: true,
+    } })
+    assert shown_theme(app) == "system" && app.pending_theme == ""
+}
+
+test "transcript detail hides tool calls and notices at 1 and gives tools their own rows at 3 and 4" {
+    let doc = std.json.Value.parse(r#"{
+        "entries": [
+            {"id": 1, "kind": "pi.harness.input",
+             "data": {"author": {"kind": "person", "person": "local", "name": "Owner"}},
+             "model": [{"role": "user", "content": [{"type": "text", "text": "<sender/>"}, {"type": "text", "text": "hello Pi"}]}]},
+            {"id": 2, "kind": "pi.assistant",
+             "model": [{"role": "assistant", "content": [{"type": "text", "text": "The answer is 42."}, {"type": "toolCall", "id": "t1", "name": "codemode"}]}]},
+            {"id": 3, "kind": "pi.compaction", "model": [{"role": "user", "content": "x"}]}
+        ],
+        "docs": {}
+    }"#)?
+    let lines = lines_from_view(doc)
+    let compact = App { prefs: .Some(PrefsView { status: "ready", detail: "", theme: "dark", detail_level: 1u64, can_write: true }) }
+    let shown = visible_lines(compact, lines.clone())
+    assert shown.len() == 2u64 && shown[0].role == "you" && shown[1].text == "The answer is 42."
+    let normal = App { prefs: .Some(PrefsView { status: "ready", detail: "", theme: "dark", detail_level: 2u64, can_write: true }) }
+    assert visible_lines(normal, lines.clone()).len() == 3u64
+    let detailed = App { prefs: .Some(PrefsView { status: "ready", detail: "", theme: "dark", detail_level: 3u64, can_write: true }) }
+    let rows = visible_lines(detailed, lines.clone())
+    assert rows.len() == 4u64
+    assert rows[1].role == "assistant" && rows[1].text == "The answer is 42."
+    assert rows[2].role == "tool" && rows[2].author == "Tool" && rows[2].text == "codemode"
+    assert rows[3].role == "notice"
+    let full = App { prefs: .Some(PrefsView { status: "ready", detail: "", theme: "dark", detail_level: 4u64, can_write: true }) }
+    assert visible_lines(full, lines).len() == 4u64
+}
+
+test "the Pi picker switches to another listed Pi and names the window" {
+    let app = App {
+        stage: .Ready,
+        pis: [PiEntry { name: "default", title: "default" }, PiEntry { name: "work", title: "work" }],
+        current_pi: "default",
+    }
+    assert window_title(app) == "Pi Roam — default"
+    update(mut app, .PickPi { index: 0u64 })
+    assert app.outbox.is_empty() && app.current_pi == "default"
+    update(mut app, .PickPi { index: 5u64 })
+    assert app.outbox.is_empty()
+    update(mut app, .PickPi { index: 1u64 })
+    assert app.current_pi == "work" && window_title(app) == "Pi Roam — work"
+    let effects = std.mem.replace(mut app.outbox, Vec.new<Effect>())
+    assert effects.len() == 1u64 && effects[0].kind == .SwitchPi && effects[0].id == "work"
+    update(mut app, .Pis { entries: [PiEntry { name: "alpha", title: "alpha" }] })
+    assert app.pis.len() == 1u64 && app.pis[0].name == "alpha"
+}
+
+test "the settings window renders theme and detail controls and the Pi picker" {
+    let app = App {
+        stage: .Ready, owner: "Owner", current_pi: "default",
+        pis: [PiEntry { name: "default", title: "default" }, PiEntry { name: "work", title: "work" }],
+        prefs: .Some(PrefsView { status: "ready", detail: "", theme: "system", detail_level: 2u64, can_write: true }),
+    }
+    let w = ui.Scene.open<Msg>(128, 1080.0, 720.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+
+    let pi_key = ui.key("root").child("sidebar").child("pi-picker")
+    w.input_with(mut app, .Activate { id: pi_key.child("trigger").child("action") }, draw, on_view)
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut app, .Activate { id: pi_key.child("menu").index(1u64).child("item") }, draw, on_view)
+    assert app.current_pi == "work"
+    let effects = std.mem.replace(mut app.outbox, Vec.new<Effect>())
+    assert effects.len() == 1u64 && effects[0].kind == .SwitchPi && effects[0].id == "work"
+
+    let settings_button = ui.key("root").child("sidebar").child("settings")
+    click_id(mut w, mut app, settings_button, draw, on_view)
+    assert app.settings_open
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+    let theme_key = ui.key("root").child("main").child("settings").child("theme").child("theme-select")
+    w.input_with(mut app, .Activate { id: theme_key.child("trigger").child("action") }, draw, on_view)
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut app, .Activate { id: theme_key.child("menu").index(1u64).child("item") }, draw, on_view)
+    assert app.pending_theme == "light" && shown_theme(app) == "light"
+    let effects = std.mem.replace(mut app.outbox, Vec.new<Effect>())
+    assert effects.len() == 1u64 && effects[0].kind == .SetPref && effects[0].id == pi.preferences.THEME
+
+    update(mut app, .Done { kind: .SetPref, ok: true, detail: "", id: pi.preferences.THEME, item: 0u64 })
+    update(mut app, .Prefs { view: PrefsView {
+        status: "ready", detail: "", theme: "light", detail_level: 2u64, can_write: true,
+    } })
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+    let detail_key = ui.key("root").child("main").child("settings").child("detail").child("detail-select")
+    w.input_with(mut app, .Activate { id: detail_key.child("trigger").child("action") }, draw, on_view)
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut app, .Activate { id: detail_key.child("menu").index(3u64).child("item") }, draw, on_view)
+    assert app.pending_detail == 4u64
+    let effects = std.mem.replace(mut app.outbox, Vec.new<Effect>())
+    assert effects.len() == 1u64 && effects[0].kind == .SetPref && effects[0].id == pi.preferences.DETAIL && effects[0].item == 4u64
 }

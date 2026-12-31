@@ -72,8 +72,12 @@ priv fn on_msg(mut app: App, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
     update(mut app, move msg)
 }
 
-priv fn shell_main(_app: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
-    sh.window(ui.app.MAIN, "Pi Roam", 1080.0, 720.0)
+priv fn shell_main(app: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    let spec = ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.Size { w: 1080.0, h: 720.0 } },
+        theme: if theme_is_light(app) { .Light } else { .Dark },
+    }
+    sh.window_with(ui.app.MAIN, window_title(app), spec)
     sh.every("poll", std.time.millis(60), Msg.Poll)
 }
 
@@ -92,8 +96,33 @@ priv fn apply_effect(mut desk: Desk, effect: Effect) -> Option<Done> needs { std
         }
         .CloseSession => { desk.release_session() }
         .CreateSession => {
-            if desk.create_session(effect.text) is .Err(why) {
+            let created = if effect.model.is_empty() {
+                desk.create_session(effect.text)
+            } else {
+                let input = pi.obj([("model", pi.obj([
+                    ("provider", .Str(effect.provider.clone())), ("model", .Str(effect.model.clone())),
+                    ("thinking", .Str(effect.thinking.clone())),
+                ]))])
+                desk.create_session_with(effect.text, input)
+            }
+            if created is .Err(why) {
                 return .Some(Done { kind: .CreateSession, ok: false, detail: why, id: "", item: 0u64 })
+            }
+        }
+        .SetModel => {
+            let choice = ModelChoice {
+                provider: effect.provider.clone(), model: effect.model.clone(), thinking: effect.thinking.clone(),
+            }
+            if desk.set_model(effect.id, choice) is .Err(why) {
+                return .Some(Done { kind: .SetModel, ok: false, detail: why, id: effect.id.clone(), item: 0u64 })
+            }
+        }
+        .SetPref => {
+            let value: std.json.Value = if effect.id == pi.preferences.THEME {
+                .Str(effect.text.clone())
+            } else { pi.number(effect.item) }
+            if desk.set_pref(effect.id, value) is .Err(why) {
+                return .Some(Done { kind: .SetPref, ok: false, detail: why, id: effect.id.clone(), item: 0u64 })
             }
         }
         .Submit => {
@@ -109,34 +138,52 @@ priv fn apply_effect(mut desk: Desk, effect: Effect) -> Option<Done> needs { std
                 return .Some(Done { kind: .Take, ok: false, detail: why, id: effect.id.clone(), item: effect.item })
             }
         }
-        .Refresh | .Restart => {}
+        .Refresh | .Restart | .SwitchPi => {}
     }
     .None
 }
 
-/// Runs queued effects against the Pi until none remain. Returns true when the window asked to reopen the Pi.
-priv fn drain(mut app: App, mut desk: Desk, mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { ui.WindowHost, std.sys.Random } {
-    let restart = false
+/// What the window asked the host to do after a turn: stay, reopen this Pi, open another Pi, or end.
+priv enum Leave { Stay, Restart, Switch { name: str } }
+
+priv enum Outcome { Closed, Restart, Switch { name: str }, WindowFailed }
+
+priv fn outcome_of(leave: Leave) -> Outcome {
+    match leave {
+        .Stay => .Closed,
+        .Restart => .Restart,
+        .Switch { name } => .Switch { name: name.clone() },
+    }
+}
+
+/// Runs queued effects against the Pi until none remain. A reopen or Pi switch stops applying effects.
+priv fn drain(mut app: App, mut desk: Desk, mut r: ui.app.Runner<ui.app.Main, Msg>) -> Leave needs { ui.WindowHost, std.sys.Random } {
+    let leave = Leave.Stay
     loop {
-        if app.outbox.is_empty() { break }
+        if app.outbox.is_empty() || !(leave is .Stay) { break }
         let effects = std.mem.replace(mut app.outbox, Vec.new<Effect>())
         for effect in effects {
-            if effect.kind == .Restart { restart = true; continue }
+            if !(leave is .Stay) { break }
+            if effect.kind == .Restart { leave = .Restart; continue }
+            if effect.kind == .SwitchPi { leave = .Switch { name: effect.id.clone() }; continue }
             if apply_effect(mut desk, effect) is .Some(done) {
                 let _ = r.send(mut app, ui.app.MAIN, .Done { kind: done.kind, ok: done.ok, detail: done.detail, id: done.id, item: done.item }, on_msg)
             }
         }
     }
-    restart
+    leave
 }
 
 /// Copies the Pi's current snapshots into the window when anything changed or the window waits for data.
 priv fn sync(mut app: App, mut desk: Desk, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
     if app.stage != .Ready { return }
     let changed = desk.take_changed()
+    let models_changed = desk.take_models_changed()
+    let choice_changed = desk.take_choice_changed()
+    let prefs_changed = desk.take_prefs_changed()
     let waiting = app.workspace_loading || app.session_loading || app.workspace.is_none()
-        || (!app.session_id.is_empty() && app.session.is_none())
-    if !changed && !waiting { return }
+        || (!app.session_id.is_empty() && app.session.is_none()) || app.prefs.is_none()
+    if !changed && !models_changed && !choice_changed && !prefs_changed && !waiting { return }
     let owner = desk.owner_name()
     if !owner.is_empty() && owner != app.owner {
         let _ = r.send(mut app, ui.app.MAIN, .Owner { name: owner }, on_msg)
@@ -151,11 +198,38 @@ priv fn sync(mut app: App, mut desk: Desk, mut r: ui.app.Runner<ui.app.Main, Msg
             let _ = r.send(mut app, ui.app.MAIN, .Session { view }, on_msg)
         }
     }
+    let need_choice = match app.choice {
+        .None => true,
+        .Some(view) => view.session != app.session_id,
+    }
+    if !app.session_id.is_empty() && (choice_changed || need_choice) {
+        if desk.choice_view() is .Some(view) {
+            let _ = r.send(mut app, ui.app.MAIN, .Choice { view }, on_msg)
+        }
+    }
+    let need_models = match app.models {
+        .None => true,
+        .Some(view) => if app.session_id.is_empty() {
+            view.agents != AGENTS_NEW || (!app.workspace_id.is_empty() && view.workspace != app.workspace_id)
+        } else {
+            view.agents != AGENTS_OWN || view.workspace != app.session_id
+        },
+    }
+    if models_changed || need_models {
+        if desk.models_view() is .Some(view) {
+            let _ = r.send(mut app, ui.app.MAIN, .Models { view }, on_msg)
+        }
+    }
+    if prefs_changed || app.prefs.is_none() {
+        if desk.prefs_view() is .Some(view) {
+            let _ = r.send(mut app, ui.app.MAIN, .Prefs { view }, on_msg)
+        }
+    }
 }
 
 // ---- the window loops ----
 
-priv fn run_desktop(mut app: App, mut desk: Desk) -> u8
+priv fn run_desktop(mut app: App, mut desk: Desk) -> Outcome
     needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Process, std.os.Libc, pty.PtySys, ui.WindowHost, pi.env.Pipe }
 {
     {
@@ -163,12 +237,11 @@ priv fn run_desktop(mut app: App, mut desk: Desk) -> u8
         defer r.close()
         let opened = false
         let running = true
-        let outcome = 0u8
-        while running && outcome == 0u8 {
+        while running {
             running = r.next(mut app, shell_main, draw_main, on_msg)
             if !running { break }
             if !opened {
-                if !r.is_open(ui.app.MAIN) { outcome = 2u8; break }
+                if !r.is_open(ui.app.MAIN) { return .WindowFailed }
                 opened = true
                 app.stage = .Ready
                 app.stage_detail = ""
@@ -181,45 +254,48 @@ priv fn run_desktop(mut app: App, mut desk: Desk) -> u8
                     }
                 }
             }
-            if drain(mut app, mut desk, mut r) { outcome = 1u8; break }
+            let first = drain(mut app, mut desk, mut r)
+            if !(first is .Stay) { return outcome_of(first) }
             desk.pump()
             for done in desk.poll_done() {
                 let _ = r.send(mut app, ui.app.MAIN, .Done { kind: done.kind, ok: done.ok, detail: done.detail.clone(), id: done.id.clone(), item: done.item }, on_msg)
             }
-            if drain(mut app, mut desk, mut r) { outcome = 1u8; break }
+            let second = drain(mut app, mut desk, mut r)
+            if !(second is .Stay) { return outcome_of(second) }
             sync(mut app, mut desk, mut r)
-            if drain(mut app, mut desk, mut r) { outcome = 1u8; break }
+            let third = drain(mut app, mut desk, mut r)
+            if !(third is .Stay) { return outcome_of(third) }
             if !desk.failure.is_empty() {
                 let why = desk.failure.clone()
                 desk.failure = ""
                 let _ = r.send(mut app, ui.app.MAIN, .Status { stage: .Failed, detail: why }, on_msg)
             }
         }
-        outcome
+        .Closed
     }
 }
 
 /// A window for a Pi that did not open: it says why and offers Try again, which reopens the Pi.
-priv fn run_failure(mut app: App) -> u8 needs { ui.WindowHost } {
+priv fn run_failure(mut app: App) -> Outcome needs { ui.WindowHost } {
     {
         let r = ui.app.Runner.open<ui.app.Main, Msg>()
         defer r.close()
         let opened = false
         let running = true
-        let restart = false
-        while running && !restart {
+        while running {
             running = r.next(mut app, shell_main, draw_main, on_msg)
             if !running { break }
             if !opened {
-                if !r.is_open(ui.app.MAIN) { return 2u8 }
+                if !r.is_open(ui.app.MAIN) { return .WindowFailed }
                 opened = true
             }
             let effects = std.mem.replace(mut app.outbox, Vec.new<Effect>())
             for effect in effects {
-                if effect.kind == .Restart { restart = true }
+                if effect.kind == .Restart { return .Restart }
+                if effect.kind == .SwitchPi { return .Switch { name: effect.id.clone() } }
             }
         }
-        if restart { 1u8 } else { 0u8 }
+        .Closed
     }
 }
 
@@ -234,37 +310,55 @@ priv fn run(args: Vec<str>) -> u8
         usage()?
         return 2u8
     }
-    let folders = pi.roam.directories(opts.pi_name, opts.dir)?
-    let agent = if opts.agent_dir.is_empty() { pi.env.join(folders.server.config, "agent") } else { std.sys.Fs.resolve(opts.agent_dir)? }
-    let app = App {}
-    let keep = true
-    while keep {
-        let opened = open_desk(folders.server.data, agent)
-        match opened {
+    let folders = pi.roam.directories(opts.pi_name.clone(), opts.dir.clone())?
+    let custom = !opts.dir.is_empty()
+    let base_data = folders.server.data.clone()
+    let base_agent = pi.env.join(folders.server.config.clone(), "agent")
+    let agent_override = if opts.agent_dir.is_empty() { "" } else { std.sys.Fs.resolve(opts.agent_dir.clone())? }
+    let entries = Vec.new<PiEntry>()
+    if custom {
+        let named = pi.env.name(base_data.clone())
+        let title = if named.is_empty() { base_data.clone() } else { named }
+        entries.push(PiEntry { name: "", title })
+    } else {
+        for entry in local_pis(folders.pis.clone(), opts.pi_name.clone()) { entries.push(entry.clone()) }
+    }
+    let pi_name = if custom { "" } else { opts.pi_name.clone() }
+    let app = App { pis: entries, current_pi: pi_name.clone() }
+    let data = base_data.clone()
+    let agent = if !agent_override.is_empty() { agent_override.clone() } else { base_agent.clone() }
+    loop {
+        let opened = open_desk(data, agent)
+        let outcome = match opened {
             .Ok(desk) => {
-                let outcome = run_desktop(mut app, mut desk)
+                let result = run_desktop(mut app, mut desk)
                 Desk.close(move desk)
-                if outcome == 2u8 {
-                    std.sys.Stdio.eprintln("pi-roam-desktop: the window could not be opened (is a display and a graphics driver available?)")
-                    return 2u8
-                }
-                keep = outcome == 1u8
-                if keep { reset_for_restart(mut app, "Opening the Pi again") }
+                result
             }
             .Err(message) => {
                 reset_for_restart(mut app, message.clone())
                 app.stage = .Failed
                 app.stage_detail = message.clone()
                 app.notice = ""
-                let failed = run_failure(mut app)
-                if failed == 2u8 {
-                    std.sys.Stdio.eprintln("pi-roam-desktop: the window could not be opened (is a display and a graphics driver available?)")
-                    return 2u8
+                run_failure(mut app)
+            }
+        }
+        match outcome {
+            .Closed => return 0u8,
+            .WindowFailed => {
+                std.sys.Stdio.eprintln("pi-roam-desktop: the window could not be opened (is a display and a graphics driver available?)")
+                return 2u8
+            }
+            .Restart => { reset_for_restart(mut app, "Opening the Pi again") }
+            .Switch { name } => {
+                pi_name = name
+                reset_for_restart(mut app, "Opening $pi_name")
+                if !custom {
+                    let next = pi.roam.directories(pi_name, "")?
+                    data = next.server.data.clone()
+                    if agent_override.is_empty() { agent = pi.env.join(next.server.config.clone(), "agent") }
                 }
-                keep = failed == 1u8
-                if keep { reset_for_restart(mut app, "Opening the Pi again") }
             }
         }
     }
-    0u8
 }
