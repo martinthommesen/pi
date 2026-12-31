@@ -67,6 +67,7 @@ test "machine file refuses credentials, placement and variables without quoting 
         ("userinfo", pi.obj([("url", .Str("https://ann:s3cret@example.com/mcp"))])),
         ("user", pi.obj([("url", .Str("https://ann@example.com/mcp"))])),
         ("variable", pi.obj([("url", .Str("https://ann:$${TOKEN}@example.com/mcp"))])),
+        ("unicode", pi.obj([("url", .Str("https://å@example.com/mcp"))])),
         ("webHeaders", pi.obj([("url", .Str("https://example.com/mcp")), ("headers", pi.obj([("Authorization", .Str("Bearer x"))]))])),
         ("webOauth", pi.obj([("url", .Str("https://example.com/mcp")), ("oauth", pi.obj([("clientId", .Str("c"))]))])),
         ("webAuth", pi.obj([("url", .Str("https://example.com/mcp")), ("auth", pi.obj([("provider", .Str("x"))]))])),
@@ -80,14 +81,16 @@ test "machine file refuses credentials, placement and variables without quoting 
     ]))
     assert names(pi.field(config, "servers")) == ["kept"]
     let why = reasons(pi.field(config, "problems"))
-    for name in ["userinfo", "user", "variable"] {
+    for name in ["userinfo", "user", "variable", "unicode"] {
         let reason = why.lookup(name) ?? ""
-        assert reason.contains("address carries credentials")
+        assert reason == "the address carries credentials (user@ or user:password@): a file doesn't choose where a credential goes; sign in from the mcp.json settings instead"
         assert !reason.contains("ann") && !reason.contains("s3cret") && !reason.contains("TOKEN")
     }
     for name in ["webHeaders", "webOauth", "webAuth", "authed", "oauthed", "headed"] {
         assert (why.lookup(name) ?? "").contains("doesn't choose where a credential goes")
     }
+    assert (why.lookup("webHeaders") ?? "").starts_with("\"headers\" is refused: ")
+    assert (why.lookup("webOauth") ?? "").starts_with("\"oauth\" is refused: ")
     assert (why.lookup("webVariable") ?? "").contains("expands no variables") && !(why.lookup("webVariable") ?? "").contains("HOST")
     assert (why.lookup("placed") ?? "").contains("\"runOn\" is refused")
     assert (why.lookup("shared") ?? "").contains("\"shared\" is refused")
@@ -217,9 +220,45 @@ test "config_from_text names servers and hashes collisions" {
     assert cfg.problems.is_empty()
     assert cfg.servers.len() == 4
     let hashed = cfg.servers[0].name
-    assert hashed.starts_with("Fake_") && hashed != "Fake"
+    assert hashed == "Fake_e68145"
     assert cfg.servers[1].name == "Fake"
     let file_fake = cfg.servers[2].name
-    assert file_fake.starts_with("Fake_") && file_fake != hashed && file_fake != "Fake"
+    assert file_fake == "Fake_123ae9"
     assert cfg.servers[3].name == "docs"
+}
+
+test "reserve plain MCP names before assigning suffixes to more distant and file servers" {
+    let rows = Vec.new<std.json.Value>()
+    for (thing, alias) in [("thing-1", "Fake"), ("thing-2", "Fake"), ("thing-3", "Fake_e68145")] {
+        rows.push(pi.obj([
+            ("thing", .Str(thing.clone())), ("name", .Str("Other")), ("alias", .Str(alias.clone())),
+            ("transport", pi.obj([("kind", .Str("http")), ("url", .Str("https://example.test/mcp"))])),
+        ]))
+    }
+    let machine = file([
+        ("Fake", pi.obj([("command", .Str("one"))])),
+        ("Fake_123ae9", pi.obj([("command", .Str("two"))])),
+    ])
+    let cfg = config_from_text(rows, "/work", machine, "")
+    assert cfg.problems.is_empty()
+    assert cfg.servers.len() == 5
+    assert cfg.servers[0].name == "Fake_e68145e5"
+    assert cfg.servers[1].name == "Fake"
+    assert cfg.servers[2].name == "Fake_e68145"
+    assert cfg.servers[3].name == "Fake_123ae972"
+    assert cfg.servers[4].name == "Fake_123ae9"
+}
+
+test "project server names cannot shadow machine namespaces or earlier project entries" {
+    let machine = parse_machine(file([("one--name", pi.obj([("command", .Str("one"))]))]))
+    let project = parse_project(file([
+        ("one_name", pi.obj([("command", .Str("ignored"))])),
+        ("another_name", pi.obj([("command", .Str("two"))])),
+        ("another-_name", pi.obj([("command", .Str("ignored"))])),
+        ("literal", pi.obj([("command", .Str("pass")), ("args", pi.strings(["$${unfinished"]))])),
+    ]), pi.items(pi.field(machine, "servers")).to_vec())
+    assert names(pi.field(project, "servers")) == ["another_name", "literal"]
+    let why = reasons(pi.field(project, "problems"))
+    assert (why.lookup("one_name") ?? "").contains("\"one--name\"")
+    assert (why.lookup("another-_name") ?? "").contains("\"another_name\"")
 }
