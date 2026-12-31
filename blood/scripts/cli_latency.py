@@ -10,151 +10,39 @@ Metrics:
   turn     `--offline --no-session --no-tools -p "Reply with exactly: ok"` through one
            streamed model answer, verified to return `ok` with no tools offered
 
+This is the minimal startup/turn pair; `benchmarks.py` extends it with sustained turns,
+tools, TUI, RPC, persistence, MCP, Roam and per-sample memory/CPU measurements.
+
 Usage from the repository root (or any directory):
   python3 blood/scripts/cli_latency.py \
       --reference packages/coding-agent/dist/bundle/cli.js \
       --blood blood/bin/pi
 
-The original reference is built from this checkout with:
+The original reference is built from this checkout with the pinned catalog:
   npm ci --ignore-scripts
-  npm run hydrate:model-data   # or reuse packages/ai/src/providers/data
+  python3 blood/scripts/catalog.py
+  node packages/ai/scripts/hydrate-model-catalog.ts blood/bin/pi-models.json
   npm run build:offline
 The Blood executable is built with `python3 blood/scripts/check.py` using Blood 0.0.26.
 """
 from __future__ import annotations
 
 import argparse
-import contextlib
-import http.server
 import json
-import os
-import platform
 import shutil
 import statistics
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
-BLOOD = Path(__file__).resolve().parents[1]
-DEFAULT_REFERENCE = ROOT / "packages" / "coding-agent" / "dist" / "bundle" / "cli.js"
-DEFAULT_BLOOD = BLOOD / "bin" / ("pi.exe" if os.name == "nt" else "pi")
-PI_VERSION = json.loads((ROOT / "packages/coding-agent/package.json").read_text(encoding="utf-8"))["version"]
-KEY = "bench-local-only-credential"
+from bench_common import (CATALOG_PIN, DEFAULT_BLOOD, DEFAULT_CATALOG, DEFAULT_REFERENCE, KEY, PI_VERSION,
+                          clean_env, command_for, configure, fixture, load_average, machine, percentile,
+                          verify_pinned_catalog, verify_reference_catalog)
+
 PROMPT = "Reply with exactly: ok"
 EXPECTED = "ok\n"
-
-
-def event(delta=None, finish=None, **fields):
-    data = {"id": "bench", "model": "echo", "object": "chat.completion.chunk",
-            "choices": [{"index": 0, "delta": delta or {}, "finish_reason": finish}], **fields}
-    return "data: " + json.dumps(data, ensure_ascii=False) + "\n\n"
-
-
-def answer(text: str) -> str:
-    return (event({"role": "assistant"}) + event({"content": text[:2]}) + event({"content": text[2:]}) +
-            event(finish="stop", usage={"prompt_tokens": 14, "completion_tokens": 7, "total_tokens": 21}) +
-            "data: [DONE]\n\n")
-
-
-class Fixture(http.server.BaseHTTPRequestHandler):
-    def log_message(self, *_args):
-        pass
-
-    def do_POST(self):
-        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-        try:
-            parsed = json.loads(body)
-        except json.JSONDecodeError:
-            parsed = None
-        with self.server.lock:
-            self.server.requests.append({
-                "path": self.path,
-                "headers": {k.lower(): v for k, v in self.headers.items()},
-                "body": parsed,
-            })
-        payload = answer("ok").encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        try:
-            for i in range(0, len(payload), 61):
-                self.wfile.write(payload[i:i + 61])
-                self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-
-
-@contextlib.contextmanager
-def fixture():
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
-    server.requests = []
-    server.lock = threading.Lock()
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield server
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join()
-
-
-def configure(root: Path, server: http.server.ThreadingHTTPServer):
-    agent = root / "agent"
-    work = root / "work"
-    agent.mkdir()
-    work.mkdir()
-    url = f"http://127.0.0.1:{server.server_port}/v1"
-    (agent / "models.json").write_text(json.dumps({"providers": {"fixture": {
-        "api": "openai-completions", "baseUrl": url, "apiKey": KEY,
-        "models": [{"id": "echo", "input": ["text"]}],
-    }}}), encoding="utf-8")
-    (agent / "settings.json").write_text(json.dumps({
-        "defaultProvider": "fixture", "defaultModel": "echo", "retry": {"maxRetries": 0},
-    }), encoding="utf-8")
-    return agent, work
-
-
-def clean_env(root: Path, node_compile_cache: Path | None):
-    home = root / "home"
-    tmp = root / "tmp"
-    xdg = root / "xdg"
-    for path in (home, tmp, xdg / "config", xdg / "data", xdg / "state", xdg / "cache"):
-        path.mkdir(parents=True, exist_ok=True)
-    env = {
-        "PATH": os.environ.get("PATH", ""),
-        "HOME": str(home),
-        "USERPROFILE": str(home),
-        "TMPDIR": str(tmp),
-        "TMP": str(tmp),
-        "TEMP": str(tmp),
-        "XDG_CONFIG_HOME": str(xdg / "config"),
-        "XDG_DATA_HOME": str(xdg / "data"),
-        "XDG_STATE_HOME": str(xdg / "state"),
-        "XDG_CACHE_HOME": str(xdg / "cache"),
-        "LANG": os.environ.get("LANG", "C.UTF-8"),
-        "LC_ALL": os.environ.get("LC_ALL", "C.UTF-8"),
-        "NO_PROXY": "127.0.0.1,localhost,::1",
-        "no_proxy": "127.0.0.1,localhost,::1",
-    }
-    for name in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "OS"):
-        if name in os.environ:
-            env[name] = os.environ[name]
-    if node_compile_cache is not None:
-        node_compile_cache.mkdir(exist_ok=True)
-        env["NODE_COMPILE_CACHE"] = str(node_compile_cache)
-    return env
-
-
-def command_for(path: Path, node: str):
-    if path.suffix in (".js", ".mjs", ".cjs"):
-        return [node, str(path)]
-    return [str(path)]
 
 
 def version(command: list[str], env: dict[str, str], cwd: Path, timeout: float):
@@ -178,10 +66,10 @@ def turn(command: list[str], env: dict[str, str], cwd: Path, agent: Path, server
     elapsed = time.perf_counter_ns() - started
     if result.returncode != 0:
         raise RuntimeError(f"turn failed ({result.returncode}): {result.stderr[-1500:]}\n{result.stdout[-500:]}")
-    if result.stdout != EXPECTED:
-        raise RuntimeError(f"unexpected turn output {result.stdout!r}")
     if KEY in result.stdout + result.stderr:
         raise RuntimeError("credential leaked in turn output")
+    if result.stdout != EXPECTED:
+        raise RuntimeError(f"unexpected turn output {result.stdout!r}")
     with server.lock:
         requests = list(server.requests)
     if len(requests) != 1:
@@ -202,70 +90,20 @@ def turn(command: list[str], env: dict[str, str], cwd: Path, agent: Path, server
     return elapsed
 
 
-def percentile(values: list[float], p: float) -> float:
-    ordered = sorted(values)
-    if len(ordered) == 1:
-        return ordered[0]
-    at = (len(ordered) - 1) * p
-    low = int(at)
-    high = min(low + 1, len(ordered) - 1)
-    return ordered[low] + (ordered[high] - ordered[low]) * (at - low)
-
-
-def summarize(samples: list[float]) -> dict:
-    return {
-        "samples_ms": samples,
-        "median_ms": statistics.median(samples),
-        "mean_ms": statistics.mean(samples),
-        "min_ms": min(samples),
-        "max_ms": max(samples),
-        "p25_ms": percentile(samples, 0.25),
-        "p75_ms": percentile(samples, 0.75),
-        "stdev_ms": statistics.stdev(samples) if len(samples) > 1 else 0.0,
-    }
-
-
-def one(side: str, metric: str, command: list[str], server, timeout: float, cache: Path | None) -> float:
-    with tempfile.TemporaryDirectory(prefix=f"pi-cli-bench-{side}-{metric}-") as folder:
+def one(side: str, metric: str, command: list[str], timeout: float, cache: Path | None) -> float:
+    with tempfile.TemporaryDirectory(prefix=f"pi-cli-bench-{side}-{metric}-") as folder, fixture() as server:
         root = Path(folder)
         agent, work = configure(root, server)
         env = clean_env(root, cache if side == "reference" else None)
-        with server.lock:
-            server.requests.clear()
         if metric == "startup":
             elapsed = version(command, env, work, timeout)
-            with server.lock:
-                if server.requests:
-                    raise RuntimeError("startup contacted the provider")
+            if list(server.requests):
+                raise RuntimeError("startup contacted the provider")
         else:
             elapsed = turn(command, env, work, agent, server, timeout)
-            if list((root / "agent").rglob("*.jsonl")):
+            if list(root.rglob("*.jsonl")):
                 raise RuntimeError("--no-session wrote a session file")
         return elapsed / 1_000_000
-
-
-def machine(node: str) -> dict:
-    cpu = platform.processor() or ""
-    try:
-        if sys.platform == "darwin":
-            cpu = subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True, timeout=5).strip()
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return {
-        "platform": platform.platform(),
-        "machine": platform.machine(),
-        "cpu": cpu or platform.machine(),
-        "cpu_count": os.cpu_count(),
-        "python": sys.version.split()[0],
-        "node": subprocess.check_output([node, "--version"], text=True, timeout=5).strip(),
-    }
-
-
-def load_average():
-    try:
-        return list(os.getloadavg())
-    except (AttributeError, OSError):
-        return None
 
 
 def main() -> int:
@@ -279,6 +117,10 @@ def main() -> int:
     parser.add_argument("--runs", type=int, default=20, help="paired measured runs per side (default: 20)")
     parser.add_argument("--warmup", type=int, default=3, help="warmup runs per side (default: 3)")
     parser.add_argument("--timeout", type=float, default=30.0, help="seconds per CLI process (default: 30)")
+    parser.add_argument("--catalog", type=Path, default=DEFAULT_CATALOG,
+                        help="pinned model catalog to verify against nix/model-catalog.json")
+    parser.add_argument("--skip-catalog-check", action="store_true",
+                        help="skip verifying the pinned catalog and reference hydration (synthetic smoke only)")
     parser.add_argument("--json", type=Path, help="write the full result JSON here")
     args = parser.parse_args()
 
@@ -292,8 +134,14 @@ def main() -> int:
         parser.error("Node executable not found; pass --node")
     if args.runs < 1 or args.warmup < int(args.warm_cache):
         parser.error("at least one run is required, plus at least one warmup with --warm-cache")
+    if not args.skip_catalog_check:
+        try:
+            verify_pinned_catalog(args.catalog, CATALOG_PIN)
+            verify_reference_catalog(args.node, args.catalog)
+        except (RuntimeError, OSError, ValueError) as error:
+            parser.error(str(error))
 
-    commands = {"reference": command_for(reference, args.node), "blood": [str(blood)]}
+    commands = {"reference": command_for(reference, args.node), "blood": command_for(blood, args.node)}
     results = {
         "fixture": {"kind": "loopback HTTP SSE, openai-completions", "model": "echo", "prompt": PROMPT},
         "conditions": {
@@ -303,9 +151,14 @@ def main() -> int:
             "reference_command": commands["reference"],
             "blood": str(blood),
             "blood_command": commands["blood"],
+            "catalog": str(args.catalog.resolve()),
+            "catalog_checked": not args.skip_catalog_check,
+            "catalog_hydration_checked": not args.skip_catalog_check,
             "runs": args.runs,
             "warmup": args.warmup,
-            "isolation": "fresh temp HOME, agent-dir, cwd, TMPDIR and XDG dirs per sample; no inherited PI_*/provider/proxy env",
+            "isolation": "fresh temp HOME, agent-dir, cwd, TMPDIR, XDG and Windows data dirs per sample; "
+                         "deterministic system-only PATH; explicit PI_OFFLINE=1; no inherited provider/proxy env",
+            "fixture_scope": "fresh loopback HTTP fixture server per sample",
             "node_compile_cache": "shared" if args.warm_cache else "default",
             "order": "alternating reference/blood by round; warmups before measured rounds",
             "load_average_start": load_average(),
@@ -314,17 +167,17 @@ def main() -> int:
         "metrics": {"startup": {"reference": [], "blood": []}, "turn": {"reference": [], "blood": []}},
     }
 
-    with fixture() as server, tempfile.TemporaryDirectory(prefix="pi-cli-cache-") as cache_root:
+    with tempfile.TemporaryDirectory(prefix="pi-cli-cache-") as cache_root:
         cache = Path(cache_root) if args.warm_cache else None
         for metric in ("startup", "turn"):
             for _ in range(args.warmup):
                 for side in ("reference", "blood"):
-                    one(side, metric, commands[side], server, args.timeout, cache)
+                    one(side, metric, commands[side], args.timeout, cache)
             for round_index in range(args.runs):
                 order = ("reference", "blood") if round_index % 2 == 0 else ("blood", "reference")
                 for side in order:
                     results["metrics"][metric][side].append(
-                        one(side, metric, commands[side], server, args.timeout, cache)
+                        one(side, metric, commands[side], args.timeout, cache)
                     )
 
     results["conditions"]["load_average_end"] = load_average()
@@ -337,8 +190,20 @@ def main() -> int:
     print(f"fixture: {results['fixture']['kind']}; model {results['fixture']['model']}; prompt {PROMPT!r}")
     print(f"runs: {args.runs} paired per metric; warmup: {args.warmup} per side; alternating order")
     print(f"load average: start {results['conditions']['load_average_start']}, end {results['conditions']['load_average_end']}")
+    def latency_summary(samples):
+        return {
+            "samples_ms": samples,
+            "median_ms": statistics.median(samples),
+            "mean_ms": statistics.mean(samples),
+            "min_ms": min(samples),
+            "max_ms": max(samples),
+            "p25_ms": percentile(samples, 0.25),
+            "p75_ms": percentile(samples, 0.75),
+            "stdev_ms": statistics.stdev(samples) if len(samples) > 1 else 0.0,
+        }
+
     for metric in ("startup", "turn"):
-        stats = {side: summarize(results["metrics"][metric][side]) for side in ("reference", "blood")}
+        stats = {side: latency_summary(results["metrics"][metric][side]) for side in ("reference", "blood")}
         ratios = [b / r for r, b in zip(results["metrics"][metric]["reference"], results["metrics"][metric]["blood"])]
         summary["metrics"][metric] = {
             "reference": stats["reference"],
