@@ -11,6 +11,7 @@ pub enum Delivery {
 priv struct Reader {
     source: u64,
     initial: Option<std.json.Value> = .None,
+    last: Option<std.json.Value> = .None,
     started: bool = false,
     failed: Option<pi.core.Error> = .None,
     pending: pi.delta.Pending = pi.delta.Pending.new(),
@@ -26,10 +27,15 @@ pub fn Graph.watch(mut g: Graph, id: u64) -> u64 fails { pi.core.Error } {
     g.next += 1
     let .Some(s) = g.sources.remove(id) else { fail released(id) }
     let reader = Reader { source: id }
-    if s.good.is_some() {
-        reader.initial = s.good.clone()
+    if s.good is .Some(good) {
+        reader.last = .Some(good.clone())
         reader.started = true
-        reader.failed = s.error.clone()
+        if s.error is .Some(e) {
+            // A watch opened while failed starts at its last good value and its first call is the failure.
+            reader.failed = .Some(e.clone())
+        } else {
+            reader.initial = .Some(good.clone())
+        }
     }
     s.watchers.push(key)
     g.sources.insert(id, s)
@@ -38,9 +44,17 @@ pub fn Graph.watch(mut g: Graph, id: u64) -> u64 fails { pi.core.Error } {
     key
 }
 
+/// Return the last value a watch acquired or delivered. It stays readable while failed or before an end is drained.
+pub fn Graph.watch_value(g: Graph, key: u64) -> Option<std.json.Value> {
+    let .Some(w) = g.readers.get_view(key) else { return .None }
+    w.last.clone()
+}
+
 priv fn fail_reader(mut w: Reader, error: pi.core.Error) {
     if !w.started { return }
     if w.failed.is_none() { w.failed = .Some(error.clone()) }
+    // Drop an acquisition value that was not delivered yet; `last` keeps it readable.
+    w.initial = .None
     w.ready = false
     w.pending = pi.delta.Pending.new()
 }
@@ -48,6 +62,7 @@ priv fn fail_reader(mut w: Reader, error: pi.core.Error) {
 priv fn advance(mut w: Reader, value: std.json.Value, ops: Vec<pi.delta.Op>, retired: bool) {
     if !w.started {
         w.initial = .Some(value.clone())
+        w.last = .Some(value.clone())
         w.started = true
         return
     }
@@ -76,6 +91,7 @@ pub fn Graph.next_call(mut g: Graph, key: u64) -> Option<Delivery> fails { pi.co
         let retired = w.retired
         w.ready = false
         w.retired = false
+        w.last = .Some(x.clone())
         .Some(.Value { value: x.clone(), ops, retired })
     } else { .None }
     g.readers.insert(key, w)
@@ -108,6 +124,8 @@ priv fn adjust(mut g: Graph, id: u64, added: bool) {
         else if s.demand > 0 { s.demand -= 1 }
         if (prior == 0) != (s.demand == 0) {
             queue.append_cloned(s.dependencies)
+            // A failed derive keeps its last good value only while something follows it.
+            if s.demand == 0 && s.error.is_some() && s.kind is .Derived(_) { s.good = .None }
             if s.followed { transition(mut g, key, added) }
         }
         g.sources.insert(key, s)

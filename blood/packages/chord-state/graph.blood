@@ -156,7 +156,7 @@ pub fn Graph.release(mut g: Graph, id: u64) {
         if s.followed && s.demand > 0 { transition(mut g, key, false) }
         for watch in s.watchers {
             if g.readers.index_of_opt(watch) is .Some(j) {
-                g.readers.with_value_mut(j) { mut r => r = Reader { source: key, ended: true } }
+                g.readers.with_value_mut(j) { mut r => r = Reader { source: key, last: r.last.clone(), ended: true } }
             }
         }
     }

@@ -9,6 +9,17 @@ priv fn sum(values: Vec<std.json.Value>) -> Result<std.json.Value, pi.core.Error
     .Ok(pi.number(n))
 }
 
+priv fn reject_one(values: Vec<std.json.Value>) -> Result<std.json.Value, pi.core.Error> {
+    let .Some(x) = values[0].as_u64() else { return .Err(pi.core.Error { code: "bad", message: "Expected a number" }) }
+    if x == 1 { return .Err(pi.core.Error { code: "bad", message: "One is rejected" }) }
+    .Ok(pi.number(x))
+}
+
+priv fn parity(values: Vec<std.json.Value>) -> Result<std.json.Value, pi.core.Error> {
+    let .Some(x) = values[0].as_u64() else { return .Err(pi.core.Error { code: "bad", message: "Expected a number" }) }
+    .Ok(pi.number(x % 2))
+}
+
 test "a diamond recomputes once per demanded node, cold branches wait, invalid commits stay atomic" {
     let g = Graph {}
     let a = g.writable(pi.number(1))
@@ -52,8 +63,9 @@ test "a failed derive reports one episode, retirement survives failure and heali
     g.commit([set(a, .Str("bad"))])?
     assert (try g.read(total)).is_err() && g.failures().len() == 1
     let late = g.watch(total)?
-    assert g.next_call(late)? is .Some(.Initial(x)) && x == pi.number(5)
+    assert g.watch_value(late) is .Some(x) && x == pi.number(5)
     assert g.next_call(late)? is .Some(.Failed(_))
+    assert g.next_call(late)?.is_none()
     g.commit([retire(a, .Null)])?
     assert g.failures().is_empty() && g.next_call(late)?.is_none()
     g.commit([set(a, pi.number(5))])?
@@ -66,6 +78,69 @@ test "a failed derive reports one episode, retirement survives failure and heali
     assert g.next_call(w)? is .Some(.End)
     g.stop(late)
     assert g.size() == (0u64, 0u64)
+}
+
+test "a watch opened on a failed source keeps its last good value without an initial call" {
+    let g = Graph {}
+    let a = g.writable(pi.number(4))
+    let total = g.derive([a], sum)?
+    let first = g.watch(total)?
+    assert g.next_call(first)? is .Some(.Initial(x)) && x == pi.number(4)
+    g.commit([set(a, .Str("bad"))])?
+    assert g.next_call(first)? is .Some(.Failed(_))
+    let late = g.watch(total)?
+    assert g.watch_value(late) is .Some(x) && x == pi.number(4)
+    assert g.next_call(late)? is .Some(.Failed(_))
+    assert g.next_call(late)?.is_none()
+    g.commit([set(a, pi.number(9))])?
+    let .Some(.Value { value, ops, retired }) = g.next_call(late)? else { assert false; return }
+    assert value == pi.number(9) && !retired && ops.len() == 1 && ops[0].edit is .Replace(_)
+    assert g.watch_value(late) is .Some(x) && x == pi.number(9)
+    g.stop(first)
+    g.stop(late)
+}
+
+test "a failure before the initial delivery replaces it, and ending drops pending values while keeping the last readable" {
+    let g = Graph {}
+    let a = g.writable(pi.number(1))
+    let w = g.watch(a)?
+    assert g.watch_value(w) is .Some(x) && x == pi.number(1)
+    g.commit([failed(a, pi.core.Error { code: "down", message: "Unavailable" })])?
+    assert g.next_call(w)? is .Some(.Failed(_))
+    assert g.watch_value(w) is .Some(x) && x == pi.number(1)
+    assert g.next_call(w)?.is_none()
+    g.commit([set(a, pi.number(2))])?
+    let .Some(.Value { value, ops, retired }) = g.next_call(w)? else { assert false; return }
+    assert value == pi.number(2) && !retired && ops.len() == 1 && ops[0].edit is .Replace(_)
+    assert g.watch_value(w) is .Some(x) && x == pi.number(2)
+    g.commit([set(a, pi.number(3))])?
+    assert g.watch_value(w) is .Some(x) && x == pi.number(2)
+    g.release(a)
+    assert g.watch_value(w) is .Some(x) && x == pi.number(2)
+    assert g.next_call(w)? is .Some(.End)
+    g.stop(w)
+    assert g.size() == (0u64, 0u64)
+}
+
+test "a derive reports only its own compute failures and a retirement with an equal value is empty" {
+    let g = Graph {}
+    let a = g.writable(pi.number(2))
+    let bad = g.derive([a], reject_one)?
+    let over = g.derive([bad], sum)?
+    let w = g.watch(over)?
+    assert g.next_call(w)? is .Some(.Initial(x)) && x == pi.number(2)
+    g.commit([set(a, pi.number(1))])?
+    assert g.failures().len() == 1
+    assert g.next_call(w)? is .Some(.Failed(_))
+    let b = g.writable(pi.number(2))
+    let parity_node = g.derive([b], parity)?
+    let p = g.watch(parity_node)?
+    assert g.next_call(p)? is .Some(.Initial(x)) && x == pi.number(0)
+    g.commit([retire(b, pi.number(4))])?
+    let .Some(.Value { value, ops, retired }) = g.next_call(p)? else { assert false; return }
+    assert value == pi.number(0) && retired && ops.is_empty()
+    g.stop(w)
+    g.stop(p)
 }
 
 test "repeated subscribe and detach releases all nodes and readers" {

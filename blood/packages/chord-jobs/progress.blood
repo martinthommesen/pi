@@ -62,7 +62,8 @@ pub fn Queue.abort(mut q: Queue, mut s: pi.store.Store, id: str) needs { std.sys
         drop_run(mut q, id)
         report(mut q, r, "job_dropped", "Blocked job cancelled")
         notify(mut q)?
-    } else if r.phase() != "finishing" && !r.aborted() {
+    } else if !r.aborted() {
+        // Marking a finishing run keeps its recorded outcome and phase; the mark is stored for recovery.
         r.data = pi.extend(r.data.clone(), [("abort", .Bool(true))])
         update(mut q, mut s, move r)?
     }

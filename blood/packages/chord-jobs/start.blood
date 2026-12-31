@@ -78,7 +78,7 @@ pub fn Queue.reserve(mut q: Queue, mut s: pi.store.Store) -> Option<Run> needs {
         let r = q.get(id)?.to_owned()
         if r.phase() != "pending" { continue }
         let .Some(d) = q.types.get_view(r.job) else { continue }
-        if r.resuming && (r.aborted() || d.options.resume == .Abandon) {
+        if r.aborted() || (r.resuming && d.options.resume == .Abandon) {
             let reason = if r.aborted() { "abort" } else { "restart" }
             r.data = pi.extend(r.data.clone(), [("phase", .Str("finishing")), ("outcome", aborted(reason))])
             update(mut q, mut s, move r)?

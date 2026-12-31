@@ -44,3 +44,59 @@ test "a busy reader receives one folded change since its own last value" {
     g.stop(slow)
     assert g.size() == (1u64, 0u64)
 }
+
+test "a watched derive follows a replica and clears a failed last good value when unfollowed" {
+    let g = Graph {}
+    let replica = g.replica(true)
+    let derived = g.derive([replica], sum)?
+    assert (try g.read(derived)).is_err()
+    assert g.take_demand().is_empty()
+    let w = g.watch(derived)?
+    let first = g.take_demand()
+    assert first.len() == 1 && first[0] == (replica, true)
+    g.commit([set(replica, pi.number(2))])?
+    assert g.next_call(w)? is .Some(.Initial(x)) && x == pi.number(2)
+    g.commit([set(replica, .Str("bad"))])?
+    assert g.next_call(w)? is .Some(.Failed(_))
+    assert g.watch_value(w) is .Some(x) && x == pi.number(2)
+    g.stop(w)
+    let last = g.take_demand()
+    assert last.len() == 1 && last[0] == (replica, false)
+    let late = g.watch(derived)?
+    assert g.take_demand() == [(replica, true)]
+    assert g.next_call(late)?.is_none()
+    assert g.watch_value(late).is_none()
+    g.commit([set(replica, pi.number(5))])?
+    assert g.next_call(late)? is .Some(.Initial(x)) && x == pi.number(5)
+    g.stop(late)
+    let stopped = g.take_demand()
+    assert stopped.len() == 1 && stopped[0] == (replica, false)
+    assert g.size() == (2u64, 0u64)
+}
+
+test "releasing a watched derive ends its watch and releases dependency demand" {
+    let g = Graph {}
+    let replica = g.replica(true)
+    let derived = g.derive([replica], sum)?
+    let w = g.watch(derived)?
+    let first = g.take_demand()
+    assert first.len() == 1 && first[0] == (replica, true)
+    g.release(derived)
+    assert g.next_call(w)? is .Some(.End)
+    let last = g.take_demand()
+    assert last.len() == 1 && last[0] == (replica, false)
+    g.stop(w)
+    assert g.size() == (1u64, 0u64)
+}
+
+test "follow demand changes cancel when a watch starts and stops before a flush" {
+    let g = Graph {}
+    let replica = g.replica(true)
+    let w = g.watch(replica)?
+    g.stop(w)
+    assert g.take_demand().is_empty()
+    let again = g.watch(replica)?
+    assert g.take_demand() == [(replica, true)]
+    g.stop(again)
+    assert g.take_demand() == [(replica, false)]
+}

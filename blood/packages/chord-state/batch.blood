@@ -56,32 +56,32 @@ priv fn recompute(mut g: Graph, id: u64) {
     let .Some(s) = g.sources.remove(id) else { return }
     if s.dirty {
         s.dirty = false
-        let result = compute(mut g, s)
-        let _ = update(mut g, id, mut s, move result)
+        let (result, own) = compute(mut g, s)
+        let _ = update(mut g, id, mut s, move result, own)
     }
     g.sources.insert(id, s)
 }
 
-priv fn compute(mut g: Graph, s: Source) -> Result<std.json.Value, pi.core.Error> {
-    let .Derived(f) = s.kind else { return .Err(released(0)) }
+priv fn compute(mut g: Graph, s: Source) -> (Result<std.json.Value, pi.core.Error>, bool) {
+    let .Derived(f) = s.kind else { return (.Err(released(0)), false) }
     let inputs = Vec.new<std.json.Value>()
     for parent in s.dependencies {
-        let .Some(source) = g.sources.get_view(parent) else { return .Err(released(parent)) }
-        if source.error is .Some(e) { return .Err(e.clone()) }
-        let .Some(x) = source.good else { return .Err(missing(parent)) }
+        let .Some(source) = g.sources.get_view(parent) else { return (.Err(released(parent)), false) }
+        if source.error is .Some(e) { return (.Err(e.clone()), false) }
+        let .Some(x) = source.good else { return (.Err(missing(parent)), false) }
         inputs.push(x.clone())
     }
     g.counts.computes += 1
-    f(inputs).clone()
+    (f(inputs).clone(), true)
 }
 
-priv fn update(mut g: Graph, id: u64, mut s: Source, move value: Result<std.json.Value, pi.core.Error>) -> bool {
+priv fn update(mut g: Graph, id: u64, mut s: Source, move value: Result<std.json.Value, pi.core.Error>, own: bool = true) -> bool {
     match move value {
         .Err(e) => {
             let first = s.error.is_none()
             if first {
                 g.counts.failures += 1
-                if s.kind is .Derived(_) && e.code != "loading" { g.reports.push(Failure { source: id, error: e.clone() }) }
+                if s.kind is .Derived(_) && own { g.reports.push(Failure { source: id, error: e.clone() }) }
                 for key in s.watchers {
                     if g.readers.remove(key) is .Some(reader) {
                         fail_reader(mut reader, e)
@@ -97,7 +97,9 @@ priv fn update(mut g: Graph, id: u64, mut s: Source, move value: Result<std.json
             let changed = healed || s.good.is_none() || (s.good is .Some(prior) && !pi.schema.equal(prior, next))
             if !changed && !s.retired { return false }
             if !s.watchers.is_empty() {
-                let ops: Vec<pi.delta.Op> = if !healed && !s.retired && s.good is .Some(prior) {
+                // A retired document starts a new base. Derives still describe the change since their last value.
+                let ops: Vec<pi.delta.Op> = if !changed && s.kind is .Derived(_) { [] }
+                else if !healed && (!s.retired || s.kind is .Derived(_)) && s.good is .Some(prior) {
                     g.counts.diffs += 1
                     pi.delta.diff(prior, next)
                 } else { [pi.delta.replace(next.clone())] }

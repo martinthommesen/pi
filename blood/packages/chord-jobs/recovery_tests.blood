@@ -1,5 +1,10 @@
 namespace pi.jobs
 
+priv fn stored_record(mut s: pi.store.Store, owner: str, id: str) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error } {
+    let draft = s.draft(record_doc("shell")?, owner, id, doc_scope(JOBS))?
+    draft.value.clone()
+}
+
 test "five crashes exhaust a reservation, version skew blocks before state decoding" {
     provide { std.sys.Host } {
         let s = pi.store.open()?
@@ -53,5 +58,102 @@ test "finishes back off, block on the fifth failure, retain keys and can be retr
         assert pi.text(pi.field(result, "error"), "reason") == "abort"
         assert s.meta.seq == 0
         q.close(mut s)?
+    }
+}
+
+test "aborting a finishing run persists the mark and keeps its outcome through retry and reopen" {
+    provide { std.sys.Host } {
+        let s = pi.store.open()?
+        defer pi.store.Store.close(move s)
+        let q = open(mut s, "owner", [shell(.Rerun)?])?
+        let id = q.start(mut s, request("a"))?
+        assert q.reserve(mut s)?.is_some()
+        q.progress(mut s, id, pi.obj([("output", .Str("final"))]), 5, 0)?
+        q.settle(mut s, id, done(pi.number(7)))?
+        q.abort(mut s, id)?
+        let stored = stored_record(mut s, "owner", id)?
+        assert pi.text(stored, "phase") == "finishing" && pi.flag(stored, "abort")
+        assert pi.text(pi.field(stored, "outcome"), "kind") == "done" && pi.count(pi.field(stored, "outcome"), "result") == 7
+        q.retry(mut s, id, "write failed", 0)?
+        assert q.deadline() == .Some(1000)
+        let retried = stored_record(mut s, "owner", id)?
+        assert pi.text(retried, "phase") == "finishing" && pi.flag(retried, "abort")
+        assert pi.count(retried, "finishFailures") == 1 && pi.count(pi.field(retried, "outcome"), "result") == 7
+        s.release(q.claim)
+        let reopened = open(mut s, "owner", [shell(.Rerun)?])?
+        assert reopened.finishing(1000) == [id.clone()]
+        assert reopened.get(id)?.aborted()
+        let outcome = reopened.finish(mut s, id)?
+        assert pi.text(outcome, "kind") == "done" && pi.count(outcome, "result") == 7
+        assert pi.text(pi.field(outcome, "state"), "output") == "final"
+        assert s.records("owner", JOBS)?.is_empty() && s.records("owner", STATES)?.is_empty()
+        reopened.close(mut s)?
+    }
+}
+
+test "an abort before reservation cancels without running and remains marked after reopen" {
+    provide { std.sys.Host } {
+        let s = pi.store.open()?
+        defer pi.store.Store.close(move s)
+        let q = open(mut s, "owner", [shell(.Rerun)?])?
+        let id = q.start(mut s, request("a"))?
+        q.abort(mut s, id)?
+        let stored = stored_record(mut s, "owner", id)?
+        assert pi.text(stored, "phase") == "pending" && pi.flag(stored, "abort")
+        assert q.reserve(mut s)?.is_none()
+        assert q.get(id)?.phase() == "finishing"
+        s.release(q.claim)
+        let reopened = open(mut s, "owner", [shell(.Rerun)?])?
+        assert reopened.reserve(mut s)?.is_none()
+        let outcome = reopened.finish(mut s, id)?
+        assert pi.text(pi.field(outcome, "error"), "kind") == "aborted"
+        assert pi.text(pi.field(outcome, "error"), "reason") == "abort"
+        assert s.records("owner", JOBS)?.is_empty() && s.records("owner", STATES)?.is_empty()
+        reopened.close(mut s)?
+    }
+}
+
+test "a blocked finish keeps its abort mark and outcome for retry, and aborting a blocked run cancels it" {
+    provide { std.sys.Host } {
+        let s = pi.store.open()?
+        defer pi.store.Store.close(move s)
+        let q = open(mut s, "owner", [shell(.Rerun)?])?
+        let id = q.start(mut s, request("a"))?
+        assert q.reserve(mut s)?.is_some()
+        q.abort(mut s, id)?
+        q.settle(mut s, id, failed(.Str("cancelled")))?
+        let now = 0u64
+        for wait in [1000u64, 2000, 4000, 8000] {
+            q.retry(mut s, id, "write failed", now)?
+            now += wait
+        }
+        q.retry(mut s, id, "write failed", now)?
+        assert q.get(id)?.phase() == "blocked"
+        let blocked = stored_record(mut s, "owner", id)?
+        assert pi.text(blocked, "phase") == "blocked" && pi.flag(blocked, "abort")
+        assert pi.text(pi.field(pi.field(blocked, "outcome"), "error"), "reason") == "abort"
+        s.release(q.claim)
+        let reopened = open(mut s, "owner", [shell(.Rerun)?])?
+        assert reopened.get(id)?.phase() == "blocked"
+        reopened.retry_blocked(mut s, id)?
+        let unblocked = stored_record(mut s, "owner", id)?
+        assert pi.text(unblocked, "phase") == "finishing" && pi.flag(unblocked, "abort")
+        let outcome = reopened.finish(mut s, id)?
+        assert pi.text(pi.field(outcome, "error"), "reason") == "abort"
+        let other = reopened.start(mut s, request("b"))?
+        assert reopened.reserve(mut s)?.is_some()
+        reopened.settle(mut s, other, done(pi.number(1)))?
+        let at = 0u64
+        for wait in [1000u64, 2000, 4000, 8000] {
+            reopened.retry(mut s, other, "write failed", at)?
+            at += wait
+        }
+        reopened.retry(mut s, other, "write failed", at)?
+        assert reopened.get(other)?.phase() == "blocked"
+        reopened.abort(mut s, other)?
+        assert s.records("owner", JOBS)?.is_empty() && s.records("owner", STATES)?.is_empty()
+        let reports = reopened.reports()
+        assert reports.len() == 6 && pi.text(reports[5], "code") == "job_dropped"
+        reopened.close(mut s)?
     }
 }
