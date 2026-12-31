@@ -1,0 +1,805 @@
+// The device policy's plugins section: compile it once (names, sources, allowSources patterns, deny
+// conflicts), refuse what cannot apply, and report its fields offline.
+namespace pi.config
+
+pub struct PolicyProblem { at: str, source: std.json.Value, has_source: bool, text: str }
+
+pub struct PolicyOutcome { problems: Vec<PolicyProblem>, entries: Vec<std.json.Value> }
+
+pub fn offline_policy_entries(state: FileState, admin: AdminPlaces) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { pi.core.Error } {
+    policy_outcome(state, admin)?.entries
+}
+
+pub fn policy_problems(state: FileState, admin: AdminPlaces) -> Vec<PolicyProblem> needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { pi.core.Error } {
+    policy_outcome(state, admin)?.problems
+}
+
+pub fn policy_outcome(state: FileState, admin: AdminPlaces) -> PolicyOutcome needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { pi.core.Error } {
+    let entries = Vec.new<std.json.Value>()
+    let problems = Vec.new<PolicyProblem>()
+    if state.admin.kind == "absent" { return PolicyOutcome { problems, entries } }
+    if state.admin.kind == "unreadable" {
+        for p in state.admin.problems.clone() {
+            let p = p.clone()
+            problems.push(PolicyProblem { at: p.at.clone(), source: p.source.clone(), has_source: true, text: p.text.clone() })
+        }
+        return PolicyOutcome { problems, entries }
+    }
+    let admin_value = state.admin.value.clone()
+    let section = if pi.has(admin_value, "plugins") && pi.field(admin_value, "plugins").is_object() {
+        pi.field(admin_value, "plugins")
+    } else { pi.obj([]) }
+    let rules = match admin {
+        .None => unchecked(),
+        .System { rules, .. } => rules
+    }
+    let home = pi.env.home()
+    let fields: Vec<str> = ["ownFolder", "sources", "allowSources", "required", "deny"]
+    let origin_own = field_origin(state.clone(), "ownFolder")
+    let origin_sources = field_origin(state.clone(), "sources")
+    let origin_allow = field_origin(state.clone(), "allowSources")
+    let origin_required = field_origin(state.clone(), "required")
+    let origin_deny = field_origin(state.clone(), "deny")
+    let required_names = Vec.new<str>()
+    let deny_names = Vec.new<str>()
+    if origin_required is .Some(origin) {
+        let list = pi.string_list(pi.field(section, "required"))
+        for i in 0..list.len() {
+            match plugin_name_problem(list[i].clone()) {
+                .Some(text) => problems.push(PolicyProblem {
+                    at: "/plugins/required/$i", source: origin.clone(), has_source: true, text,
+                })
+                .None => required_names.push(list[i].clone())
+            }
+        }
+    }
+    if origin_deny is .Some(origin) {
+        let list = pi.string_list(pi.field(section, "deny"))
+        for i in 0..list.len() {
+            match plugin_name_problem(list[i].clone()) {
+                .Some(text) => problems.push(PolicyProblem {
+                    at: "/plugins/deny/$i", source: origin.clone(), has_source: true, text,
+                })
+                .None => deny_names.push(list[i].clone())
+            }
+            check_deny(list[i].clone(), i, required_names.clone(), origin.clone(), mut problems)
+        }
+    }
+    let source_rows = Vec.new<SourceRow>()
+    if origin_sources is .Some(origin) {
+        let list = pi.string_list(pi.field(section, "sources"))
+        let base: Option<str> = if pi.text(origin, "kind") == "file" { Option.Some(pi.env.parent(pi.text(origin, "path"))) } else { Option.None }
+        for i in 0..list.len() {
+            let at = "/plugins/sources/$i"
+            let parsed = parse_source(list[i].clone(), base.clone())
+            match parsed {
+                .Refused => problems.push(PolicyProblem { at, source: origin.clone(), has_source: true, text: NOT_A_SOURCE }),
+                .Dir { path } => {
+                    if pi.text(origin, "kind") == "registry" {
+                        problems.push(PolicyProblem {
+                            at, source: origin.clone(), has_source: true,
+                            text: "folder sources need an admin file, which Pi Roam doesn't read on Windows yet (ERNDL-1059)",
+                        })
+                        continue
+                    }
+                    match admin_folder(path, rules.clone()) {
+                        .Refused { why } => problems.push(PolicyProblem { at, source: origin.clone(), has_source: true, text: why }),
+                        .Placed { real_path, folder } => {
+                            let label = home_shortened(real_path.clone(), home.clone())
+                            let request = "dir:$real_path"
+                            let key = request.clone()
+                            if duplicate_source(source_rows.clone(), key.clone(), request.clone()) {
+                                problems.push(PolicyProblem {
+                                    at, source: origin.clone(), has_source: true,
+                                    text: "${source_label_for("dir", real_path.clone(), home.clone())} is listed twice with different requests",
+                                })
+                                continue
+                            }
+                            source_rows.push(SourceRow { key, request, label })
+                        }
+                    }
+                }
+                .Npm { key, request, label } => {
+                    if duplicate_source(source_rows.clone(), key.clone(), request.clone()) {
+                        problems.push(PolicyProblem {
+                            at, source: origin.clone(), has_source: true,
+                            text: "$label is listed twice with different requests",
+                        })
+                        continue
+                    }
+                    source_rows.push(SourceRow { key, request, label })
+                }
+                .Git { key, request, label } => {
+                    if duplicate_source(source_rows.clone(), key.clone(), request.clone()) {
+                        problems.push(PolicyProblem {
+                            at, source: origin.clone(), has_source: true,
+                            text: "$label is listed twice with different requests",
+                        })
+                        continue
+                    }
+                    source_rows.push(SourceRow { key, request, label })
+                }
+            }
+        }
+    }
+    let pattern_rows = Vec.new<PatternRow>()
+    if origin_allow is .Some(origin) {
+        let list = pi.items(pi.field(section, "allowSources"))
+        for i in 0..list.len() {
+            let at = "/plugins/allowSources/$i"
+            let entry = list[i]
+            if pi.has(entry, "npm") {
+                let text = pi.text(entry, "npm")
+                match npm_pattern_valid(text.clone()) {
+                    .Some(why) => problems.push(PolicyProblem { at, source: origin.clone(), has_source: true, text: why }),
+                    .None => add_pattern(mut pattern_rows, "npm", text)
+                }
+            } else if pi.has(entry, "git") {
+                let text = pi.text(entry, "git")
+                match git_pattern_valid(text.clone()) {
+                    .Some(why) => problems.push(PolicyProblem { at, source: origin.clone(), has_source: true, text: why }),
+                    .None => add_pattern(mut pattern_rows, "git", text)
+                }
+            } else if pi.has(entry, "folder") {
+                let text = pi.text(entry, "folder")
+                if !std.path.is_abs_in(std.path.host_flavor(), text) {
+                    problems.push(PolicyProblem { at, source: origin.clone(), has_source: true, text: "not a full path" })
+                } else {
+                    match real_folder(text.clone()) {
+                        .Refused { why } => problems.push(PolicyProblem { at, source: origin.clone(), has_source: true, text: why }),
+                        .Folder { real_path } => add_pattern(mut pattern_rows, "folder", text)
+                    }
+                }
+            }
+        }
+    }
+    // Build entries: problem entries first, then fields in FIELDS order that have no problem.
+    for problem in problems.clone() {
+        if field_of(problem.at.clone()) is .Some(_) {
+            entries.push(pi.obj([
+                ("reporter", .Str(PLUGIN_POLICY_REPORTER)), ("at", .Str(problem.at.clone())), ("layer", .Str("admin")),
+                ("status", .Str("not-applied")), ("text", .Str(problem.text.clone())),
+            ]))
+        }
+    }
+    let origins = [origin_own.clone(), origin_sources.clone(), origin_allow.clone(), origin_required.clone(), origin_deny.clone()]
+    for i in 0..fields.len() {
+        let field = fields[i].clone()
+        let origin = origins[i].clone()
+        if origin is .None { continue }
+        let has_problem = problems_has_field(problems.clone(), field.clone())
+        if has_problem { continue }
+        let effective: std.json.Value = match field {
+            "ownFolder" => .Bool(pi.flag(section, "ownFolder", true))
+            "sources" => {
+                let labels = Vec.new<std.json.Value>()
+                for row in source_rows.clone() { labels.push(.Str(row.label.clone())) }
+                pi.array(labels)
+            }
+            "allowSources" => {
+                let rows = Vec.new<std.json.Value>()
+                for row in pattern_rows.clone() { rows.push(pi.obj([(row.kind.clone(), .Str(row.text.clone()))])) }
+                pi.array(rows)
+            }
+            "required" => pi.strings(required_names.clone())
+            "deny" => pi.strings(deny_names.clone())
+            _ => .Null
+        }
+        entries.push(pi.obj([
+            ("reporter", .Str(PLUGIN_POLICY_REPORTER)), ("at", .Str("/plugins/$field")), ("layer", .Str("admin")),
+            ("status", .Str("applied")), ("effective", effective), ("text", .Str("in force")),
+        ]))
+    }
+    PolicyOutcome { problems, entries }
+}
+
+struct SourceRow { key: str, request: str, label: str }
+struct PatternRow { kind: str, text: str }
+
+fn add_pattern(mut rows: Vec<PatternRow>, kind: str, text: str) {
+    for row in rows { if row.kind == kind && row.text == text { return } }
+    rows.push(PatternRow { kind: kind.clone(), text: text.clone() })
+}
+
+fn duplicate_source(rows: Vec<SourceRow>, key: str, request: str) -> bool {
+    for row in rows {
+        if row.key == key && row.request != request { return true }
+    }
+    false
+}
+
+fn problems_has_field(problems: Vec<PolicyProblem>, field: str) -> bool {
+    for problem in problems {
+        if field_of(problem.at) is .Some(found) && found == field { return true }
+    }
+    false
+}
+
+fn field_of(at: str) -> Option<str> {
+    let parts = segments_of(at)
+    if parts.len() < 2 || parts[0] != "plugins" { return .None }
+    let key = parts[1]
+    for field in ["ownFolder", "sources", "allowSources", "required", "deny"] {
+        if key == field { return .Some(field.clone()) }
+    }
+    .None
+}
+
+fn field_origin(state: FileState, field: str) -> Option<std.json.Value> {
+    config_origin(state, "/plugins/$field", ["admin"])
+}
+
+fn config_origin(state: FileState, pointer: str, order: Vec<str>) -> Option<std.json.Value> {
+    let segments = segments_of(pointer)
+    for layer in order {
+        let layer_state = if layer == "admin" { state.admin.clone() } else if layer == "pi" { state.pi.clone() } else { continue }
+        if layer_state.kind != "read" { continue }
+        if at_pointer(layer_state.value.clone(), segments.clone()) is .None { continue }
+        let i = layer_state.sources.len()
+        while i > 0 {
+            i -= 1
+            let src = layer_state.sources[i].clone()
+            if decides(src.value.clone(), segments.clone()) { return .Some(src.source) }
+        }
+    }
+    .None
+}
+
+fn at_pointer(value: std.json.Value, segments: Vec<str>) -> Option<std.json.Value> {
+    let here = value.clone()
+    for segment in segments {
+        if here.is_object() {
+            if !pi.has(here, segment.clone()) { return .None }
+            here = pi.field(here, segment)
+        } else if here.is_array() {
+            let index = parse_u64_digits(segment.clone())
+            let .Some(n) = index else { return .None }
+            let items = pi.items(here.clone())
+            if n >= items.len() { return .None }
+            here = items[n].clone()
+        } else { return .None }
+    }
+    .Some(here)
+}
+
+fn parse_u64_digits(text: str) -> Option<u64> {
+    if text.is_empty() { return .None }
+    let value: u64 = 0
+    for i in 0..text.len {
+        let b = text.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        value = value * 10u64 + (b - 48u8).to_u64()
+    }
+    .Some(value)
+}
+
+fn decides(value: std.json.Value, segments: Vec<str>) -> bool {
+    let here = value.clone()
+    for segment in segments {
+        if !here.is_object() { return true }
+        if !pi.has(here, segment.clone()) { return false }
+        here = pi.field(here, segment)
+    }
+    true
+}
+
+fn check_deny(name: str, index: u64, required: Vec<str>, origin: std.json.Value, mut problems: Vec<PolicyProblem>) {
+    let at = "/plugins/deny/$index"
+    if required.contains(name.clone()) {
+        problems.push(PolicyProblem { at, source: origin.clone(), has_source: true, text: "$name is both required and denied" })
+        return
+    }
+    if name == "pi.backup" {
+        problems.push(PolicyProblem { at, source: origin.clone(), has_source: true, text: "pi.backup can't be denied: backups need it" })
+        return
+    }
+    let job = if name == "pi.sign-in" { "authenticates every link and makes the owner link" }
+        else if name == "pi.chrome" { "fills the page's root and draws the Plugins page" }
+        else if name == "pi.things" { "draws the base's page components" }
+        else if name == "pi.host-bridge" { "uncovers the page in an app's window" }
+        else if name == "pi.control" { "serves the owner's plugin state, apply, restart and stop" }
+        else if name == "pi.runner" { "starts every session's worker" }
+        else { "" }
+    if !job.is_empty() {
+        problems.push(PolicyProblem { at, source: origin.clone(), has_source: true, text: "$name can't be denied: Pi can't run without it (it $job)" })
+    }
+}
+
+pub fn plugin_name_problem(name: str) -> Option<str> {
+    let parts = name.split(".")
+    for part in parts.clone() {
+        if !kebab_part(part) { return .Some("expected dot-separated kebab-case names starting with a letter (acme.polls, my-app)") }
+    }
+    if name.len > 128 { return .Some("longer than 128 characters") }
+    if name == "pi" { return .Some("pi's names are the base's") }
+    if !parts.is_empty() && parts[0] == "mcp" { return .Some("mcp__ names are MCP servers' tools") }
+    .None
+}
+
+fn kebab_part(part: str) -> bool {
+    if part.is_empty() || part.byte(0) < 97u8 || part.byte(0) > 122u8 { return false }
+    let i: u64 = 1
+    while i < part.len {
+        let b = part.byte(i)
+        if b == 45u8 {
+            i += 1
+            if i >= part.len { return false }
+            let next = part.byte(i)
+            if !(next >= 97u8 && next <= 122u8) && !(next >= 48u8 && next <= 57u8) { return false }
+        } else if !(b >= 97u8 && b <= 122u8) && !(b >= 48u8 && b <= 57u8) { return false }
+        i += 1
+    }
+    true
+}
+
+const NOT_A_SOURCE: str = "no plugin source: write npm:<package>, git:<host>/<path>, a git URL or a folder"
+
+pub enum ParsedSource {
+    Refused,
+    Npm { key: str, request: str, label: str },
+    Git { key: str, request: str, label: str },
+    Dir { path: str },
+}
+
+fn is_folder_text(text: str) -> bool {
+    if text == "~" || text.starts_with("~/") || text.starts_with("/") { return true }
+    if text == "." || text == ".." || text.starts_with("./") || text.starts_with("../") ||
+        text.starts_with(".\\") || text.starts_with("..\\") { return true }
+    if text.len >= 3 && ((text.byte(0) >= 65u8 && text.byte(0) <= 90u8) || (text.byte(0) >= 97u8 && text.byte(0) <= 122u8)) &&
+        text.byte(1) == 58u8 && (text.byte(2) == 47u8 || text.byte(2) == 92u8) { return true }
+    false
+}
+
+pub fn parse_source(text: str, base: Option<str>) -> ParsedSource needs { std.sys.Env } {
+    let source = std.text.trim(text)
+    if source.is_empty() { return .Refused }
+    if source.starts_with("npm:") { return parse_npm(source[4..source.len]) }
+    if source.starts_with("dir:") {
+        let path = source[4..source.len].clone()
+        if !std.path.is_abs_in(std.path.host_flavor(), path) { return .Refused }
+        return .Dir { path: std.path.normalize_in(std.path.host_flavor(), path) }
+    }
+    if source.starts_with("git:") { return parse_git(source[4..source.len], true) }
+    if is_folder_text(source) { return parse_folder(source, base) }
+    if has_url_scheme(source) || is_scp(source) { return parse_git(source, false) }
+    .Refused
+}
+
+fn parse_folder(text: str, base: Option<str>) -> ParsedSource needs { std.sys.Env } {
+    if text == "~" || text.starts_with("~/") {
+        let home = pi.env.home()
+        let rest = if text == "~" { "" } else { text[2..text.len].clone() }
+        return .Dir { path: pi.env.join(home, rest) }
+    }
+    if text == "." || text == ".." || text.starts_with("./") || text.starts_with("../") ||
+        text.starts_with(".\\") || text.starts_with("..\\") {
+        let .Some(folder) = base else { return .Refused }
+        match try pi.env.resolve(folder, text) { .Ok(path) => return .Dir { path }, .Err(_) => return .Refused }
+    }
+    if !std.path.is_abs_in(std.path.host_flavor(), text) { return .Refused }
+    .Dir { path: std.path.normalize_in(std.path.host_flavor(), text) }
+}
+
+fn parse_npm(text: str) -> ParsedSource {
+    let at = find_byte_from(text, 64u8, 1)
+    let name = if at is .Some(i) { text[0..i] } else { text }
+    if name.is_empty() || name.len > 214 || !npm_name_valid(name) { return .Refused }
+    let want = if at is .Some(i) { std.text.trim(text[i + 1..text.len]) } else { "" }
+    if at is .Some(_) {
+        if want.is_empty() || want.starts_with("-") || !npm_want_valid(want) { return .Refused }
+    }
+    let suffix = if want.is_empty() || want == "latest" { "" } else { "@$want" }
+    let request = "npm:$name$suffix"
+    .Npm { key: "npm:$name", request: request.clone(), label: request }
+}
+
+fn npm_name_valid(name: str) -> bool {
+    let rest = name
+    if name.starts_with("@") {
+        let slash = find_byte_from(name, 47u8, 1)
+        let .Some(i) = slash else { return false }
+        let scope = name[1..i]
+        if !npm_part_valid(scope) { return false }
+        rest = name[i + 1..name.len]
+    }
+    npm_part_valid(rest)
+}
+
+fn npm_part_valid(part: str) -> bool {
+    if part.is_empty() { return false }
+    let first = part.byte(0)
+    if !(first >= 97u8 && first <= 122u8) && !(first >= 48u8 && first <= 57u8) && first != 126u8 { return false }
+    for i in 1..part.len {
+        let b = part.byte(i)
+        if !(b >= 97u8 && b <= 122u8) && !(b >= 48u8 && b <= 57u8) && b != 46u8 && b != 95u8 && b != 126u8 && b != 45u8 { return false }
+    }
+    true
+}
+
+fn npm_want_valid(want: str) -> bool {
+    for i in 0..want.len {
+        let b = want.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) ||
+            b == 46u8 || b == 45u8 || b == 43u8 || b == 95u8 || b == 126u8 || b == 94u8 || b == 60u8 ||
+            b == 62u8 || b == 61u8 || b == 124u8 || b == 42u8 || b == 32u8
+        if !ok { return false }
+    }
+    true
+}
+
+fn has_url_scheme(text: str) -> bool {
+    let i: u64 = 0
+    if text.is_empty() || !policy_is_letter(text.byte(0)) { return false }
+    while i < text.len {
+        let b = text.byte(i)
+        if b == 58u8 { return i + 2 < text.len && text.byte(i + 1) == 47u8 && text.byte(i + 2) == 47u8 }
+        if !policy_is_letter(b) && !(b >= 48u8 && b <= 57u8) && b != 43u8 && b != 45u8 && b != 46u8 { return false }
+        i += 1
+    }
+    false
+}
+
+fn is_scp(text: str) -> bool {
+    let at = find_byte_from(text, 64u8, 0)
+    let .Some(i) = at else { return false }
+    if i == 0 { return false }
+    let colon = find_byte_from(text, 58u8, i + 1)
+    colon is .Some(_)
+}
+
+fn parse_git(text: str, prefixed: bool) -> ParsedSource {
+    for i in 0..text.len {
+        let b = text.byte(i)
+        if b == 63u8 || b == 35u8 || b == 32u8 || b == 9u8 || b == 10u8 { return .Refused }
+    }
+    if text.starts_with("https://") { return parse_url("https", text[8..text.len]) }
+    if text.starts_with("ssh://") { return parse_url("ssh", text[6..text.len]) }
+    if has_url_scheme(text) { return .Refused }
+    if is_scp(text) { return parse_scp(text) }
+    if !prefixed { return .Refused }
+    parse_url("https", text)
+}
+
+fn parse_url(scheme: str, text: str) -> ParsedSource {
+    let slash = find_byte_from(text, 47u8, 0)
+    let .Some(slash_at) = slash else { return .Refused }
+    let authority = text[0..slash_at]
+    let account: Option<str> = .None
+    let host_port = authority
+    if find_byte_from(authority, 64u8, 0) is .Some(at) {
+        if scheme == "https" { return .Refused }
+        let name = authority[0..at]
+        if !account_valid(name) { return .Refused }
+        account = .Some(name.clone())
+        host_port = authority[at + 1..authority.len]
+    }
+    let colon = find_byte_from(host_port, 58u8, 0)
+    let host = if colon is .Some(i) { host_port[0..i] } else { host_port }
+    let port_text = if colon is .Some(i) { host_port[i + 1..host_port.len] } else { "" }
+    if colon is .Some(_) {
+        if !digits(port_text) { return .Refused }
+        let port = match parse_u64_digits(port_text.clone()) { .Some(n) => n, .None => return .Refused }
+        if port < 1 || port > 65535 { return .Refused }
+    }
+    let rest = text[slash_at + 1..text.len]
+    git_spec(scheme, host, port_text, account, rest)
+}
+
+fn parse_scp(text: str) -> ParsedSource {
+    let at = find_byte_from(text, 64u8, 0)
+    let .Some(at_i) = at else { return .Refused }
+    let colon = find_byte_from(text, 58u8, at_i + 1)
+    let .Some(colon_i) = colon else { return .Refused }
+    let account = text[0..at_i]
+    if !account_valid(account) { return .Refused }
+    let host = text[at_i + 1..colon_i]
+    let rest = text[colon_i + 1..text.len]
+    git_spec("scp", host, "", .Some(account.clone()), rest)
+}
+
+fn git_spec(scheme: str, host_text: str, port_text: str, account: Option<str>, rest: str) -> ParsedSource {
+    let host = std.text.ascii_lower_str(host_text)
+    if host.is_empty() { return .Refused }
+    for i in 0..host.len {
+        let b = host.byte(i)
+        if !(b >= 97u8 && b <= 122u8) && !(b >= 48u8 && b <= 57u8) && b != 46u8 && b != 45u8 { return .Refused }
+    }
+    let at = rfind_byte(rest, 64u8)
+    let written = if at is .Some(i) { rest[0..i].clone() } else { rest.clone() }
+    let mut_path = trim_suffix(written, "/")
+    mut_path = trim_suffix(mut_path, ".git")
+    if mut_path.is_empty() { return .Refused }
+    let segments = Vec.new<str>()
+    let body = if scheme == "scp" && mut_path.starts_with("/") { mut_path[1..mut_path.len].clone() } else { mut_path.clone() }
+    for part in body.split("/") {
+        if part.is_empty() || part == ".." || !path_segment_valid(part) { return .Refused }
+        segments.push(part.clone())
+    }
+    let ref_text = if at is .Some(i) { rest[i + 1..rest.len].clone() } else { "".clone() }
+    let want = if ref_text.is_empty() || ref_text == "HEAD" { "" } else {
+        if !git_ref_valid(ref_text) { return .Refused }
+        "@${std.text.ascii_lower_str(ref_text)}"
+    }
+    let port_part = if port_text.is_empty() { "" } else { ":$port_text" }
+    let place_body = if scheme == "scp" && body.starts_with("/") { body[1..body.len].clone() } else { body.clone() }
+    let place = "$host$port_part/$place_body"
+    let key = "git:$place"
+    let label = "git:$place$want"
+    let address = if scheme == "https" { "https://$host$port_part/$place_body" }
+        else if scheme == "ssh" {
+            let who = if account is .Some(a) { "$a@" } else { "" }
+            "ssh://$who$host$port_part/$place_body"
+        } else {
+            let .Some(a) = account else { return .Refused }
+            "$a@$host:$place_body"
+        }
+    let request = "git:$address$want"
+    .Git { key, request, label }
+}
+
+fn account_valid(name: str) -> bool {
+    if name.is_empty() { return false }
+    let first = name.byte(0)
+    if !policy_is_letter(first) && first != 95u8 { return false }
+    for i in 1..name.len {
+        let b = name.byte(i)
+        if !policy_is_letter(b) && !(b >= 48u8 && b <= 57u8) && b != 46u8 && b != 95u8 && b != 45u8 { return false }
+    }
+    true
+}
+
+fn path_segment_valid(part: str) -> bool {
+    if part.is_empty() { return false }
+    let first = part.byte(0)
+    if !policy_is_letter(first) && !(first >= 48u8 && first <= 57u8) && first != 95u8 && first != 126u8 && first != 46u8 && first != 43u8 { return false }
+    for i in 1..part.len {
+        let b = part.byte(i)
+        if !policy_is_letter(b) && !(b >= 48u8 && b <= 57u8) && b != 95u8 && b != 126u8 && b != 46u8 && b != 43u8 && b != 45u8 { return false }
+    }
+    true
+}
+
+fn git_ref_valid(ref_text: str) -> bool {
+    if ref_text.is_empty() || ref_text.contains("..") || ref_text.ends_with("/") || ref_text.ends_with(".lock") { return false }
+    let first = ref_text.byte(0)
+    if !policy_is_letter(first) && !(first >= 48u8 && first <= 57u8) && first != 95u8 && first != 46u8 && first != 43u8 { return false }
+    for i in 0..ref_text.len {
+        let b = ref_text.byte(i)
+        if !policy_is_letter(b) && !(b >= 48u8 && b <= 57u8) && b != 95u8 && b != 46u8 && b != 43u8 && b != 47u8 && b != 45u8 { return false }
+    }
+    true
+}
+
+fn policy_is_letter(b: u8) -> bool { (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) }
+
+fn digits(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len { let b = text.byte(i); if b < 48u8 || b > 57u8 { return false } }
+    true
+}
+
+fn find_byte_from(text: str, byte: u8, from: u64) -> Option<u64> {
+    let i = from
+    while i < text.len {
+        if text.byte(i) == byte { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn rfind_byte(text: str, byte: u8) -> Option<u64> {
+    let i = text.len
+    while i > 0 {
+        i -= 1
+        if text.byte(i) == byte { return .Some(i) }
+    }
+    .None
+}
+
+fn trim_suffix(text: str, suffix: str) -> str {
+    if text.ends_with(suffix) { return text[0..text.len - suffix.len].clone() }
+    text.clone()
+}
+
+fn npm_pattern_valid(text: str) -> Option<str> {
+    let mut_scope: Option<str> = .None
+    let name_text = text
+    if text.starts_with("@") {
+        let slash = find_byte_from(text, 47u8, 1)
+        let .Some(i) = slash else { return .Some("no npm name pattern: write @scope/name, @scope/* or name") }
+        mut_scope = .Some(text[1..i].clone())
+        name_text = text[i + 1..text.len]
+    }
+    if mut_scope is .Some(scope) && !npm_part_pattern_valid(scope) {
+        return .Some("no npm name pattern: write @scope/name, @scope/* or name")
+    }
+    if !npm_part_pattern_valid(name_text) { return .Some("no npm name pattern: write @scope/name, @scope/* or name") }
+    .None
+}
+
+fn npm_part_pattern_valid(part: str) -> bool {
+    if part.is_empty() { return false }
+    let first = part.byte(0)
+    if !(first >= 97u8 && first <= 122u8) && !(first >= 48u8 && first <= 57u8) && first != 42u8 && first != 126u8 { return false }
+    for i in 1..part.len {
+        let b = part.byte(i)
+        if !(b >= 97u8 && b <= 122u8) && !(b >= 48u8 && b <= 57u8) && b != 42u8 && b != 46u8 && b != 95u8 && b != 126u8 && b != 45u8 { return false }
+    }
+    true
+}
+
+fn git_pattern_valid(text: str) -> Option<str> {
+    let slash = find_byte_from(text, 47u8, 0)
+    let .Some(slash_at) = slash else { return .Some("names no host: write host/path, as github.com/acme/*") }
+    let host_port = text[0..slash_at]
+    let rest = text[slash_at + 1..text.len].clone()
+    let colon = find_byte_from(host_port, 58u8, 0)
+    let host = if colon is .Some(i) { host_port[0..i].clone() } else { host_port.clone() }
+    let port_text = if colon is .Some(i) { host_port[i + 1..host_port.len].clone() } else { "".clone() }
+    let host_lower = std.text.ascii_lower_str(host)
+    if host_lower.is_empty() { return .Some("names no host: write host/path, as github.com/acme/*") }
+    for i in 0..host_lower.len {
+        let b = host_lower.byte(i)
+        if !(b >= 97u8 && b <= 122u8) && !(b >= 48u8 && b <= 57u8) && b != 46u8 && b != 45u8 {
+            return .Some("names no host: write host/path, as github.com/acme/*")
+        }
+    }
+    if colon is .Some(_) {
+        if !digits(port_text) { return .Some("names no host: write host/path, as github.com/acme/*") }
+        let port = match parse_u64_digits(port_text.clone()) { .Some(n) => n, .None => return .Some("names no host: write host/path, as github.com/acme/*") }
+        if port < 1 || port > 65535 { return .Some("names no host: write host/path, as github.com/acme/*") }
+    }
+    if rest.is_empty() { return .Some("has an empty path segment: write host/path, as github.com/acme/*") }
+    for part in rest.split("/") {
+        if part.is_empty() { return .Some("has an empty path segment: write host/path, as github.com/acme/*") }
+    }
+    .None
+}
+
+pub enum RealFolder {
+    Folder { real_path: str },
+    Refused { why: str },
+}
+
+fn real_folder(path: str) -> RealFolder needs { std.sys.Fs } {
+    match try std.sys.Fs.resolve(path) {
+        .Ok(real) => {
+            match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(real)) {
+                .Ok(st) => if st.kind == .Dir { .Folder { real_path: real } } else { .Refused { why: "$path is no folder" } }
+                .Err(e) => {
+                    let code = io_code(e.kind)
+                    if code == "ENOENT" { .Refused { why: "$path is missing" } }
+                    else if code == "ENOTDIR" { .Refused { why: "$path is no folder" } }
+                    else { .Refused { why: "$path can't be read ($code)" } }
+                }
+            }
+        }
+        .Err(e) => {
+            let code = io_code(e.kind)
+            if code == "ENOENT" { .Refused { why: "$path is missing" } }
+            else if code == "ENOTDIR" { .Refused { why: "$path is no folder" } }
+            else { .Refused { why: "$path can't be read ($code)" } }
+        }
+    }
+}
+
+pub enum FolderPlace {
+    Placed { real_path: str, folder: str },
+    Refused { why: str },
+}
+
+fn admin_folder(path: str, rules: Owners) -> FolderPlace needs { std.sys.Fs, std.os.Libc } {
+    let real = match real_folder(path) {
+        .Folder { real_path } => real_path,
+        .Refused { why } => return .Refused { why }
+    }
+    if untrusted_on_path(real.clone(), rules) is .Some(why) { return .Refused { why } }
+    match folder_kind(real.clone()) {
+        .Repository => .Placed { real_path: real, folder: "repository" }
+        .Repositories => .Placed { real_path: real, folder: "repositories" }
+        .None => .Refused { why: "$real holds no plugin repository" }
+        .Error { code } => .Refused { why: "$real can't be read ($code)" }
+    }
+}
+
+fn untrusted_on_path(path: str, rules: Owners) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    let root = walk_root(path)
+    let rest = path[root.len..path.len]
+    let names = Vec.new<str>()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= rest.len {
+        if i == rest.len || rest.byte(i) == 47u8 || rest.byte(i) == 92u8 {
+            if i > start { names.push(rest[start..i].clone()) }
+            start = i + 1
+        }
+        i += 1
+    }
+    let chain = Vec.new<str>()
+    chain.push(root.clone())
+    let mut_path = root.clone()
+    let sep = if std.os.target() is .Windows { "\\" } else { "/" }
+    for name in names {
+        if mut_path.ends_with("/") || mut_path.ends_with("\\") { mut_path = "${mut_path}${name}" }
+        else { mut_path = "${mut_path}${sep}${name}" }
+        chain.push(mut_path.clone())
+    }
+    let facts = Vec.new<Ownership>()
+    for element in chain.clone() {
+        match try ownership_of_path(element) { .Ok(own) => facts.push(own), .Err(_) => return .Some("${element} can't be read") }
+    }
+    for idx in 0..chain.len() {
+        let role: Role = if idx == chain.len() - 1 { .Listing } else { .Traversed }
+        let has_next = idx + 1 < facts.len()
+        let next = if has_next { facts[idx + 1] } else { facts[idx] }
+        if distrust(role, facts[idx], rules.clone(), has_next, next) is .Some(why) {
+            return .Some("${chain[idx]} is $why")
+        }
+    }
+    .None
+}
+
+fn walk_root(path: str) -> str {
+    if std.os.target() is .Windows {
+        if path.len >= 3 && policy_is_letter(path.byte(0)) && path.byte(1) == 58u8 && (path.byte(2) == 47u8 || path.byte(2) == 92u8) {
+            return path[0..3].clone()
+        }
+        if path.starts_with("\\\\") {
+            let seps: u64 = 0
+            let i: u64 = 0
+            while i < path.len {
+                if path.byte(i) == 92u8 || path.byte(i) == 47u8 {
+                    seps += 1
+                    if seps == 4 { return path[0..i].clone() }
+                }
+                i += 1
+            }
+        }
+    }
+    if path.starts_with("/") { return "/" }
+    ""
+}
+
+enum FolderKind { Repository, Repositories, None, Error { code: str } }
+
+fn folder_kind(path: str) -> FolderKind needs { std.sys.Fs } {
+    if is_repository(path.clone()) { return .Repository }
+    match try std.sys.Fs.list(path) {
+        .Ok(entries) => {
+            for entry in entries {
+                if entry.kind == .Dir && !entry.name.starts_with(".") {
+                    if is_repository(pi.env.join(path.clone(), entry.name)) { return .Repositories }
+                }
+            }
+            .None
+        }
+        .Err(e) => .Error { code: io_code(e.kind) }
+    }
+}
+
+fn is_repository(folder: str) -> bool needs { std.sys.Fs } {
+    for dir in [folder.clone(), pi.env.join(folder, "src")] {
+        for name in ["package.json", "index.server.ts", "index.worker.ts", "index.web.ts", "server.ts", "worker.ts", "web.ts"] {
+            let path = pi.env.join(dir.clone(), name)
+            match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+                .Ok(st) => if st.kind == .File { return true },
+                .Err(_) => ()
+            }
+        }
+    }
+    false
+}
+
+fn home_shortened(path: str, home: str) -> str {
+    if path == home { return "~" }
+    if path.starts_with(home) && path.len > home.len {
+        let sep = if std.os.target() is .Windows { "\\" } else { "/" }
+        if path.byte(home.len) == 47u8 || path.byte(home.len) == 92u8 { return "~$sep${path[home.len + 1..path.len]}" }
+    }
+    path.clone()
+}
+
+fn source_label_for(kind: str, path: str, home: str) -> str {
+    if kind == "dir" { return home_shortened(path.clone(), home.clone()) }
+    path.clone()
+}

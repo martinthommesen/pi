@@ -1,0 +1,236 @@
+// Focused config tests: formats, ownership rules, source walks, pi.json refinement and diagnostics, offline
+// reports, device policy checks, and the listen view. All files live in temporary folders.
+namespace pi.config
+
+priv fn cleanup(path: str) needs { std.sys.Fs } { if (try std.sys.Fs.remove_tree(path)).is_err() { assert false } }
+
+priv fn temp_root(tag: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { pi.core.Error, std.sys.IoError } {
+    let root = pi.env.join(std.sys.temp_dir(), "pi-config-$tag-${pi.uuid()?}")
+    std.sys.Fs.create_dir(root.clone())?
+    std.sys.Fs.resolve(root)?
+}
+
+priv fn test_places(config_dir: str, admin_folder: str, has_admin: bool) -> ConfigPlaces {
+    let admin: AdminPlaces = if has_admin {
+        .System { has_folder: true, folder: admin_folder.clone(), store: .None, rules: unchecked() }
+    } else { .None }
+    ConfigPlaces { config_dir: config_dir.clone(), pi: unchecked(), admin }
+}
+
+test "jsonc accepts comments and trailing commas, and failures keep only line and column" {
+    let text = "{\n  // a comment\n  \"url\": \"https://a//b\", \"list\": [1, 2,],\n}"
+    match parse_config_text(.Jsonc, std.text.into_bytes(text).view_of()) {
+        .Value { value, empty } => {
+            assert !empty && pi.text(value, "url") == "https://a//b" && pi.items(pi.field(value, "list")).len() == 2
+        }
+        .Failure { .. } => assert false
+    }
+    match parse_config_text(.Jsonc, std.text.into_bytes("{\"port\":9000, // default\n}").view_of()) {
+        .Value { value, .. } => assert pi.count(value, "port") == 9000
+        .Failure { .. } => assert false
+    }
+    assert parse_config_text(.Json, std.text.into_bytes("{ \"a\": 1, }").view_of()) is .Failure { .. }
+    match parse_config_text(.Json, std.text.into_bytes("\u{feff}{ \"a\": 1 }").view_of()) {
+        .Value { value, empty } => assert !empty && pi.count(value, "a") == 1
+        .Failure { .. } => assert false
+    }
+    match parse_config_text(.Jsonc, std.text.into_bytes(" \n\t ").view_of()) {
+        .Value { value, empty } => assert empty && pi.keys(value).is_empty()
+        .Failure { .. } => assert false
+    }
+    match parse_config_text(.Jsonc, std.text.into_bytes("{\n  \"apiKey\": \"SECRET-MARKER\",\n  \"b\": ]\n}").view_of()) {
+        .Failure { kind, has_pos, line, column } => {
+            assert kind == "syntax" && has_pos && line == 3 && column == 8
+            let problem = parse_problem_text(kind, has_pos, line, column)
+            assert problem == "not valid JSON at line 3, column 8" && !problem.contains("SECRET")
+        }
+        .Value { .. } => assert false
+    }
+    match parse_config_text(.Json, std.text.into_bytes("{ \"a\": 1e500 }").view_of()) {
+        .Failure { kind, has_pos, line, column } => {
+            assert kind == "range" && has_pos && line == 1 && column == 8
+            assert parse_problem_text(kind, has_pos, line, column) == "a number out of range at line 1, column 8"
+        }
+        .Value { .. } => assert false
+    }
+}
+
+test "ownership rules refuse another owner, others and foreign group writes, and trust a sticky way through" {
+    let admin = posix_owners([0u32], [0u32])
+    assert distrust(.File, Ownership { uid: 0, gid: 0, mode: 0o100644 }, admin.clone(), false, Ownership { uid: 0, gid: 0, mode: 0 }) is .None
+    let wrong_owner = distrust(.File, Ownership { uid: 501, gid: 0, mode: 0o100644 }, admin.clone(), false, Ownership { uid: 0, gid: 0, mode: 0 })
+    assert wrong_owner is .Some { value } && value.contains("not owned by root")
+    let others = distrust(.File, Ownership { uid: 0, gid: 0, mode: 0o100666 }, admin.clone(), false, Ownership { uid: 0, gid: 0, mode: 0 })
+    assert others is .Some { value } && value.contains("others may write it; chmod o-w")
+    let group = distrust(.File, Ownership { uid: 0, gid: 20, mode: 0o100664 }, admin.clone(), false, Ownership { uid: 0, gid: 0, mode: 0 })
+    assert group is .Some { value } && value.contains("group 20 may write it; chmod g-w")
+    assert distrust(.Link, Ownership { uid: 0, gid: 0, mode: 0o120777 }, admin.clone(), false, Ownership { uid: 0, gid: 0, mode: 0 }) is .None
+    let store = Ownership { uid: 0, gid: 30000, mode: 0o41775 }
+    assert distrust(.Traversed, store, admin.clone(), true, Ownership { uid: 0, gid: 0, mode: 0o100444 }) is .None
+    let untrusted = distrust(.Traversed, store, admin.clone(), true, Ownership { uid: 501, gid: 0, mode: 0o100444 })
+    assert untrusted is .Some { value } && value.contains("group 30000 may write it")
+    assert distrust(.Listing, store, admin.clone(), false, store) is .Some { .. }
+}
+
+test "the user's primary group is private only when nobody else shares it" {
+    let passwd = "root:x:0:0::/root:/bin/sh\nana:x:1000:1000::/home/ana:/bin/sh\nbo:x:1001:100::/home/bo:/bin/sh\n"
+    assert private_group("ana", 1000, 1000, "ana:x:1000:\n", passwd) is .Some { value } && value == 1000
+    assert private_group("ana", 1000, 1000, "ana:x:1000:ana\n", passwd) is .Some { value } && value == 1000
+    assert private_group("ana", 1000, 1000, "ana:x:1000:bo\n", passwd) is .None
+    assert private_group("bo", 1001, 100, "users:x:100:\n", "${passwd}cy:x:1002:100::/:/bin/sh\n") is .None
+    assert private_group("ana", 1000, 20, "staff:*:20:root\n", passwd) is .None
+    assert private_group("ana", 1000, 1000, "", passwd) is .None
+    assert private_group("ana", 1000, 1000, "ana:x:1000:\n", "") is .None
+}
+
+test "a source chain follows links, judges ownership, and reports missing, dangling and loops" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = temp_root("walk")?
+        defer cleanup(root)
+        pi.env.mkdirs(pi.env.join(root, "store/h-etc/etc/pi"))?
+        pi.env.mkdirs(pi.env.join(root, "etc/pi"))?
+        pi.env.write_file(pi.env.join(root, "store/f-pi.json"), "{ \"kinds\": {} }")?
+        if !(std.os.target() is .Windows) {
+            std.sys.Fs.symlink("../../../f-pi.json", pi.env.join(root, "store/h-etc/etc/pi/pi.json"))?
+            std.sys.Fs.symlink(pi.env.join(root, "store/h-etc/etc"), pi.env.join(root, "etc/static"))?
+            std.sys.Fs.symlink(pi.env.join(root, "etc/static/pi/pi.json"), pi.env.join(root, "etc/pi/pi.json"))?
+            let rules = posix_owners([current_uid(), 0u32], [current_gid(), 0u32])
+            match walk(pi.env.join(root, "etc/pi/pi.json"), .File, rules.clone()) {
+                .Found { elements, leaf } => {
+                    assert leaf.path.ends_with("store/f-pi.json")
+                    let link_paths = Vec.new<str>()
+                    for element in elements {
+                        if element.role == .Link && !link_paths.contains(element.path.clone()) { link_paths.push(element.path.clone()) }
+                    }
+                    assert link_paths.len() == 3
+                    match read_leaf(leaf, rules.clone()) {
+                        .Bytes { bytes } => assert std.text.from_utf8_lossy(bytes.view_of()) == "{ \"kinds\": {} }"
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+            assert walk(pi.env.join(root, "nothing/pi.json"), .File, rules.clone()) is .Missing { .. }
+            std.sys.Fs.symlink(pi.env.join(root, "gone"), pi.env.join(root, "etc/pi/dangling.json"))?
+            match walk(pi.env.join(root, "etc/pi/dangling.json"), .File, rules.clone()) {
+                .Unreadable { text, .. } => assert text == "the link leads nowhere"
+                _ => assert false
+            }
+            std.sys.Fs.symlink(pi.env.join(root, "loop-b"), pi.env.join(root, "loop-a"))?
+            std.sys.Fs.symlink(pi.env.join(root, "loop-a"), pi.env.join(root, "loop-b"))?
+            match walk(pi.env.join(root, "loop-a"), .File, rules.clone()) {
+                .Unreadable { text, .. } => assert text == "too many links on the way (a loop)"
+                _ => assert false
+            }
+            match walk(pi.env.join(root, "etc/pi"), .File, rules.clone()) {
+                .Unreadable { text, .. } => assert text == "not a regular file"
+                _ => assert false
+            }
+            let strict = posix_owners([0u32], [0u32])
+            match walk(pi.env.join(root, "store/f-pi.json"), .File, strict) {
+                .Unreadable { ownership, text, .. } => {
+                    assert ownership && text.starts_with("owned by uid ")
+                }
+                _ => assert false
+            }
+        }
+        // A backslash is an ordinary POSIX file name byte.
+        if !(std.os.target() is .Windows) {
+            let file = pi.env.join(root, "a\\b.json")
+            pi.env.write_file(file.clone(), "{}")?
+            let rules = posix_owners([current_uid(), 0u32], [current_gid(), 0u32])
+            assert walk(file, .File, rules) is .Found { .. }
+        }
+    }
+}
+
+test "pi.json drops unknown and policy-only keys, validates admin policy, and reports offline" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = temp_root("observe")?
+        defer cleanup(root)
+        let config = pi.env.join(root, "config")
+        let admin = pi.env.join(root, "etc")
+        std.sys.Fs.create_dir(config.clone())?
+        std.sys.Fs.create_dir(admin.clone())?
+        pi.env.write_file(pi.env.join(admin.clone(), "pi.json"), "{ \"kinds\": { \"pi.mcp.server\": { \"allow\": [{ \"url\": \"https://mcp.acme/\" }] } } }")?
+        pi.env.write_file(pi.env.join(config.clone(), "pi.json"), "{\n  // mine\n  \"port\": 9000, \"colour\": \"red\", \"plugins\": { \"deny\": [\"x\"] },\n}")?
+        let places = test_places(config.clone(), admin.clone(), true)
+        let state = observe_file(pi_config_file(), places.clone())?
+        assert state.admin.kind == "read" && state.pi.kind == "read"
+        assert pi.count(state.pi.value, "port") == 9000 && !pi.has(state.pi.value, "colour")
+        assert pi.has(state.pi.value, "plugins") && pi.keys(pi.field(state.pi.value, "plugins")).is_empty()
+        let reports = offline_reports(places.clone(), Vec.new<str>())?
+        let report = reports[0].clone()
+        assert pi.text(report, "name") == "pi.json" && pi.items(pi.field(report, "pending")).is_empty()
+        let entries = pi.items(pi.field(report, "entries"))
+        assert entries.len() == 3
+        assert pi.text(entries[0], "at") == "/" && pi.text(entries[0], "text") == "unknown key, ignored"
+        assert pi.text(entries[1], "at") == "/plugins/deny" && pi.text(entries[1], "text") == "only device policy may restrict"
+        assert pi.text(entries[2], "at") == "/port" && pi.count(entries[2], "effective") == 9000
+        // Radius pins and matcher URLs are refused with value-free diagnostics.
+        pi.env.write_file(pi.env.join(admin.clone(), "pi.json"), "{ \"radius\": { \"org\": \"x\" } }")?
+        let refused = observe_file(pi_config_file(), places.clone())?
+        assert refused.admin.kind == "unreadable"
+        assert refused.problems[0].text.contains("the Radius pin isn't supported yet")
+        pi.env.write_file(pi.env.join(admin.clone(), "pi.json"), "{ \"kinds\": { \"k\": { \"allow\": [{ \"url\": \"https://u:p@host/\" }] } } }")?
+        let bad_matcher = observe_file(pi_config_file(), places.clone())?
+        assert bad_matcher.problems[0].text == "not an http(s) address without query, fragment or user part"
+        assert bad_matcher.problems[0].at == "/kinds/k/allow/0/url"
+        // Hints on admin-only keys.
+        pi.env.write_file(pi.env.join(admin.clone(), "pi.json"), "{ \"port\": 1 }")?
+        let hinted = observe_file(pi_config_file(), places.clone())?
+        assert hinted.problems[0].at == "/port" && hinted.problems[0].text.contains("the port is per Pi")
+        // Policy checks: deny of a required/always-on plugin and bad names.
+        pi.env.write_file(pi.env.join(admin.clone(), "pi.json"), "{ \"plugins\": { \"required\": [\"acme.tools\"], \"deny\": [\"pi.ssh\", \"acme.tools\"] } }")?
+        let policy_state = observe_file(pi_config_file(), places.clone())?
+        let policy = policy_problems(policy_state, places.admin.clone())?
+        assert policy.len() == 1 && policy[0].text == "acme.tools is both required and denied" && policy[0].at == "/plugins/deny/1"
+    }
+}
+
+test "offline reports name unchecked entries, unlistable folders and skipped files" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = temp_root("offline")?
+        defer cleanup(root)
+        let config = pi.env.join(root, "config")
+        std.sys.Fs.create_dir(config.clone())?
+        pi.env.write_file(pi.env.join(config.clone(), "pi.json"), "{ \"plugins\": { \"sources\": [\"npm:@acme/tools\"], \"off\": [\"pi.ssh\"] } }")?
+        pi.env.write_file(pi.env.join(config.clone(), "old keys.json"), "{}")?
+        let places = test_places(config.clone(), "", false)
+        let reports = offline_reports(places.clone(), Vec.new())?
+        assert reports.len() == 2
+        let pi_report = reports[0].clone()
+        assert pi.text(pi_report, "name") == "old keys.json"
+        assert pi.text(pi_report, "unchecked").contains("old keys.json's entries (its plugin): start the Pi")
+        let main_report = reports[1].clone()
+        assert pi.text(main_report, "name") == "pi.json"
+        assert pi.text(main_report, "unchecked") == "not checked offline: pi.json's /plugins/sources (pi.plugin-sources), /plugins/off (pi.plugin-state): start the Pi"
+        assert pi.items(pi.field(main_report, "problems")).is_empty()
+        let lines = config_report_lines(reports.clone())
+        assert lines.contains("pi.json")
+    }
+}
+
+test "config_listen returns the refined Pi layer, ignores bad pi.json, and config_command reports cleanly" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = temp_root("listen")?
+        defer cleanup(root)
+        let config = pi.env.join(root, "config")
+        std.sys.Fs.create_dir(config.clone())?
+        pi.env.write_file(pi.env.join(config.clone(), "pi.json"), "{ \"port\": 9000, \"host\": \"0.0.0.0\", \"colour\": \"red\" }")?
+        if !(std.os.target() is .Windows) {
+            let layer = config_listen(config.clone())?
+            assert pi.count(layer, "port") == 9000 && pi.text(layer, "host") == "0.0.0.0" && !pi.has(layer, "colour")
+            // An invalid pi.json is ignored by a start (empty layer), never a refusal.
+            pi.env.write_file(pi.env.join(config.clone(), "pi.json"), "{ \"port\": 99999 }")?
+            let ignored = config_listen(config.clone())?
+            assert pi.keys(ignored).is_empty()
+        }
+        pi.env.write_file(pi.env.join(config.clone(), "pi.json"), "{}")?
+        let paths = pi.env.paths("default")
+        paths.server.config = config.clone()
+        paths.server.data = config.clone()
+        assert config_command(paths.clone(), false, true)? == 0
+        assert config_command(paths, true, false)? == 0
+    }
+}

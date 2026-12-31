@@ -1,0 +1,524 @@
+// pi.json's two schemas, the base's display rules, schema diagnostics in value-free words, and pi.json's
+// own refinement (dropping keys only device policy may set or that are unknown, and checking admin matchers).
+namespace pi.config
+
+pub const PI_CONFIG_REPORTER: str = "pi.config"
+pub const SOURCES_REPORTER: str = "pi.plugin-sources"
+pub const POLICY_REPORTER: str = "pi.things.policy"
+pub const POLICY_VALUES_REPORTER: str = "pi.things.policy-values"
+pub const PLUGIN_STATE_REPORTER: str = "pi.plugin-state"
+pub const PLUGIN_POLICY_REPORTER: str = "pi.plugin-policy"
+
+pub struct ConfigFile {
+    name: str,
+    format: ConfigFormat,
+    schema: std.json.Value,
+    admin_schema: std.json.Value,
+    display: Vec<(str, str)>,
+    is_pi: bool,
+}
+
+pub struct Dropped { at: str, text: str }
+
+pub enum Refined {
+    Good { value: std.json.Value, dropped: Vec<Dropped> },
+    Bad { problems: Vec<Problem> },
+}
+
+pub struct Problem {
+    at: str = "",
+    has_at: bool = false,
+    line: u64 = 0,
+    has_line: bool = false,
+    column: u64 = 0,
+    kind: str,
+    text: str,
+}
+
+pub fn pi_config_file() -> ConfigFile {
+    ConfigFile {
+        name: "pi.json", format: .Jsonc, schema: pi_config_schema(), admin_schema: admin_pi_config_schema(),
+        display: pi_display(), is_pi: true,
+    }
+}
+
+pub fn found_config_file(name: str, format: ConfigFormat) -> ConfigFile {
+    ConfigFile {
+        name: name.clone(), format, schema: pi.obj([]), admin_schema: pi.obj([]), display: Vec.new<(str, str)>(), is_pi: false,
+    }
+}
+
+pub fn pi_display() -> Vec<(str, str)> {
+    let rows = Vec.new<(str, str)>()
+    for (pattern, rule) in [
+        ("/port", "value"), ("/host", "value"), ("/plugins/on", "value"), ("/plugins/off", "value"),
+        ("/plugins/updateChecks", "value"), ("/plugins/sources", "present"), ("/plugins/ownFolder", "value"),
+        ("/plugins/allowSources", "value"), ("/plugins/required", "value"), ("/plugins/deny", "value"),
+        ("/kinds/*/value", "present"), ("/kinds/*/lock", "value"), ("/kinds/*/make", "value"),
+        ("/kinds/*/allow", "present"), ("/kinds/*/deny", "present"),
+    ] { rows.push((pattern.clone(), rule.clone())) }
+    rows
+}
+
+priv fn min_len_str(min: u64) -> std.json.Value {
+    pi.extend(pi.schema.string(), [("minLength", pi.number(min))])
+}
+
+priv fn port_schema() -> std.json.Value {
+    pi.extend(pi.schema.integer(), [("minimum", pi.number(1)), ("maximum", pi.number(65535))])
+}
+
+priv fn host_schema() -> std.json.Value {
+    pi.schema.one_of([.Str("127.0.0.1"), .Str("0.0.0.0")])
+}
+
+pub fn pi_config_schema() -> std.json.Value {
+    let plugins = pi.schema.obj([
+        pi.schema.opt("sources", pi.schema.arr(pi.schema.string())),
+        pi.schema.opt("off", pi.schema.arr(pi.schema.string())),
+        pi.schema.opt("on", pi.schema.arr(pi.schema.string())),
+        pi.schema.opt("updateChecks", pi.schema.boolean()),
+    ], true)
+    let kind = pi.schema.obj([
+        pi.schema.opt("value", pi.schema.map(pi.obj([]))),
+        pi.schema.opt("lock", pi.schema.boolean()),
+    ], true)
+    pi.schema.obj([
+        pi.schema.opt("port", port_schema()),
+        pi.schema.opt("host", host_schema()),
+        pi.schema.opt("plugins", plugins),
+        pi.schema.opt("kinds", pi.schema.map(kind)),
+    ], true)
+}
+
+priv fn file_matcher_schema() -> std.json.Value {
+    pi.schema.union([
+        pi.schema.obj([pi.schema.field("url", pi.schema.string())]),
+        pi.schema.obj([
+            pi.schema.field("command", min_len_str(1)),
+            pi.schema.opt("args", pi.schema.arr(pi.schema.string())),
+            pi.schema.opt("folder", pi.schema.string()),
+        ]),
+    ])
+}
+
+priv fn source_pattern_schema() -> std.json.Value {
+    pi.schema.union([
+        pi.schema.obj([pi.schema.field("npm", pi.schema.string())]),
+        pi.schema.obj([pi.schema.field("git", pi.schema.string())]),
+        pi.schema.obj([pi.schema.field("folder", pi.schema.string())]),
+    ])
+}
+
+priv fn admin_plugins_schema() -> std.json.Value {
+    pi.schema.obj([
+        pi.schema.opt("ownFolder", pi.schema.boolean()),
+        pi.schema.opt("sources", pi.schema.arr(pi.schema.string())),
+        pi.schema.opt("allowSources", pi.schema.arr(source_pattern_schema())),
+        pi.schema.opt("required", pi.schema.arr(pi.schema.string())),
+        pi.schema.opt("deny", pi.schema.arr(pi.schema.string())),
+    ])
+}
+
+pub fn admin_pi_config_schema() -> std.json.Value {
+    let kind = pi.schema.obj([
+        pi.schema.opt("value", pi.schema.map(pi.obj([]))),
+        pi.schema.opt("lock", pi.schema.boolean()),
+        pi.schema.opt("make", pi.schema.one_of([.Str("kind"), .Str("listed"), .Str("none")])),
+        pi.schema.opt("allow", pi.schema.arr(file_matcher_schema())),
+        pi.schema.opt("deny", pi.schema.arr(file_matcher_schema())),
+    ])
+    pi.schema.obj([
+        pi.schema.opt("plugins", admin_plugins_schema()),
+        pi.schema.opt("kinds", pi.schema.map(kind)),
+        pi.schema.opt("radius", pi.obj([])),
+    ])
+}
+
+pub fn schema_errors(schema: std.json.Value, value: std.json.Value) -> Vec<Problem> fails { pi.core.Error } {
+    let validator = pi.schema.compile(schema)?
+    if validator.check(value) { return Vec.new<Problem>() }
+    let seen = Vec.new<(str, str)>()
+    let out = Vec.new<Problem>()
+    for error in validator.errors(value) {
+        let at = if error.path.is_empty() { "/" } else { error.path.clone() }
+        let text = error_text(error.keyword, error.message, error.path)
+        let duplicate = false
+        for pair in seen { if pair.0 == at && pair.1 == text { duplicate = true } }
+        if duplicate { continue }
+        seen.push((at.clone(), text.clone()))
+        out.push(Problem { at, has_at: true, kind: "schema", text })
+    }
+    out
+}
+
+priv fn type_words(expected: str) -> str {
+    let parts = expected.split(" or ")
+    let words = Vec.new<str>()
+    for part in parts {
+        let word = match part {
+            "string" => "a string"
+            "number" => "a number"
+            "integer" => "a whole number"
+            "boolean" => "true or false"
+            "object" => "an object"
+            "array" => "a list"
+            "null" => "null"
+            _ => part.clone()
+        }
+        words.push(word.clone())
+    }
+    std.text.join(words, " or ")
+}
+
+priv fn error_text(keyword: str, message: str, path: str) -> str {
+    match keyword {
+        "type" => {
+            let expected = if message.starts_with("expected ") { message[9..message.len].clone() } else { "" }
+            "wrong type: ${type_words(expected)} is expected"
+        }
+        "required" => {
+            let segments = segments_of(path)
+            let last = if segments.is_empty() { "" } else { segments[segments.len() - 1].clone() }
+            "a required key is missing: `$last`"
+        }
+        "additionalProperties" | "unevaluatedProperties" => "unknown key"
+        "enum" | "const" => "not one of the allowed values"
+        "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf" => "out of range"
+        "minLength" | "minItems" | "minProperties" => "too short"
+        "maxLength" | "maxItems" | "maxProperties" => "too long"
+        "pattern" | "format" => "not in the expected form"
+        "anyOf" | "oneOf" => "matches none of the allowed shapes"
+        _ => "not valid here"
+    }
+}
+
+pub fn shown_value(value: std.json.Value, schema: std.json.Value) -> Option<std.json.Value> fails { pi.core.Error } {
+    let validator = pi.schema.compile(schema)?
+    if validator.check(value.clone()) { return .Some(value.clone()) }
+    .None
+}
+
+pub fn segments_of(pointer: str) -> Vec<str> {
+    if pointer.is_empty() || pointer == "/" { return Vec.new<str>() }
+    let body = pointer[1..pointer.len].clone()
+    let parts = body.split("/")
+    let out = Vec.new<str>()
+    for part in parts {
+        let decoded = part.replace("~1", "/").replace("~0", "~")
+        out.push(decoded)
+    }
+    out
+}
+
+pub fn pointer_of(segments: Vec<str>) -> str {
+    if segments.is_empty() { return "/" }
+    let out = ""
+    for segment in segments {
+        let escaped = segment.replace("~", "~0").replace("/", "~1")
+        out = "${out}/$escaped"
+    }
+    out
+}
+
+priv fn matches(pattern: Vec<str>, segments: Vec<str>) -> bool {
+    if pattern.len() != segments.len() { return false }
+    for i in 0..pattern.len() {
+        if pattern[i] != "*" && pattern[i] != segments[i] { return false }
+    }
+    true
+}
+
+priv fn vec_slice(values: Vec<str>, start: u64, end: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i = start
+    while i < end {
+        out.push(values[i].clone())
+        i += 1
+    }
+    out
+}
+
+pub fn display_of(display: Vec<(str, str)>, segments: Vec<str>) -> Option<str> {
+    for pair in display {
+        if matches(segments_of(pair.0), segments.clone()) { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+pub fn shown_pointer(pointer: str, display: Vec<(str, str)>) -> str {
+    let segments = segments_of(pointer)
+    if segments.is_empty() { return "/" }
+    let patterns = Vec.new<(Vec<str>, str)>()
+    for pair in display { patterns.push((segments_of(pair.0), pair.1.clone())) }
+    let length = segments.len()
+    while length > 0 {
+        let prefix = vec_slice(segments, 0, length)
+        let covered = false
+        for pair in patterns {
+            let pattern = pair.0
+            if pattern.len() >= length {
+                if matches(vec_slice(pattern, 0, length), prefix.clone()) { covered = true }
+            } else if pair.1 == "value" {
+                if matches(pattern, vec_slice(prefix, 0, pattern.len())) { covered = true }
+            }
+        }
+        if covered { return pointer_of(prefix) }
+        length -= 1
+    }
+    "/"
+}
+
+pub fn shown_leaves(value: std.json.Value, display: Vec<(str, str)>) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    visit_leaves(value, Vec.new<str>(), display, mut out)
+    out
+}
+
+priv fn visit_leaves(value: std.json.Value, segments: Vec<str>, display: Vec<(str, str)>, mut out: Vec<std.json.Value>) {
+    if display_of(display.clone(), segments.clone()) is .Some(rule) {
+        let at = pointer_of(segments)
+        if rule == "present" {
+            out.push(pi.obj([("at", .Str(at)), ("present", .Bool(true))]))
+        } else {
+            out.push(pi.obj([("at", .Str(at)), ("value", value.clone())]))
+        }
+        return
+    }
+    if value.is_object() {
+        for key in pi.keys(value) {
+            let next = segments.clone()
+            next.push(key.clone())
+            visit_leaves(pi.field(value, key), next, display.clone(), mut out)
+        }
+    } else if value.is_array() {
+        let items = pi.items(value)
+        for i in 0..items.len() {
+            let next = segments.clone()
+            next.push("$i")
+            visit_leaves(items[i].clone(), next, display.clone(), mut out)
+        }
+    }
+}
+
+priv fn escaped_key(key: str) -> str { key.replace("~", "~0").replace("/", "~1") }
+
+priv fn in_list(values: Vec<str>, item: str) -> bool {
+    for value in values { if value == item { return true } }
+    false
+}
+
+pub fn pi_keys(value: std.json.Value) -> Refined {
+    let top_keys: Vec<str> = ["port", "host", "plugins", "kinds"]
+    let plugin_keys: Vec<str> = ["sources", "off", "on", "updateChecks"]
+    let restricting_plugins: Vec<str> = ["ownFolder", "allowSources", "required", "deny"]
+    let kind_keys: Vec<str> = ["value", "lock"]
+    let restricting_kinds: Vec<str> = ["make", "allow", "deny"]
+    let dropped = Vec.new<Dropped>()
+    let top = Vec.new<(str, std.json.Value)>()
+    for key in pi.keys(value) {
+        if in_list(top_keys.clone(), key) {
+            top.push((key.clone(), pi.field(value, key)))
+        } else {
+            dropped.push(Dropped { at: "/${escaped_key(key)}", text: "unknown key, ignored" })
+        }
+    }
+    // Rebuild top with filtered plugins and kinds, preserving order.
+    let result = Vec.new<(str, std.json.Value)>()
+    for pair in top {
+        let pair = pair.clone()
+        if pair.0 == "plugins" && pair.1.is_object() {
+            let kept = Vec.new<(str, std.json.Value)>()
+            for key in pi.keys(pair.1) {
+                if in_list(plugin_keys.clone(), key) {
+                    kept.push((key.clone(), pi.field(pair.1, key)))
+                } else {
+                    let text = if in_list(restricting_plugins.clone(), key) { "only device policy may restrict" } else { "unknown key, ignored" }
+                    dropped.push(Dropped { at: "/plugins/${escaped_key(key)}", text })
+                }
+            }
+            result.push((pair.0, pi.obj(kept)))
+        } else if pair.0 == "kinds" && pair.1.is_object() {
+            let kinds = Vec.new<(str, std.json.Value)>()
+            for kind in pi.keys(pair.1) {
+                let entry = pi.field(pair.1, kind)
+                let kept = Vec.new<(str, std.json.Value)>()
+                if entry.is_object() {
+                    for key in pi.keys(entry) {
+                        if in_list(kind_keys.clone(), key) {
+                            kept.push((key.clone(), pi.field(entry, key)))
+                        } else {
+                            let text = if in_list(restricting_kinds.clone(), key) { "only device policy may restrict" } else { "unknown key, ignored" }
+                            dropped.push(Dropped { at: "/kinds/${escaped_key(kind)}/${escaped_key(key)}", text })
+                        }
+                    }
+                }
+                kinds.push((kind.clone(), pi.obj(kept)))
+            }
+            result.push((pair.0, pi.obj(kinds)))
+        } else {
+            result.push((pair.0, pair.1))
+        }
+    }
+    .Good { value: pi.obj(result), dropped }
+}
+
+pub fn admin_problems(value: std.json.Value, source: std.json.Value) -> Refined needs { std.sys.Fs } {
+    let problems = Vec.new<Problem>()
+    if pi.has(value, "radius") {
+        let where = config_source_text(source)
+        problems.push(Problem {
+            at: "/radius", has_at: true, kind: "schema",
+            text: "the Radius pin isn't supported yet: remove `radius` from $where",
+        })
+    }
+    let kinds_out = Vec.new<(str, std.json.Value)>()
+    if pi.has(value, "kinds") && pi.field(value, "kinds").is_object() {
+        let kinds_value = pi.field(value, "kinds")
+        for kind in pi.keys(kinds_value) {
+            let entry = pi.field(kinds_value, kind)
+            let checked = Vec.new<(str, std.json.Value)>()
+            let entry_keys = pi.keys(entry)
+            for key in entry_keys {
+                if key == "allow" || key == "deny" {
+                    let made = Vec.new<std.json.Value>()
+                    let list = pi.items(pi.field(entry, key))
+                    for i in 0..list.len() {
+                        let at = "/kinds/${escaped_key(kind)}/$key/$i"
+                        match checked_matcher(list[i].clone()) {
+                            .Ok { matcher } => made.push(matcher),
+                            .Bad { folder, text } => {
+                                problems.push(Problem {
+                                    at: if folder { "$at/folder" } else { "$at/url" }, has_at: true, kind: "schema", text,
+                                })
+                            }
+                        }
+                    }
+                    checked.push((key.clone(), pi.array(made)))
+                } else {
+                    checked.push((key.clone(), pi.field(entry, key)))
+                }
+            }
+            kinds_out.push((kind.clone(), pi.obj(checked)))
+        }
+    }
+    if !problems.is_empty() { return .Bad { problems } }
+    let out = Vec.new<(str, std.json.Value)>()
+    for key in pi.keys(value) {
+        if key == "kinds" && pi.field(value, "kinds").is_object() {
+            out.push((key.clone(), pi.obj(kinds_out.clone())))
+        } else {
+            out.push((key.clone(), pi.field(value, key)))
+        }
+    }
+    .Good { value: pi.obj(out), dropped: Vec.new<Dropped>() }
+}
+
+enum MatcherChecked {
+    Ok { matcher: std.json.Value },
+    Bad { folder: bool, text: str },
+}
+
+priv fn checked_matcher(matcher: std.json.Value) -> MatcherChecked needs { std.sys.Fs } {
+    if pi.has(matcher, "url") {
+        let raw = pi.text(matcher, "url")
+        let fine = match try std.url.parse(raw) {
+            .Ok(url) => (url.scheme == "http" || url.scheme == "https") && url.query.is_none() &&
+                url.fragment.is_none() && url.userinfo.is_empty()
+            .Err(_) => false
+        }
+        if fine { return .Ok { matcher: pi.obj([("url", .Str(raw))]) } }
+        return .Bad { folder: false, text: "not an http(s) address without query, fragment or user part" }
+    }
+    if !pi.has(matcher, "folder") { return .Ok { matcher: matcher.clone() } }
+    let folder = pi.text(matcher, "folder")
+    let normal = match full_path_normal(folder) {
+        .Some(path) => path,
+        .None => return .Bad { folder: true, text: "not a full path" }
+    }
+    match try std.sys.Fs.resolve(normal) {
+        .Ok(real) => {
+            let updated = pi.extend(matcher.clone(), [("folder", .Str(real))])
+            .Ok { matcher: updated }
+        }
+        .Err(e) => {
+            if e.kind == .NotFound { return .Ok { matcher: pi.extend(matcher.clone(), [("folder", .Str(normal))]) } }
+            let code = io_code(e.kind)
+            if code == "EACCES" || code == "EPERM" {
+                .Bad { folder: true, text: "can't be resolved: no access" }
+            } else {
+                .Bad { folder: true, text: "can't be resolved ($code)" }
+            }
+        }
+    }
+}
+
+// Full path lexical normalization by this machine's rules; none for a relative path.
+priv fn full_path_normal(path: str) -> Option<str> {
+    if path.contains("\x00") { return .None }
+    let win = std.os.target() is .Windows
+    if !win {
+        if !path.starts_with("/") { return .None }
+        let names = Vec.new<str>()
+        for part in path.split("/") {
+            if part.is_empty() || part == "." { continue }
+            if part == ".." {
+                if !names.is_empty() { let _ = names.try_remove(names.len() - 1) }
+            } else { names.push(part.clone()) }
+        }
+        let out = "/"
+        for i in 0..names.len() {
+            if i > 0 { out = "${out}/" }
+            out = "${out}${names[i]}"
+        }
+        return .Some(out)
+    }
+    // Windows: drive root (C:\ or C:/) or UNC share root, then names split by \ or /.
+    let root = windows_root(path)
+    if root.is_empty() { return .None }
+    let names = Vec.new<str>()
+    for part in split_windows(path[root.len()..path.len]) {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." { if !names.is_empty() { let _ = names.try_remove(names.len() - 1) } }
+        else { names.push(part.clone()) }
+    }
+    let out = root.replace("/", "\\")
+    for name in names { out = "${out}${name}\\" }
+    .Some(out)
+}
+
+priv fn windows_root(path: str) -> str {
+    if path.len >= 3 && is_ascii_letter(path.byte(0)) && path.byte(1) == 58u8 && schema_is_sep(path.byte(2)) {
+        return path[0..3].clone()
+    }
+    if path.starts_with("\\\\") || path.starts_with("//") {
+        let seps: u64 = 0
+        let i: u64 = 0
+        while i < path.len {
+            if schema_is_sep(path.byte(i)) {
+                seps += 1
+                if seps == 4 { return path[0..i].clone() }
+            }
+            i += 1
+        }
+        if seps >= 3 { return path.clone() }
+    }
+    ""
+}
+
+priv fn is_ascii_letter(b: u8) -> bool { (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) }
+priv fn schema_is_sep(b: u8) -> bool { b == 92u8 || b == 47u8 }
+
+priv fn split_windows(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= text.len {
+        if i == text.len || is_sep(text.byte(i)) {
+            out.push(text[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}

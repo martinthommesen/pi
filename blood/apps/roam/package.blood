@@ -4,6 +4,7 @@ Package {
     ffi: Ffi {}
     deps: [
         Dep { name: "pi.core" }
+        Dep { name: "pi.roam-config", allow_ffi: true, caps: [.Env, .Fs] }
         Dep { name: "pi.env", allow_ffi: true, caps: [.Env, .Fs] }
         Dep { name: "pi.roam", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Stdio, .Process, .Net, .Random, .Scheduler] }
         Dep { name: "pi.remote" }

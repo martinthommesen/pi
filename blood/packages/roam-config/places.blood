@@ -1,0 +1,284 @@
+// Who may own and write what a config layer reads, where the Pi's and device policy's files live, and the
+// trust rules for every folder, link and file on the way to a source.
+namespace pi.config
+
+@derive(Copy, Eq)
+pub enum OwnersKind { Posix, Unchecked }
+
+pub struct Owners {
+    kind: OwnersKind,
+    owners: Vec<u32>,
+    groups: Vec<u32>,
+}
+
+pub enum Store {
+    None,
+    ManagedPreferences { plist: str, domain: str },
+    Registry { key: str },
+}
+
+pub enum AdminPlaces {
+    None,
+    System { has_folder: bool, folder: str, store: Store, rules: Owners },
+}
+
+pub struct ConfigPlaces {
+    config_dir: str,
+    pi: Owners,
+    admin: AdminPlaces,
+}
+
+pub struct Ownership { uid: u32, gid: u32, mode: u32 }
+
+@derive(Copy, Eq)
+pub enum Role { File, Link, Listing, Traversed }
+
+pub fn unchecked() -> Owners { Owners { kind: .Unchecked, owners: Vec.new<u32>(), groups: Vec.new<u32>() } }
+
+pub fn pi_owners(uid: u32, private_gid: Option<u32>) -> Owners {
+    let groups = Vec.new<u32>()
+    if private_gid is .Some(gid) { groups.push(gid) }
+    Owners { kind: .Posix, owners: [uid, 0u32], groups }
+}
+
+pub fn posix_owners(owners: Vec<u32>, groups: Vec<u32>) -> Owners {
+    Owners { kind: .Posix, owners: owners.clone(), groups: groups.clone() }
+}
+
+pub fn admin_places_on(os: str) -> AdminPlaces {
+    if os == "win32" || os == "windows" {
+        return .System {
+            has_folder: false, folder: "", store: .Registry { key: "HKLM\\SOFTWARE\\Policies\\Pi" }, rules: unchecked(),
+        }
+    }
+    if os == "darwin" || os == "macos" {
+        return .System {
+            has_folder: true, folder: "/Library/Application Support/Pi",
+            store: .ManagedPreferences { plist: "/Library/Managed Preferences/com.earendil.pi.plist", domain: "com.earendil.pi" },
+            rules: posix_owners([0u32], [0u32, 80u32]),
+        }
+    }
+    .System {
+        has_folder: true, folder: "/etc/pi", store: .None, rules: posix_owners([0u32], [0u32]),
+    }
+}
+
+pub fn no_admin() -> AdminPlaces { .None }
+
+pub fn config_places(config_dir: str, admin: AdminPlaces) -> ConfigPlaces needs { std.sys.Fs, std.os.Libc, std.sys.Env } {
+    if std.os.target() is .Windows {
+        return ConfigPlaces { config_dir: config_dir.clone(), pi: unchecked(), admin: admin.clone() }
+    }
+    let uid = current_uid()
+    let group = user_private_group()
+    ConfigPlaces { config_dir: config_dir.clone(), pi: pi_owners(uid, group), admin: admin.clone() }
+}
+
+pub fn current_uid() -> u32 {
+    if std.os.current_euid() is .Some(uid) { return uid }
+    0u32
+}
+
+pub fn current_gid() -> u32 {
+    if std.os.current_egid() is .Some(gid) { return gid }
+    0u32
+}
+
+pub fn user_private_group() -> Option<u32> needs { std.sys.Fs, std.os.Libc, std.sys.Env } {
+    if std.os.target() is .Windows { return .None }
+    let groups_bytes = match try std.sys.Fs.read_regular_bounded("/etc/group", 1048576) { .Ok(b) => b, .Err(_) => return .None }
+    let passwd_bytes = match try std.sys.Fs.read_regular_bounded("/etc/passwd", 1048576) { .Ok(b) => b, .Err(_) => return .None }
+    let groups = std.text.from_utf8_lossy(groups_bytes.view_of())
+    let passwd = std.text.from_utf8_lossy(passwd_bytes.view_of())
+    let uid = current_uid()
+    let gid = current_gid()
+    let user = username_of(passwd, uid)
+    if user.is_empty() { return .None }
+    private_group(user, uid, gid, groups, passwd)
+}
+
+priv fn username_of(passwd: str, uid: u32) -> str {
+    for line in records_of(passwd) {
+        if line.len() >= 4 {
+            if parse_u32_digits(line[2].clone()) is .Some(n) && n == uid { return line[0].clone() }
+        }
+    }
+    ""
+}
+
+priv fn parse_u32_digits(text: str) -> Option<u32> {
+    if text.is_empty() { return .None }
+    let value: u64 = 0
+    for i in 0..text.len {
+        let b = text.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        value = value * 10u64 + (b - 48u8).to_u64()
+    }
+    if value > 4294967295u64 { return .None }
+    .Some(value.to_u32())
+}
+
+pub fn private_group(user: str, uid: u32, gid: u32, group_text: str, passwd_text: str) -> Option<u32> {
+    let group = match_group(records_of(group_text), gid)
+    let .Some(fields) = group else { return .None }
+    let accounts = records_of(passwd_text)
+    let has_self = false
+    let has_other = false
+    for fields in accounts {
+        if fields.len() >= 4 {
+            if parse_u32_digits(fields[2].clone()) is .Some(u) && parse_u32_digits(fields[3].clone()) is .Some(g) && u == uid && g == gid { has_self = true }
+            if parse_u32_digits(fields[3].clone()) is .Some(g) && g == gid && parse_u32_digits(fields[2].clone()) is .Some(u) && u != uid { has_other = true }
+        }
+    }
+    if !has_self { return .None }
+    if fields.len() >= 4 {
+        let members_text = fields[3].clone()
+        if !members_text.is_empty() {
+            for member in members_text.split(",") {
+                if !member.is_empty() && member != user { return .None }
+            }
+        }
+    }
+    if has_other { return .None }
+    .Some(gid)
+}
+
+priv fn match_group(records: Vec<Vec<str>>, gid: u32) -> Option<Vec<str>> {
+    for fields in records {
+        if fields.len() >= 3 {
+            if parse_u32_digits(fields[2].clone()) is .Some(g) && g == gid { return .Some(fields.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn records_of(text: str) -> Vec<Vec<str>> {
+    let out = Vec.new<Vec<str>>()
+    for line in text.split("\n") {
+        let trimmed = std.text.trim(line)
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        out.push(trimmed.split(":"))
+    }
+    out
+}
+
+pub fn distrust(role: Role, element: Ownership, rules: Owners, has_next: bool, next: Ownership) -> Option<str> {
+    if rules.kind == .Unchecked { return .None }
+    let shown_mode = octal(element.mode & 0o7777u32)
+    let shown = "owned by uid ${element.uid}, mode $shown_mode"
+    let owner_ok = false
+    for uid in rules.owners { if uid == element.uid { owner_ok = true } }
+    if !owner_ok {
+        let who = if rules.owners.len() == 1 && rules.owners[0] == 0 { "root" } else {
+            let parts = Vec.new<str>()
+            for uid in rules.owners { parts.push("$uid") }
+            "uid ${std.text.join(parts, " or ")}"
+        }
+        return .Some("${shown}: not owned by $who")
+    }
+    if role == .Link { return .None }
+    let others_write = (element.mode & 0o002u32) != 0
+    let group_write = (element.mode & 0o020u32) != 0 && !contains_u32(rules.groups, element.gid)
+    if !others_write && !group_write { return .None }
+    let sticky = (element.mode & 0o1000u32) != 0
+    if role == .Traversed && sticky && has_next && contains_u32(rules.owners, next.uid) { return .None }
+    let who = if others_write { "others" } else { "group ${element.gid}" }
+    let chmod = if others_write { "o-w" } else { "g-w" }
+    .Some("${shown}: $who may write it; chmod $chmod it")
+}
+
+priv fn contains_u32(values: Vec<u32>, item: u32) -> bool {
+    for value in values { if value == item { return true } }
+    false
+}
+
+pub fn octal(value: u32) -> str {
+    if value == 0 { return "0" }
+    let digits = "01234567"
+    let out = ""
+    let n = value
+    while n > 0 {
+        let d = (n % 8u32).to_u64()
+        out = "${digits[d..d + 1]}${out}"
+        n = n / 8u32
+    }
+    out
+}
+
+pub fn io_code(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "ENOENT"
+        .Denied => "EACCES"
+        .NotPermitted => "EPERM"
+        .NotDir => "ENOTDIR"
+        .IsDir => "EISDIR"
+        .Exists => "EEXIST"
+        .NotEmpty => "ENOTEMPTY"
+        .Other { code } => errno_code(code)
+        _ => "EIO"
+    }
+}
+
+pub fn errno_code(code: i32) -> str {
+    if code == std.os.ELOOP { return "ELOOP" }
+    if code == std.os.ENOENT { return "ENOENT" }
+    if code == std.os.ENOTDIR { return "ENOTDIR" }
+    if code == std.os.EACCES { return "EACCES" }
+    if code == std.os.EPERM { return "EPERM" }
+    if code == std.os.ENOTSUP { return "ENOTSUP" }
+    if code == std.os.ENOSYS { return "ENOSYS" }
+    "OTHER"
+}
+
+pub fn code_text(code: str) -> str {
+    match code {
+        "EACCES" | "EPERM" => "no access"
+        "ELOOP" => "too many links on the way (a loop)"
+        "ENOENT" | "ENOTDIR" => "the link leads nowhere"
+        _ => "read failed ($code)"
+    }
+}
+
+pub fn config_source_text(source: std.json.Value) -> str {
+    let kind = pi.text(source, "kind")
+    if kind == "file" { return pi.text(source, "path") }
+    if kind == "managed-preferences" { return "the managed preferences ${pi.text(source, "domain")}" }
+    pi.text(source, "key")
+}
+
+// The real path of an existing path, or none when it is missing; other errors fail.
+pub fn existing_path(path: str) -> Option<str> needs { std.sys.Fs } fails { pi.core.Error } {
+    match try std.sys.Fs.resolve(path) {
+        .Ok(real) => .Some(real),
+        .Err(e) => {
+            if e.kind == .NotFound || e.kind == .NotDir { return .None }
+            fail pi.core.Error { message: "pi-roam: cannot resolve ${pi.visible(path)}: ${e.kind.message()}" }
+        }
+    }
+}
+
+pub fn check_config_dir(path: str) needs { std.sys.Fs, std.os.Libc, std.sys.Env } fails { pi.core.Error } {
+    if std.os.target() is .Windows { return }
+    let dir = existing_path(path)?
+    let .Some(real) = dir else { return }
+    let stats = match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(real)) {
+        .Ok(s) => s,
+        .Err(e) => fail pi.core.Error { message: "pi-roam: cannot inspect ${pi.visible(real)}: ${e.kind.message()}" }
+    }
+    let rules = pi_owners(current_uid(), user_private_group())
+    let own = ownership_of_path(real)?
+    if distrust(.Listing, own, rules, false, own) is .Some(reason) {
+        fail pi.core.Error { message: "${real} holds what Pi Roam reads and runs: ${reason}" }
+    }
+}
+
+pub fn ownership_of_path(path: str) -> Ownership needs { std.sys.Fs, std.os.Libc } fails { pi.core.Error } {
+    if std.os.target() is .Windows { return Ownership { uid: 0, gid: 0, mode: 0 } }
+    match try std.os.lstat(path) {
+        .Ok(st) => {
+            let mode = std.sys.stat_mode(st)
+            Ownership { uid: std.sys.stat_uid(st), gid: std.sys.stat_gid(st), mode: mode.to_u32() }
+        }
+        .Err(e) => fail pi.core.Error { message: "pi-roam: cannot inspect ${pi.visible(path)}: ${errno_code(e.code)}" }
+    }
+}

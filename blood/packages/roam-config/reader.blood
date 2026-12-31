@@ -1,0 +1,94 @@
+// The public one-shot config API: startup's listen configuration and the offline `pi-roam config` command.
+namespace pi.config
+
+pub fn config_listen(config_dir: str) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } fails { pi.core.Error }
+{
+    check_config_dir(config_dir.clone())?
+    let admin = admin_places_on(pi.env.platform())
+    let places = config_places(config_dir, admin.clone())
+    let state = observe_file(pi_config_file(), places)?
+    let refusing = Vec.new<ConfigProblem>()
+    if state.admin.kind == "unreadable" {
+        for i in 0..state.admin.problems.len() { refusing.push(state.admin.problems[i].clone()) }
+    }
+    for i in 0..state.problems.len() {
+        let problem = state.problems[i].clone()
+        if problem.layer == "pi" && problem.kind == "ownership" { refusing.push(problem) }
+    }
+    if !refusing.is_empty() {
+        let lines = Vec.new<str>()
+        for problem in refusing { lines.push(problem_line(problem.clone())) }
+        fail pi.core.Error { message: std.text.join(lines, "\n") }
+    }
+    let policy = policy_problems(state.clone(), admin)?
+    if !policy.is_empty() {
+        let lines = Vec.new<str>()
+        for problem in policy { lines.push(policy_problem_text(problem.clone())) }
+        fail pi.core.Error { message: "device policy over plugins can't apply: ${std.text.join(lines, "; ")}" }
+    }
+    if state.pi.kind == "read" { return state.pi.value }
+    pi.obj([])
+}
+
+pub fn config_command(paths: pi.env.Paths, check: bool, json: bool) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc }
+    fails { pi.core.Error, std.sys.IoError }
+{
+    let skip = Vec.new<str>()
+    if paths.server.config == paths.server.data {
+        skip.push("port.json")
+        skip.push("start.json")
+        skip.push("restore-carry-over.json")
+    }
+    let admin = admin_places_on(pi.env.platform())
+    let places = config_places(paths.server.config, admin)
+    let files = offline_reports(places, skip)?
+    let pending = Vec.new<str>()
+    for file in files.clone() {
+        let name = pi.text(file, "name")
+        for reporter in pi.string_list(pi.field(file, "pending")) {
+            pending.push("$name: $reporter")
+        }
+    }
+    if json {
+        let output = pi.obj([
+            ("v", pi.number(1)), ("files", pi.array(files.clone())), ("checked", .Bool(true)),
+            ("pending", pi.strings(pending.clone())),
+        ])
+        std.sys.Stdio.write_out("${output.encode()}\n")?
+    } else {
+        for line in config_report_lines(files.clone()) {
+            std.sys.Stdio.write_out("$line\n")?
+        }
+    }
+    if check && !clean(files, pending) { return 1 }
+    0
+}
+
+fn clean(files: Vec<std.json.Value>, pending: Vec<str>) -> bool {
+    if !pending.is_empty() { return false }
+    for file in files {
+        if !pi.items(pi.field(file, "problems")).is_empty() { return false }
+        for entry in pi.items(pi.field(file, "entries")) {
+            let status = pi.text(entry, "status")
+            if status == "not-applied" || status == "held" { return false }
+        }
+    }
+    true
+}
+
+fn problem_line(problem: ConfigProblem) -> str {
+    let source = config_source_text(problem.source)
+    let where = if problem.has_line { " line ${problem.line}, column ${problem.column}" }
+        else if problem.has_at { " ${problem.at}" } else { "" }
+    "$source$where: ${problem.text}"
+}
+
+fn policy_problem_text(problem: PolicyProblem) -> str {
+    let source = if problem.has_source { config_source_text(problem.source) } else { "" }
+    let where = if source.is_empty() { problem.at.clone() }
+        else if problem.at.is_empty() { source }
+        else { "$source ${problem.at}" }
+    if where.is_empty() { problem.text.clone() } else { "$where: ${problem.text}" }
+}

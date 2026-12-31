@@ -1,0 +1,372 @@
+// One config source's chain, walked and read so that what is checked is what is read: every folder, link
+// and the leaf are judged by the ownership rules, links followed component by component, the leaf opened
+// without following a link and matched to the walk's last lstat, and a recheck detects any movement.
+namespace pi.config
+
+@derive(Copy, Eq)
+pub enum Expected { File, Listing }
+
+pub struct Element {
+    path: str,
+    role: Role,
+    dev: u64,
+    ino: u64,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    has_target: bool = false,
+    target: str = "",
+    has_stamp: bool = false,
+    size: u64 = 0,
+    mtime_ns: i64 = 0,
+    ctime_ns: i64 = 0,
+}
+
+pub enum Walked {
+    Found { elements: Vec<Element>, leaf: Element },
+    Missing { elements: Vec<Element>, at: str },
+    Unreadable { elements: Vec<Element>, at: str, text: str, ownership: bool },
+}
+
+pub enum ReadResult {
+    Bytes { bytes: Vec<u8> },
+    Unstable,
+    Unreadable { text: str, ownership: bool },
+}
+
+struct Component { name: str, from_link: bool }
+
+priv fn is_windows() -> bool { std.os.target() is .Windows }
+
+pub fn root_of(path: str) -> str {
+    if !is_windows() {
+        if path.starts_with("/") { return "/" }
+        return ""
+    }
+    if path.len >= 3 && is_letter(path.byte(0)) && path.byte(1) == 58u8 && is_sep(path.byte(2)) {
+        return path[0..3].clone()
+    }
+    if path.starts_with("\\\\") || path.starts_with("//") {
+        let seps: u64 = 0
+        let i: u64 = 0
+        while i < path.len {
+            if is_sep(path.byte(i)) {
+                seps += 1
+                if seps == 4 { return path[0..i].clone() }
+            }
+            i += 1
+        }
+        if seps >= 3 { return path.clone() }
+    }
+    ""
+}
+
+priv fn is_letter(b: u8) -> bool { (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) }
+priv fn is_sep(b: u8) -> bool { if is_windows() { b == 92u8 || b == 47u8 } else { b == 47u8 } }
+
+pub fn is_absolute(path: str) -> bool { !root_of(path).is_empty() }
+
+priv fn components_of(path: str, from_link: bool) -> Vec<Component> {
+    let root = root_of(path)
+    let rest = path[root.len..path.len]
+    let out = Vec.new<Component>()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= rest.len {
+        if i == rest.len || is_sep(rest.byte(i)) {
+            if i > start { out.push(Component { name: rest[start..i].clone(), from_link }) }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn prepend_components(queue: Vec<Component>, target: str) -> Vec<Component> {
+    let out = Vec.new<Component>()
+    for c in components_of(target, true) { out.push(c.clone()) }
+    for c in queue { out.push(c.clone()) }
+    out
+}
+
+priv fn join_path(base: str, child: str) -> str {
+    if base.is_empty() { return child.clone() }
+    if base == "/" { return "/$child" }
+    if is_windows() && base.ends_with("\\") { return "$base$child" }
+    let sep = if is_windows() { "\\" } else { "/" }
+    "$base$sep$child"
+}
+
+priv fn parent_path(path: str) -> str {
+    let root = root_of(path)
+    if path == root { return root }
+    let i = path.len
+    while i > root.len {
+        if is_sep(path.byte(i - 1)) {
+            let out = path[0..i - 1].clone()
+            if out.len < root.len { return root }
+            if out.is_empty() { return root }
+            return out
+        }
+        i -= 1
+    }
+    root
+}
+
+priv fn io_missing(e: std.sys.IoError) -> bool {
+    if e.kind == .NotFound || e.kind == .NotDir { return true }
+    match e.kind {
+        .Other { code } => code == std.os.ENOENT || code == std.os.ENOTDIR,
+        _ => false
+    }
+}
+
+priv fn io_code_of(e: std.sys.IoError) -> str { io_code(e.kind) }
+
+priv enum Owned {
+    Ok { own: Ownership },
+    Err { text: str },
+}
+
+priv fn owned(path: str) -> Owned needs { std.os.Libc } {
+    if is_windows() { return .Ok { own: Ownership { uid: 0, gid: 0, mode: 0 } } }
+    match try std.os.lstat(path) {
+        .Ok(st) => .Ok { own: Ownership {
+            uid: std.sys.stat_uid(st), gid: std.sys.stat_gid(st), mode: std.sys.stat_mode(st).to_u32(),
+        } },
+        .Err(e) => .Err { text: code_text(errno_code(e.code)) }
+    }
+}
+
+priv fn element_of(path: str, role: Role, stats: std.sys.Stat, own: Ownership) -> Element {
+    Element { path: path.clone(), role, dev: stats.dev, ino: stats.inode, uid: own.uid, gid: own.gid, mode: own.mode }
+}
+
+priv fn stamp_of(element: Element, stats: std.sys.Stat) -> Element {
+    let out = element.clone()
+    out.has_stamp = true
+    out.size = stats.len
+    out.mtime_ns = stats.modified.ns
+    out.ctime_ns = stats.changed.ns
+    out
+}
+
+priv fn store_folder(stats: std.sys.Stat, own: Ownership) -> bool {
+    if is_windows() { return false }
+    own.uid == 0 && (own.mode & 0o1000u32) != 0 && stats.kind == .Dir
+}
+
+priv fn spelling(folder: str, name: str) -> str needs { std.sys.Fs } {
+    if !(std.os.target() is .MacOs || std.os.target() is .Windows) || folder.is_empty() { return name.clone() }
+    let entries = match try std.sys.Fs.list(folder) { .Ok(rows) => rows, .Err(_) => return name.clone() }
+    for entry in entries { if entry.name == name { return name.clone() } }
+    let folded = std.text.ascii_lower_str(name)
+    for entry in entries {
+        if std.text.ascii_lower_str(entry.name) == folded { return entry.name.clone() }
+    }
+    name.clone()
+}
+
+pub fn walk(path: str, expected: Expected, rules: Owners) -> Walked needs { std.sys.Fs, std.os.Libc } {
+    let elements = Vec.new<Element>()
+    let queue = components_of(path, false)
+    let current = root_of(path)
+    let current_stats = match try std.sys.Fs.lstat(current) {
+        .Ok(s) => s,
+        .Err(e) => return failed(elements, current, e, false)
+    }
+    let current_own = match owned(current) {
+        .Ok { own } => own,
+        .Err { text } => return .Unreadable { elements, at: current, text, ownership: false }
+    }
+    let links: u64 = 0
+    let q = queue
+    while !q.is_empty() {
+        let comp = q[0].clone()
+        let remaining = Vec.new<Component>()
+        for i in 1..q.len() { remaining.push(q[i].clone()) }
+        q.clear()
+        for item in remaining.clone() { q.push(item.clone()) }
+        let name = comp.name
+        let from_link = comp.from_link
+        if name == "." || name.is_empty() { continue }
+        if name == ".." {
+            let next = parent_path(current)
+            match try std.sys.Fs.lstat(next) {
+                .Ok(s) => { current_stats = s }
+                .Err(e) => return failed(elements, next, e, from_link)
+            }
+            current = next
+            match owned(current) {
+                .Ok { own } => { current_own = own }
+                .Err { text } => return .Unreadable { elements, at: current, text, ownership: false }
+            }
+            continue
+        }
+        let given = join_path(current, name)
+        let stats = match try std.sys.Fs.lstat(given) {
+            .Ok(s) => s,
+            .Err(e) => return failed(elements, given, e, from_link)
+        }
+        let own = match owned(given) {
+            .Ok { own } => own,
+            .Err { text } => return .Unreadable { elements, at: given, text, ownership: false }
+        }
+        let wanted = stats.kind == .Symlink || remaining.is_empty()
+        let at = if wanted && !store_folder(current_stats, current_own) {
+            join_path(current, spelling(current, name))
+        } else { given.clone() }
+        let folder = element_of(current, .Traversed, current_stats, current_own)
+        if distrust(.Traversed, current_own, rules, true, own) is .Some(text) {
+            return .Unreadable { elements, at: current, text, ownership: true }
+        }
+        elements.push(folder)
+        if stats.kind == .Symlink {
+            let link = element_of(at, .Link, stats, own)
+            if distrust(.Link, own, rules, false, own) is .Some(text) {
+                return .Unreadable { elements, at, text, ownership: true }
+            }
+            links += 1
+            if links > 40 { return .Unreadable { elements, at, text: "too many links on the way (a loop)", ownership: false } }
+            let target = match try std.sys.Fs.read_link(at) {
+                .Ok(value) => value,
+                .Err(e) => return failed(elements, at, e, from_link)
+            }
+            let mut_link = link.clone()
+            mut_link.has_target = true
+            mut_link.target = target.clone()
+            elements.push(mut_link)
+            let next_queue = prepend_components(remaining, target)
+            // Assign queue for next iteration.
+            q.clear()
+            for item in next_queue { q.push(item.clone()) }
+            if is_absolute(target) {
+                current = root_of(target)
+                match try std.sys.Fs.lstat(current) {
+                    .Ok(s) => { current_stats = s }
+                    .Err(e) => return failed(elements, current, e, true)
+                }
+                match owned(current) {
+                    .Ok { own } => { current_own = own }
+                    .Err { text } => return .Unreadable { elements, at: current, text, ownership: false }
+                }
+            }
+            continue
+        }
+        if !remaining.is_empty() {
+            if stats.kind != .Dir { return .Unreadable { elements, at, text: "not a folder", ownership: false } }
+            current = at
+            current_stats = stats
+            current_own = own
+            continue
+        }
+        if expected == .File && stats.kind != .File {
+            return .Unreadable { elements, at, text: "not a regular file", ownership: false }
+        }
+        if expected == .Listing && stats.kind != .Dir {
+            return .Unreadable { elements, at, text: "not a folder", ownership: false }
+        }
+        let role = if expected == .File { Role.File } else { Role.Listing }
+        let leaf = stamp_of(element_of(at, role, stats, own), stats)
+        if distrust(role, own, rules, false, own) is .Some(text) {
+            return .Unreadable { elements, at, text, ownership: true }
+        }
+        elements.push(leaf.clone())
+        return .Found { elements, leaf }
+    }
+    .Unreadable { elements, at: current, text: "not a regular file", ownership: false }
+}
+
+priv fn failed(elements: Vec<Element>, at: str, error: std.sys.IoError, from_link: bool) -> Walked {
+    if io_missing(error) && !from_link { return .Missing { elements: elements.clone(), at: at.clone() } }
+    .Unreadable { elements: elements.clone(), at: at.clone(), text: code_text(io_code_of(error)), ownership: false }
+}
+
+pub fn read_leaf(leaf: Element, rules: Owners) -> ReadResult needs { std.sys.Fs, std.os.Libc } {
+    let fd = match try std.sys.Fs.open(leaf.path, .ReadNonBlockNoFollow) {
+        .Ok(file) => move file,
+        .Err(e) => {
+            let code = io_code_of(e)
+            if code == "ELOOP" || code == "ENOENT" || code == "ENOTDIR" || code == "EMLINK" {
+                return .Unstable
+            }
+            return .Unreadable { text: code_text(code), ownership: false }
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let before = match try std.sys.Fs.stat_fd(fd) {
+        .Ok(s) => s,
+        .Err(e) => return .Unreadable { text: code_text(io_code_of(e)), ownership: false }
+    }
+    if before.kind != .File || before.dev != leaf.dev || before.inode != leaf.ino { return .Unstable }
+    let own = if rules.kind == .Unchecked || is_windows() {
+        Ownership { uid: 0, gid: 0, mode: 0 }
+    } else {
+        match try fd.borrow().fstat() {
+            .Ok(st) => Ownership {
+                uid: std.sys.stat_uid(st), gid: std.sys.stat_gid(st), mode: std.sys.stat_mode(st).to_u32(),
+            },
+            .Err(_) => return .Unreadable { text: "read failed (OTHER)", ownership: false }
+        }
+    }
+    if distrust(.File, own, rules, false, own) is .Some(text) {
+        return .Unreadable { text, ownership: true }
+    }
+    let bytes = std.bytes.Bytes.with_capacity(before.len)
+    while bytes.len() < before.len {
+        let want = pi.min(before.len - bytes.len(), 65536u64)
+        let n = match try std.sys.Fs.read_at(fd, bytes.len(), want, mut bytes) {
+            .Ok(n) => n,
+            .Err(e) => return .Unreadable { text: code_text(io_code_of(e)), ownership: false }
+        }
+        if n == 0 { break }
+    }
+    let after = match try std.sys.Fs.stat_fd(fd) {
+        .Ok(s) => s,
+        .Err(e) => return .Unreadable { text: code_text(io_code_of(e)), ownership: false }
+    }
+    if !same_stamp(before, after) || !same_stamp(before_stat(leaf), before) { return .Unstable }
+    .Bytes { bytes: bytes.into_vec() }
+}
+
+priv fn before_stat(leaf: Element) -> std.sys.Stat {
+    std.sys.Stat {
+        kind: if leaf.role == .Listing { .Dir } else { .File }, len: leaf.size,
+        modified: std.time.Timestamp { ns: leaf.mtime_ns }, inode: leaf.ino, mode: 0, dev: leaf.dev,
+        changed: std.time.Timestamp { ns: leaf.ctime_ns },
+    }
+}
+
+priv fn same_stamp(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.len == b.len && a.modified.ns == b.modified.ns && a.changed.ns == b.changed.ns
+}
+
+pub fn unchanged(path: str, expected: Expected, before: Walked, rules: Owners) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let now = walk(path, expected, rules)
+    match now {
+        .Found { elements, leaf } => {
+            let .Found { elements: old_elements, leaf: old_leaf } = before else { return false }
+            same_elements(elements, old_elements) && same_element(leaf, old_leaf)
+        }
+        .Missing { elements, at } => {
+            let .Missing { elements: old_elements, at: old_at } = before else { return false }
+            at == old_at && same_elements(elements, old_elements)
+        }
+        .Unreadable { elements, at, text, ownership } => {
+            let .Unreadable { elements: old_elements, at: old_at, text: old_text, ownership: old_ownership } = before else { return false }
+            at == old_at && text == old_text && ownership == old_ownership && same_elements(elements, old_elements)
+        }
+    }
+}
+
+priv fn same_elements(a: Vec<Element>, b: Vec<Element>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !same_element(a[i].clone(), b[i].clone()) { return false } }
+    true
+}
+
+priv fn same_element(a: Element, b: Element) -> bool {
+    a.path == b.path && a.role == b.role && a.dev == b.dev && a.ino == b.ino && a.uid == b.uid &&
+        a.gid == b.gid && a.mode == b.mode && a.has_target == b.has_target && a.target == b.target &&
+        a.has_stamp == b.has_stamp && (!a.has_stamp || (a.size == b.size && a.mtime_ns == b.mtime_ns && a.ctime_ns == b.ctime_ns))
+}

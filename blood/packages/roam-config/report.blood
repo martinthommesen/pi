@@ -1,0 +1,534 @@
+// Config states, file reports, offline reports and the text/JSON forms of `pi-roam config`.
+namespace pi.config
+
+pub struct SourceRead { source: std.json.Value, value: std.json.Value, kept: bool }
+
+pub struct ConfigProblem {
+    layer: str,
+    source: std.json.Value,
+    at: str,
+    has_at: bool,
+    line: u64,
+    has_line: bool,
+    column: u64,
+    kind: str,
+    text: str,
+    applied: str,
+}
+
+pub struct LayerState {
+    kind: str,
+    value: std.json.Value,
+    sources: Vec<SourceRead>,
+    problems: Vec<ConfigProblem>,
+    looked: Vec<str>,
+    seen: Vec<SourceSeen>,
+}
+
+pub struct FileState {
+    file: ConfigFile,
+    admin: LayerState,
+    pi: LayerState,
+    problems: Vec<ConfigProblem>,
+    dropped: Vec<Dropped>,
+}
+
+pub fn observe_file(file: ConfigFile, places: ConfigPlaces) -> FileState
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } fails { pi.core.Error }
+{
+    let attempts: u64 = 0
+    while attempts < 8 {
+        match observe(file.clone(), places.clone())? {
+            .Stable { admin, pi } => return build_file_state(file, admin, pi)?,
+            .Unstable => attempts += 1
+        }
+        if attempts < 8 { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+    // Still changing: both layers are held unreadable with the original value-free problem.
+    let source = pi.obj([("kind", .Str("file")), ("path", .Str(pi.env.join(places.config_dir, file.name)))])
+    let problem = ConfigProblem {
+        layer: "pi", source, at: "", has_at: false, line: 0, has_line: false, column: 0,
+        kind: "unreadable", text: "the file keeps changing", applied: "held",
+    }
+    let admin_problems = Vec.new<ConfigProblem>()
+    let pi_problems = Vec.new<ConfigProblem>()
+    pi_problems.push(problem.clone())
+    let admin_seen = LayerSeen { looked: Vec.new<str>(), sources: Vec.new<SourceSeen>() }
+    let pi_seen = LayerSeen { looked: Vec.new<str>(), sources: Vec.new<SourceSeen>() }
+    let admin = LayerState {
+        kind: "unreadable", value: .Null, sources: Vec.new<SourceRead>(), problems: admin_problems,
+        looked: Vec.new<str>(), seen: Vec.new<SourceSeen>(),
+    }
+    let pi_state = LayerState {
+        kind: "unreadable", value: .Null, sources: Vec.new<SourceRead>(), problems: pi_problems,
+        looked: Vec.new<str>(), seen: Vec.new<SourceSeen>(),
+    }
+    let all = Vec.new<ConfigProblem>()
+    all.push(problem)
+    FileState { file: file.clone(), admin, pi: pi_state, problems: all, dropped: Vec.new<Dropped>() }
+}
+
+fn build_file_state(file: ConfigFile, admin_seen: LayerSeen, pi_seen: LayerSeen) -> FileState fails { pi.core.Error } {
+    let admin = build_layer(file.clone(), "admin", admin_seen.clone())?
+    let pi_state = build_layer(file.clone(), "pi", pi_seen.clone())?
+    let problems = Vec.new<ConfigProblem>()
+    for i in 0..admin.problems.len() { problems.push(admin.problems[i].clone()) }
+    for i in 0..pi_state.problems.len() { problems.push(pi_state.problems[i].clone()) }
+    let dropped = Vec.new<Dropped>()
+    if !pi_state.seen.is_empty() {
+        match pi_state.seen[0].outcome.clone() {
+            .Good { dropped: dropped_keys, .. } => {
+                for i in 0..dropped_keys.len() { dropped.push(dropped_keys[i].clone()) }
+            }
+            _ => ()
+        }
+    }
+    FileState { file: file.clone(), admin, pi: pi_state, problems, dropped }
+}
+
+fn build_layer(file: ConfigFile, layer: str, seen: LayerSeen) -> LayerState fails { pi.core.Error } {
+    if seen.sources.is_empty() {
+        return LayerState {
+            kind: "absent", value: .Null, sources: Vec.new<SourceRead>(), problems: Vec.new<ConfigProblem>(),
+            looked: seen.looked.clone(), seen: seen.sources.clone(),
+        }
+    }
+    let problems = Vec.new<ConfigProblem>()
+    let reads = Vec.new<SourceRead>()
+    let missing_good = false
+    for src in seen.sources.clone() {
+        let src = src.clone()
+        match src.outcome.clone() {
+            .Good { value, .. } => {
+                reads.push(SourceRead { source: src.source.clone(), value: value.clone(), kept: false })
+            }
+            .Bad { problems: found, .. } => {
+                missing_good = true
+                for p in found {
+                    let p = p.clone()
+                    problems.push(ConfigProblem {
+                        layer: layer.clone(), source: src.source.clone(),
+                        at: p.at.clone(), has_at: p.has_at, line: p.line, has_line: p.has_line, column: p.column,
+                        kind: p.kind.clone(), text: p.text.clone(), applied: "left-out",
+                    })
+                }
+            }
+            .Unreadable { cause, text } => {
+                missing_good = true
+                problems.push(ConfigProblem {
+                    layer: layer.clone(), source: src.source.clone(), at: "", has_at: false,
+                    line: 0, has_line: false, column: 0, kind: cause.clone(), text: text.clone(), applied: "left-out",
+                })
+            }
+        }
+    }
+    if missing_good {
+        return LayerState {
+            kind: "unreadable", value: .Null, sources: reads.clone(), problems: problems.clone(),
+            looked: seen.looked.clone(), seen: seen.sources.clone(),
+        }
+    }
+    let merged_value = reads[0].value.clone()
+    for i in 1..reads.len() { merged_value = merged(merged_value, reads[i].value.clone()) }
+    if reads.len() > 1 {
+        let schema = if layer == "admin" { file.admin_schema.clone() } else { file.schema.clone() }
+        let misfit = schema_errors(schema, merged_value.clone())?
+        if !misfit.is_empty() {
+            let source = reads[reads.len() - 1].source.clone()
+            let merging = Vec.new<ConfigProblem>()
+            for error in misfit {
+                let error = error.clone()
+                let p = ConfigProblem {
+                    layer: layer.clone(), source: source.clone(), at: error.at.clone(), has_at: error.has_at,
+                    line: 0, has_line: false, column: 0, kind: "schema",
+                    text: "the layer's files together: ${error.text}", applied: "left-out",
+                }
+                problems.push(p.clone())
+                merging.push(p)
+            }
+            return LayerState {
+                kind: "unreadable", value: .Null, sources: reads.clone(), problems: merging.clone(),
+                looked: seen.looked.clone(), seen: seen.sources.clone(),
+            }
+        }
+    }
+    LayerState {
+        kind: "read", value: merged_value.clone(), sources: reads.clone(), problems: problems.clone(),
+        looked: seen.looked.clone(), seen: seen.sources.clone(),
+    }
+}
+
+pub fn merged(earlier: std.json.Value, later: std.json.Value) -> std.json.Value {
+    if !earlier.is_object() || !later.is_object() { return later.clone() }
+    let out = earlier.clone()
+    for key in pi.keys(later) {
+        let value = pi.field(later, key)
+        if pi.has(earlier, key) {
+            let prior = pi.field(earlier, key)
+            if prior.is_object() && value.is_object() {
+                out = pi.extend(out, [(key.clone(), merged(prior.clone(), value.clone()))])
+            } else {
+                out = pi.extend(out, [(key.clone(), value.clone())])
+            }
+        } else {
+            out = pi.extend(out, [(key.clone(), value.clone())])
+        }
+    }
+    out
+}
+
+pub fn problem_json(p: ConfigProblem) -> std.json.Value {
+    let fields = Vec.new<(str, std.json.Value)>()
+    fields.push(("layer", .Str(p.layer.clone())))
+    fields.push(("source", p.source.clone()))
+    if p.has_at { fields.push(("at", .Str(p.at.clone()))) }
+    if p.has_line {
+        fields.push(("line", pi.number(p.line)))
+        fields.push(("column", pi.number(p.column)))
+    }
+    fields.push(("kind", .Str(p.kind.clone())))
+    fields.push(("text", .Str(p.text.clone())))
+    fields.push(("applied", .Str(p.applied.clone())))
+    pi.obj(fields)
+}
+
+pub fn shown_problem(file: ConfigFile, p: ConfigProblem) -> std.json.Value {
+    let copy = p.clone()
+    if copy.has_at { copy.at = shown_pointer(copy.at, file.display.clone()) }
+    problem_json(copy)
+}
+
+pub fn pi_config_entries(state: FileState) -> Vec<std.json.Value> {
+    let entries = Vec.new<std.json.Value>()
+    for dropped in state.dropped {
+        entries.push(pi.obj([
+            ("reporter", .Str(PI_CONFIG_REPORTER)), ("at", .Str(dropped.at.clone())),
+            ("layer", .Str("pi")), ("status", .Str("not-applied")), ("text", .Str(dropped.text.clone())),
+        ]))
+    }
+    if state.pi.kind == "read" {
+        let value = state.pi.value
+        if pi.has(value, "port") {
+            entries.push(pi.obj([
+                ("reporter", .Str(PI_CONFIG_REPORTER)), ("at", .Str("/port")), ("layer", .Str("pi")),
+                ("status", .Str("applied")), ("effective", pi.field(value, "port")), ("text", .Str("the port")),
+            ]))
+        }
+        if pi.has(value, "host") {
+            entries.push(pi.obj([
+                ("reporter", .Str(PI_CONFIG_REPORTER)), ("at", .Str("/host")), ("layer", .Str("pi")),
+                ("status", .Str("applied")), ("effective", pi.field(value, "host")),
+                ("text", .Str("the listen address")),
+            ]))
+        }
+    }
+    entries
+}
+
+pub fn layer_report(layer_name: str, state: LayerState, file: ConfigFile) -> std.json.Value {
+    let sources = Vec.new<std.json.Value>()
+    for src in state.seen {
+        let fields = Vec.new<(str, std.json.Value)>()
+        fields.push(("source", src.source.clone()))
+        if src.has_ends_at { fields.push(("endsAt", .Str(src.ends_at.clone()))) }
+        let status = match src.outcome {
+            .Good { .. } => "read"
+            _ => "unreadable"
+        }
+        fields.push(("state", .Str(status)))
+        sources.push(pi.obj(fields))
+    }
+    let looked = Vec.new<std.json.Value>()
+    for path in state.looked { looked.push(.Str(path.clone())) }
+    let leaves = if state.kind == "read" { shown_leaves(state.value, file.display) } else { Vec.new<std.json.Value>() }
+    pi.obj([
+        ("layer", .Str(layer_name.clone())),
+        ("state", .Str(state.kind.clone())),
+        ("looked", pi.array(looked)),
+        ("sources", pi.array(sources)),
+        ("leaves", pi.array(leaves)),
+    ])
+}
+
+pub fn file_report(state: FileState, raw_entries: Vec<std.json.Value>, pending: Vec<str>, unchecked: Option<str>) -> std.json.Value {
+    let layers = Vec.new<std.json.Value>()
+    layers.push(layer_report("admin", state.admin.clone(), state.file.clone()))
+    layers.push(layer_report("pi", state.pi.clone(), state.file.clone()))
+    let problems = Vec.new<std.json.Value>()
+    for p in state.problems { problems.push(shown_problem(state.file.clone(), p)) }
+    let entries = Vec.new<std.json.Value>()
+    for entry in raw_entries {
+        let shown_at = shown_pointer(pi.text(entry, "at"), state.file.display.clone())
+        entries.push(pi.extend(entry.clone(), [("at", .Str(shown_at))]))
+    }
+    let pending_json = Vec.new<std.json.Value>()
+    for name in pending { pending_json.push(.Str(name.clone())) }
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("name", .Str(state.file.name.clone())))
+    out.push(("declaredBy", .Str("base")))
+    out.push(("layers", pi.array(layers)))
+    out.push(("problems", pi.array(problems)))
+    out.push(("entries", pi.array(entries)))
+    out.push(("pending", pi.array(pending_json)))
+    if unchecked is .Some(text) { out.push(("unchecked", .Str(text.clone()))) }
+    pi.obj(out)
+}
+
+// ---- offline reports ----
+
+pub fn offline_reports(places: ConfigPlaces, skip: Vec<str>) -> Vec<std.json.Value>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } fails { pi.core.Error }
+{
+    let names_result = config_names(places.clone(), skip)
+    let names = names_result.0
+    let unlisted = names_result.1
+    let reports = Vec.new<std.json.Value>()
+    for name in names {
+        if name == "pi.json" {
+            let state = observe_file(pi_config_file(), places.clone())?
+            let mut_entries = pi_config_entries(state.clone())
+            let state_owned: FileState = state.clone()
+            let admin_owned: AdminPlaces = places.admin.clone()
+            for entry in offline_policy_entries(state_owned, admin_owned)? { mut_entries.push(entry.clone()) }
+            let unchecked = server_reported(state.clone())
+            let mut_report = file_report(state.clone(), mut_entries, Vec.new<str>(), unchecked)
+            if !unlisted.is_empty() {
+                let problems = Vec.new<std.json.Value>()
+                for p in pi.items(pi.field(mut_report, "problems")) { problems.push(p.clone()) }
+                for p in unlisted.clone() { problems.push(problem_json(p)) }
+                mut_report = pi.extend(mut_report, [("problems", pi.array(problems))])
+            }
+            reports.push(mut_report)
+        } else {
+            let known_format: ConfigFormat = if name == "mcp.json" { ConfigFormat.Json } else { ConfigFormat.Jsonc }
+            let file = found_config_file(name.clone(), known_format)
+            let state = observe_file(file, places.clone())?
+            let owner = if name == "keybindings.json" { "pi.commands" }
+                else if name == "mcp.json" { "pi.mcp" }
+                else if name == "models.json" { "pi.providers" }
+                else { "its plugin" }
+            let unchecked = "not checked offline: ${name}'s entries ($owner): start the Pi"
+            reports.push(file_report(state, Vec.new<std.json.Value>(), Vec.new<str>(), .Some(unchecked)))
+        }
+    }
+    reports
+}
+
+fn config_names(places: ConfigPlaces, skip: Vec<str>) -> (Vec<str>, Vec<ConfigProblem>) needs { std.sys.Fs } {
+    let unlisted = Vec.new<ConfigProblem>()
+    let names = Vec.new<str>()
+    names.push("pi.json")
+    list_config_dir(places.config_dir.clone(), "pi", skip, mut names, mut unlisted)
+    match places.admin {
+        .System { has_folder, folder, .. } => {
+            if has_folder {
+                match try std.sys.Fs.list(folder) {
+                    .Ok(entries) => {
+                        for entry in entries {
+                            let name = entry.name
+                            if name.starts_with(".") { continue }
+                            if name.ends_with(".json") {
+                                if !names.contains(name) { names.push(name.clone()) }
+                            } else if name.ends_with(".d") {
+                                let file = "${name[0..name.len - 2]}.json"
+                                if !names.contains(file) { names.push(file.clone()) }
+                            }
+                        }
+                    }
+                    .Err(e) => {
+                        if e.kind != .NotFound && e.kind != .NotDir {
+                            unlisted.push(ConfigProblem {
+                                layer: "admin".clone(), source: pi.obj([("kind", .Str("file")), ("path", .Str(folder.clone()))]),
+                                at: "", has_at: false, line: 0, has_line: false, column: 0,
+                                kind: "unreadable", text: "the folder can't be listed: ${code_text(io_code(e.kind))}",
+                                applied: "left-out",
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        _ => ()
+    }
+    names.sort_by { a, b => a.cmp(b) }
+    (names, unlisted)
+}
+
+fn list_config_dir(folder: str, layer: str, skip: Vec<str>, mut names: Vec<str>, mut unlisted: Vec<ConfigProblem>) needs { std.sys.Fs } {
+    match try std.sys.Fs.list(folder) {
+        .Ok(entries) => {
+            for entry in entries {
+                let name = entry.name
+                if name.ends_with(".json") && !name.starts_with(".") && !skip.contains(name) && !names.contains(name) {
+                    names.push(name.clone())
+                }
+            }
+        }
+        .Err(e) => {
+            if e.kind != .NotFound && e.kind != .NotDir {
+                unlisted.push(ConfigProblem {
+                    layer: layer.clone(), source: pi.obj([("kind", .Str("file")), ("path", .Str(folder.clone()))]),
+                    at: "", has_at: false, line: 0, has_line: false, column: 0,
+                    kind: "unreadable", text: "the folder can't be listed: ${code_text(io_code(e.kind))}",
+                    applied: "left-out",
+                })
+            }
+        }
+    }
+}
+
+fn server_reported(state: FileState) -> Option<str> {
+    let servers: Vec<str> = [SOURCES_REPORTER, POLICY_REPORTER, POLICY_VALUES_REPORTER, PLUGIN_STATE_REPORTER]
+    let covered = Vec.new<str>()
+    let display = state.file.display.clone()
+    for layer in ["admin", "pi"] {
+        let layer_state = if layer == "admin" { state.admin.clone() } else { state.pi.clone() }
+        if layer_state.kind == "read" {
+            covered_by(servers.clone(), layer, layer_state.value, Vec.new<str>(), display.clone(), mut covered)
+        }
+    }
+    if covered.is_empty() { return .None }
+    let parts = Vec.new<str>()
+    for item in covered { parts.push(item.clone()) }
+    .Some("not checked offline: pi.json's ${std.text.join(parts, ", ")}: start the Pi")
+}
+
+fn covered_by(servers: Vec<str>, layer: str, value: std.json.Value, segments: Vec<str>, display: Vec<(str, str)>, mut covered: Vec<str>) {
+    let parent = if segments.is_empty() { Vec.new<str>() } else { std.slice.to_vec<str>(segments[0..segments.len() - 1]) }
+    for reporter in servers.clone() {
+        if !segments.is_empty() && owns_pointer(reporter, layer, segments) && !owns_pointer(reporter, layer, parent.clone()) {
+            let pointer = pointer_of(segments.clone())
+            let text = "${shown_pointer(pointer, display.clone())} ($reporter)"
+            if !covered.contains(text) { covered.push(text.clone()) }
+        }
+    }
+    if !value.is_object() { return }
+    for key in pi.keys(value) {
+        let next = segments.clone()
+        next.push(key.clone())
+        covered_by(servers.clone(), layer, pi.field(value, key), next, display.clone(), mut covered)
+    }
+}
+
+pub fn owns_pointer(reporter: str, layer: str, segments: Vec<str>) -> bool {
+    if reporter != PI_CONFIG_REPORTER {
+        return part_owns(reporter, layer, segments)
+    }
+    for name in [PLUGIN_POLICY_REPORTER, PLUGIN_STATE_REPORTER, SOURCES_REPORTER, POLICY_VALUES_REPORTER, POLICY_REPORTER] {
+        if part_owns(name, layer, segments.clone()) { return false }
+    }
+    true
+}
+
+fn part_owns(reporter: str, layer: str, segments: Vec<str>) -> bool {
+    let section = if segments.len() > 0 { segments[0].clone() } else { "" }
+    let key = if segments.len() > 1 { segments[1].clone() } else { "" }
+    if reporter == PLUGIN_POLICY_REPORTER {
+        return layer != "pi" && section == "plugins" &&
+            (key == "ownFolder" || key == "sources" || key == "allowSources" || key == "required" || key == "deny")
+    }
+    if reporter == PLUGIN_STATE_REPORTER {
+        return layer != "admin" && section == "plugins" && (key == "on" || key == "off")
+    }
+    if reporter == SOURCES_REPORTER {
+        return layer != "admin" && section == "plugins" && (key == "sources" || key == "updateChecks")
+    }
+    if reporter == POLICY_VALUES_REPORTER {
+        return section == "kinds" && segments.len() > 1 &&
+            (segments.len() == 2 || key == "value" || key == "lock")
+    }
+    if reporter == POLICY_REPORTER {
+        return section == "kinds" && segments.len() > 1 &&
+            (segments.len() == 3 && (key == "make" || key == "allow" || key == "deny"))
+    }
+    false
+}
+
+// ---- text output ----
+
+fn pad_end(text: str, width: u64) -> str {
+    if text.len >= width { return text.clone() }
+    "${text}${std.text.repeat(" ", width - text.len)}"
+}
+
+fn layer_label(layer: str) -> str {
+    if layer == "admin" { "device policy" } else if layer == "organization" { "organization" } else { "this Pi" }
+}
+
+fn status_label(status: str) -> str {
+    match status {
+        "applied" => "applied"
+        "not-applied" => "not applied"
+        "waiting" => "waiting"
+        "held" => "held"
+        "next-start" => "next start"
+        _ => status.clone()
+    }
+}
+
+fn applied_label(applied: str) -> str {
+    match applied {
+        "last-good" => "its last good content applies"
+        "left-out" => "left out"
+        "held" => "held"
+        _ => applied.clone()
+    }
+}
+
+pub fn config_report_lines(files: Vec<std.json.Value>) -> Vec<str> {
+    let lines = Vec.new<str>()
+    for file in files {
+        let name = pi.text(file, "name")
+        let declared = pi.text(file, "declaredBy")
+        if declared == "base" { lines.push(name) } else { lines.push("$name ($declared)") }
+        let layers = pi.items(pi.field(file, "layers"))
+        for layer in layers.clone() {
+            let label = pad_end(layer_label(pi.text(layer, "layer")), 14)
+            let sources = pi.items(pi.field(layer, "sources"))
+            if sources.is_empty() {
+                let looked = pi.string_list(pi.field(layer, "looked"))
+                lines.push("  $label ${std.text.join(looked, ", ")}  ${pi.text(layer, "state")}")
+                continue
+            }
+            for i in 0..sources.len() {
+                let source = sources[i]
+                let where = "${config_source_text(pi.field(source, "source"))}${if pi.has(source, "endsAt") { " → ${pi.text(source, "endsAt")}" } else { "" }}"
+                let prefix = if i == 0 { label.clone() } else { std.text.repeat(" ", 14) }
+                lines.push("  $prefix $where  ${pi.text(source, "state")}")
+            }
+        }
+        for layer in layers.clone() {
+            let leaves = pi.items(pi.field(layer, "leaves"))
+            for i in 0..leaves.len() {
+                let leaf = leaves[i]
+                let shown = if pi.flag(leaf, "present") { "(set)".clone() } else { pi.field(leaf, "value").encode() }
+                let label = if i == 0 { pad_end(layer_label(pi.text(layer, "layer")), 14) } else { std.text.repeat(" ", 14) }
+                lines.push("  $label ${pad_end(pi.text(leaf, "at"), 32)} $shown")
+            }
+        }
+        for problem in pi.items(pi.field(file, "problems")) {
+            let where = if pi.has(problem, "line") { "line ${pi.count(problem, "line")}, column ${pi.count(problem, "column")}" }
+                else { pi.text(problem, "at") }
+            let suffix = if where.is_empty() { "" } else { " $where" }
+            lines.push("  problem  ${config_source_text(pi.field(problem, "source"))}$suffix: ${pi.text(problem, "text")} (${applied_label(pi.text(problem, "applied"))})")
+        }
+        for entry in pi.items(pi.field(file, "entries")) {
+            let effective = if pi.has(entry, "effective") { " ${pi.field(entry, "effective").encode()}" } else { "" }
+            let running = if pi.has(entry, "running") { " (running ${pi.field(entry, "running").encode()})" } else { "" }
+            let rule = if pi.has(entry, "rule") { " ${pi.text(entry, "rule")}" } else { "" }
+            let layer_text = if pi.has(entry, "layer") { " (${layer_label(pi.text(entry, "layer"))})" } else { "" }
+            let line = "  ${pad_end(pi.text(entry, "at"), 30)} ${pad_end(status_label(pi.text(entry, "status")), 12)}$rule$effective$running ${pi.text(entry, "text")}$layer_text  ${pi.text(entry, "reporter")}"
+            lines.push(trim_end_spaces(line))
+        }
+        let pending = pi.string_list(pi.field(file, "pending"))
+        if !pending.is_empty() { lines.push("  no report yet from ${std.text.join(pending, ", ")}") }
+        if pi.has(file, "unchecked") { lines.push("  ${pi.text(file, "unchecked")}") }
+    }
+    lines
+}
+
+fn trim_end_spaces(text: str) -> str {
+    let end = text.len
+    while end > 0 && text.byte(end - 1) == 32u8 { end -= 1 }
+    text[0..end].clone()
+}
