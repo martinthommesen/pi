@@ -1,0 +1,275 @@
+namespace pi.telemetry
+
+priv fn fixture_status(op: std.json.Value) -> Status {
+    match pi.text(op, "status") {
+        "error" => {
+            let error = pi.field(op, "error")
+            if error.is_object() {
+                .Failure { name: pi.text(error, "name"), message: pi.text(error, "message") }
+            } else { .Error }
+        }
+        _ => .Ok
+    }
+}
+
+priv fn fixture_attrs(op: std.json.Value) -> std.json.Value {
+    let attrs = pi.field(op, "attributes")
+    if attrs.is_null() { pi.obj([]) } else { attrs.clone() }
+}
+
+priv fn apply_op(
+    mut r: Recorder, mut contexts: Map<str, Context>, op: std.json.Value, mut results: Vec<std.json.Value>,
+) needs { std.sys.Clock } {
+    match pi.text(op, "op") {
+        "start" => {
+            let parent: Context = if pi.has(op, "parent") {
+                contexts.get_cloned(pi.text(op, "parent")) ?? .Root
+            } else { .Root }
+            let links = Vec.new<SpanLink>()
+            for link in pi.items(pi.field(op, "links")) {
+                if contexts.get_cloned(pi.text(link, "target")) is .Some(context) {
+                    links.push(SpanLink { context, attributes: pi.field(link, "attributes") })
+                }
+            }
+            let ctx = r.start(pi.text(op, "name"), fixture_attrs(op), parent, links)
+            contexts.insert(pi.text(op, "as"), ctx)
+        }
+        "set" => if contexts.get_cloned(pi.text(op, "ctx")) is .Some(ctx) {
+            r.set(ctx, fixture_attrs(op))
+        },
+        "event" => if contexts.get_cloned(pi.text(op, "ctx")) is .Some(ctx) {
+            r.event(ctx, pi.text(op, "name"), fixture_attrs(op))
+        },
+        "link" => if contexts.get_cloned(pi.text(op, "ctx")) is .Some(ctx) {
+            let target = contexts.get_cloned(pi.text(op, "target")) ?? .Root
+            r.link(ctx, target, fixture_attrs(op))
+        },
+        "status" => if contexts.get_cloned(pi.text(op, "ctx")) is .Some(ctx) {
+            r.status(ctx, fixture_status(op))
+        },
+        "finish" => if contexts.get_cloned(pi.text(op, "ctx")) is .Some(ctx) {
+            r.finish(ctx, fixture_status(op))
+        },
+        "extract" => {
+            let source = contexts.get_cloned(pi.text(op, "source")) ?? .Root
+            let ctx = r.extract(source.inject())
+            contexts.insert(pi.text(op, "as"), ctx)
+        }
+        "extractSpan" => {
+            let source = contexts.get_cloned(pi.text(op, "source")) ?? .Root
+            let carrier = source.inject()
+            if carrier.is_object() {
+                carrier = pi.extend(move carrier, [("pi-memory-span", .Str(pi.text(op, "span")))])
+            }
+            let ctx = r.extract(carrier)
+            contexts.insert(pi.text(op, "as"), ctx)
+        }
+        "inject" => {
+            let ctx = contexts.get_cloned(pi.text(op, "ctx")) ?? .Root
+            results.push(pi.obj([("inject", r.inject(ctx))]))
+        }
+        "record" => {
+            let parent: Context = if pi.has(op, "parent") {
+                contexts.get_cloned(pi.text(op, "parent")) ?? .Root
+            } else { .Root }
+            let name = pi.text(op, "name")
+            let attrs = fixture_attrs(op)
+            let has_status = pi.has(op, "status")
+            let has_message = pi.has(op, "message")
+            let message = pi.text(op, "message")
+            let value = pi.count(op, "value")
+            let result = try r.record(name, parent, attrs, |mut sink: Recorder, ctx: Context| -> Result<u64, pi.core.Error> {
+                if has_status { sink.status(ctx, fixture_status(op)) }
+                if has_message { return .Err(pi.core.Error { message: message.clone() }) }
+                .Ok(value)
+            })
+            match result {
+                .Ok(number) => results.push(pi.obj([("ok", pi.number(number))])),
+                .Err(error) => results.push(pi.obj([("error", .Str(error.message.clone()))])),
+            }
+        }
+        "measure" => {
+            let kind: Kind = match pi.text(op, "kind") {
+                "counter" => .Counter
+                "upDownCounter" => .UpDownCounter
+                _ => .Histogram
+            }
+            let boundaries = Vec.new<f64>()
+            for boundary in pi.items(pi.field(op, "boundaries")) {
+                boundaries.push(boundary.as_f64() ?? 0.0)
+            }
+            let instrument: Instrument = if pi.flag(op, "typed") {
+                if kind == .Histogram {
+                    histogram(pi.text(op, "name"), HistogramOptions {
+                        description: if pi.has(op, "description") { .Some(pi.text(op, "description")) } else { .None },
+                        unit: if pi.has(op, "unit") { .Some(pi.text(op, "unit")) } else { .None },
+                        boundaries: if pi.has(op, "boundaries") { .Some(boundaries.clone()) } else { .None },
+                    })
+                } else {
+                    let options = InstrumentOptions {
+                        description: if pi.has(op, "description") { .Some(pi.text(op, "description")) } else { .None },
+                        unit: if pi.has(op, "unit") { .Some(pi.text(op, "unit")) } else { .None },
+                    }
+                    if kind == .Counter { counter(pi.text(op, "name"), options) } else { up_down_counter(pi.text(op, "name"), options) }
+                }
+            } else {
+                Instrument {
+                    name: pi.text(op, "name"), kind, description: pi.text(op, "description"),
+                    description_set: pi.has(op, "description"), unit: pi.text(op, "unit"),
+                    unit_set: pi.has(op, "unit"), boundaries, boundaries_set: pi.has(op, "boundaries"),
+                }
+            }
+            let ctx: Context = if pi.has(op, "context") {
+                contexts.get_cloned(pi.text(op, "context")) ?? .Root
+            } else { .Root }
+            r.measure(instrument, pi.real(op, "value"), fixture_attrs(op), ctx)
+        }
+        _ => {}
+    }
+}
+
+priv fn recorder_output(r: Recorder, fixture: std.json.Value, trace_ids: Vec<str>) -> std.json.Value fails { pi.core.Error } {
+    let queries = Vec.new<std.json.Value>()
+    for q in pi.items(pi.field(fixture, "queries")) {
+        let query = Query {
+            name: if pi.has(q, "name") { .Some(pi.text(q, "name")) } else { .None },
+            attributes: pi.field(q, "attributes"), errors: pi.flag(q, "errors"),
+            start_min: if pi.has(q, "startMin") { .Some(pi.real(q, "startMin")) } else { .None },
+            start_max: if pi.has(q, "startMax") { .Some(pi.real(q, "startMax")) } else { .None },
+            limit: if pi.has(q, "limit") { pi.count(q, "limit") } else { 20 },
+            cursor: if pi.has(q, "cursor") { .Some(pi.text(q, "cursor")) } else { .None },
+        }
+        let page: std.json.Value = try { r.find_traces(query)?.wire() } catch {
+            pi.core.Error { .. } => pi.obj([("error", .Bool(true))])
+        }
+        queries.push(page)
+    }
+    let metric_queries = Vec.new<std.json.Value>()
+    for q in pi.items(pi.field(fixture, "metricQueries")) {
+        let query = MetricQuery {
+            name: pi.text(q, "name"), attributes: pi.field(q, "attributes"),
+            start_min: if pi.has(q, "startMin") { .Some(pi.real(q, "startMin")) } else { .None },
+            start_max: if pi.has(q, "startMax") { .Some(pi.real(q, "startMax")) } else { .None },
+        }
+        metric_queries.push(pi.array(r.find_metrics(query)))
+    }
+    let trace_wires = Vec.new<std.json.Value>()
+    for id in trace_ids {
+        if r.get_trace(id) is .Some(trace) { trace_wires.push(trace.wire()) }
+        else { trace_wires.push(.Null) }
+    }
+    let rendered_spans = Vec.new<Span>()
+    let all = r.find_traces(Query { limit: 1000 })?
+    for trace in all.traces {
+        for span in trace.spans { rendered_spans.push(span.clone()) }
+    }
+    pi.obj([
+        ("spans", pi.array(r.get_spans())), ("metrics", pi.array(r.get_metrics())),
+        ("queries", pi.array(move queries)), ("metricQueries", pi.array(move metric_queries)),
+        ("traceIds", pi.array(move trace_wires)), ("render", .Str(render_trace(rendered_spans))),
+    ])
+}
+
+priv fn schema_output(fixture: std.json.Value, clock: ClockAnchor) -> std.json.Value needs { std.sys.Clock } fails { pi.core.Error } {
+    let section = pi.field(fixture, "schema")
+    let definitions = Vec.new<std.json.Value>()
+    for definition in pi.items(pi.field(section, "definitions")) { definitions.push(definition.clone()) }
+    let schema = bind(definitions)?
+    let r = Recorder { scope: "schema", clock }
+    let contexts = Map.new<str, Context>()
+    for op in pi.items(pi.field(section, "spans")) {
+        match pi.text(op, "op") {
+            "start" => {
+                let parent: Context = if pi.has(op, "parent") {
+                    contexts.get_cloned(pi.text(op, "parent")) ?? .Root
+                } else { .Root }
+                let ctx = schema.start(mut r, pi.text(op, "name"), fixture_attrs(op), parent)?
+                contexts.insert(pi.text(op, "as"), ctx)
+            }
+            "event" => if contexts.get_cloned(pi.text(op, "ctx")) is .Some(ctx) {
+                schema.event(mut r, ctx, pi.text(op, "name"), fixture_attrs(op))?
+            },
+            "set" => if contexts.get_cloned(pi.text(op, "ctx")) is .Some(ctx) {
+                schema.set(mut r, ctx, fixture_attrs(op))?
+            },
+            "finish" => if contexts.get_cloned(pi.text(op, "ctx")) is .Some(ctx) {
+                r.finish(ctx, fixture_status(op))
+            },
+            "extract" => {
+                let source = contexts.get_cloned(pi.text(op, "source")) ?? .Root
+                let ctx = r.extract(source.inject())
+                contexts.insert(pi.text(op, "as"), ctx)
+            },
+            _ => {}
+        }
+    }
+    for op in pi.items(pi.field(section, "metrics")) {
+        let ctx: Context = if pi.has(op, "context") {
+            contexts.get_cloned(pi.text(op, "context")) ?? .Root
+        } else { .Root }
+        schema.measure(mut r, pi.text(op, "name"), pi.real(op, "value"), fixture_attrs(op), ctx)?
+    }
+    pi.obj([("spans", pi.array(r.get_spans())), ("metrics", pi.array(r.get_metrics()))])
+}
+
+test "differential fixtures against the reference client" {
+    provide { std.sys.Host } {
+        assert render_stored_trace([]) == ""
+        let input_env = std.sys.Env.var_non_empty("PI_TELEMETRY_DIFF_INPUT")
+        let output_env = std.sys.Env.var_non_empty("PI_TELEMETRY_DIFF_OUTPUT")
+        if input_env is .None && output_env is .None { return }
+        assert input_env is .Some(_) && output_env is .Some(_)
+        let .Some(input_path) = input_env else { assert false; return }
+        let .Some(output_path) = output_env else { assert false; return }
+        let fixture = std.json.Value.parse_bytes(std.sys.Fs.read(input_path)?)?
+        let origin = Recorder { scope: "origin" }
+        let worker = Recorder { scope: "worker" }
+        let noop = Recorder {}
+        // ClockAnchor is a value copy; thread the shared anchor before and after every operation so re-anchoring is shared.
+        let shared = ClockAnchor {}
+        let contexts = Map.new<str, Context>()
+        let results = Vec.new<std.json.Value>()
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.reset()
+            std.sys.Clock.Test.set_step(std.time.Duration { ns: 0 })
+            for op in pi.items(pi.field(fixture, "ops")) {
+                if pi.text(op, "op") == "advance" {
+                    std.sys.Clock.Test.advance(std.time.Duration { ns: pi.count(op, "ns").to_i64() })
+                } else {
+                    match pi.text(op, "rec") {
+                        "worker" => {
+                            if shared.anchored { worker.clock = shared }
+                            apply_op(mut worker, mut contexts, op, mut results)
+                            if worker.clock.anchored { shared = worker.clock }
+                        }
+                        "noop" => apply_op(mut noop, mut contexts, op, mut results),
+                        _ => {
+                            if shared.anchored { origin.clock = shared }
+                            apply_op(mut origin, mut contexts, op, mut results)
+                            if origin.clock.anchored { shared = origin.clock }
+                        }
+                    }
+                }
+            }
+        }
+        let trace_ids = pi.field(fixture, "traceIds")
+        let stored = Vec.new<StoredSpan>()
+        for span in pi.items(pi.field(fixture, "renderSpans")) { stored.push(StoredSpan.read(span)?) }
+        let ordered_value = std.json.Value.parse(pi.text(fixture, "orderedRenderJson"))?
+        let ordered = StoredSpan.read(ordered_value)?
+        let schema = schema_output(fixture, shared)?
+        let output = pi.obj([
+            ("recorders", pi.obj([
+                ("origin", recorder_output(origin, fixture, pi.string_list(pi.field(trace_ids, "origin")))?),
+                ("worker", recorder_output(worker, fixture, pi.string_list(pi.field(trace_ids, "worker")))?),
+                ("noop", recorder_output(noop, fixture, pi.string_list(pi.field(trace_ids, "noop")))?),
+            ])),
+            ("results", pi.array(move results)),
+            ("storedRender", .Str(render_stored_trace(stored))),
+            ("orderedRender", .Str(render_stored_trace([ordered]))),
+            ("schema", schema),
+        ])
+        let bytes: [u8] = output.encode()
+        std.sys.Fs.write_atomic(output_path, bytes)?
+    }
+}

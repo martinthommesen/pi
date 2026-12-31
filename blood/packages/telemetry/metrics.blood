@@ -7,12 +7,57 @@ pub fn Kind.name(k: Kind) -> str {
     match k { .Counter => "counter", .UpDownCounter => "upDownCounter", .Histogram => "histogram" }
 }
 
+pub struct InstrumentOptions {
+    description: Option<str> = .None,
+    unit: Option<str> = .None,
+}
+
+pub struct HistogramOptions {
+    description: Option<str> = .None,
+    unit: Option<str> = .None,
+    boundaries: Option<Vec<f64>> = .None,
+}
+
 pub struct Instrument {
     name: str,
     kind: Kind,
     unit: str = "",
+    unit_set: bool = false,
     description: str = "",
+    description_set: bool = false,
     boundaries: Vec<f64> = [],
+    boundaries_set: bool = false,
+}
+
+priv fn option_text(value: Option<str>) -> (str, bool) {
+    if value is .Some(text) { (text.clone(), true) } else { ("", false) }
+}
+
+pub fn counter(name: str, options: InstrumentOptions = InstrumentOptions {}) -> Instrument {
+    let (description, description_set) = option_text(options.description)
+    let (unit, unit_set) = option_text(options.unit)
+    Instrument {
+        name: name.clone(), kind: .Counter, description, description_set, unit, unit_set,
+    }
+}
+
+pub fn up_down_counter(name: str, options: InstrumentOptions = InstrumentOptions {}) -> Instrument {
+    let (description, description_set) = option_text(options.description)
+    let (unit, unit_set) = option_text(options.unit)
+    Instrument {
+        name: name.clone(), kind: .UpDownCounter, description, description_set, unit, unit_set,
+    }
+}
+
+pub fn histogram(name: str, options: HistogramOptions = HistogramOptions {}) -> Instrument {
+    let (description, description_set) = option_text(options.description)
+    let (unit, unit_set) = option_text(options.unit)
+    let boundaries = if options.boundaries is .Some(values) { values.clone() } else { Vec.new<f64>() }
+    let boundaries_set = options.boundaries is .Some(_)
+    Instrument {
+        name: name.clone(), kind: .Histogram, description, description_set, unit, unit_set,
+        boundaries, boundaries_set,
+    }
 }
 
 pub struct Measurement {
@@ -27,8 +72,36 @@ pub fn Recorder.measure(
     mut r: Recorder, instrument: Instrument, value: f64, attributes: std.json.Value = .Null, ctx: Context = .Root,
 ) needs { std.sys.Clock } {
     if r.scope.is_empty() { return }
+    let context: std.json.Value = if instrument.kind == .Histogram { ctx.inject() } else { .Null }
     r.measurements.push(Measurement {
         instrument: instrument.clone(), interval_ms: pi.now() / 10000 * 10000,
-        value, attributes: pi.merge(pi.obj([]), attributes), context: ctx.inject(),
+        value, attributes: clean_attributes(attributes), context,
     })
+}
+
+/// Return detached measurement snapshots in recording order, without private interval timing.
+pub fn Recorder.get_metrics(r: Recorder) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    for m in r.measurements {
+        let instrument = m.instrument
+        let row = pi.obj([
+            ("kind", .Str(instrument.kind.name())), ("name", .Str(instrument.name.clone())),
+        ])
+        if instrument.description_set {
+            row = pi.extend(move row, [("description", .Str(instrument.description.clone()))])
+        }
+        if instrument.unit_set {
+            row = pi.extend(move row, [("unit", .Str(instrument.unit.clone()))])
+        }
+        if instrument.kind == .Histogram && instrument.boundaries_set {
+            let boundaries = Vec.new<std.json.Value>()
+            for boundary in instrument.boundaries { boundaries.push(json_number(boundary)) }
+            row = pi.extend(move row, [("boundaries", pi.array(move boundaries))])
+        }
+        row = pi.extend(move row, [
+            ("value", json_number(m.value)), ("attributes", m.attributes.clone()), ("context", m.context.clone()),
+        ])
+        out.push(row)
+    }
+    out
 }

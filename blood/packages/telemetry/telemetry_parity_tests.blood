@@ -1,0 +1,570 @@
+namespace pi.telemetry
+
+test "wall clock and monotonic durations round to the microsecond" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.set_step(std.time.Duration { ns: 0 })
+        assert telemetry_now() == 0.0
+        let anchor = ClockAnchor {}
+        assert anchor.now() == 0.0
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_250_000 })
+        assert anchor.now() == 1000.25
+        assert telemetry_now() == 1000.0
+        let r = Recorder { scope: "scope" }
+        let root = r.start("root")
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 500_000 })
+        r.event(root, "event", pi.obj([("count", pi.number(1))]))
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 999_000 })
+        let child = r.start("child", .Null, root)
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 123_400 })
+        r.finish(child)
+        r.finish(root)
+        let spans = r.get_spans()
+        assert pi.count(spans[0], "id") == 1 && pi.count(spans[1], "id") == 2
+        assert pi.count(spans[1], "parentId") == 1
+        assert pi.count(spans[0], "endSequence") == 2
+        assert pi.flag(spans[0], "settled") && pi.flag(spans[1], "settled")
+        let .Some(trace) = r.get_trace("scope:1") else { assert false; return }
+        let wire = trace.spans[0].wire()
+        assert pi.real(wire, "startedMs") == 1000.0
+        assert pi.real(wire, "endedMs") == 1001.622
+        assert pi.real(pi.items(pi.field(wire, "events"))[0], "timeMs") == 0.5
+        assert pi.real(trace.spans[1].wire(), "startedMs") == 1001.499
+        assert pi.real(trace.spans[1].wire(), "endedMs") == 1001.622
+        let half = r.start("half")
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_500 })
+        r.finish(half)
+        let .Some(half_trace) = r.get_trace("scope:3") else { assert false; return }
+        let half_wire = half_trace.spans[0].wire()
+        assert pi.real(half_wire, "startedMs") == 1001.622 && pi.real(half_wire, "endedMs") == 1001.624
+    }
+}
+
+test "get_spans returns detached normalized snapshots and ignores settled calls" {
+    provide { std.sys.Clock.Fixed } {
+        let r = Recorder { scope: "scope" }
+        let target = r.start("target")
+        r.finish(target)
+        let root = r.start("root", pi.obj([("tags", pi.strings(["original"])), ("ignored", .Null)]))
+        r.event(root, "event", pi.obj([("value", pi.number(1))]))
+        let open = r.get_spans()
+        assert !pi.flag(open[1], "settled") && !pi.has(open[1], "endSequence")
+        let child = r.start("child", .Null, root)
+        r.finish(child)
+        r.finish(root)
+        r.set(root, pi.obj([("late", .Bool(true))]))
+        r.event(root, "late")
+        r.status(root, .Error)
+        let late = r.start("late-child", .Null, root)
+        assert late is .Inert
+        let spans = r.get_spans()
+        assert spans.len() == 3
+        let root_row = spans[1]
+        assert pi.flag(root_row, "settled") && pi.count(root_row, "endSequence") == 3
+        assert root_row.get("parentId")?.is_null() && root_row.get("parentContext")?.is_null()
+        assert !pi.has(pi.field(root_row, "attributes"), "ignored")
+        assert pi.schema.equal(pi.field(root_row, "attributes"), pi.obj([("tags", pi.strings(["original"]))]))
+        assert pi.text(pi.field(root_row, "context"), "pi-memory-scope") == "scope"
+        assert pi.text(pi.field(root_row, "context"), "pi-memory-span") == "2"
+        assert pi.text(pi.field(root_row, "context"), "pi-memory-trace") == "scope:2"
+        assert pi.text(spans[2], "name") == "child" && pi.count(spans[2], "parentId") == 2
+        assert pi.items(pi.field(root_row, "events")).len() == 1
+        assert pi.real(pi.field(pi.items(pi.field(root_row, "events"))[0], "attributes"), "value") == 1.0
+        assert pi.text(pi.field(root_row, "status"), "status") == "ok"
+    }
+}
+
+test "snapshot values are detached from recorder state" {
+    provide { std.sys.Clock.Fixed } {
+        let r = Recorder { scope: "scope" }
+        let root = r.start("root", pi.obj([("tags", pi.strings(["original"]))]))
+        r.event(root, "event", pi.obj([("value", pi.number(1))]))
+        r.finish(root)
+        let snap = r.get_spans()[0]
+        let attrs = pi.field(snap, "attributes")
+        // Rebuilding with a changed value and reading again proves the recorder kept its own copy.
+        let changed = pi.extend(attrs.clone(), [("tags", pi.strings(["changed"]))])
+        assert !pi.schema.equal(changed, pi.field(snap, "attributes"))
+        let fresh = r.get_spans()[0]
+        assert pi.schema.equal(pi.field(fresh, "attributes"), pi.obj([("tags", pi.strings(["original"]))]))
+        assert pi.schema.equal(pi.field(pi.items(pi.field(fresh, "events"))[0], "attributes"), pi.obj([("value", pi.number(1))]))
+        assert !pi.has(fresh, "startedMs")
+    }
+}
+
+test "metrics preserve metadata, copy inputs and expose detached snapshots and rows" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.set_step(std.time.Duration { ns: 0 })
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 20_001_000_000 })
+        let r = Recorder { scope: "scope" }
+        let hits = counter("hits", InstrumentOptions { description: .Some("Encoded bytes"), unit: .Some("By") })
+        let attrs = pi.obj([("method", .Str("read")), ("valid", .Bool(true)), ("tags", pi.strings(["original"]))])
+        r.measure(hits, 2.0, attrs)
+        r.measure(hits, 3.0, pi.obj([("valid", .Bool(true)), ("method", .Str("read"))]))
+        let span = r.start("measured")
+        let boundaries: Vec<f64> = [1.0, 10.0]
+        let duration = histogram("duration", HistogramOptions { description: .Some("Call duration"), unit: .Some("ms"), boundaries: .Some(boundaries) })
+        r.measure(duration, 5.0, pi.obj([("tags", pi.strings(["original"]))]), span)
+        r.finish(span)
+        let snapshots = r.get_metrics()
+        assert snapshots.len() == 3
+        assert pi.text(snapshots[0], "kind") == "counter" && pi.text(snapshots[0], "name") == "hits"
+        assert pi.text(snapshots[0], "description") == "Encoded bytes" && pi.text(snapshots[0], "unit") == "By"
+        assert pi.real(snapshots[0], "value") == 2.0
+        assert pi.schema.equal(pi.field(snapshots[0], "attributes"), attrs)
+        assert snapshots[0].get("context")?.is_null()
+        assert pi.text(snapshots[2], "kind") == "histogram"
+        assert pi.items(pi.field(snapshots[2], "boundaries")).len() == 2
+        assert pi.schema.equal(pi.field(snapshots[2], "context"), span.inject())
+        assert !pi.has(snapshots[0], "intervalMs")
+        let rows = r.find_metrics(MetricQuery {
+            name: "hits", attributes: pi.obj([("method", .Str("read")), ("valid", .Bool(true))]),
+            start_min: .Some(20_000.0), start_max: .Some(20_000.0),
+        })
+        assert rows.len() == 2
+        assert pi.count(rows[0], "count") == 1 && pi.real(rows[0], "sum") == 2.0 && pi.real(rows[0], "min") == 2.0
+        assert pi.real(rows[1], "max") == 3.0 && pi.text(rows[0], "unit") == "By" && pi.count(rows[0], "intervalMs") == 20_000
+        assert r.find_metrics(MetricQuery { name: "hits", attributes: pi.obj([("valid", pi.number(1))]) }).is_empty()
+        assert r.find_metrics(MetricQuery { name: "hits", start_min: .Some(30_000.0) }).is_empty()
+        assert r.find_metrics(MetricQuery { name: "missing" }).is_empty()
+        let d = r.find_metrics(MetricQuery { name: "duration" })
+        assert d.len() == 1 && pi.text(d[0], "unit") == "ms" && pi.real(d[0], "sum") == 5.0
+        // A recorder with no scope discards measurements and spans.
+        let noop = Recorder {}
+        noop.measure(hits, 10.0)
+        assert noop.get_metrics().is_empty()
+        assert noop.start("x") is .Inert && noop.inject(.Inert).is_null()
+        assert extract(pi.obj([("unknown", .Str("format"))])) is .Root
+        assert noop_extract(.Null) is .Inert && noop_context() is .Inert && noop_inject(.Inert).is_null()
+        let answer = noop.record("work", .Root, .Null, |mut sink: Recorder, ctx: Context| -> Result<u64, pi.core.Error> {
+            sink.set(ctx, pi.obj([]))
+            .Ok(42)
+        })?
+        assert answer == 42 && noop.spans.is_empty()
+    }
+}
+
+test "initial and late links ignore roots, inert targets and settled sources" {
+    provide { std.sys.Clock.Fixed } {
+        let r = Recorder { scope: "scope" }
+        let target = r.start("target")
+        r.finish(target)
+        let root = r.start("root", .Null, .Root, [
+            SpanLink { context: target.clone(), attributes: pi.obj([("reason", pi.strings(["initial"]))]) },
+            SpanLink { context: .Root },
+            SpanLink { context: .Inert },
+        ])
+        r.link(root, target, pi.obj([("reason", .Str("late"))]))
+        r.link(root, .Root)
+        r.link(root, .Inert)
+        let remote = extract(pi.obj([
+            ("pi-memory-scope", .Str("external-recorder")), ("pi-memory-span", .Str("external-span")),
+            ("pi-memory-trace", .Str("external-trace")),
+        ]))
+        r.link(root, remote)
+        r.finish(root)
+        r.link(root, target)
+        let spans = r.get_spans()
+        let links = pi.items(pi.field(spans[1], "links"))
+        assert links.len() == 3
+        assert pi.schema.equal(pi.field(links[0], "context"), target.inject())
+        assert pi.schema.equal(pi.field(links[0], "attributes"), pi.obj([("reason", pi.strings(["initial"]))]))
+        assert pi.schema.equal(pi.field(links[1], "attributes"), pi.obj([("reason", .Str("late"))]))
+        assert pi.text(pi.field(links[2], "context"), "pi-memory-scope") == "external-recorder"
+        let remote_child = r.start("remote", .Null, remote)
+        r.finish(remote_child)
+        let remote_row = r.get_spans()[2]
+        assert remote_row.get("parentId")?.is_null()
+        assert pi.text(pi.field(remote_row, "parentContext"), "pi-memory-span") == "external-span"
+        assert pi.text(pi.field(remote_row, "context"), "pi-memory-trace") == "external-trace"
+    }
+}
+
+test "schema parent rules, attribute validation and typed metric metadata" {
+    provide { std.sys.Clock.Fixed } {
+        let def = std.json.Value.parse(r#"{
+            "version":1,
+            "spans":{
+                "root":{"parents":{"kind":"any"},"startAttributes":{},"endAttributes":{},"events":{}},
+                "child":{"parents":{"kind":"spans","spans":["root"]},"startAttributes":{"kind":{"type":"string","required":true,"values":["read","write"]}},"endAttributes":{"ok":{"type":"boolean","required":true}},"events":{"used":{"attributes":{"flags":{"type":"string[]","elementValues":["a","b"]}}}}},
+                "external":{"parents":{"kind":"root_or_external"},"startAttributes":{},"endAttributes":{},"events":{}}
+            },
+            "metrics":{
+                "time":{"kind":"histogram","description":"Time","unit":"ms","boundaries":[1,10],"attributes":{"tool":{"type":"string","required":true,"cardinality":"low"}}},
+                "count":{"kind":"counter","description":"Count","attributes":{}}
+            }
+        }"#)?
+        let schema = bind([def.clone()])?
+        assert (try bind([def.clone(), def.clone()])).is_err()
+        let bad = std.json.Value.parse(r#"{"version":1,"spans":{},"metrics":{"bad":{"kind":"counter","description":"Bad","attributes":{"tool":{"type":"string","required":true,"cardinality":"high"}}}}}"#)?
+        assert (try bind([bad])).is_err()
+        let r = Recorder { scope: "scope" }
+        assert (try schema.start(mut r, "missing", pi.obj([]))).is_err()
+        let root = schema.start(mut r, "root", pi.obj([]))?
+        let child = schema.start(mut r, "child", pi.obj([("kind", .Str("read")), ("ignored", .Null)]), root)?
+        assert (try schema.start(mut r, "child", pi.obj([("kind", .Str("read"))]), .Root)).is_err()
+        assert (try schema.start(mut r, "child", pi.obj([("kind", .Str("read"))]), child)).is_err()
+        assert (try schema.start(mut r, "child", pi.obj([("kind", .Str("read"))]))).is_err()
+        schema.set(mut r, child, pi.obj([("ok", .Bool(true)), ("ignored", .Null)]))?
+        schema.set(mut r, child, pi.obj([("ignored", .Null)]))?
+        assert (try schema.set(mut r, child, pi.obj([("unknown", .Bool(true))]))).is_err()
+        schema.event(mut r, child, "used", pi.obj([("flags", pi.strings(["a"])), ("ignored", .Null)]))?
+        assert (try schema.event(mut r, child, "used", pi.obj([("flags", pi.strings(["c"]))]))).is_err()
+        assert (try schema.event(mut r, child, "missing", pi.obj([]))).is_err()
+        // root_or_external accepts root and outside-schema spans, rejects spans from this schema.
+        let outside = r.start("outside")
+        let external = schema.start(mut r, "external", pi.obj([]), outside)?
+        r.finish(external)
+        assert (try schema.start(mut r, "external", pi.obj([]), root)).is_err()
+        let remote = extract(pi.obj([
+            ("pi-memory-scope", .Str("external")), ("pi-memory-span", .Str("1")), ("pi-memory-trace", .Str("external:1")),
+        ]))
+        let ext_remote = schema.start(mut r, "external", pi.obj([]), remote)?
+        r.finish(ext_remote)
+        r.finish(outside)
+        let attrs = pi.obj([("tool", .Str("read"))])
+        let instrument = schema.histogram("time")?
+        assert instrument.kind == .Histogram && instrument.description_set && instrument.unit_set
+        assert instrument.boundaries.len() == 2 && instrument.boundaries_set
+        assert (try schema.counter("time")).is_err()
+        schema.measure(mut r, "time", 5.5, pi.extend(attrs.clone(), [("ignored", .Null)]), root)?
+        assert (try schema.measure(mut r, "time", 5.5, pi.obj([]), root)).is_err()
+        assert (try schema.measure(mut r, "count", -1.0, pi.obj([]))).is_err()
+        schema.measure(mut r, "count", 2.0, pi.obj([]), root)?
+        r.finish(child)
+        r.finish(root)
+        let snapshots = r.get_metrics()
+        assert snapshots.len() == 2
+        assert pi.text(snapshots[0], "description") == "Time" && pi.text(snapshots[0], "unit") == "ms"
+        assert pi.items(pi.field(snapshots[0], "boundaries")).len() == 2
+        assert pi.schema.equal(pi.field(snapshots[0], "context"), root.inject())
+        assert snapshots[1].get("context")?.is_null()
+        assert !pi.has(snapshots[1], "boundaries") && pi.text(snapshots[1], "description") == "Count"
+        assert r.find_metrics(MetricQuery { name: "time", attributes: attrs.clone(), start_max: .Some(0.0) }).len() == 1
+        let row = r.find_metrics(MetricQuery { name: "time", attributes: attrs })[0]
+        assert pi.real(row, "sum") == 5.5 && pi.text(row, "unit") == "ms"
+    }
+}
+
+test "trace queries, pagination, wire export and detached stored snapshots" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.set_step(std.time.Duration { ns: 0 })
+        let r = Recorder { scope: "scope" }
+        for index in 0..13 {
+            let root = r.start("request", pi.obj([("x", pi.number(1)), ("index", pi.number(index))]))
+            let child = r.start("tool", pi.obj([("y", pi.number(2))]), root)
+            r.finish(child, .Error)
+            r.finish(root)
+        }
+        assert r.find_traces(Query { name: .Some("tool") })?.traces.len() == 1
+        assert r.find_traces(Query { errors: true, attributes: pi.obj([("y", pi.number(2))]), limit: 3 })?.traces.len() == 3
+        let q = Query { errors: true, attributes: pi.obj([("y", pi.number(2))]), limit: 3 }
+        let seen = Set.new<str>()
+        loop {
+            let page = r.find_traces(q)?
+            assert pi.count(page.wire(), "traces") >= 0
+            for trace in page.traces {
+                assert !seen.contains(trace.id)
+                seen.insert(trace.id.clone())
+                assert trace.spans.len() == 2
+            }
+            if page.cursor.is_empty() { break }
+            q.cursor = .Some(page.cursor.clone())
+        }
+        assert seen.len() == 13
+        assert (try r.find_traces(Query { cursor: .Some("invalid") })).is_err()
+        assert (try r.find_traces(Query { limit: 0 })).is_err()
+        let .Some(trace) = r.get_trace("scope:1") else { assert false; return }
+        let wire = trace.wire()
+        let stored = StoredSpan.read(pi.items(pi.field(wire, "spans"))[0])?
+        assert stored.id == "scope:1" && stored.name == "request"
+        assert pi.schema.equal(stored.wire(), pi.items(pi.field(wire, "spans"))[0])
+        let page_wire = (r.find_traces(Query { limit: 1 })?).wire()
+        assert pi.items(pi.field(page_wire, "traces")).len() == 1
+        assert pi.text(page_wire, "cursor") == "[0,\"scope:1\"]"
+        let one = r.find_traces(Query { limit: 100 })?.wire()
+        assert !pi.has(one, "cursor")
+        let child_wire = pi.items(pi.field(wire, "spans"))[1]
+        assert pi.text(child_wire, "parentId") == "scope:1"
+        assert pi.text(child_wire, "traceId") == "scope:1"
+        assert pi.items(pi.field(child_wire, "events")).len() == 0
+        // Returned traces are detached.
+        let span_row = pi.items(pi.field(wire, "spans"))[0]
+        let changed = pi.extend(span_row.clone(), [("name", .Str("changed"))])
+        assert !pi.schema.equal(changed, span_row)
+    }
+}
+
+test "renderer matches stored trace rendering, deduplication, ordering and escaping" {
+    let root = StoredSpan {
+        id: "root", trace_id: "trace", name: "root", started_ms: 1000.0, ended_ms: 1020.0,
+        attributes: pi.obj([
+            ("request", .Str("a b")), ("attempt", pi.number(2)), ("cached", .Bool(false)),
+            ("tags", pi.strings(["a", "b"])), ("sizes", pi.array([pi.number(1), pi.number(2)])),
+        ]),
+        events: [
+            StoredEvent { name: "checkpoint", time_ms: 2.0, attributes: pi.obj([("phase", .Str("tools"))]) },
+            StoredEvent { name: "tick", time_ms: 3.5, attributes: pi.obj([]) },
+        ],
+        links: [
+            StoredLink { trace_id: "remote-trace", span_id: "remote", attributes: pi.obj([("reason", .Str("steer"))]) },
+            StoredLink { trace_id: "other-trace", span_id: "other", attributes: pi.obj([]) },
+        ],
+    }
+    let first = StoredSpan {
+        id: "first", trace_id: "trace", parent_id: .Some("root"), name: "first", started_ms: 1005.0, ended_ms: 1009.5,
+        attributes: pi.obj([]), status: .Failure { name: "Error", message: "failed call" },
+    }
+    let nested = StoredSpan {
+        id: "nested", trace_id: "trace", parent_id: .Some("first"), name: "nested", started_ms: 1006.0,
+        ended_ms: 1007.0, attributes: pi.obj([]),
+    }
+    let second = StoredSpan {
+        id: "second", trace_id: "trace", parent_id: .Some("root"), name: "second", started_ms: 1010.0,
+        ended_ms: 1012.0, attributes: pi.obj([]), status: .Error,
+    }
+    assert render_stored_trace([second.clone(), nested.clone(), first.clone(), root.clone()]) == std.text.join([
+        "root request=\"a b\" attempt=2 cached=false tags=[\"a\",\"b\"] sizes=[1,2] (20ms)",
+        "  · checkpoint phase=\"tools\" (+2ms)",
+        "  · tick (+3.5ms)",
+        "  → link trace remote-trace span remote reason=\"steer\"",
+        "  → link trace other-trace span other",
+        "  first (4.5ms) error Error: failed call",
+        "    nested (1ms)",
+        "  second (2ms) error",
+    ], "\n")
+    assert render_stored_trace([]) == ""
+    assert render_stored_trace([
+        StoredSpan { id: "later", trace_id: "t", parent_id: .Some("external"), name: "later", started_ms: 20.0, ended_ms: 30.0, attributes: pi.obj([]) },
+        StoredSpan { id: "child", trace_id: "t", parent_id: .Some("later"), name: "child", started_ms: 25.0, ended_ms: 30.0, attributes: pi.obj([]) },
+        StoredSpan { id: "earlier", trace_id: "t", name: "earlier", started_ms: 10.0, ended_ms: 15.0, attributes: pi.obj([]), links: [StoredLink { trace_id: "trace", span_id: "later", attributes: pi.obj([]) }] },
+    ]) == std.text.join([
+        "earlier (5ms)", "  → link trace trace span later", "later (10ms)", "  child (5ms)",
+    ], "\n")
+    // Equal start times keep input order; duplicate IDs keep the last value.
+    let z = StoredSpan { id: "z", trace_id: "t", parent_id: .Some("root"), name: "z", started_ms: 0.0, ended_ms: 10.0, attributes: pi.obj([]) }
+    let a = StoredSpan { id: "a", trace_id: "t", parent_id: .Some("root"), name: "a", started_ms: 0.0, ended_ms: 10.0, attributes: pi.obj([]) }
+    let other = StoredSpan { id: "other", trace_id: "t", name: "other", started_ms: 0.0, ended_ms: 10.0, attributes: pi.obj([]) }
+    let base = StoredSpan { id: "root", trace_id: "t", name: "root", started_ms: 0.0, ended_ms: 10.0, attributes: pi.obj([]) }
+    assert render_stored_trace([base.clone(), z.clone(), a.clone(), other.clone()]) == "root (10ms)\n  z (10ms)\n  a (10ms)\nother (10ms)"
+    let replaced = StoredSpan { id: "root", trace_id: "t", name: "replaced", started_ms: 0.0, ended_ms: 10.0, attributes: pi.obj([]) }
+    assert render_stored_trace([base.clone(), z.clone(), replaced]) == "replaced (10ms)\n  z (10ms)"
+    assert render_stored_trace([StoredSpan {
+        id: "root", trace_id: "t", name: "root", started_ms: 1_793_789_452_816.123, ended_ms: 1_793_789_452_816.431,
+        attributes: pi.obj([("text", .Str("line one\n\"line two\""))]),
+        events: [StoredEvent { name: "half", time_ms: 0.15400000002, attributes: pi.obj([]) }],
+    }]) == "root text=\"line one\\n\\\"line two\\\"\" (0.308ms)\n  · half (+0.154ms)"
+    let hostile = "\x1b]0;PWNED\x07\x1b[2J"
+    let rendered = render_stored_trace([StoredSpan {
+        id: "root", trace_id: "t", name: "name$hostile", started_ms: 0.0, ended_ms: 10.0,
+        attributes: pi.obj([("key$hostile", .Str(hostile.clone()))]),
+        events: [StoredEvent { name: "event$hostile", time_ms: 1.0, attributes: pi.obj([]) }],
+        links: [StoredLink { trace_id: hostile.clone(), span_id: "span\u{9b}$hostile", attributes: pi.obj([]) }],
+        status: .Failure { name: "error$hostile", message: "message\x7f$hostile" },
+    }])
+    assert rendered.contains("name\\u001b]0;PWNED\\u0007\\u001b[2J")
+    assert rendered.contains("→ link trace \\u001b]0;PWNED")
+    assert rendered.contains("span\\u009b")
+    assert rendered.contains("message\\u007f")
+    assert rendered.contains("key\\u001b]0;PWNED\\u0007\\u001b[2J=\"\\u001b]0;PWNED\\u0007\\u001b[2J\"")
+    for line in rendered.split("\n") { assert !line.contains("\x1b") && !line.contains("\x07") }
+    // Deep trees are rendered iteratively.
+    let deep = Vec.new<StoredSpan>()
+    for index in 0..2000 {
+        deep.push(StoredSpan {
+            id: "${index}", trace_id: "t", parent_id: if index == 0 { .None } else { .Some("${index - 1}") },
+            name: "${index}", started_ms: 0.0, ended_ms: 10.0, attributes: pi.obj([]),
+        })
+    }
+    let deep_text = render_stored_trace(deep)
+    assert deep_text.split("\n").len() == 2000
+    assert deep_text.ends_with("${std.text.repeat("  ", 1999)}1999 (10ms)")
+    assert render_wire_trace([root.wire(), first.wire()])? == "root request=\"a b\" attempt=2 cached=false tags=[\"a\",\"b\"] sizes=[1,2] (20ms)\n  · checkpoint phase=\"tools\" (+2ms)\n  · tick (+3.5ms)\n  → link trace remote-trace span remote reason=\"steer\"\n  → link trace other-trace span other\n  first (4.5ms) error Error: failed call"
+}
+
+test "record settles failures, preserves explicit status and propagates values" {
+    provide { std.sys.Clock.Fixed } {
+        let r = Recorder { scope: "scope" }
+        let result = try r.record("fail", .Root, .Null, |mut sink: Recorder, ctx: Context| -> Result<u64, pi.core.Error> {
+            sink.set(ctx, pi.obj([("seen", .Bool(true))]))
+            .Err(pi.core.Error { message: "failed" })
+        })
+        assert result.is_err()
+        let spans = r.get_spans()
+        assert spans[0].get("status")?.get("status")?.as_str() == .Some("error")
+        assert pi.text(pi.field(pi.field(spans[0], "status"), "error"), "name") == "Error"
+        assert pi.text(pi.field(pi.field(spans[0], "status"), "error"), "message") == "failed"
+        assert pi.count(spans[0], "endSequence") == 1
+        let explicit = try r.record("explicit", .Root, .Null, |mut sink: Recorder, ctx: Context| -> Result<u64, pi.core.Error> {
+            sink.status(ctx, .Ok)
+            .Err(pi.core.Error { message: "ignored" })
+        })
+        assert explicit.is_err()
+        assert r.get_spans()[1].get("status")?.get("status")?.as_str() == .Some("ok")
+        let value = r.record("ok", .Root, .Null, |mut sink: Recorder, ctx: Context| -> Result<u64, pi.core.Error> {
+            sink.set(ctx, pi.obj([("value", pi.number(7))]))
+            .Ok(42)
+        })?
+        assert value == 42
+        assert r.get_spans()[2].get("status")?.get("status")?.as_str() == .Some("ok")
+        let answer = r.record("inert", .Inert, .Null, |mut _sink: Recorder, _ctx: Context| -> Result<u64, pi.core.Error> {
+            .Ok(7)
+        })?
+        assert answer == 7 && r.get_spans().len() == 3
+    }
+}
+
+
+test "null attributes are ignored and histogram exemplars preserve span carriers" {
+    provide { std.sys.Clock.Fixed } {
+        let r = Recorder { scope: "scope" }
+        let root = r.start("root", pi.obj([
+            ("keep", .Str("yes")), ("ignored", .Null), ("tags", pi.strings(["a"])),
+        ]))
+        r.set(root, pi.obj([("keep", .Null), ("added", .Null), ("count", pi.number(1))]))
+        r.event(root, "event", pi.obj([("value", pi.number(2)), ("ignored", .Null)]))
+        r.link(root, root, pi.obj([("reason", .Str("self")), ("ignored", .Null)]))
+        r.finish(root)
+        let row = r.get_spans()[0]
+        assert pi.schema.equal(pi.field(row, "attributes"), pi.obj([
+            ("keep", .Str("yes")), ("tags", pi.strings(["a"])), ("count", pi.number(1)),
+        ]))
+        assert pi.schema.equal(pi.field(pi.items(pi.field(row, "events"))[0], "attributes"), pi.obj([("value", pi.number(2))]))
+        assert pi.schema.equal(pi.field(pi.items(pi.field(row, "links"))[0], "attributes"), pi.obj([("reason", .Str("self"))]))
+        let bounds: Vec<f64> = [1.0, 10.0]
+        let h = histogram("h", HistogramOptions { unit: .Some("ms"), boundaries: .Some(bounds) })
+        r.measure(h, 1.0, pi.obj([("ignored", .Null), ("ok", .Bool(true))]), root)
+        assert pi.schema.equal(pi.field(r.get_metrics()[0], "attributes"), pi.obj([("ok", .Bool(true))]))
+        let c = counter("c")
+        r.measure(c, 1.0, pi.obj([]), root)
+        assert r.get_metrics()[1].get("context")?.is_null()
+        let remote = extract(pi.obj([
+            ("pi-memory-scope", .Str("external")), ("pi-memory-span", .Str("7")),
+            ("pi-memory-trace", .Str("external:7")),
+        ]))
+        r.measure(h, 2.0, pi.obj([]), remote)
+        assert pi.schema.equal(pi.field(r.get_metrics()[2], "context"), remote.inject())
+        r.measure(h, 3.0, pi.obj([]), .Root)
+        r.measure(h, 4.0, pi.obj([]), .Inert)
+        assert r.get_metrics()[3].get("context")?.is_null()
+        assert r.get_metrics()[4].get("context")?.is_null()
+        let noop = Recorder {}
+        noop.measure(h, 9.0, pi.obj([]), root)
+        assert noop.get_metrics().is_empty()
+        let foreign = Recorder { scope: "foreign" }
+        let foreign_span = foreign.start("foreign")
+        foreign.finish(foreign_span)
+        r.measure(h, 5.0, pi.obj([]), foreign_span)
+        assert pi.schema.equal(pi.field(r.get_metrics()[5], "context"), foreign_span.inject())
+    }
+}
+
+test "disabled recorders and noop propagation ignore every input" {
+    provide { std.sys.Clock.Fixed } {
+        let carrier = pi.obj([
+            ("pi-memory-scope", .Str("external")), ("pi-memory-span", .Str("1")),
+            ("pi-memory-trace", .Str("external:1")),
+        ])
+        assert noop_context() is .Inert
+        assert noop_inject(.Root).is_null() && noop_inject(.Extracted(Carrier { scope: "s", span: "1", trace: "s:1" })).is_null()
+        assert noop_extract(carrier) is .Inert
+        assert extract(carrier) is .Extracted { .. }
+        assert extract(pi.obj([("pi-memory-scope", .Str("s"))])) is .Root
+        assert extract(pi.obj([
+            ("pi-memory-scope", .Str("s")), ("pi-memory-span", .Str("1")),
+            ("pi-memory-trace", .Str("s:1")), ("extra", .Bool(true)),
+        ])) is .Extracted { .. }
+        let noop = Recorder {}
+        let remote = noop.extract(carrier)
+        assert remote is .Inert
+        assert noop.inject(.Live { index: 0, carrier: Carrier { scope: "s", span: "1", trace: "s:1" } }).is_null()
+        assert noop.inject(remote).is_null()
+        let root = noop.start("ignored")
+        assert root is .Inert
+        noop.set(root, pi.obj([("x", pi.number(1))]))
+        noop.event(root, "ignored")
+        noop.link(root, root)
+        noop.status(root, .Error)
+        noop.finish(root)
+        assert noop.get_spans().is_empty() && noop.get_metrics().is_empty()
+        assert noop.get_trace("s:1").is_none()
+        assert noop.find_traces(Query { limit: 0 })?.traces.is_empty()
+        assert noop.find_metrics(MetricQuery { name: "x" }).is_empty()
+        let value = noop.record("work", .Inert, .Null, |mut sink: Recorder, ctx: Context| -> Result<u64, pi.core.Error> {
+            sink.set(ctx, pi.obj([("x", pi.number(1))]))
+            .Ok(42)
+        })?
+        assert value == 42
+        let failed = try noop.record("fail", remote, .Null, |mut _sink: Recorder, _ctx: Context| -> Result<u64, pi.core.Error> {
+            .Err(pi.core.Error { message: "noop" })
+        })
+        assert failed.is_err()
+        assert noop.get_spans().is_empty()
+        let def = std.json.Value.parse(r#"{"version":1,"spans":{"child":{"parents":{"kind":"spans","spans":["root"]},"startAttributes":{},"endAttributes":{},"events":{}}},"metrics":{"count":{"kind":"counter","description":"Count","attributes":{}}}}"#)?
+        let schema = bind([def])?
+        let inert_parent = schema.start(mut noop, "child", pi.obj([]), .Inert)?
+        assert inert_parent is .Inert
+        let inert_root = schema.start(mut noop, "child", pi.obj([]), .Root)?
+        assert inert_root is .Inert
+        schema.measure(mut noop, "count", -1.0, pi.obj([]))?
+        let active = Recorder { scope: "active" }
+        let settled = active.start("root")
+        active.finish(settled)
+        let settled_child = schema.start(mut active, "child", pi.obj([]), settled)?
+        assert settled_child is .Inert
+    }
+}
+
+test "JSON number and string formatting match JSON.stringify for rendering" {
+    assert json_number_text(1.0e16) == "10000000000000000"
+    assert json_number_text(1.0e21) == "1e+21"
+    assert json_number_text(1.0e-7) == "1e-7"
+    assert json_number_text(1.0e-6) == "0.000001"
+    assert json_number_text(1.2345678901234567e20) == "123456789012345670000"
+    assert json_number_text(-0.0) == "0"
+    assert json_number_text(0.1 + 0.2) == "0.30000000000000004"
+    assert json_number_text(1.7976931348623157e308) == "1.7976931348623157e+308"
+    assert json_number_text(5.0e-324) == "5e-324"
+    assert json_number_text(9007199254740991.0) == "9007199254740991"
+    assert json_number_text(1.0e-5) == "0.00001"
+    assert json_number_text(1.0e20) == "100000000000000000000"
+    assert json_number_text(0.0001234) == "0.0001234"
+    assert json_number_text(1.234e-6) == "0.000001234"
+    assert json_number_text(0.0 / 0.0) == "null"
+    assert json_number_text(1.0 / 0.0) == "null"
+    assert json_string("a\"b\\c\n\t\r\x08\x0c\x1b") == "\"a\\\"b\\\\c\\n\\t\\r\\b\\f\\u001b\""
+    let span = StoredSpan {
+        id: "root", trace_id: "t", name: "root", started_ms: 0.0, ended_ms: 10.0,
+        attributes: pi.obj([
+            ("big", pi.decimal(1.0e16)), ("huge", pi.decimal(1.0e21)),
+            ("small", pi.decimal(1.0e-7)), ("micro", pi.decimal(1.0e-6)),
+            ("neg", pi.decimal(-0.0)), ("rounded", pi.decimal(0.1 + 0.2)),
+        ]),
+        events: [StoredEvent { name: "small", time_ms: 1.234e-6, attributes: pi.obj([("value", pi.decimal(1.0e-5))]) }],
+    }
+    assert render_stored_trace([span]) == "root big=10000000000000000 huge=1e+21 small=1e-7 micro=0.000001 neg=0 rounded=0.30000000000000004 (10ms)\n  · small value=0.00001 (+0ms)"
+}
+
+test "trace cursor uses JSON.stringify formatting and explicit shared clock anchors" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.set_step(std.time.Duration { ns: 0 })
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_250_000 })
+        let origin = Recorder { scope: "origin" }
+        let first = origin.start("first")
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 250_000 })
+        let second = origin.start("second")
+        origin.finish(second)
+        origin.finish(first)
+        let page = origin.find_traces(Query { limit: 1 })?
+        assert page.traces.len() == 1 && page.traces[0].id == "origin:2"
+        assert page.cursor == "[1000.25,\"origin:2\"]"
+        let worker = Recorder { scope: "worker", clock: origin.clock }
+        let child = worker.start("child")
+        worker.finish(child)
+        let .Some(trace) = worker.get_trace("worker:1") else { assert false; return }
+        assert pi.real(trace.spans[0].wire(), "startedMs") == 1000.25
+    }
+}

@@ -2,19 +2,161 @@
 namespace pi.telemetry
 
 pub struct Query {
-    name: str = "",
+    name: Option<str> = .None,
     attributes: std.json.Value = .Null,
     errors: bool = false,
-    start_min: f64 = 0.0,
-    start_max: f64 = 1.0e20,
+    start_min: Option<f64> = .None,
+    start_max: Option<f64> = .None,
     limit: u64 = 20,
-    cursor: str = "",
+    cursor: Option<str> = .None,
+}
+
+pub struct MetricQuery {
+    name: str,
+    attributes: std.json.Value = .Null,
+    start_min: Option<f64> = .None,
+    start_max: Option<f64> = .None,
 }
 
 pub struct Trace { id: str, spans: Vec<Span> = [] }
 pub struct Page { traces: Vec<Trace> = [], cursor: str = "" }
 
+pub struct StoredEvent { name: str, time_ms: f64, attributes: std.json.Value }
+pub struct StoredLink { trace_id: str, span_id: str, attributes: std.json.Value }
+pub struct StoredSpan {
+    id: str,
+    trace_id: str,
+    parent_id: Option<str> = .None,
+    name: str,
+    started_ms: f64,
+    ended_ms: f64,
+    attributes: std.json.Value,
+    events: Vec<StoredEvent> = [],
+    links: Vec<StoredLink> = [],
+    status: Status = .Ok,
+}
+
 priv fn millis(us: u64) -> f64 { us.to_f64() / 1000.0 }
+
+pub fn status_copy(s: Status) -> Status {
+    match s {
+        .Ok => .Ok
+        .Error => .Error
+        .Failure { name, message } => .Failure { name: name.clone(), message: message.clone() }
+    }
+}
+
+pub fn Status.wire(s: Status) -> std.json.Value {
+    match s {
+        .Ok => pi.obj([("status", .Str("ok"))])
+        .Error => pi.obj([("status", .Str("error"))])
+        .Failure { name, message } => pi.obj([
+            ("status", .Str("error")), ("error", pi.obj([("name", .Str(name.clone())), ("message", .Str(message.clone()))])),
+        ])
+    }
+}
+
+pub fn Status.read(v: std.json.Value) -> Status fails { pi.core.Error } {
+    match pi.text(v, "status") {
+        "ok" => .Ok
+        "error" => {
+            let error = pi.field(v, "error")
+            if error.is_object() {
+                .Failure { name: pi.text(error, "name"), message: pi.text(error, "message") }
+            } else { .Error }
+        }
+        _ => fail pi.core.Error { message: "Invalid stored status" }
+    }
+}
+
+pub fn Span.stored(s: Span) -> StoredSpan {
+    let events = Vec.new<StoredEvent>()
+    for e in s.events {
+        events.push(StoredEvent { name: e.name.clone(), time_ms: millis(e.elapsed_us), attributes: e.attributes.clone() })
+    }
+    let links = Vec.new<StoredLink>()
+    for link in s.links {
+        links.push(StoredLink {
+            trace_id: link.carrier.trace.clone(), span_id: link.carrier.id(), attributes: link.attributes.clone(),
+        })
+    }
+    let parent_id: Option<str> = match s.parent { .Some(c) => .Some(c.id()), .None => .None }
+    StoredSpan {
+        id: s.carrier.id(), trace_id: s.carrier.trace.clone(), parent_id, name: s.name.clone(),
+        started_ms: millis(s.start_us), ended_ms: millis(s.start_us + s.duration_us),
+        attributes: s.attributes.clone(), events, links, status: status_copy(s.status),
+    }
+}
+
+pub fn Span.wire(s: Span) -> std.json.Value { s.stored().wire() }
+
+pub fn StoredSpan.wire(s: StoredSpan) -> std.json.Value {
+    let events = Vec.new<std.json.Value>()
+    for e in s.events {
+        events.push(pi.obj([
+            ("name", .Str(e.name.clone())), ("timeMs", json_number(e.time_ms)), ("attributes", e.attributes.clone()),
+        ]))
+    }
+    let links = Vec.new<std.json.Value>()
+    for link in s.links {
+        links.push(pi.obj([
+            ("traceId", .Str(link.trace_id.clone())), ("spanId", .Str(link.span_id.clone())),
+            ("attributes", link.attributes.clone()),
+        ]))
+    }
+    let row = pi.obj([("id", .Str(s.id.clone())), ("traceId", .Str(s.trace_id.clone()))])
+    if s.parent_id is .Some(parent) { row = pi.extend(move row, [("parentId", .Str(parent.clone()))]) }
+    pi.extend(move row, [
+        ("name", .Str(s.name.clone())), ("startedMs", json_number(s.started_ms)),
+        ("endedMs", json_number(s.ended_ms)), ("attributes", s.attributes.clone()),
+        ("events", pi.array(move events)), ("links", pi.array(move links)), ("status", s.status.wire()),
+    ])
+}
+
+pub fn StoredSpan.read(v: std.json.Value) -> StoredSpan fails { pi.core.Error } {
+    let .Some(id) = pi.field(v, "id").as_str() else { fail pi.core.Error { message: "Missing stored span id" } }
+    let .Some(trace_id) = pi.field(v, "traceId").as_str() else { fail pi.core.Error { message: "Missing stored trace id" } }
+    let .Some(name) = pi.field(v, "name").as_str() else { fail pi.core.Error { message: "Missing stored span name" } }
+    let events = Vec.new<StoredEvent>()
+    for e in pi.items(pi.field(v, "events")) {
+        let .Some(event_name) = pi.field(e, "name").as_str() else {
+            fail pi.core.Error { message: "Missing stored event name" }
+        }
+        events.push(StoredEvent {
+            name: event_name, time_ms: pi.real(e, "timeMs"), attributes: pi.field(e, "attributes"),
+        })
+    }
+    let links = Vec.new<StoredLink>()
+    for link in pi.items(pi.field(v, "links")) {
+        let .Some(trace) = pi.field(link, "traceId").as_str() else {
+            fail pi.core.Error { message: "Missing stored link trace" }
+        }
+        let .Some(span) = pi.field(link, "spanId").as_str() else {
+            fail pi.core.Error { message: "Missing stored link span" }
+        }
+        links.push(StoredLink { trace_id: trace, span_id: span, attributes: pi.field(link, "attributes") })
+    }
+    StoredSpan {
+        id, trace_id, parent_id: pi.field(v, "parentId").as_str(), name,
+        started_ms: pi.real(v, "startedMs"), ended_ms: pi.real(v, "endedMs"),
+        attributes: ordered_object(pi.field(v, "attributes")), events, links,
+        status: Status.read(pi.field(v, "status"))?,
+    }
+}
+
+pub fn Trace.wire(t: Trace) -> std.json.Value {
+    let records = Vec.new<std.json.Value>()
+    for span in t.spans { records.push(span.wire()) }
+    pi.obj([("traceId", .Str(t.id.clone())), ("spans", pi.array(move records))])
+}
+
+pub fn Page.wire(p: Page) -> std.json.Value {
+    let records = Vec.new<std.json.Value>()
+    for trace in p.traces { records.push(trace.wire()) }
+    let row = pi.obj([("traces", pi.array(move records))])
+    if !p.cursor.is_empty() { row = pi.extend(move row, [("cursor", .Str(p.cursor.clone()))]) }
+    row
+}
 
 priv fn matches(attrs: std.json.Value, query: std.json.Value) -> bool {
     for key in pi.keys(query) {
@@ -24,17 +166,22 @@ priv fn matches(attrs: std.json.Value, query: std.json.Value) -> bool {
     true
 }
 
-pub fn Recorder.find_metrics(r: Recorder, q: Query) -> Vec<std.json.Value> {
+pub fn Recorder.find_metrics(r: Recorder, q: MetricQuery) -> Vec<std.json.Value> {
     let rows = Vec.new<std.json.Value>()
     for m in r.measurements {
-        if m.instrument.name != q.name || m.interval_ms.to_f64() < q.start_min || m.interval_ms.to_f64() > q.start_max { continue }
+        if m.instrument.name != q.name { continue }
+        if q.start_min is .Some(min) && m.interval_ms.to_f64() < min { continue }
+        if q.start_max is .Some(max) && m.interval_ms.to_f64() > max { continue }
         if !matches(m.attributes, q.attributes) { continue }
         let row = pi.obj([
-            ("kind", .Str(m.instrument.kind.name())), ("name", .Str(m.instrument.name.clone())),
-            ("intervalMs", pi.number(m.interval_ms)), ("attributes", m.attributes.clone()), ("count", pi.number(1)),
-            ("min", pi.decimal(m.value)), ("max", pi.decimal(m.value)), ("sum", pi.decimal(m.value)),
+            ("intervalMs", pi.number(m.interval_ms)), ("name", .Str(m.instrument.name.clone())),
+            ("kind", .Str(m.instrument.kind.name())),
         ])
-        if !m.instrument.unit.is_empty() { row = pi.extend(move row, [("unit", .Str(m.instrument.unit.clone()))]) }
+        if m.instrument.unit_set { row = pi.extend(move row, [("unit", .Str(m.instrument.unit.clone()))]) }
+        row = pi.extend(move row, [
+            ("attributes", m.attributes.clone()), ("count", pi.number(1)), ("sum", json_number(m.value)),
+            ("min", json_number(m.value)), ("max", json_number(m.value)),
+        ])
         rows.push(row)
     }
     rows
@@ -57,11 +204,13 @@ pub fn Recorder.get_trace(r: Recorder, id: str) -> Option<Trace> {
     .Some(trace)
 }
 
-priv fn selected(trace: Trace, q: Query, after_ms: f64, after_id: str) -> bool {
+priv fn selected(trace: Trace, q: Query, has_after: bool, after_ms: f64, after_id: str) -> bool {
     let first = trace.spans[0]
-    if !q.name.is_empty() && q.name != first.name { return false }
+    if q.name is .Some(expected) && expected != first.name { return false }
     let ts = millis(first.start_us)
-    if ts < q.start_min || ts > q.start_max || ts > after_ms || (ts == after_ms && trace.id <= after_id) { return false }
+    if q.start_min is .Some(min) && ts < min { return false }
+    if q.start_max is .Some(max) && ts > max { return false }
+    if has_after && (ts > after_ms || (ts == after_ms && trace.id <= after_id)) { return false }
     let error = !q.errors
     let attrs = pi.keys(q.attributes).is_empty()
     for s in trace.spans {
@@ -73,16 +222,19 @@ priv fn selected(trace: Trace, q: Query, after_ms: f64, after_id: str) -> bool {
 }
 
 pub fn Recorder.find_traces(r: Recorder, q: Query = Query {}) -> Page fails { pi.core.Error } {
+    if r.scope.is_empty() { return Page {} }
     if q.limit == 0 { fail pi.core.Error { message: "Trace limit must be positive" } }
-    let after_ms = q.start_max + 1.0
+    let has_after = false
+    let after_ms = 0.0
     let after_id = ""
-    if !q.cursor.is_empty() {
+    if q.cursor is .Some(cursor) {
         let bad = pi.core.Error { message: "Invalid trace cursor" }
-        let .Ok(pair) = try std.json.Value.parse(q.cursor) else { fail bad }
+        let .Ok(pair) = try std.json.Value.parse(cursor) else { fail bad }
         let values = pi.items(pair)
         if values.len() != 2 { fail bad }
         let .Some(ts) = values[0].as_f64() else { fail bad }
         let .Some(id) = values[1].as_str() else { fail bad }
+        has_after = true
         after_ms = ts
         after_id = id
     }
@@ -101,7 +253,7 @@ pub fn Recorder.find_traces(r: Recorder, q: Query = Query {}) -> Page fails { pi
     let page = Page {}
     for trace in move grouped {
         chronological(mut trace.spans)
-        if selected(trace, q, after_ms, after_id) { page.traces.push(trace) }
+        if selected(trace, q, has_after, after_ms, after_id) { page.traces.push(trace) }
     }
     page.traces.sort_by(|a: Trace, b: Trace| -> std.Ordering {
         if a.spans[0].start_us == b.spans[0].start_us { return a.id.cmp(b.id) }
@@ -110,41 +262,7 @@ pub fn Recorder.find_traces(r: Recorder, q: Query = Query {}) -> Page fails { pi
     if page.traces.len() > q.limit {
         page.traces.truncate(q.limit)
         let last = page.traces[q.limit - 1]
-        page.cursor = pi.array([pi.decimal(millis(last.spans[0].start_us)), .Str(last.id.clone())]).encode()
+        page.cursor = "[${json_number_text(millis(last.spans[0].start_us))},${json_string(last.id)}]"
     }
     page
-}
-
-pub fn Status.wire(s: Status) -> std.json.Value {
-    match s {
-        .Ok => pi.obj([("status", .Str("ok"))])
-        .Error => pi.obj([("status", .Str("error"))])
-        .Failure { name, message } => pi.obj([
-            ("status", .Str("error")), ("error", pi.obj([("name", .Str(name.clone())), ("message", .Str(message.clone()))])),
-        ])
-    }
-}
-
-pub fn Span.wire(s: Span) -> std.json.Value {
-    let events = Vec.new<std.json.Value>()
-    for e in s.events {
-        events.push(pi.obj([("name", .Str(e.name.clone())), ("timeMs", pi.decimal(millis(e.elapsed_us))), ("attributes", e.attributes.clone())]))
-    }
-    let links = Vec.new<std.json.Value>()
-    for link in s.links {
-        links.push(pi.obj([("traceId", .Str(link.carrier.trace.clone())), ("spanId", .Str(link.carrier.id())), ("attributes", link.attributes.clone())]))
-    }
-    let row = pi.obj([
-        ("id", .Str(s.carrier.id())), ("traceId", .Str(s.carrier.trace.clone())), ("name", .Str(s.name.clone())),
-        ("startedMs", pi.decimal(millis(s.start_us))), ("endedMs", pi.decimal(millis(s.start_us + s.duration_us))),
-        ("attributes", s.attributes.clone()), ("events", pi.array(move events)), ("links", pi.array(move links)), ("status", s.status.wire()),
-    ])
-    if s.parent is .Some(c) { return pi.extend(move row, [("parentId", .Str(c.id()))]) }
-    row
-}
-
-pub fn Trace.wire(t: Trace) -> std.json.Value {
-    let records = Vec.new<std.json.Value>()
-    for span in t.spans { records.push(span.wire()) }
-    pi.obj([("traceId", .Str(t.id.clone())), ("spans", pi.array(move records))])
 }

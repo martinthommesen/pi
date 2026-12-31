@@ -41,8 +41,8 @@ test "query inclusive bounds and page complete traces even when all starts tie" 
             r.finish(root)
         }
         // With a tied start, scope:10 sorts before its parent scope:9.
-        assert r.find_traces(Query { name: "tool" })?.traces.len() == 1
-        let q = Query { errors: true, attributes: pi.obj([("y", pi.number(2))]), start_max: 0.0, limit: 3 }
+        assert r.find_traces(Query { name: .Some("tool") })?.traces.len() == 1
+        let q = Query { errors: true, attributes: pi.obj([("y", pi.number(2))]), start_max: .Some(0.0), limit: 3 }
         let seen = Set.new<str>()
         loop {
             let page = r.find_traces(q)?
@@ -52,13 +52,13 @@ test "query inclusive bounds and page complete traces even when all starts tie" 
                 assert trace.spans.len() == 2
             }
             if page.cursor.is_empty() { break }
-            q.cursor = page.cursor
+            q.cursor = .Some(page.cursor.clone())
         }
         assert seen.len() == 13
         q.attributes = pi.obj([("x", pi.number(1)), ("y", pi.number(2))])
-        q.cursor = ""
+        q.cursor = .None
         assert r.find_traces(q)?.traces.is_empty()
-        assert (try r.find_traces(Query { cursor: "invalid" })).is_err()
+        assert (try r.find_traces(Query { cursor: .Some("invalid") })).is_err()
     }
 }
 
@@ -103,7 +103,7 @@ test "typed instruments preserve metadata, filter by attributes and reject schem
         r.finish(root)
         assert r.measurements[0].instrument.boundaries.len() == 2
         assert r.measurements[0].context == root.inject()
-        let rows = r.find_metrics(Query { name: "time", attributes: attrs, start_max: 0.0 })
+        let rows = r.find_metrics(MetricQuery { name: "time", attributes: attrs, start_max: .Some(0.0) })
         assert rows.len() == 1
         assert pi.real(rows[0], "sum") == 5.5
         assert pi.text(rows[0], "unit") == "ms"
