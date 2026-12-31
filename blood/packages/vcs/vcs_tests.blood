@@ -20,17 +20,44 @@ priv fn row_for_status(rows: [std.json.Value], path: str, status: str) -> std.js
     pi.obj([])
 }
 
+priv fn null_device() -> str {
+    if std.os.target() is .Windows { "NUL" } else { "/dev/null" }
+}
+
+// A fresh environment for each git child: no host Git variables, config, attributes, ignores or home files leak in.
+priv fn git_environment(dir: str) -> std.json.Value needs { std.sys.Env } {
+    let fields = Vec.new<(str, std.json.Value)>()
+    let vars = std.sys.Env.vars()
+    for pair in move vars {
+        let key = std.text.ascii_lower_str(pair.0)
+        if key.starts_with("git_") || key == "home" || key == "userprofile" || key == "xdg_config_home" { continue }
+        fields.push((pair.0, .Str(pair.1)))
+    }
+    fields.push(("HOME", .Str(dir.clone())))
+    fields.push(("USERPROFILE", .Str(dir.clone())))
+    fields.push(("XDG_CONFIG_HOME", .Str(dir.clone())))
+    fields.push(("GIT_AUTHOR_NAME", .Str("Ann")))
+    fields.push(("GIT_AUTHOR_EMAIL", .Str("ann@example.com")))
+    fields.push(("GIT_COMMITTER_NAME", .Str("Ann")))
+    fields.push(("GIT_COMMITTER_EMAIL", .Str("ann@example.com")))
+    let null = null_device()
+    fields.push(("GIT_CONFIG_GLOBAL", .Str(null.clone())))
+    fields.push(("GIT_CONFIG_SYSTEM", .Str(null)))
+    fields.push(("GIT_CONFIG_NOSYSTEM", .Str("1")))
+    fields.push(("GIT_ATTR_NOSYSTEM", .Str("1")))
+    fields.push(("GIT_TERMINAL_PROMPT", .Str("0")))
+    fields.push(("GIT_OPTIONAL_LOCKS", .Str("0")))
+    fields.push(("GIT_NO_LAZY_FETCH", .Str("1")))
+    fields.push(("GIT_PAGER", .Str("cat")))
+    pi.obj(move fields)
+}
+
 priv fn git(dir: str, argv: Vec<str>) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { pi.core.Error }
 {
-    let env = pi.obj([
-        ("GIT_AUTHOR_NAME", .Str("Ann")), ("GIT_AUTHOR_EMAIL", .Str("ann@example.com")),
-        ("GIT_COMMITTER_NAME", .Str("Ann")), ("GIT_COMMITTER_EMAIL", .Str("ann@example.com")),
-        ("GIT_CONFIG_NOSYSTEM", .Str("1")),
-    ])
     let spec = pi.obj([
-        ("argv", pi.strings(argv)), ("cwd", .Str(dir.clone())), ("env", env),
-        ("timeoutMs", pi.number(30000)),
+        ("argv", pi.strings(argv)), ("cwd", .Str(dir.clone())), ("env", git_environment(dir)),
+        ("inheritEnv", .Bool(false)), ("timeoutMs", pi.number(30000)),
     ])
     let cmd = pi.env.command(spec)?
     let child = pi.env.open_process(cmd, .Null)?
@@ -80,8 +107,16 @@ priv fn git(dir: str, argv: Vec<str>) -> str
     std.text.from_utf8_lossy(out.view_of())
 }
 
-priv fn repository(dir: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { pi.core.Error, std.sys.IoError } {
+// New repositories pin the settings the tests assume instead of inheriting platform or host defaults.
+priv fn init_repo(dir: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { pi.core.Error } {
     let _ = git(dir, ["git", "init", "-q", "-b", "main"])?
+    let _ = git(dir, ["git", "config", "core.autocrlf", "false"])?
+    let _ = git(dir, ["git", "config", "core.quotePath", "true"])?
+    let _ = git(dir, ["git", "config", "commit.gpgsign", "false"])?
+}
+
+priv fn repository(dir: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { pi.core.Error, std.sys.IoError } {
+    init_repo(dir)?
     pi.env.write_file(pi.env.join(dir, "a.txt"), "one\ntwo\n")?
     let _ = git(dir, ["git", "add", "-A"])?
     let _ = git(dir, ["git", "commit", "-qm", "Base"])?
@@ -89,6 +124,33 @@ priv fn repository(dir: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } 
     pi.env.write_file(pi.env.join(dir, "a.txt"), "one\n2\nthree\n")?
     let _ = git(dir, ["git", "commit", "-qam", "Change"])?
     pi.env.write_file(pi.env.join(dir, "a.txt"), "one\n2\nthree\nfour\n")?
+}
+
+test "git fixtures ignore host Git configuration and environment" {
+    provide { std.sys.Host } {
+        let base = pi.env.join(std.sys.temp_dir(), "pi-vcs-host-${pi.uuid()?}")
+        std.sys.Fs.create_dir(base)?
+        defer cleanup(base)
+        let dir = pi.env.join(base, "repo")
+        std.sys.Fs.create_dir(dir)?
+        dir = std.sys.Fs.resolve(dir)?
+        let hostile = pi.env.join(base, "hostile.gitconfig")
+        pi.env.write_file(hostile, "[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = pi-vcs-test-no-such-gpg\n[core]\n\tautocrlf = true\n\tquotePath = false\n")?
+        let vars = std.sys.Env.vars()
+        provide { std.sys.Env.Test } {
+            for pair in move vars { std.sys.Env.Test.set(pair.0, pair.1) }
+            std.sys.Env.Test.set("GIT_CONFIG_GLOBAL", hostile)
+            std.sys.Env.Test.set("GIT_CONFIG_COUNT", "1")
+            std.sys.Env.Test.set("GIT_CONFIG_KEY_0", "commit.gpgsign")
+            std.sys.Env.Test.set("GIT_CONFIG_VALUE_0", "true")
+            std.sys.Env.Test.set("GIT_DIR", pi.env.join(base, "missing-git-dir"))
+            repository(dir)?
+            assert git(dir, ["git", "config", "--get", "commit.gpgsign"])?.trim() == "false"
+            assert git(dir, ["git", "config", "--get", "core.autocrlf"])?.trim() == "false"
+            assert git(dir, ["git", "config", "--get", "core.quotePath"])?.trim() == "true"
+            assert git(dir, ["git", "log", "--format=%s"])?.trim() == "Change\nBase"
+        }
+    }
 }
 
 test "contract declaration matches the Roam v1 fingerprint" {
@@ -274,7 +336,7 @@ test "git backend handles commit ranges, root commits, untracked files, new fold
         let root_dir = pi.env.join(base, "root")
         std.sys.Fs.create_dir(root_dir)?
         root_dir = std.sys.Fs.resolve(root_dir)?
-        let _ = git(root_dir, ["git", "init", "-q", "-b", "main"])?
+        init_repo(root_dir)?
         pi.env.write_file(pi.env.join(root_dir, "root.txt"), "a\nb\nc\n")?
         let _ = git(root_dir, ["git", "add", "-A"])?
         let _ = git(root_dir, ["git", "commit", "-qm", "Root"])?
@@ -287,7 +349,7 @@ test "git backend handles commit ranges, root commits, untracked files, new fold
         let folder_dir = pi.env.join(base, "folders")
         std.sys.Fs.create_dir(folder_dir)?
         folder_dir = std.sys.Fs.resolve(folder_dir)?
-        let _ = git(folder_dir, ["git", "init", "-q", "-b", "main"])?
+        init_repo(folder_dir)?
         let src = pi.env.join(folder_dir, "src")
         std.sys.Fs.create_dir(src)?
         pi.env.write_file(pi.env.join(src, "a.ts"), "one\n")?
@@ -321,7 +383,7 @@ test "git backend detects modified renames at git's 50 percent threshold with co
         let dir = pi.env.join(base, "repo")
         std.sys.Fs.create_dir(dir)?
         dir = std.sys.Fs.resolve(dir)?
-        let _ = git(dir, ["git", "init", "-q", "-b", "main"])?
+        init_repo(dir)?
         pi.env.write_file(pi.env.join(dir, "before/high.txt"), "k1\nk2\nk3\nk4\nk5\no1\no2\no3\no4\no5\n")?
         pi.env.write_file(pi.env.join(dir, "before/low.txt"), "k1\nk2\nk3\nk4\no1\no2\no3\no4\no5\no6\n")?
         let _ = git(dir, ["git", "add", "-A"])?
@@ -369,7 +431,7 @@ test "git backend follows git's competing rename choices, exact ties and basenam
         let dir = pi.env.join(base, "repo")
         std.sys.Fs.create_dir(dir)?
         dir = std.sys.Fs.resolve(dir)?
-        let _ = git(dir, ["git", "init", "-q", "-b", "main"])?
+        init_repo(dir)?
         pi.env.write_file(pi.env.join(dir, "a/same.txt"), "same\n")?
         pi.env.write_file(pi.env.join(dir, "b/same.txt"), "same\n")?
         pi.env.write_file(pi.env.join(dir, "old/one.txt"), numbered("C", 10))?
@@ -419,7 +481,7 @@ test "git backend detects working binary renames and keeps renamed paths out of 
         let dir = pi.env.join(base, "repo")
         std.sys.Fs.create_dir(dir)?
         dir = std.sys.Fs.resolve(dir)?
-        let _ = git(dir, ["git", "init", "-q", "-b", "main"])?
+        init_repo(dir)?
         pi.env.write_file(pi.env.join(dir, "src/a.ts"), "one\n")?
         pi.env.write_file(pi.env.join(dir, "old.bin"), "abc\x00def\nghi\n")?
         let _ = git(dir, ["git", "add", "-A"])?
@@ -471,7 +533,7 @@ test "git backend reads working symlink targets and renames without mode regress
         let dir = pi.env.join(base, "repo")
         std.sys.Fs.create_dir(dir)?
         dir = std.sys.Fs.resolve(dir)?
-        let _ = git(dir, ["git", "init", "-q", "-b", "main"])?
+        init_repo(dir)?
         pi.env.write_file(pi.env.join(dir, "a.txt"), "a\n")?
         pi.env.write_file(pi.env.join(dir, "b.txt"), "b\n")?
         std.sys.Fs.symlink("a.txt", pi.env.join(dir, "link"))?
@@ -512,7 +574,7 @@ test "git backend reports staged deletion and recreated untracked file separatel
         let dir = pi.env.join(base, "repo")
         std.sys.Fs.create_dir(dir)?
         dir = std.sys.Fs.resolve(dir)?
-        let _ = git(dir, ["git", "init", "-q", "-b", "main"])?
+        init_repo(dir)?
         pi.env.write_file(pi.env.join(dir, "x"), "old\n")?
         let _ = git(dir, ["git", "add", "-A"])?
         let _ = git(dir, ["git", "commit", "-qm", "Base"])?
@@ -541,7 +603,7 @@ test "git backend caps untracked file counting at 200 files and 1 MiB" {
         let dir = pi.env.join(base, "repo")
         std.sys.Fs.create_dir(dir)?
         dir = std.sys.Fs.resolve(dir)?
-        let _ = git(dir, ["git", "init", "-q", "-b", "main"])?
+        init_repo(dir)?
         for i in 0..200 { pi.env.write_file(pi.env.join(dir, "s${i}"), "x\n")? }
         pi.env.write_file(pi.env.join(dir, "z_late.txt"), "late\n")?
         let working = pi.obj([("from", .Str(WORKING)), ("to", .Str(WORKING))])
@@ -555,7 +617,7 @@ test "git backend caps untracked file counting at 200 files and 1 MiB" {
         let big_dir = pi.env.join(base, "big")
         std.sys.Fs.create_dir(big_dir)?
         big_dir = std.sys.Fs.resolve(big_dir)?
-        let _ = git(big_dir, ["git", "init", "-q", "-b", "main"])?
+        init_repo(big_dir)?
         pi.env.write_file(pi.env.join(big_dir, "big.txt"), std.text.repeat("x", 1048577))?
         pi.env.write_file(pi.env.join(big_dir, "small.txt"), "one\ntwo")?
         let big_files = pi.items(pi.field(git_files(big_dir, working, "")?, "files"))
@@ -574,7 +636,7 @@ test "git backend honors core.autocrlf for worktree text" {
         let dir = pi.env.join(base, "repo")
         std.sys.Fs.create_dir(dir)?
         dir = std.sys.Fs.resolve(dir)?
-        let _ = git(dir, ["git", "init", "-q", "-b", "main"])?
+        init_repo(dir)?
         let _ = git(dir, ["git", "config", "core.autocrlf", "true"])?
         pi.env.write_file(pi.env.join(dir, "a.txt"), "one\ntwo\n")?
         let _ = git(dir, ["git", "add", "-A"])?
@@ -606,7 +668,7 @@ test "git backend honors core.filemode for worktree mode changes" {
         let dir = pi.env.join(base, "repo")
         std.sys.Fs.create_dir(dir)?
         dir = std.sys.Fs.resolve(dir)?
-        let _ = git(dir, ["git", "init", "-q", "-b", "main"])?
+        init_repo(dir)?
         pi.env.write_file(pi.env.join(dir, "a.txt"), "one\n")?
         let _ = git(dir, ["git", "add", "-A"])?
         let _ = git(dir, ["git", "commit", "-qm", "Base"])?
@@ -632,7 +694,7 @@ test "git backend quotes non-ASCII and control characters in patch headers" {
         let dir = pi.env.join(base, "repo")
         std.sys.Fs.create_dir(dir)?
         dir = std.sys.Fs.resolve(dir)?
-        let _ = git(dir, ["git", "init", "-q", "-b", "main"])?
+        init_repo(dir)?
         let accent = "é.txt"
         let tabbed = "tab\tname.txt"
         pi.env.write_file(pi.env.join(dir, accent), "one\n")?
@@ -669,7 +731,7 @@ test "git backend does not label a stale previous path as a rename" {
         let dir = pi.env.join(base, "repo")
         std.sys.Fs.create_dir(dir)?
         dir = std.sys.Fs.resolve(dir)?
-        let _ = git(dir, ["git", "init", "-q", "-b", "main"])?
+        init_repo(dir)?
         pi.env.write_file(pi.env.join(dir, "old.txt"), numbered("O", 10))?
         let _ = git(dir, ["git", "add", "-A"])?
         let _ = git(dir, ["git", "commit", "-qm", "Base"])?
@@ -694,7 +756,7 @@ test "git backend trims a tracked patch at the last complete line within the byt
         std.sys.Fs.create_dir(dir)?
         defer cleanup(dir)
         dir = std.sys.Fs.resolve(dir)?
-        let _ = git(dir, ["git", "init", "-q", "-b", "main"])?
+        init_repo(dir)?
         let line = "${std.text.repeat("x", 1000)}\n"
         pi.env.write_file(pi.env.join(dir, "large.txt"), std.text.repeat(line, 1050))?
         let range = pi.obj([("from", .Str(WORKING)), ("to", .Str(WORKING))])
