@@ -3,6 +3,11 @@ namespace pi.roam
 
 priv const MAX_HTTP_HEAD: u64 = 65536
 
+@target(os: "windows")
+pub shareable extern service HttpWinNet {
+    fn getsockname(sock: u64, mut addr: std.os.SockAddrIn, mut namelen: std.os.SockLen) -> i32 = "getsockname";
+}
+
 priv struct HttpRequest {
     method: str,
     target: str,
@@ -60,6 +65,18 @@ priv fn parse_request(raw: [u8]) -> Option<HttpRequest> {
     Option.Some(HttpRequest { method, target, path, query, headers, body })
 }
 
+priv fn relay_request(req: HttpRequest) -> pi.signin.RelayRequest {
+    pi.signin.RelayRequest {
+        method: req.method.clone(), path: req.path.clone(), query: req.query.clone(), headers: req.headers.clone(),
+    }
+}
+
+priv fn honoured(relayed: pi.signin.Relayed, row: std.json.Value) -> bool {
+    if !relayed.relayed { return true }
+    let .Some(identity) = relayed.identity else { return false }
+    pi.text(row, "provider") == identity.provider && pi.text(row, "subject") == identity.subject
+}
+
 // Only look for the delimiter in newly received bytes. The following bytes can be arbitrary binary data.
 priv fn head_end(data: [u8], from: u64) -> Option<u64> {
     for i in from..data.len {
@@ -87,14 +104,14 @@ priv fn subprotocol_token(headers: Vec<(str, str)>) -> str {
     ""
 }
 
-priv fn authenticate(mut s: Server, req: HttpRequest, now: u64) -> Option<std.json.Value> needs { std.sys.Fs } {
+priv fn authenticate(mut s: Server, req: HttpRequest, relayed: pi.signin.Relayed, now: u64) -> Option<std.json.Value> needs { std.sys.Fs } {
     let url_token = query_value(req.query, pi.signin.URL_TOKEN_PARAM)
     if !url_token.is_empty() {
         match pi.signin.take_url(mut s.tokens, req.path, url_token, now) {
             .Some(sign_in) => {
-                let found: Option<std.json.Value> = match try pi.signin.principal_of(mut s.db, sign_in, now) {
-                    .Ok(value) => value,
-                    .Err(_) => Option.None
+                let found: Option<std.json.Value> = match try pi.signin.row_of_signin(mut s.db, sign_in, now) {
+                    .Ok(.Some(row)) => if honoured(relayed.clone(), row.clone()) { Option.Some(pi.field(row, "principal")) } else { Option.None },
+                    _ => Option.None
                 }
                 return found
             }
@@ -104,7 +121,11 @@ priv fn authenticate(mut s: Server, req: HttpRequest, now: u64) -> Option<std.js
     let bearer = bearer_token(req.headers)
     let token = if bearer.is_empty() { subprotocol_token(req.headers) } else { bearer }
     if token.is_empty() { return .None }
-    pi.signin.verify(mut s.db, token, now) ?? .None
+    let found: Option<std.json.Value> = match try pi.signin.verify_row(mut s.db, token, now) {
+        .Ok(.Some(row)) => if honoured(relayed.clone(), row.clone()) { Option.Some(pi.field(row, "principal")) } else { Option.None },
+        _ => Option.None
+    }
+    found
 }
 
 priv fn loopback_host(host: str, port: u16) -> bool {
@@ -114,6 +135,69 @@ priv fn loopback_host(host: str, port: u16) -> bool {
     false
 }
 
+priv fn loopback_address(addr: std.sys.SocketAddr) -> bool {
+    match addr.ip() {
+        .V4(ip) => ip.octets()[0] == 127u8,
+        .V6(ip) => {
+            let octets = ip.octets()
+            let one = true
+            for i in 0..15 { if octets[i] != 0u8 { one = false } }
+            if one && octets[15] == 1u8 { return true }
+            let mapped = true
+            for i in 0..10 { if octets[i] != 0u8 { mapped = false } }
+            mapped && octets[10] == 0xffu8 && octets[11] == 0xffu8 && octets[12] == 127u8
+        }
+    }
+}
+
+@derive(Copy)
+priv struct WinSockName {
+    ok: bool,
+    addr: std.os.SockAddrIn,
+    len: std.os.SockLen,
+}
+
+priv fn win_sockname(sock: u64) -> WinSockName needs { HttpWinNet } {
+    let addr = std.os.SockAddrIn { len: 0u8, family: 0u8, port: 0u16, addr: 0u32, zero: [0u8; 120] }
+    let len = std.os.SockLen { len: 128u32 }
+    let rc = HttpWinNet.getsockname(sock, mut addr, mut len)
+    WinSockName { ok: rc == 0i32, addr, len }
+}
+
+priv fn local_sockaddr(fd: std.os.Fd) -> Option<std.sys.SocketAddr> needs { std.os.Libc, HttpWinNet } {
+    if std.os.target() is .Windows {
+        let name = std.os.with_win32_socket<WinSockName>(fd.borrow(), |sock: u64| -> WinSockName {
+            win_sockname(sock)
+        })
+        let .Some(name) = name else { return .None }
+        if !name.ok { return .None }
+        return match try std.os.sockaddr_decode(name.addr, name.len.len) {
+            .Ok(addr) => .Some(addr)
+            .Err(_) => .None
+        }
+    } else {
+        let raw = fd.borrow().raw_fd()
+        loop {
+            let sin = std.os.SockAddrIn { len: 0u8, family: 0u8, port: 0u16, addr: 0u32, zero: [0u8; 120] }
+            let len = std.os.SockLen { len: 128u32 }
+            match try std.os.Libc.getsockname(raw, mut sin, mut len) {
+                .Ok(_) => return match try std.os.sockaddr_decode(sin, len.len) {
+                    .Ok(addr) => .Some(addr)
+                    .Err(_) => .None
+                },
+                .Err(e) => if e.code != std.os.EINTR { return .None }
+            }
+        }
+    }
+}
+
+priv fn socket_loopback(fd: std.os.Fd) -> bool needs { std.os.Libc, HttpWinNet } {
+    match local_sockaddr(fd) {
+        .Some(addr) => loopback_address(addr),
+        .None => false
+    }
+}
+
 // Chord admission runs before authentication, so a refused request does not spend a one-use URL.
 // A foreign navigation can still load a public link page, without authenticating.
 priv struct Source {
@@ -121,7 +205,7 @@ priv struct Source {
     foreign: bool,
 }
 
-priv fn admission(s: Server, req: HttpRequest, port: u16) -> Result<Source, u16> {
+priv fn admission(s: Server, req: HttpRequest, port: u16, local_loopback: bool) -> Result<Source, u16> {
     let host = ""
     let forwarded = false
     let sent: Option<str> = .None
@@ -146,7 +230,8 @@ priv fn admission(s: Server, req: HttpRequest, port: u16) -> Result<Source, u16>
     if host.is_empty() { return .Err(403) }
     let local = loopback_host(host, port)
     if local {
-        if forwarded { return .Err(403) }
+        if !local_loopback { return .Err(403) }
+        if forwarded && !pi.signin.relay_verify(s.signins, relay_request(req)) { return .Err(403) }
     } else if !((try s.world.allows_host(s.db, host)) is .Ok(true)) {
         return .Err(403)
     }
@@ -251,13 +336,13 @@ priv fn disposition(kind: str, name: str) -> str {
     "$kind; filename=\"$ascii\"; filename*=UTF-8''$encoded"
 }
 
-pub fn handle_http(mut s: Server, raw: [u8], now: u64, port: u16 = 80) -> Vec<u8>
+pub fn handle_http(mut s: Server, raw: [u8], now: u64, port: u16 = 80, local_loopback: bool = false) -> Vec<u8>
     needs { std.sys.Fs, std.sys.Random, std.sys.Stdio }
 {
     let .Some(req) = parse_request(raw) else { return error_response(400, "Bad Request") }
     let exchange = Exchange {}
     defer close_exchange(move exchange)
-    let first = serve_http(mut s, mut exchange, req, now, port)
+    let first = serve_http(mut s, mut exchange, req, now, port, local_loopback)
     if first.is_empty() { return error_response(400, "Bad Request") }
     if exchange.remaining == 0 { return first }
     let out = std.bytes.Bytes.new()
@@ -268,25 +353,53 @@ pub fn handle_http(mut s: Server, raw: [u8], now: u64, port: u16 = 80) -> Vec<u8
     out.into_vec()
 }
 
-priv fn serve_http(mut s: Server, mut exchange: Exchange, req: HttpRequest, now: u64, port: u16) -> Vec<u8>
+priv fn serve_http(mut s: Server, mut exchange: Exchange, req: HttpRequest, now: u64, port: u16, local_loopback: bool) -> Vec<u8>
     needs { std.sys.Fs, std.sys.Random, std.sys.Stdio }
 {
-    let .Ok(source) = admission(s, req, port) else { return error_response(403, "Forbidden") }
+    let .Ok(source) = admission(s, req, port, local_loopback) else { return error_response(403, "Forbidden") }
     if page_asset_in(s.assets, req.method, req.path) is .Some(response) { return response }
     let allowed = source.allowed.clone()
-    let signed: Option<std.json.Value> = if source.foreign { .None } else { authenticate(mut s, req, now) }
-    if req.path.starts_with(pi.signin.SIGN_IN_PREFIX) || req.path.starts_with("/_p4/sign-in/") {
+    let relay_req = relay_request(req)
+    let relayed = pi.signin.relay_of(s.signins, relay_req.clone())
+    let signed: Option<std.json.Value> = if source.foreign { .None } else { authenticate(mut s, req, relayed.clone(), now) }
+    if pi.signin.invite_route(req.path) {
         let agent = find_header(req.headers, "user-agent")
-        if req.method == "POST" && pi.signin.link_path(req.path) {
+        if req.method == "POST" && pi.signin.invite_path(req.path) {
             match framing(req.headers, JSON_MAX) {
                 .Err(status) => return body_error(status)
                 .Ok(value) => exchange.body = value
             }
-            exchange.post = .Some(LinkPost { path: req.path.clone(), agent, allowed, principal: signed })
+            exchange.post = .Some(LinkPost {
+                kind: .Invite, path: req.path.clone(), agent, allowed, principal: signed, relay: relay_req.clone(),
+            })
             return receive_link(mut exchange, mut s, req.body.view_of(), now)
         }
         let method = if req.method == "HEAD" { "GET" } else { req.method.clone() }
-        match try pi.signin.public_http(mut s.signins, mut s.db, s.world, method, req.path, [], agent, signed, now) {
+        match try pi.signin.invite_http(mut s.signins, mut s.db, s.world, method, req.path, [], relay_req, agent, signed, now) {
+            .Ok(.Some(response)) => {
+                if req.method == "HEAD" && head_end(response.view_of(), 0) is .Some(end) {
+                    return response.view_of()[0..end].to_vec()
+                }
+                return response
+            }
+            .Ok(.None) => return error_response(404, "Not Found")
+            .Err(_) => return error_response(500, "Internal Server Error")
+        }
+    }
+    if req.path.starts_with(pi.signin.SIGN_IN_PREFIX) || req.path.starts_with("/_p4/sign-in/") {
+        let agent = find_header(req.headers, "user-agent")
+        if req.method == "POST" {
+            match framing(req.headers, JSON_MAX) {
+                .Err(status) => return body_error(status)
+                .Ok(value) => exchange.body = value
+            }
+            exchange.post = .Some(LinkPost {
+                kind: .SignIn, path: req.path.clone(), agent, allowed, principal: signed, relay: relay_req.clone(),
+            })
+            return receive_link(mut exchange, mut s, req.body.view_of(), now)
+        }
+        let method = if req.method == "HEAD" { "GET" } else { req.method.clone() }
+        match try pi.signin.signin_http(mut s.signins, mut s.db, s.world, method, req.path, [], relay_req, agent, signed, now) {
             .Ok(.Some(response)) => {
                 if req.method == "HEAD" && head_end(response.view_of(), 0) is .Some(end) {
                     return response.view_of()[0..end].to_vec()
@@ -311,10 +424,15 @@ priv fn serve_http(mut s: Server, mut exchange: Exchange, req: HttpRequest, now:
         let id = pi.text(principal, "signIn")
         if pi.text(principal, "kind") != "person" || id.is_empty() { return error_response(403, "Forbidden") }
         match try pi.signin.revoke(mut s.db, pi.text(principal, "person"), id) {
-            .Ok(true) => return http_respond(204, "No Content", [], [])
+            .Ok(true) => ()
             .Ok(false) => return error_response(403, "Forbidden")
             .Err(_) => return error_response(500, "Internal Server Error")
         }
+        if relayed.relayed {
+            let headers: Vec<(str, str)> = [("Content-Type", "application/json; charset=utf-8"), ("Cache-Control", "no-store")]
+            return http_respond(200, "OK", headers, std.bytes.of_str(pi.obj([("leave", .Str(relayed.leave))]).encode()))
+        }
+        return http_respond(204, "No Content", [], [])
     }
     let upload = req.path.starts_with("${pi.files.UPLOAD_ROUTE}/")
     let download = req.path.starts_with("${pi.files.DOWNLOAD_ROUTE}/")
@@ -502,10 +620,18 @@ pub linear struct HttpHost {
     priv sockets: Vec<WsSocket> = Vec.new<WsSocket>(),
 }
 
-pub fn HttpHost.open(port: u16) -> HttpHost needs { std.sys.Net } fails { pi.core.Error } {
-    let listener = match try std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 64 }) {
+pub fn HttpHost.open(port: u16, listen_host: str = "127.0.0.1") -> HttpHost needs { std.sys.Net } fails { pi.core.Error } {
+    let address = if listen_host == "0.0.0.0" { std.sys.SocketAddr.unspecified(port) } else { std.sys.SocketAddr.localhost(port) }
+    let listener = match try std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 64 }) {
         .Ok(fd) => move fd
-        .Err(_) => fail pi.host.error("unavailable", "Cannot listen for HTTP")
+        .Err(e) => {
+            let in_use = match e.kind {
+                .Other { code } => code == std.os.EADDRINUSE,
+                _ => false
+            }
+            let why = if in_use { "the port is in use" } else { e.kind.message() }
+            fail pi.host.error("unavailable", "cannot listen on ${listen_host}:${port}: ${why}")
+        }
     }
     let bound = match try std.sys.Net.local_port(listener) {
         .Ok(value) => value,
@@ -556,15 +682,16 @@ priv fn has_token(value: str, token: str) -> bool {
     false
 }
 
-priv fn upgrade(mut s: Server, req: HttpRequest, port: u16, tick: u64, now: u64) -> Result<(WsSocket, str), u16>
+priv fn upgrade(mut s: Server, req: HttpRequest, port: u16, local_loopback: bool, tick: u64, now: u64) -> Result<(WsSocket, str), u16>
     needs { std.sys.Fs }
 {
     let terminal = req.path.starts_with(pi.terminals.ATTACH_PATH)
     if req.path != "/chord" && !terminal { return .Err(404) }
-    let .Ok(source) = admission(s, req, port) else { return .Err(403) }
+    let .Ok(source) = admission(s, req, port, local_loopback) else { return .Err(403) }
     if source.foreign { return .Err(403) }
     let allowed = source.allowed.clone()
-    let principal = match authenticate(mut s, req, now) {
+    let relayed = pi.signin.relay_of(s.signins, relay_request(req))
+    let principal = match authenticate(mut s, req, relayed, now) {
         .Some(p) => p,
         .None => return .Err(401)
     }
@@ -770,13 +897,14 @@ priv fn service_sockets(mut h: HttpHost, mut s: Server, now: u64)
 }
 
 pub fn HttpHost.poll(mut h: HttpHost, mut s: Server, now: u64) -> bool
-    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, pty.PtySys, std.os.Libc }
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, pty.PtySys, std.os.Libc, HttpWinNet }
 {
     let served = false
     for _ in 0..16 {
         if h.pending.len_linear() >= 128 { break }
         let .Some(client) = accept_client(h) else { break }
-        h.pending.push_linear(Pending { fd: move client, deadline: now + 5000 })
+        let local_loopback = socket_loopback(client)
+        h.pending.push_linear(Pending { fd: move client, deadline: now + 5000, local_loopback })
     }
     let i = h.pending.len_linear()
     while i > 0 {

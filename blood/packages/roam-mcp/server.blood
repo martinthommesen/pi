@@ -1,0 +1,161 @@
+// State transitions for the pi.mcp.server thing kind and its persisted server object state.
+namespace pi.roammcp
+
+priv fn unavailable(message: str) -> pi.core.Error { pi.core.Error { code: "unavailable", message: message.clone() } }
+
+pub fn server_defaults() -> std.json.Value {
+    pi.obj([
+        ("transport", .Null),
+        ("alias", .Str("")),
+        ("source", .Str("")),
+        ("token", .Str("")),
+        ("retired", pi.array([])),
+        ("generation", pi.number(0)),
+        ("reconnect", pi.number(0)),
+        ("signedIn", .Bool(false)),
+        ("status", pi.obj([("kind", .Str("connecting")), ("problem", .Null)])),
+        ("tools", pi.array([])),
+        ("inputSchemas", pi.obj([])),
+        ("outputSchemas", pi.obj([])),
+        ("instructions", .Str("")),
+    ])
+}
+
+pub fn server_settings(stored: std.json.Value) -> std.json.Value {
+    pi.merge(server_defaults(), stored)
+}
+
+pub fn server_initial(input: std.json.Value) -> std.json.Value {
+    let state = server_settings(input)
+    pi.extend(move state, [("sourceName", .Str(pi.text(input, "source")))])
+}
+
+pub fn server_state(input: std.json.Value) -> std.json.Value {
+    if pi.has(input, "status") { return server_settings(input) }
+    server_initial(input)
+}
+
+pub fn server_view(input: std.json.Value) -> std.json.Value {
+    let state = server_state(input)
+    pi.without(state, ["sourceName", "token", "retired", "generation", "reconnect"])
+}
+
+pub fn same_transport(a: std.json.Value, b: std.json.Value) -> bool {
+    if pi.text(a, "kind") != pi.text(b, "kind") { return false }
+    if pi.text(a, "kind") == "http" { return pi.text(a, "url") == pi.text(b, "url") }
+    if pi.text(a, "command") != pi.text(b, "command") || pi.text(a, "folder") != pi.text(b, "folder") { return false }
+    let left = pi.string_list(pi.field(a, "args"))
+    let right = pi.string_list(pi.field(b, "args"))
+    if left.len() != right.len() { return false }
+    for i in 0..left.len() {
+        if left[i] != right[i] { return false }
+    }
+    true
+}
+
+priv fn retire_token(state: std.json.Value, move fields: Vec<(str, std.json.Value)>) -> Vec<(str, std.json.Value)> {
+    let token = pi.text(state, "token")
+    if !token.is_empty() {
+        let retired = pi.string_list(pi.field(state, "retired"))
+        retired.push(token)
+        fields.push(("retired", pi.strings(retired)))
+    }
+    fields
+}
+
+pub fn server_change(input: std.json.Value, method: str, args: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    let state = server_state(input)
+    let result: std.json.Value = .Null
+    match method {
+        "setTransport" => {
+            let transport = pi.field(args, "transport")
+            if !same_transport(pi.field(state, "transport"), transport) {
+                let fields = Vec.new<(str, std.json.Value)>()
+                fields.push(("transport", transport))
+                fields.push(("token", .Str("")))
+                fields.push(("signedIn", .Bool(false)))
+                fields.push(("status", pi.obj([("kind", .Str("connecting")), ("problem", .Null)])))
+                fields.push(("tools", pi.array([])))
+                fields.push(("inputSchemas", pi.obj([])))
+                fields.push(("outputSchemas", pi.obj([])))
+                fields.push(("instructions", .Str("")))
+                fields.push(("generation", pi.number(pi.count(state, "generation") + 1)))
+                let next = pi.extend(state.clone(), retire_token(state, move fields))
+                state = next
+            }
+        }
+        "setAlias" => state = pi.extend(state, [("alias", .Str(pi.text(args, "alias")))])
+        "reconnect" => state = pi.extend(state.clone(), [
+            ("status", pi.obj([("kind", .Str("connecting")), ("problem", .Null)])),
+            ("reconnect", pi.number(pi.count(state, "reconnect") + 1)),
+        ])
+        "signOut" => {
+            let fields = Vec.new<(str, std.json.Value)>()
+            fields.push(("token", .Str("")))
+            fields.push(("signedIn", .Bool(false)))
+            state = pi.extend(state.clone(), retire_token(state, move fields))
+        }
+        "startSignIn" | "signIn" => fail unavailable("mcp: OAuth sign-in is not available in this increment")
+        "call" => fail unavailable("mcp: server calls run through the live connection")
+        _ => fail pi.core.Error { code: "invalid/args", message: "Unknown MCP server method $method" }
+    }
+    pi.obj([("state", state), ("result", result)])
+}
+
+pub fn files_defaults() -> std.json.Value {
+    pi.obj([
+        ("machineFile", .Bool(true)),
+        ("projectFile", .Bool(false)),
+        ("signIns", pi.obj([])),
+        ("disabled", pi.array([])),
+    ])
+}
+
+pub fn files_settings(stored: std.json.Value) -> std.json.Value {
+    pi.merge(files_defaults(), stored)
+}
+
+pub fn files_view(input: std.json.Value) -> std.json.Value {
+    let state = files_settings(input)
+    pi.without(state, ["name"])
+}
+
+pub fn files_change(input: std.json.Value, method: str, args: std.json.Value) -> std.json.Value fails { pi.core.Error } {
+    let state = files_settings(input)
+    match method {
+        "set" => {
+            let fields = Vec.new<(str, std.json.Value)>()
+            for key in ["machineFile", "projectFile"] {
+                if pi.has(args, key) { fields.push((key.clone(), pi.field(args, key))) }
+            }
+            state = pi.extend(state, fields)
+        }
+        "switchTool" => {
+            if pi.text(args, "tool") != "manage" { fail pi.core.Error { code: "invalid/args", message: "Unknown switch" } }
+            let off: Vec<str> = if pi.flag(args, "on") { [] } else { ["manage"] }
+            state = pi.extend(state, [("disabled", pi.strings(off))])
+        }
+        "signOut" => {
+            let key = pi.text(args, "key")
+            let kept = pi.without(pi.field(state, "signIns"), [key])
+            state = pi.extend(state, [("signIns", kept)])
+        }
+        "startSignIn" | "signIn" => fail unavailable("mcp: OAuth sign-in is not available in this increment")
+        _ => fail pi.core.Error { code: "invalid/args", message: "Unknown MCP files method $method" }
+    }
+    pi.obj([("state", state), ("result", .Null)])
+}
+
+test "server state initializes from make input and changing transport clears connection state" {
+    let input = pi.obj([("transport", pi.obj([("kind", .Str("http")), ("url", .Str("https://example.test/mcp"))]))])
+    let state = server_view(input)
+    assert pi.text(pi.field(state, "status"), "kind") == "connecting"
+    assert pi.text(pi.field(state, "transport"), "url") == "https://example.test/mcp"
+    let changed = server_change(input, "setAlias", pi.obj([("alias", .Str("docs"))]))?
+    assert pi.text(pi.field(changed, "state"), "alias") == "docs"
+    let moved = server_change(pi.field(changed, "state"), "setTransport", pi.obj([("transport", pi.obj([("kind", .Str("stdio")), ("command", .Str("python3")), ("args", pi.strings(["server.py"]))]))]))?
+    let next = pi.field(moved, "state")
+    assert pi.text(pi.field(next, "transport"), "command") == "python3"
+    assert pi.text(pi.field(next, "status"), "kind") == "connecting"
+    assert (try server_change(next, "startSignIn", pi.obj([("method", .Str("oauth"))]))).is_err()
+}

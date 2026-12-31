@@ -2,6 +2,8 @@
 namespace pi.things
 
 pub fn thing_contract(name: str) -> pi.contract.Contract fails { pi.core.Error } {
+    if name == pi.roammcp.SERVER { return pi.roammcp.server_contract()? }
+    if name == pi.roammcp.FILES { return pi.roammcp.files_contract()? }
     let text = match name {
         "pi.environments.this-device" => r#"{
             "version":1,
@@ -13,6 +15,20 @@ pub fn thing_contract(name: str) -> pi.contract.Contract fails { pi.core.Error }
                 "use":{"label":{"namespace":"pi.environments","key":"tickUse","params":[]},"gives":["read"]},
                 "work":{"label":{"namespace":"pi.environments","key":"tickWork","params":[]},"gives":[]}
             }
+        }"#
+        "pi.secrets.file" => r#"{
+            "version":1,
+            "params":{"workspace":{"type":"string"},"thing":{"type":"string"}},
+            "admission":{"additionalProperties":false,"properties":{"caller":{"anyOf":[{"additionalProperties":false,"properties":{"kind":{"const":"person","type":"string"},"person":{"type":"string"}},"required":["kind","person"],"type":"object"},{"additionalProperties":false,"properties":{"kind":{"const":"agent","type":"string"},"session":{"type":"string"}},"required":["kind","session"],"type":"object"},{"additionalProperties":false,"properties":{"kind":{"const":"server","type":"string"}},"required":["kind"],"type":"object"}]}},"required":["caller"],"type":"object"},
+            "state":{"name":{"type":"string"}},
+            "ticks":{}
+        }"#
+        "pi.secrets.settings" => r#"{
+            "version":1,
+            "params":{"workspace":{"type":"string"},"thing":{"type":"string"}},
+            "admission":{"additionalProperties":false,"properties":{"caller":{"anyOf":[{"additionalProperties":false,"properties":{"kind":{"const":"person","type":"string"},"person":{"type":"string"}},"required":["kind","person"],"type":"object"},{"additionalProperties":false,"properties":{"kind":{"const":"agent","type":"string"},"session":{"type":"string"}},"required":["kind","session"],"type":"object"},{"additionalProperties":false,"properties":{"kind":{"const":"server","type":"string"}},"required":["kind"],"type":"object"}]}},"required":["caller"],"type":"object"},
+            "state":{"name":{"type":"string"}},
+            "ticks":{"view":{"label":{"namespace":"pi.secrets","key":"vault","params":[]},"gives":[]}}
         }"#
         "pi.prompt.instructions" => r#"{
             "version":1,

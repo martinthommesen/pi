@@ -15,7 +15,24 @@ priv fn poll_models(mut h: Harness, now: u64)
         h.models.cancel(id)
         fail_tool(mut h, task, call, "Model call no longer enabled", now)?
     }
-    for reply in h.models.poll(h.host.credentials) {
+    for (id, model) in h.models.waiting_models() {
+        if h.prepared.contains(id) { continue }
+        match h.host.provider_access(model) {
+            .Ok(.Some(access)) => h.prepared.insert(id, access)
+            .Ok(.None) => ()
+            .Err(why) => h.models.fail(id, why.message)
+        }
+    }
+    let live = h.models.ids()
+    for id in h.prepared.keys_view().to_vec() {
+        if !live.contains(id) { let _ = h.prepared.remove(id) }
+    }
+    let accesses = Map.new<u64, pi.ai.Access>()
+    for id in h.prepared.keys_view().to_vec() {
+        if h.prepared.lookup(id) is .Some(access) { accesses.insert(id, access.clone()) }
+    }
+    for reply in h.models.poll_with(h.host.credentials, accesses) {
+        let _ = h.prepared.remove(reply.id)
         let task = h.session.db.store.lookup("task", reply.id)?
         let call = call_for(h.session, task)?
         if !reply.error.is_empty() { fail_tool(mut h, task, call, reply.error, now)?; continue }

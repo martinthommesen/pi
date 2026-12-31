@@ -3,6 +3,8 @@ namespace pi.things
 
 priv fn settings(kind: str, stored: std.json.Value) -> std.json.Value {
     let base = match kind {
+        "pi.mcp.server" => return pi.roammcp.server_settings(stored)
+        "pi.mcp.files" => return pi.roammcp.files_settings(stored)
         "pi.environments.this-device" => return one("status", "ready")
         "pi.prompt.instructions" => return pi.merge(one("text", ""), stored)
         "pi.prompt.agents-files" => pi.obj([("serverGlobal", .Bool(true)), ("machineGlobal", .Bool(true)), ("workingFolder", .Bool(true))])
@@ -14,6 +16,12 @@ priv fn settings(kind: str, stored: std.json.Value) -> std.json.Value {
         _ => pi.obj([])
     }
     pi.merge(pi.extend(move base, [("disabled", pi.array([]))]), stored)
+}
+
+pub fn World.merge_input(w: World, mut db: pi.store.Store, id: str, fields: std.json.Value) needs { std.sys.Fs } fails { pi.core.Error } {
+    let current = w.input(db, id)?
+    let next = pi.merge(current, fields)
+    let _ = db.commit([input_row(id, next)])?
 }
 
 pub fn World.setting(w: World, db: pi.store.Store, place: str, kind: str) -> std.json.Value fails { pi.core.Error } {

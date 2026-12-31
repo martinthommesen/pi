@@ -21,6 +21,7 @@ pub struct World {
     person_edits: Option<PersonEdits> = .None,
     agents: pi.agents.Registry,
     models: Map<str, Vec<str>> = Map.new<str, Vec<str>>(),
+    retire_tables: Vec<str> = [],
     priv kinds: std.json.Value,
     priv checks: Map<str, pi.schema.Validator> = Map.new<str, pi.schema.Validator>(),
     priv caches: Map<str, u64> = Map.new<str, u64>(),

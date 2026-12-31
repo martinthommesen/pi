@@ -124,6 +124,27 @@ pub fn World.make(w: World, mut db: pi.store.Store, p: std.json.Value, workspace
     let name = check_name(args)?
     let input = pi.field(args, "input")
     validate_input(w, kind, input)?
+    if kind == pi.roammcp.SERVER {
+        let transport = pi.field(input, "transport")
+        if pi.text(transport, "kind") == "http" {
+            match try std.url.parse(pi.text(transport, "url")) {
+                .Ok(url) => if (url.scheme != "http" && url.scheme != "https") || url.host.is_empty() || !url.userinfo.is_empty() {
+                    fail invalid("mcp: the server's address is no web address")
+                }
+                .Err(_) => fail invalid("mcp: the server's address is no web address")
+            }
+        } else {
+            let device = w.fixed(db, w.root, DEVICE)?
+            let tick = if audience(p) == "people" { "use" } else { "work" }
+            if !w.answer(db, p, id, device)?.ticks.contains(tick) {
+                fail pi.host.error("forbidden", "mcp: a stdio server runs a program on This device, which the caller may not use here")
+            }
+            let folder = pi.text(transport, "folder")
+            if !folder.is_empty() && (folder.contains("\x00") || !(std.path.is_abs_in(.Posix, folder) || std.path.is_abs_in(.Windows, folder))) {
+                fail invalid("The folder is a full path, starting with / (or a drive, C:\\, on Windows).")
+            }
+        }
+    }
     let writes = Vec.new<std.json.Value>()
     let answer = if folder {
         one("workspace", make_workspace(w, db, p, row, kind, name, input, mut writes)?)

@@ -13,6 +13,7 @@ pub fn check_agent(config: std.json.Value) fails { pi.core.Error } {
             "instructions" | "cwd" => value.as_str().is_some()
             "thinkingLevel" => pi.ai.thinking_level(pi.text(config, key))
             "maxTurns" => pi.count(config, key) > 0 && pi.count(config, key) <= pi.storage.MAX_ID
+            "mcpTools" => value.is_bool()
             "compaction" => valid_policy(value)
             _ => false
         }

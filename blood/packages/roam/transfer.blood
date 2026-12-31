@@ -19,11 +19,15 @@ priv struct HttpBody {
     decoder: http.ChunkedDecoder = http.ChunkedDecoder.new(),
 }
 
+priv enum PostKind { SignIn, Invite }
+
 priv struct LinkPost {
+    kind: PostKind,
     path: str,
     agent: str,
     allowed: str,
     principal: Option<std.json.Value>,
+    relay: pi.signin.RelayRequest,
 }
 
 priv linear struct Exchange {
@@ -36,6 +40,7 @@ priv linear struct Exchange {
     json: std.bytes.Bytes = std.bytes.Bytes.new(),
     watch: Option<TransferWatch> = .None,
     checked: u64 = 0,
+    body_done: bool = false,
 }
 
 priv fn close_exchange(move e: Exchange) needs { std.sys.Fs, std.sys.Stdio } {
@@ -54,6 +59,14 @@ priv fn transfer_allowed(mut e: Exchange, mut s: Server) -> bool needs { std.sys
     if !w.reach.unchanged(next) { return false }
     e.checked = s.db.meta.seq
     true
+}
+
+priv fn request_has_body(headers: Vec<(str, str)>) -> bool {
+    for (key, value) in headers {
+        if key == "transfer-encoding" { return true }
+        if key == "content-length" && (parse_digits(value) ?? 1u64) != 0 { return true }
+    }
+    false
 }
 
 priv fn framing(headers: Vec<(str, str)>, limit: u64 = UPLOAD_MAX) -> Result<HttpBody, u16> {
@@ -105,6 +118,7 @@ priv fn receive_link(mut e: Exchange, mut s: Server, bytes: [u8], now: u64) -> V
         .Ok(end) => end
         .Err(status) => return body_error(status)
     }
+    if done { e.body_done = true }
     e.json.push_bytes(decoded.view_of())
     if !done { return [] }
     let .Some(post) = e.post else { return body_error(400) }
@@ -113,8 +127,14 @@ priv fn receive_link(mut e: Exchange, mut s: Server, bytes: [u8], now: u64) -> V
     }
     let principal = post.principal.clone()
     if principal is .Some(p) && !((try s.signins.active(s.db, p)) is .Ok(true)) { principal = .None }
-    match try pi.signin.public_http(mut s.signins, mut s.db, s.world, "POST", post.path, e.json.view_of(), post.agent, principal, now) {
-        .Ok(.Some(response)) => response
+    let response = match post.kind {
+        .Invite => try pi.signin.invite_http(mut s.signins, mut s.db, s.world, "POST", post.path, e.json.view_of(),
+            post.relay, post.agent, principal, now),
+        .SignIn => try pi.signin.signin_http(mut s.signins, mut s.db, s.world, "POST", post.path, e.json.view_of(),
+            post.relay, post.agent, principal, now),
+    }
+    match response {
+        .Ok(.Some(answer)) => answer
         .Ok(.None) => error_response(404, "Not Found")
         .Err(_) => error_response(500, "Internal Server Error")
     }
@@ -126,6 +146,7 @@ priv fn receive_upload(mut e: Exchange, mut s: Server, bytes: [u8]) -> Vec<u8> n
         .Ok(end) => end
         .Err(status) => return body_error(status)
     }
+    if done { e.body_done = true }
     if !decoded.is_empty() && (try e.uploads[0].append(decoded.view_of())) is .Err(err) {
         return file_error_response(err)
     }
@@ -178,6 +199,8 @@ priv linear struct Pending {
     output: std.bytes.Bytes = std.bytes.Bytes.new(),
     sent: u64 = 0,
     answering: bool = false,
+    draining: bool = false,
+    local_loopback: bool = false,
 }
 
 priv enum HttpStep { Wait, Progress, Close, Upgrade(WsSocket) }
@@ -199,7 +222,7 @@ priv fn Pending.request(mut p: Pending, mut s: Server, port: u16, now: u64) -> H
 {
     let start = p.input.len()
     match try std.sys.Net.recv_upto(p.fd, mut p.input, HTTP_CHUNK) {
-        .Ok(0) => { p.answer(body_error(400)); return .Progress }
+        .Ok(0) => { p.exchange.body_done = true; p.answer(body_error(400)); return .Progress }
         .Ok(_) => p.deadline = now + 30000
         .Err(e) => return if e.kind == .WouldBlock || e.kind == .TimedOut { .Wait } else { .Close }
     }
@@ -212,9 +235,10 @@ priv fn Pending.request(mut p: Pending, mut s: Server, port: u16, now: u64) -> H
     }
     if head_end(p.input.view_of(), start).is_none() && p.input.len() < MAX_HTTP_HEAD { return .Progress }
     let .Some(req) = parse_request(p.input.view_of()) else { p.answer(body_error(400)); return .Progress }
+    p.exchange.body_done = !request_has_body(req.headers)
     p.input.clear()
     if req.path == "/chord" || req.path.starts_with(pi.terminals.ATTACH_PATH) {
-        match upgrade(mut s, req, port, now, pi.now()) {
+        match upgrade(mut s, req, port, p.local_loopback, now, pi.now()) {
             .Ok(pair) => {
                 let offered = find_header(req.headers, "sec-websocket-protocol")
                 let protocol = if has_token(offered, "pi-roam") { "Sec-WebSocket-Protocol: pi-roam\r\n" } else { "" }
@@ -230,7 +254,7 @@ priv fn Pending.request(mut p: Pending, mut s: Server, port: u16, now: u64) -> H
             }
         }
     } else {
-        let response = serve_http(mut s, mut p.exchange, req, pi.now(), port)
+        let response = serve_http(mut s, mut p.exchange, req, pi.now(), port, p.local_loopback)
         p.answer(response)
         if !p.answering && lower(find_header(req.headers, "expect")) == "100-continue" {
             p.output.push_str("HTTP/1.1 100 Continue\r\n\r\n")
@@ -239,10 +263,42 @@ priv fn Pending.request(mut p: Pending, mut s: Server, port: u16, now: u64) -> H
     .Progress
 }
 
+// A response can finish before the peer sends its whole request body (an early 413, 401 or
+// 403). Half-close the write side so the response and FIN stay ordered, then discard incoming
+// bytes until the peer closes; closing with unread data sends a TCP reset that can destroy the
+// response before the client reads it. Memory stays bounded by reading into the cleared input
+// buffer and the wait stays nonblocking under the deadline.
+priv fn drain_pending(mut p: Pending) -> HttpStep needs { std.sys.Net } {
+    for _ in 0..8 {
+        match try std.sys.Net.recv_upto(p.fd, mut p.input, HTTP_CHUNK) {
+            .Ok(0) => return .Close
+            .Ok(_) => p.input.clear()
+            .Err(e) => return if e.kind == .WouldBlock || e.kind == .TimedOut { .Progress } else { .Close }
+        }
+    }
+    p.input.clear()
+    .Progress
+}
+
+priv fn finish_response(mut p: Pending, now: u64) -> HttpStep needs { std.sys.Net } {
+    if p.exchange.body_done { return .Close }
+    if !p.draining {
+        match try std.sys.Net.shutdown_write(p.fd) {
+            .Ok(_) => ()
+            .Err(_) => return .Close
+        }
+        p.draining = true
+        p.deadline = now + 5000
+        p.input.clear()
+    }
+    drain_pending(mut p)
+}
+
 priv fn advance_http(mut p: Pending, mut s: Server, port: u16, now: u64) -> HttpStep
     needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
 {
     if now >= p.deadline { return .Close }
+    if p.draining { return drain_pending(mut p) }
     if !transfer_allowed(mut p.exchange, mut s) {
         if p.answering { return .Close }
         p.answer(error_response(403, "Forbidden"))
@@ -261,7 +317,7 @@ priv fn advance_http(mut p: Pending, mut s: Server, port: u16, now: u64) -> Http
     if p.sent == p.output.len() {
         p.sent = 0
         p.output.clear()
-        if p.answering && p.exchange.remaining == 0 { return .Close }
+        if p.answering && p.exchange.remaining == 0 { return finish_response(mut p, now) }
     }
     .Progress
 }

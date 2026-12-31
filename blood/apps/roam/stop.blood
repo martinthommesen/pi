@@ -1,0 +1,82 @@
+// A stop has one deadline for both holders. A lost stop answer is normal during shutdown.
+namespace pi.roamd
+
+priv const STOP_MS: u64 = 10000
+
+priv fn tick_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+priv fn remaining_ms(deadline: u64) -> u64 needs { std.sys.Clock } {
+    let now = tick_ms()
+    if now >= deadline { return 1 }
+    pi.min(deadline - now, pi.roamcommands.ASK_MS)
+}
+
+priv fn stop(dir: str, wait_ms: u64) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
+    fails { pi.core.Error }
+{
+    let deadline = tick_ms() + wait_ms
+    let server = probe(dir, .Server, remaining_ms(deadline))?
+    let supervisor = probe(dir, .Supervisor, remaining_ms(deadline))?
+    if server is .Missing && supervisor is .Missing { return "not running" }
+    // A Windows signal would terminate the server immediately, without closing its store.
+    let itself = std.os.target() is .Windows && server is .Present(value) && pi.text(value, "kind") == "running"
+    if supervisor is .Present(_) && !itself {
+        let _ = ask(dir, .Supervisor, pi.obj([("kind", .Str("stop"))]), remaining_ms(deadline))?
+    } else if !(server is .Silent) {
+        let request = pi.obj([("kind", .Str("command")), ("name", .Str("stop"))])
+        loop {
+            let reply = ask(dir, .Server, request, remaining_ms(deadline))?
+            if !(reply is .Present(answer) && pi.text(answer, "kind") == "starting") || tick_ms() >= deadline { break }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+    }
+    if gone(dir, deadline)? { return "stopped" }
+    kill_holders(dir)?
+    if !gone(dir, tick_ms() + STOP_MS)? { fail failed("the server on $dir did not stop") }
+    "killed"
+}
+
+priv fn gone(dir: str, deadline: u64) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
+    fails { pi.core.Error }
+{
+    loop {
+        if probe(dir, .Server, remaining_ms(deadline))? is .Missing &&
+            probe(dir, .Supervisor, remaining_ms(deadline))? is .Missing { return true }
+        if tick_ms() >= deadline { return false }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+priv fn kill_holders(dir: str)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
+    fails { pi.core.Error }
+{
+    // Ask again immediately before signalling: the original pids may have been reused.
+    let server = probe(dir, .Server)?
+    if server is .Present(value) {
+        kill_process(pi.count(value, "pid"))?
+        for worker in pi.items(pi.field(value, "workers")) { kill_group(worker.as_u64() ?? 0)? }
+    }
+    let supervisor = probe(dir, .Supervisor)?
+    if supervisor is .Present(holder) { kill_group(pi.count(holder, "pid"))?; return }
+    if supervisor is .Unproven || server is .Unproven { fail failed(UNPROVEN) }
+    if supervisor is .Silent || server is .Silent {
+        let who = if supervisor is .Silent { "supervisor" } else { "server" }
+        fail failed("the $who on $dir does not answer, and nothing names its process; it was not stopped")
+    }
+}
+
+priv fn kill_process(pid: u64) needs { std.sys.Process } fails { pi.core.Error } {
+    if pid <= 1 || pid == std.sys.Process.pid().to_u64() { fail failed("invalid process id $pid") }
+    if (try std.sys.Process.kill(pid, 9)) is .Err(e) && e.code != std.os.ESRCH {
+        fail failed("cannot stop process $pid: ${e.code}")
+    }
+}
+
+priv fn kill_group(pid: u64) needs { std.sys.Process, pi.env.KeptSys } fails { pi.core.Error } {
+    if std.os.target() is .Windows { kill_process(pid)?; return }
+    if pid <= 1 || pid > 2147483647 { fail failed("invalid process group $pid") }
+    let _ = pi.env.KeptSys.kill(-pid.to_i32(), 9)
+}

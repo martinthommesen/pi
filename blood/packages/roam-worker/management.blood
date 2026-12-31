@@ -64,11 +64,156 @@ priv fn new_switches(w: pi.things.World, mut db: pi.store.Store, session: str, g
     pi.extend(move made, [("applies", .Str(status))])
 }
 
+priv fn problem_text(status: std.json.Value) -> std.json.Value {
+    let kind = pi.text(status, "kind")
+    if kind == "connected" { return .Null }
+    let problem = pi.field(status, "problem")
+    if problem.is_null() { return .Null }
+    let key = pi.text(pi.field(problem, "message"), "key")
+    let words = match key {
+        "unreachable" => "The server can't be reached. Check the address, and that the server is running."
+        "noProgram" => "The program wasn't found. Check the command, and the folder if you gave one."
+        "exited" => "The program ended before it answered."
+        "closed" => "The server ended the connection."
+        "timedOut" => "The server didn't answer in time."
+        "httpStatus" => "The server answered HTTP ${pi.text(pi.field(problem, "message"), "params")}."
+        "notMcp" => "The server didn't answer as an MCP server."
+        "serverError" => "The server answered with an error."
+        "signInNeeded" => "The server asks you to sign in."
+        "connectFailed" => "Pi couldn't connect to the server."
+        _ => key.clone()
+    }
+    let details = pi.text(problem, "details")
+    if details.is_empty() { .Str(words) } else { .Str("$words ($details)") }
+}
+
+priv fn server_ctx(w: pi.things.World, db: pi.store.Store, p: std.json.Value, id: str) -> pi.host.Context fails { pi.core.Error } {
+    let a = w.open_at(db, p, id)?
+    if a.kind != pi.roammcp.SERVER || a.ticks.is_empty() { fail denied() }
+    tool_context(pi.roammcp.SERVER, p, pi.obj([("workspace", .Str(a.place.clone())), ("thing", .Str(id.clone()))]))
+}
+
+priv fn mcp_server_tool(w: pi.things.World, mut db: pi.store.Store, session: str, g: Group, call: pi.harness.Call)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    let verb = call.name[g.name.len + 2..call.name.len]
+    let args = call.args
+    let p = pi.things.agent(session)
+    if verb == "make" {
+        let spec = pi.obj([
+            ("kind", .Str(pi.roammcp.SERVER.clone())), ("name", pi.field(args, "name")),
+            ("input", pi.obj([("transport", pi.field(args, "transport"))])),
+        ])
+        let made = w.make(mut db, p, pi.text(args, "workspace", session), spec, false)?
+        return one("server", pi.text(made, "thing"))
+    }
+    let id = pi.text(args, "server")
+    let a = w.open_at(db, p, id)?
+    if a.kind != pi.roammcp.SERVER || !a.ticks.contains("read") { fail denied() }
+    let ctx = server_ctx(w, db, p, id)?
+    if verb == "config" {
+        let view = w.view_of(db, ctx)?
+        let status = pi.field(view, "status")
+        let tools = Vec.new<str>()
+        for item in pi.items(pi.field(view, "tools")) { tools.push(pi.text(item, "name")) }
+        let transport: std.json.Value = if a.ticks.contains("configure") { pi.field(view, "transport") } else { .Null }
+        let source = pi.field(view, "source")
+        return pi.obj([
+            ("name", pi.field(w.thing(db, id)?, "name")), ("alias", pi.field(view, "alias")),
+            ("status", pi.field(status, "kind")), ("problem", problem_text(status)),
+            ("tools", pi.strings(tools)), ("transport", transport), ("sourced", .Bool(!source.is_null())),
+        ])
+    }
+    if verb == "configure" {
+        if !a.ticks.contains("configure") { fail denied() }
+        if pi.has(args, "transport") {
+            let _ = w.invoke(mut db, ctx, "setTransport", pi.obj([("transport", pi.field(args, "transport"))]))?
+        }
+        if pi.has(args, "alias") {
+            let _ = w.invoke(mut db, ctx, "setAlias", pi.obj([("alias", pi.field(args, "alias"))]))?
+        }
+        return pi.obj([])
+    }
+    if verb == "reconnect" {
+        if !a.ticks.contains("configure") { fail denied() }
+        let _ = w.invoke(mut db, ctx, "reconnect", pi.obj([]))?
+        return pi.obj([])
+    }
+    if verb == "ask_sign_in" {
+        let view = w.view_of(db, ctx)?
+        if !pi.field(view, "source").is_null() {
+            fail invalid("mcp: MCP server $id is signed in through its sign-in source, not here")
+        }
+        let status = pi.field(view, "status")
+        let kind = pi.text(status, "kind")
+        if kind != "signIn" {
+            fail invalid("mcp: MCP server $id doesn't ask for a sign-in (its status is $kind); read it again once it says signIn")
+        }
+        let principal = pi.extend(one("session", session), [("kind", .Str("worker"))])
+        let write = tool_context("pi.things.session-request-writes", principal, one("session", session))
+        let origin = pi.obj([("conversation", .Str("${call.conversation}")), ("toolCall", .Str(call.call_id.clone()))])
+        let name = pi.text(w.thing(db, id)?, "name")
+        let ask = pi.obj([
+            ("type", .Str("pi.things.question")), ("input", one("question", "Sign in to $name")),
+            ("origin", origin), ("invocation", .Str("${call.id}")), ("why", pi.field(args, "why")),
+        ])
+        return w.invoke(mut db, write, "raise", ask)?
+    }
+    fail invalid("Unknown MCP server tool $verb")
+}
+
+priv fn mcp_files_tool(w: pi.things.World, mut db: pi.store.Store, session: str, g: Group, call: pi.harness.Call)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    let verb = call.name[g.name.len + 2..call.name.len]
+    let args = call.args
+    let p = pi.things.agent(session)
+    if verb == "make" {
+        let place = pi.text(args, "workspace", session)
+        let current = w.setting(db, place, pi.roammcp.FILES)?
+        let from = if current.is_null() { pi.roammcp.files_defaults() } else { current }
+        let switches = pi.field(args, "switches")
+        let machine = if pi.has(switches, "machineFile") { pi.flag(switches, "machineFile") } else { pi.flag(from, "machineFile") }
+        let project = if pi.has(switches, "projectFile") { pi.flag(switches, "projectFile") } else { pi.flag(from, "projectFile") }
+        let manages = if pi.has(args, "manage") { pi.flag(args, "manage") } else { !pi.string_list(pi.field(from, "disabled")).contains("manage") }
+        let off: Vec<str> = if manages { [] } else { ["manage"] }
+        let input = pi.obj([("machineFile", .Bool(machine)), ("projectFile", .Bool(project)), ("disabled", pi.strings(off))])
+        let spec = pi.obj([("kind", .Str(pi.roammcp.FILES.clone())), ("name", .Str("mcp.json")), ("input", input)])
+        let made = w.make(mut db, p, place, spec, false)?
+        return one("files", pi.text(made, "thing"))
+    }
+    let id = pi.text(args, "files")
+    let a = w.open_at(db, p, id)?
+    if a.kind != pi.roammcp.FILES || a.ticks.is_empty() { fail denied() }
+    let ctx = tool_context(pi.roammcp.FILES, p, pi.obj([("workspace", .Str(a.place.clone())), ("thing", .Str(id.clone()))]))
+    if verb == "config" {
+        if !a.ticks.contains("read") { fail denied() }
+        let view = w.view_of(db, ctx)?
+        let switches = pi.obj([("machineFile", pi.field(view, "machineFile")), ("projectFile", pi.field(view, "projectFile"))])
+        let manage = !pi.string_list(pi.field(view, "disabled")).contains("manage")
+        return pi.obj([("switches", switches), ("manage", .Bool(manage))])
+    }
+    if verb == "configure" {
+        if !a.ticks.contains("edit") { fail denied() }
+        if pi.has(args, "switches") {
+            let _ = w.invoke(mut db, ctx, "set", pi.field(args, "switches"))?
+        }
+        if pi.has(args, "manage") {
+            let _ = w.invoke(mut db, ctx, "switchTool", pi.obj([("tool", .Str("manage")), ("on", pi.field(args, "manage"))]))?
+        }
+        return pi.obj([])
+    }
+    fail invalid("Unknown MCP files tool $verb")
+}
+
 priv fn management_tool(w: pi.things.World, mut db: pi.store.Store, session: str, g: Group, call: pi.harness.Call)
     -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
 {
     let kind = g.kind
-    if !may_manage(w, db, session, kind)? { fail denied() }
+    let gate = if g.gate.is_empty() { kind.clone() } else { g.gate.clone() }
+    if !may_manage(w, db, session, gate)? { fail denied() }
+    if kind == pi.roammcp.SERVER { return mcp_server_tool(w, mut db, session, g, call)? }
+    if kind == pi.roammcp.FILES { return mcp_files_tool(w, mut db, session, g, call)? }
     let args = call.args
     let verb = call.name[g.name.len + 2..call.name.len]
     if verb == "make" { return new_switches(w, mut db, session, g, args)? }

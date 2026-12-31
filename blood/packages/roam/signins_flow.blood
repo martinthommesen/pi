@@ -1,0 +1,106 @@
+// Sign-in flow: identities map to people, and a provider completes a sign-in under the person's current name.
+namespace pi.signin
+
+/// The plugin source a sign-in provider makes people and groups by.
+pub fn provider_source(provider: str) -> std.json.Value {
+    pi.obj([
+        ("kind", .Str("plugin")), ("plugin", .Str("pi.sign-in")), ("name", .Str(provider.clone())),
+    ])
+}
+
+priv fn refused(reason: str) -> std.json.Value {
+    pi.obj([("kind", .Str("refused")), ("reason", .Str(reason.clone()))])
+}
+
+priv fn signed_in(person: str, issued: std.json.Value) -> std.json.Value {
+    pi.obj([("kind", .Str("signed-in")), ("person", .Str(person.clone())), ("issued", issued.clone())])
+}
+
+// A sign-in made for a person who was present when it began: end it if a removal took them, and keep its name current.
+priv fn finish(mut db: pi.store.Store, w: pi.things.World, person: str, issued: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let row = w.person(db, person)?
+    if row.is_null() {
+        let _ = revoke(mut db, person.clone(), pi.text(issued, "signIn"))?
+        return refused("removed")
+    }
+    let wanted = pi.text(row, "name")
+    let principal = pi.field(db.get(SIGN_INS, pi.obj([("signIn", pi.field(issued, "signIn"))]))? ?? pi.obj([]), "principal")
+    if pi.text(principal, "name") != wanted { named(mut db, [(person.clone(), wanted)])? }
+    signed_in(person, issued)
+}
+
+/// Complete a provider's sign-in for identity (`provider`, `subject`): make a person when `makes` is "person" or refuse
+/// an unknown one for "none", replace the provider's groups when given, and issue a sign-in under the person's name now.
+pub fn flow_complete(mut db: pi.store.Store, w: pi.things.World, provider: str, subject: str, name: str,
+    makes: str, groups: Option<Vec<str>>, label: str, kind: str, now: u64) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let person = ""
+    match person_of(mut db, provider.clone(), subject.clone())? {
+        .Some(id) => {
+            if !w.person(db, id.clone())?.is_null() { person = id }
+        }
+        .None => ()
+    }
+    if person.is_empty() {
+        if makes == "none" { return refused("unknown") }
+        person = w.create_person(mut db, name, provider_source(provider.clone()))?
+        identify(mut db, provider.clone(), subject.clone(), person.clone())?
+    }
+    if groups is .Some(names) { w.set_source_groups(mut db, provider_source(provider.clone()), person.clone(), names)? }
+    let row = w.person(db, person.clone())?
+    if row.is_null() { return refused("removed") }
+    let made = issue(mut db, NewSignIn {
+        person: person.clone(), name: pi.text(row, "name"), provider: provider.clone(), subject: subject.clone(),
+        label: label.clone(), kind: kind.clone(),
+    }, now)?
+    finish(mut db, w, person, made)?
+}
+
+/// Issue a sign-in for an existing person under a provider's identity without making anyone or mapping the identity.
+pub fn flow_issue_existing(mut db: pi.store.Store, w: pi.things.World, person: str, provider: str, subject: str,
+    label: str, kind: str, now: u64) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let row = w.person(db, person.clone())?
+    if row.is_null() { return refused("unknown") }
+    let made = issue(mut db, NewSignIn {
+        person: person.clone(), name: pi.text(row, "name"), provider: provider.clone(), subject: subject.clone(),
+        label: label.clone(), kind: kind.clone(),
+    }, now)?
+    finish(mut db, w, person, made)?
+}
+
+/// The person identity (`provider`, `subject`) maps to while they still exist.
+pub fn flow_person_of(mut db: pi.store.Store, w: pi.things.World, provider: str, subject: str) -> Option<str>
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let .Some(person) = person_of(mut db, provider, subject)? else { return Option.None }
+    if w.person(db, person.clone())?.is_null() { return Option.None }
+    Option.Some(person)
+}
+
+/// End every sign-in of identity (`provider`, `subject`), returning their ids for closing links.
+pub fn flow_revoke_identity(mut db: pi.store.Store, provider: str, subject: str) -> Vec<str>
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    revoke_identity(mut db, provider, subject)?
+}
+
+/// Whether identity (`provider`, `subject`) has a sign-in other than `sign_in`.
+pub fn flow_lives_besides(mut db: pi.store.Store, provider: str, subject: str, sign_in: str) -> bool
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let filter = pi.obj([("and", pi.array([
+        pi.obj([("eq", pi.strings(["provider", provider.clone()]))]),
+        pi.obj([("eq", pi.strings(["subject", subject.clone()]))]),
+    ]))])
+    let q = pi.store.Query { table: SIGN_INS.clone(), filter, order: ["signIn"], desc: false }
+    let page = db.page(q, 2)?
+    for row in pi.items(pi.field(page, "items")) {
+        if pi.text(row, "signIn") != sign_in { return true }
+    }
+    false
+}

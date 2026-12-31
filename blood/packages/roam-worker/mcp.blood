@@ -1,0 +1,71 @@
+// Build the MCP server configuration for a session from its server things and enabled mcp.json files.
+namespace pi.worker
+
+priv fn server_rows(w: pi.things.World, db: pi.store.Store, session: str) -> Vec<std.json.Value> fails { pi.core.Error } {
+    let p = pi.things.agent(session)
+    let rows = Vec.new<std.json.Value>()
+    for item in w.items(db, p, session, pi.roammcp.SERVER)? {
+        if !pi.string_list(pi.field(item, "ticks")).contains("use") { continue }
+        let id = pi.text(item, "thing")
+        let state = pi.roammcp.server_settings(w.input(db, id)?)
+        let transport = pi.field(state, "transport")
+        if transport.is_null() { continue }
+        rows.push(pi.obj([
+            ("thing", .Str(id.clone())), ("name", pi.field(item, "name")),
+            ("alias", pi.field(state, "alias")), ("transport", transport),
+        ]))
+    }
+    rows
+}
+
+priv fn conversation_folder(w: pi.things.World, db: pi.store.Store, agent: str) -> str fails { pi.core.Error } {
+    let row = w.agents.row(db, agent)?
+    if row.is_null() { return "" }
+    let main = pi.text(row, "main")
+    let desired = w.agents.desired(db, agent, main)?
+    pi.text(pi.field(desired, "location"), "folder")
+}
+
+pub fn mcp_config(w: pi.things.World, db: pi.store.Store, session: str, agent: str) -> pi.mcp.Config
+    needs { std.sys.Fs, std.sys.Env } fails { pi.core.Error }
+{
+    let rows = server_rows(w, db, session)?
+    let p = pi.things.agent(session)
+    let machine = false
+    let project = false
+    let files_id = w.effective(db, session, pi.roammcp.FILES)?
+    if !files_id.is_empty() && w.answer(db, p, session, files_id)?.ticks.contains("read") {
+        let setting = w.setting(db, session, pi.roammcp.FILES)?
+        if !setting.is_null() {
+            machine = pi.flag(setting, "machineFile", true)
+            project = pi.flag(setting, "projectFile", false)
+        }
+    }
+    let cwd = conversation_folder(w, db, agent)?
+    pi.roammcp.read_config(rows, cwd, machine, project)
+}
+
+pub fn same_mcp(a: pi.mcp.Config, b: pi.mcp.Config) -> bool {
+    if a.servers.len() != b.servers.len() { return false }
+    for i in 0..a.servers.len() {
+        let x = a.servers[i]
+        let y = b.servers[i]
+        if x.name != y.name || x.url != y.url || x.cwd != y.cwd || x.timeout_ms != y.timeout_ms ||
+            x.enabled != y.enabled || !pi.schema.equal(x.config, y.config) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn sync_mcp(mut worker: Worker, w: pi.things.World, db: pi.store.Store)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock } fails { pi.core.Error }
+{
+    if worker.mcp_seq == db.meta.seq { return }
+    let next = mcp_config(w, db, worker.session, worker.agent)?
+    if !same_mcp(worker.mcp, next) {
+        worker.h.reconfigure(next.clone())
+        worker.mcp = next
+    }
+    worker.mcp_seq = db.meta.seq
+}

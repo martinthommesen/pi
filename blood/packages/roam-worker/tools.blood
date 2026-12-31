@@ -16,6 +16,7 @@ priv struct Group {
     management: bool = false,
     listed: str = "",
     seed: str = "",
+    gate: str = "",
 }
 
 priv fn label(group: Group) -> str {
@@ -147,8 +148,20 @@ priv fn add_tools(mut tools: Vec<str>, w: pi.things.World, db: pi.store.Store, s
         let allow = pi.string_list(requested)
         if requested.is_array() && !allow.contains(label(group)) { return }
         if sub && group.name == SUBAGENTS { return }
-        if !may_manage(w, db, session, group.kind)? { return }
-        for row in catalog(group.source)? { tools.push(pi.text(row, "name")) }
+        let gate = if group.gate.is_empty() { group.kind.clone() } else { group.gate.clone() }
+        if !may_manage(w, db, session, gate)? { return }
+        let off: Vec<str> = if gate == group.kind { [] } else {
+            let setting = w.setting(db, session, gate)?
+            if setting.is_null() { [] } else { pi.string_list(pi.field(setting, "disabled")) }
+        }
+        for row in catalog(group.source)? {
+            let name = pi.text(row, "name")
+            if !off.is_empty() {
+                let words = name.split("__")
+                if !words.is_empty() && off.contains(words[words.len() - 1]) { continue }
+            }
+            tools.push(name)
+        }
         return
     }
     let config = enabled(w, db, session, group.kind)?
@@ -468,7 +481,7 @@ priv fn handle_call(mut worker: Worker, w: pi.things.World, mut db: pi.store.Sto
     for group in management() {
         if !call.name.starts_with("${group.name}__") { continue }
         let verb = call.name[group.name.len + 2..call.name.len]
-        if verb == "make" || verb == "configure" || verb == "config" || verb == "switch" {
+        if verb == "make" || verb == "configure" || verb == "config" || verb == "switch" || verb == "reconnect" || verb == "ask_sign_in" {
             return management_tool(w, mut db, worker.session, group, call)?
         }
     }

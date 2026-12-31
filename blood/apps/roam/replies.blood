@@ -1,0 +1,168 @@
+// Validate answers from a local server or supervisor before using their status, ports or process IDs.
+namespace pi.roamd
+
+@derive(Copy, std.Eq)
+priv enum Channel { Server, Supervisor }
+
+priv enum State {
+    Present(std.json.Value),
+    Missing,
+    Silent,
+    Unproven,
+}
+
+priv fn valid_pid(value: std.json.Value) -> bool {
+    let pid = value.as_u64() ?? return false
+    pid > 1 && pid <= 2147483647
+}
+
+priv fn valid_time(value: std.json.Value) -> bool {
+    // The Blood timestamp uses signed nanoseconds. Refuse a wire time that overflows on conversion.
+    (value.as_u64() ?? u64.MAX) <= 9223372036854
+}
+
+priv fn string_field(value: std.json.Value, key: str) -> bool {
+    !pi.has(value, key) || pi.field(value, key).is_str()
+}
+
+priv fn string_array(value: std.json.Value, key: str) -> bool {
+    let .Some(items) = value.get_view(key) else { return true }
+    if !items.is_array() { return false }
+    for item in pi.items(items) { if !item.is_str() { return false } }
+    true
+}
+
+priv fn failed_starts(value: std.json.Value) -> bool {
+    if !value.is_array() { return false }
+    for item in pi.items(value) {
+        if !valid_time(pi.field(item, "at")) || !pi.field(item, "exit").is_str() { return false }
+    }
+    true
+}
+
+priv fn server_answer(value: std.json.Value) -> bool {
+    let kind = pi.text(value, "kind")
+    match kind {
+        "answer" => return pi.has(value, "value")
+        "unknown" => return pi.field(value, "name").is_str()
+        "failed" => return pi.field(value, "error").is_str()
+        "invalid" => return true
+        "starting" | "running" => ()
+        _ => return false
+    }
+    let .Some(workers) = value.get_view("workers") else { return false }
+    if !valid_pid(pi.field(value, "pid")) || !workers.is_array() { return false }
+    for worker in pi.items(workers) { if !valid_pid(worker) { return false } }
+    if kind == "starting" { return string_field(value, "step") }
+    let port = pi.count(value, "port")
+    let build = pi.field(value, "build")
+    port > 0 && port <= 65535 && pi.field(value, "version").is_str() &&
+        (build.is_null() || build.is_str()) && valid_time(pi.field(value, "startedAt")) &&
+        (!pi.has(value, "host") || listen_host(pi.text(value, "host"))) &&
+        string_array(value, "publicHosts") && string_array(value, "failing") &&
+        (!pi.has(value, "failedStarts") || failed_starts(pi.field(value, "failedStarts")))
+}
+
+priv fn supervisor_answer(value: std.json.Value) -> bool {
+    match pi.text(value, "kind") {
+        "supervising" => {
+            let server = pi.field(value, "server")
+            valid_pid(pi.field(value, "pid")) && pi.has(value, "server") &&
+                (server.is_null() || valid_pid(server)) && string_array(value, "command")
+        }
+        "handed-over" => valid_pid(pi.field(value, "pid"))
+        "invalid" | "stopping" => true
+        _ => false
+    }
+}
+
+priv fn described(value: std.json.Value) -> str {
+    let text = value.encode()
+    let at = 0u64
+    let units = 0u64
+    while at < text.len {
+        let size = std.text.scalar_len(text.byte(at))
+        units += if size == 4 { 2u64 } else { 1u64 }
+        if units > 200 { break }
+        at += size
+    }
+    text[0..at].clone()
+}
+
+priv fn ask(dir: str, channel: Channel, request: std.json.Value, ms: u64) -> State
+    needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
+    fails { pi.core.Error }
+{
+    let reply = match channel {
+        .Server => pi.roamcommands.exchange(dir, request, ms)
+        .Supervisor => pi.roamcommands.exchange_supervisor(dir, request, ms)
+    }
+    match move reply {
+        .None => .Missing
+        .Silent => .Silent
+        .Unproven => .Unproven
+        .Failed { error } => fail command_error(error)
+        .Answered { value } => {
+            let valid = if channel == .Server { server_answer(value) } else { supervisor_answer(value) }
+            if !valid {
+                let socket = pi.env.join(dir, if channel == .Server { "server.sock" } else { "supervisor.sock" })
+                fail failed("$socket answered ${described(value)}")
+            }
+            .Present(move value)
+        }
+    }
+}
+
+priv fn probe(dir: str, channel: Channel, ms: u64 = pi.roamcommands.ASK_MS) -> State
+    needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
+    fails { pi.core.Error }
+{
+    let state = ask(dir, channel, pi.obj([("kind", .Str("status"))]), ms)?
+    if state is .Present(value) {
+        let kind = pi.text(value, "kind")
+        if channel == .Server && kind != "starting" && kind != "running" {
+            fail failed("the server on $dir answered its status with ${described(value)}")
+        }
+        if channel == .Supervisor && kind != "supervising" {
+            fail failed("the supervisor on $dir answered its status with ${described(value)}")
+        }
+    }
+    state
+}
+
+priv fn read_failure(state_dir: str) -> Option<(str, Vec<str>)> needs { std.sys.Fs } fails { pi.core.Error } {
+    let path = pi.env.join(state_dir, "start.json")
+    let bytes = match try std.sys.Fs.read_regular_bounded(path, 33554432) {
+        .Ok(data) => data
+        .Err(e) => if e.kind == .NotFound { return .None } else { fail failed("$path: ${e.kind.message()}") }
+    }
+    let .Ok(record) = try std.json.Value.parse_bytes(bytes.view_of()) else { return .None }
+    if pi.count(record, "v") != 1 || !valid_time(pi.field(record, "at")) { return .None }
+    let failure = pi.field(record, "failure")
+    match pi.text(failure, "code") {
+        "config" | "policy" | "sources" | "plugins" | "port" | "other" => ()
+        _ => return .None
+    }
+    let problems = pi.field(failure, "problems")
+    if !problems.is_array() { return .None }
+    let lines = Vec.new<str>()
+    for problem in pi.items(problems) {
+        if !string_field(problem, "path") || !string_field(problem, "at") || !pi.field(problem, "text").is_str() { return .None }
+        let place = pi.text(problem, "path")
+        let at = pi.text(problem, "at")
+        if !at.is_empty() {
+            if !place.is_empty() { place.push(" ") }
+            place.push(at)
+        }
+        let text = pi.text(problem, "text")
+        lines.push(if place.is_empty() { text } else { "$place: $text" })
+    }
+    .Some((timestamp(pi.count(record, "at")), move lines))
+}
+
+// Date.toISOString always prints exactly three fractional digits, including for whole seconds.
+priv fn timestamp(ms: u64) -> str {
+    let base = pi.iso_time(ms - ms % 1000)
+    let digits = "${1000 + ms % 1000}"
+    "${base[0..base.len - 1]}.${digits[1..4]}Z"
+}

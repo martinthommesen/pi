@@ -1,0 +1,225 @@
+namespace pi.roammcp
+
+priv fn file(servers: Vec<(str, std.json.Value)>) -> str {
+    pi.obj([("mcpServers", pi.obj(servers.clone()))]).encode()
+}
+
+priv fn reasons(problems: std.json.Value) -> Map<str, str> {
+    let result = Map.new<str, str>()
+    for item in pi.items(problems) {
+        let server = pi.text(item, "server")
+        result.insert(server, pi.text(item, "reason"))
+    }
+    result
+}
+
+priv fn names(servers: std.json.Value) -> Vec<str> {
+    let result = Vec.new<str>()
+    for item in pi.items(servers) { result.push(pi.text(item, "name")) }
+    result
+}
+
+test "machine mcp.json gives stdio and http servers with their fields" {
+    let text = file([
+        ("files", pi.obj([("command", .Str("npx")), ("args", pi.strings(["-y", "@acme/files", "."])),
+            ("env", pi.obj([("MODE", .Str("fast"))])), ("cwd", .Str("sub"))])),
+        ("docs", pi.obj([("command", .Str("docs-mcp")), ("description", .Str(" The docs ")), ("timeout", pi.decimal(2.5)),
+            ("protocol", .Str("2026-07-28"))])),
+        ("off", pi.obj([("command", .Str("off-mcp")), ("enabled", .Bool(false))])),
+        ("web", pi.obj([("url", .Str("https://example.com/mcp")), ("description", .Str("The web")), ("type", .Str("http"))])),
+        ("local", pi.obj([("url", .Str("http://localhost:3/mcp"))])),
+    ])
+    let config = parse_machine(text)
+    assert pi.items(pi.field(config, "problems")).is_empty()
+    assert names(pi.field(config, "servers")) == ["files", "docs", "off", "web", "local"]
+    let servers = pi.items(pi.field(config, "servers"))
+    let first = servers[0]
+    assert pi.text(pi.field(first, "transport"), "kind") == "stdio"
+    assert pi.text(pi.field(first, "transport"), "command") == "npx"
+    assert pi.string_list(pi.field(pi.field(first, "transport"), "args")) == ["-y", "@acme/files", "."]
+    assert pi.text(pi.field(pi.field(first, "transport"), "env"), "MODE") == "fast"
+    assert pi.text(pi.field(first, "transport"), "cwd") == "sub"
+    assert pi.text(first, "description") == ""
+    assert pi.count(first, "timeoutMs") == 0
+    assert pi.text(first, "protocol") == "auto"
+    assert pi.flag(first, "enabled")
+    assert pi.text(servers[1], "description") == "The docs"
+    assert pi.count(servers[1], "timeoutMs") == 2500
+    assert pi.text(servers[1], "protocol") == "2026-07-28"
+    assert !pi.flag(servers[2], "enabled")
+    assert pi.text(pi.field(servers[3], "transport"), "url") == "https://example.com/mcp"
+    assert pi.text(pi.field(servers[4], "transport"), "url") == "http://localhost:3/mcp"
+}
+
+test "empty and malformed machine files give nothing or one problem" {
+    assert pi.items(pi.field(parse_machine("  \n"), "problems")).is_empty()
+    assert pi.items(pi.field(parse_machine("\u{feff}{}"), "servers")).is_empty()
+    for text in ["{ nope", "[]", "{\"mcpServers\":[]}"] {
+        let config = parse_machine(text)
+        assert pi.items(pi.field(config, "servers")).is_empty()
+        assert pi.items(pi.field(config, "problems")).len() == 1
+        assert pi.text(pi.items(pi.field(config, "problems"))[0], "server").is_empty()
+    }
+}
+
+test "machine file refuses credentials, placement and variables without quoting values" {
+    let config = parse_machine(file([
+        ("userinfo", pi.obj([("url", .Str("https://ann:s3cret@example.com/mcp"))])),
+        ("user", pi.obj([("url", .Str("https://ann@example.com/mcp"))])),
+        ("variable", pi.obj([("url", .Str("https://ann:$${TOKEN}@example.com/mcp"))])),
+        ("webHeaders", pi.obj([("url", .Str("https://example.com/mcp")), ("headers", pi.obj([("Authorization", .Str("Bearer x"))]))])),
+        ("webOauth", pi.obj([("url", .Str("https://example.com/mcp")), ("oauth", pi.obj([("clientId", .Str("c"))]))])),
+        ("webAuth", pi.obj([("url", .Str("https://example.com/mcp")), ("auth", pi.obj([("provider", .Str("x"))]))])),
+        ("webVariable", pi.obj([("url", .Str("https://$${HOST}/mcp"))])),
+        ("authed", pi.obj([("command", .Str("a")), ("auth", pi.obj([("provider", .Str("x"))]))])),
+        ("oauthed", pi.obj([("command", .Str("a")), ("oauth", pi.obj([]))])),
+        ("headed", pi.obj([("command", .Str("a")), ("headers", pi.obj([("Authorization", .Str("x"))]))])),
+        ("placed", pi.obj([("command", .Str("a")), ("runOn", .Str("host"))])),
+        ("shared", pi.obj([("command", .Str("a")), ("shared", .Bool(true))])),
+        ("kept", pi.obj([("command", .Str("kept"))])),
+    ]))
+    assert names(pi.field(config, "servers")) == ["kept"]
+    let why = reasons(pi.field(config, "problems"))
+    for name in ["userinfo", "user", "variable"] {
+        let reason = why.lookup(name) ?? ""
+        assert reason.contains("address carries credentials")
+        assert !reason.contains("ann") && !reason.contains("s3cret") && !reason.contains("TOKEN")
+    }
+    for name in ["webHeaders", "webOauth", "webAuth", "authed", "oauthed", "headed"] {
+        assert (why.lookup(name) ?? "").contains("doesn't choose where a credential goes")
+    }
+    assert (why.lookup("webVariable") ?? "").contains("expands no variables") && !(why.lookup("webVariable") ?? "").contains("HOST")
+    assert (why.lookup("placed") ?? "").contains("\"runOn\" is refused")
+    assert (why.lookup("shared") ?? "").contains("\"shared\" is refused")
+}
+
+test "machine file refuses bad names, fields and variable expansions" {
+    let config = parse_machine(file([
+        ("bad name", pi.obj([("command", .Str("a"))])),
+        ("odd", pi.obj([("command", .Str("a")), ("args", .Str("x"))])),
+        ("own", pi.obj([("command", .Str("a")), ("env", pi.obj([("TOKEN", .Str("$${TOKEN}")), ("MODE", .Str("x"))]))])),
+        ("other", pi.obj([("command", .Str("a")), ("env", pi.obj([("TOKEN", .Str("$${SECRET}"))]))])),
+        ("inside", pi.obj([("command", .Str("a")), ("env", pi.obj([("URL", .Str("https://$${HOST}/x"))]))])),
+        ("arg", pi.obj([("command", .Str("a")), ("args", pi.strings(["--key=$${KEY}"]))])),
+        ("program", pi.obj([("command", .Str("$${HOME}/bin/a"))])),
+        ("folder", pi.obj([("command", .Str("a")), ("cwd", .Str("$${HOME}"))])),
+    ]))
+    let servers = pi.items(pi.field(config, "servers"))
+    assert servers.len() == 1 && pi.text(servers[0], "name") == "own"
+    let env = pi.field(pi.field(servers[0], "transport"), "env")
+    assert pi.text(env, "MODE") == "x" && !pi.has(env, "TOKEN")
+    let why = reasons(pi.field(config, "problems"))
+    for name in ["other", "inside", "arg", "program", "folder"] {
+        assert (why.lookup(name) ?? "").contains("expands no variables")
+    }
+}
+
+test "machine file refuses names that would share tool names" {
+    let config = parse_machine(file([
+        ("a-b", pi.obj([("command", .Str("a"))])),
+        ("a_b", pi.obj([("command", .Str("b"))])),
+    ]))
+    assert names(pi.field(config, "servers")) == ["a-b"]
+    assert (reasons(pi.field(config, "problems")).lookup("a_b") ?? "").contains("named like those of \"a-b\"")
+}
+
+test "project mcp.json overrides enabled, adds servers and refuses redefinitions" {
+    let machine = parse_machine(file([
+        ("shared", pi.obj([("command", .Str("shared-mcp"))])),
+        ("sleepy", pi.obj([("command", .Str("s")), ("enabled", .Bool(false))])),
+        ("wide", pi.obj([("command", .Str("w"))])),
+    ]))
+    let machine_servers = pi.items(pi.field(machine, "servers")).to_vec()
+    let project = parse_project(file([
+        ("shared", pi.obj([("enabled", .Bool(false))])),
+        ("sleepy", pi.obj([("enabled", .Bool(true))])),
+        ("lint", pi.obj([("command", .Str("lint-mcp"))])),
+        ("web", pi.obj([("url", .Str("https://x.dev/mcp"))])),
+        ("headed", pi.obj([("url", .Str("https://x.dev/mcp")), ("headers", pi.obj([("A", .Str("b"))]))])),
+    ]), machine_servers)
+    assert names(pi.field(project, "servers")) == ["lint", "web"]
+    assert (reasons(pi.field(project, "problems")).lookup("headed") ?? "").contains("credential")
+    assert !pi.flag(pi.field(project, "enabled"), "shared")
+    assert pi.flag(pi.field(project, "enabled"), "sleepy")
+    let bad = parse_project(file([
+        ("ghost", pi.obj([("enabled", .Bool(true))])),
+        ("wide", pi.obj([("enabled", .Bool(true)), ("env", pi.obj([]))])),
+        ("shared", pi.obj([("command", .Str("mine"))])),
+        ("sleepy", pi.obj([("enabled", .Str("yes"))])),
+    ]), machine_servers)
+    assert pi.items(pi.field(bad, "servers")).is_empty()
+    assert pi.keys(pi.field(bad, "enabled")).is_empty()
+    let why = reasons(pi.field(bad, "problems"))
+    assert (why.lookup("ghost") ?? "").contains("needs \"command\"")
+    assert (why.lookup("wide") ?? "").contains("sets only \"enabled\"")
+    assert (why.lookup("shared") ?? "").contains("defines \"shared\"")
+    assert (why.lookup("sleepy") ?? "").contains("enabled must be a boolean")
+}
+
+test "location servers follow project switches and keep disabled ones out" {
+    let machine = parse_machine(file([
+        ("on", pi.obj([("command", .Str("on"))])),
+        ("off", pi.obj([("command", .Str("off")), ("enabled", .Bool(false))])),
+        ("bad", pi.obj([("command", .Str("b")), ("runOn", .Str("x"))])),
+    ]))
+    let first = location_config(machine, .Null)
+    assert names(pi.field(first, "servers")) == ["on"]
+    assert pi.items(pi.field(first, "problems")).len() == 1
+    let project = parse_project(file([
+        ("on", pi.obj([("enabled", .Bool(false))])),
+        ("off", pi.obj([("enabled", .Bool(true))])),
+        ("own", pi.obj([("command", .Str("own"))])),
+        ("idle", pi.obj([("command", .Str("i")), ("enabled", .Bool(false))])),
+    ]), pi.items(pi.field(machine, "servers")).to_vec())
+    let active = location_config(machine, project)
+    let servers = pi.items(pi.field(active, "servers"))
+    assert servers.len() == 2
+    assert pi.text(servers[0], "name") == "off" && pi.flag(servers[0], "enabled")
+    assert pi.text(servers[1], "name") == "own" && pi.flag(servers[1], "enabled")
+    let alone = location_config(.Null, parse_project(file([("own", pi.obj([("command", .Str("own"))]))]), []))
+    assert names(pi.field(alone, "servers")) == ["own"]
+}
+
+test "reasons never quote a value" {
+    let config = parse_machine(file([
+        ("address", pi.obj([("url", .Str("https://u:m4rk1@example.com/mcp?key=m4rk2"))])),
+        ("addressVariable", pi.obj([("url", .Str("https://example.com/mcp?key=m4rk3$${X}"))])),
+        ("program", pi.obj([("command", .Str("/opt/m4rk4/$${BIN}"))])),
+        ("argument", pi.obj([("command", .Str("a")), ("args", pi.strings(["--key=m4rk5$${KEY}"]))])),
+        ("folder", pi.obj([("command", .Str("a")), ("cwd", .Str("/srv/m4rk6/$${D}"))])),
+        ("header", pi.obj([("url", .Str("https://example.com/mcp")), ("headers", pi.obj([("Authorization", .Str("Bearer m4rk7"))]))])),
+        ("environment", pi.obj([("command", .Str("a")), ("env", pi.obj([("TOKEN", .Str("m4rk8$${OTHER}"))]))])),
+    ]))
+    assert pi.items(pi.field(config, "problems")).len() == 7
+    for item in pi.items(pi.field(config, "problems")) {
+        assert !pi.text(item, "reason").contains("m4rk")
+    }
+    let broken = parse_machine("{\"mcpServers\":{\"a\":{\"url\":\"m4rk9\"}")
+    let problems = pi.items(pi.field(broken, "problems"))
+    assert problems.len() == 1 && pi.text(problems[0], "reason") == "not valid JSON"
+}
+
+test "config_from_text names servers and hashes collisions" {
+    let rows = Vec.new<std.json.Value>()
+    rows.push(pi.obj([
+        ("thing", .Str("thing-1")), ("name", .Str("Fake")), ("alias", .Str("")),
+        ("transport", pi.obj([("kind", .Str("http")), ("url", .Str("https://one.test/mcp"))])),
+    ]))
+    rows.push(pi.obj([
+        ("thing", .Str("thing-2")), ("name", .Str("Fake")), ("alias", .Str("")),
+        ("transport", pi.obj([("kind", .Str("http")), ("url", .Str("https://two.test/mcp"))])),
+    ]))
+    let machine = file([
+        ("Fake", pi.obj([("url", .Str("https://three.test/mcp"))])),
+        ("docs", pi.obj([("command", .Str("docs-mcp"))])),
+    ])
+    let cfg = config_from_text(rows, "/work", machine, "")
+    assert cfg.problems.is_empty()
+    assert cfg.servers.len() == 4
+    let hashed = cfg.servers[0].name
+    assert hashed.starts_with("Fake_") && hashed != "Fake"
+    assert cfg.servers[1].name == "Fake"
+    let file_fake = cfg.servers[2].name
+    assert file_fake.starts_with("Fake_") && file_fake != hashed && file_fake != "Fake"
+    assert cfg.servers[3].name == "docs"
+}

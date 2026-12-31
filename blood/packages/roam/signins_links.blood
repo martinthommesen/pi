@@ -51,48 +51,26 @@ pub fn public_http(mut host: Host, mut db: pi.store.Store, w: pi.things.World, m
     let .Str(token) = pi.field(value, "token") else { return .Some(refusal(db, w, .None)?) }
     if owner_page {
         if !host.owner.consume(token, now) { return Option.Some(refusal(db, w, principal)?) }
-        let owner = w.person(db, w.owner)?
-        if owner.is_null() { return Option.Some(refusal(db, w, principal)?) }
-        let made = issue_for_person(mut db, w, LinkClaim {
-            provider: OWNER.clone(), subject: w.owner.clone(), person: w.owner.clone(),
-            label: browser_label(user_agent), kind: "browser",
-        }, now)?
-        return Option.Some(link_answer(made))
+        if w.person(db, w.owner)?.is_null() { return Option.Some(refusal(db, w, principal)?) }
+        identify(mut db, OWNER.clone(), w.owner.clone(), w.owner.clone())?
+        let done = flow_complete(mut db, w, OWNER.clone(), w.owner.clone(), "", "none", .None,
+            browser_label(user_agent), "browser", now)?
+        if pi.text(done, "kind") == "signed-in" { return Option.Some(link_answer(pi.field(done, "issued"))) }
+        return Option.Some(refusal(db, w, principal)?)
     }
     let person = match device_redeem(mut db, token, now)? {
         .Some(person) => person,
         .None => return Option.Some(refusal(db, w, principal)?)
     }
-    let row = w.person(db, person)?
-    if row.is_null() { return Option.Some(refusal(db, w, principal)?) }
-    let made = issue_for_person(mut db, w, LinkClaim {
-        provider: LINK.clone(), subject: person.clone(), person: person,
-        label: browser_label(user_agent), kind: "browser",
-    }, now)?
-    Option.Some(link_answer(made))
+    if w.person(db, person.clone())?.is_null() { return Option.Some(refusal(db, w, principal)?) }
+    identify(mut db, LINK.clone(), person.clone(), person.clone())?
+    let done = flow_complete(mut db, w, LINK.clone(), person.clone(), "", "none", .None,
+        browser_label(user_agent), "browser", now)?
+    if pi.text(done, "kind") == "signed-in" { return Option.Some(link_answer(pi.field(done, "issued"))) }
+    Option.Some(refusal(db, w, principal)?)
 }
 
-priv struct LinkClaim {
-    provider: str,
-    subject: str,
-    person: str,
-    label: str,
-    kind: str,
-}
-
-priv fn issue_for_person(mut db: pi.store.Store, w: pi.things.World, who: LinkClaim, now: u64) -> std.json.Value
-    needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
-{
-    let row = w.person(db, who.person)?
-    if row.is_null() { fail pi.host.error("forbidden", "sign-in: no such person") }
-    identify(mut db, who.provider, who.subject, who.person)?
-    issue(mut db, NewSignIn {
-        person: who.person.clone(), name: pi.text(row, "name"), provider: who.provider.clone(),
-        subject: who.subject.clone(), label: who.label.clone(), kind: who.kind.clone(),
-    }, now)?
-}
-
-priv fn signed_in_name(db: pi.store.Store, w: pi.things.World, principal: Option<std.json.Value>) -> Option<str>
+pub fn signed_in_name(db: pi.store.Store, w: pi.things.World, principal: Option<std.json.Value>) -> Option<str>
     fails { pi.core.Error }
 {
     let .Some(p) = principal else { return Option.None }

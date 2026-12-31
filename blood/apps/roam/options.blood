@@ -1,0 +1,141 @@
+// Parse command selection and listen flags. An explicit zero port asks for a free port for this start only.
+namespace pi.roamd
+
+priv struct Listen {
+    port: Option<u16> = .None,
+    host: str = "",
+    public_host: str = "",
+}
+
+priv struct Options {
+    command: str = "",
+    name: str = "",
+    dir: str = "",
+    agent_dir: str = "",
+    listen: Listen = Listen {},
+    wait_ms: u64 = STOP_MS,
+    replacing: u64 = 0,
+    json: bool = false,
+    stdio: bool = false,
+    http: bool = false,
+    link: bool = false,
+    radius: bool = false,
+    check: bool = false,
+}
+
+priv fn listen_host(host: str) -> bool { host == "127.0.0.1" || host == "0.0.0.0" }
+
+priv fn digits(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len { if !std.text.is_ascii_digit(text.byte(i)) { return false } }
+    true
+}
+
+priv fn port_number(text: str) -> Option<u16> {
+    if text.len > 5 || !digits(text) { return .None }
+    let port = std.num.parse_u64(text) ?? return .None
+    if port > 65535 { return .None }
+    .Some(port.to_u16())
+}
+
+priv fn wait_time(text: str) -> Option<u64> {
+    let parts = text.split(".")
+    if parts.len() > 2 || parts[0].len > 4 || !digits(parts[0]) { return .None }
+    let seconds = std.num.parse_u64(parts[0]) ?? return .None
+    if seconds < 1 { return .None }
+    if parts.len() == 1 { return .Some(seconds * 1000) }
+    if !digits(parts[1]) { return .None }
+    let padded = "${parts[1]}000"
+    .Some(seconds * 1000 + (std.num.parse_u64(padded[0..3]) ?? 0))
+}
+
+priv const USAGE: str = "Usage: pi-roam [command] [--pi NAME | --dir PATH] [--port N] [--host ADDRESS] [--public-host NAME]\n  start                Start in the background (default) and print a fresh owner link\n  server               Serve in the foreground\n  server --stdio [--http] [--agent-dir PATH]\n  login [--link]       Start if needed and open on this machine\n  status               Show the running server and its supervisor\n  stop [--wait S]      Stop the server (default wait: 10 seconds)\n  restart [--wait S] [--replacing PID]\n  list [--json]        List named Pis on this machine\n  paths [--json]       Show Pi directories\n  config [check] [--json]\n\nUse --port 0 for a free port. --host defaults to 127.0.0.1. With 0.0.0.0, restrict the port to your proxy: its connection carries tokens in clear text."
+
+priv fn usage_error(message: str = USAGE) -> pi.core.Error { pi.host.error("usage", message) }
+
+priv fn parse_options(args: Vec<str>) -> Options fails { pi.core.Error } {
+    let opts = Options {}
+    let wait_given = false
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        match arg {
+            "--help" | "-h" => return Options { command: "help" }
+            "--version" => return Options { command: "version" }
+            "--json" => { opts.json = true; continue }
+            "--stdio" => { opts.stdio = true; continue }
+            "--http" => { opts.http = true; continue }
+            "--link" => { opts.link = true; continue }
+            "--radius" => { opts.radius = true; continue }
+            "start" | "server" | "login" | "logout" | "status" | "stop" | "restart" | "paths" | "list" | "config" => {
+                if !opts.command.is_empty() { fail usage_error() }
+                opts.command = arg.clone()
+                continue
+            }
+            "check" => {
+                if opts.command != "config" || opts.check { fail usage_error() }
+                opts.check = true
+                continue
+            }
+            _ => ()
+        }
+        let flag = arg.clone()
+        let value = ""
+        if (try std.text.split_once(arg, "=")) is .Ok(pair) {
+            flag = pair.before.clone()
+            value = pair.after.clone()
+        } else {
+            if i == args.len() || args[i].starts_with("-") { fail usage_error() }
+            value = args[i].clone()
+            i += 1
+        }
+        if value.is_empty() && flag != "--public-host" { fail usage_error() }
+        match flag {
+            "--pi" => {
+                if !pi.roam.valid_pi_name(value) { fail usage_error() }
+                opts.name = value
+            }
+            "--dir" => opts.dir = value
+            "--agent-dir" => opts.agent_dir = value
+            "--port" => {
+                let port = port_number(value) ?? fail usage_error()
+                opts.listen.port = .Some(port)
+            }
+            "--host" => {
+                if !listen_host(value) { fail usage_error() }
+                opts.listen.host = value
+            }
+            "--public-host" => {
+                opts.listen.public_host = pi.things.public_host(value) catch {
+                    _ => fail usage_error("--public-host $value: no host name a proxy forwards (pi.example.com[:port])")
+                }
+            }
+            "--wait" => {
+                opts.wait_ms = wait_time(value) ?? fail usage_error()
+                wait_given = true
+            }
+            "--replacing" => {
+                if value.len > 10 || !digits(value) || value.starts_with("0") { fail usage_error() }
+                opts.replacing = std.num.parse_u64(value) ?? fail usage_error()
+            }
+            _ => fail usage_error()
+        }
+    }
+    if opts.command.is_empty() { opts.command = "start" }
+    let cmd = opts.command
+    if !opts.name.is_empty() && !opts.dir.is_empty() { fail usage_error() }
+    if cmd == "list" && (!opts.name.is_empty() || !opts.dir.is_empty()) { fail usage_error() }
+    if opts.json && cmd != "list" && cmd != "paths" && cmd != "config" { fail usage_error() }
+    if (opts.stdio || opts.http || !opts.agent_dir.is_empty()) && cmd != "server" { fail usage_error() }
+    if (opts.link || opts.radius) && (cmd != "login" || (opts.link && opts.radius)) { fail usage_error() }
+    if wait_given && cmd != "stop" && cmd != "restart" { fail usage_error() }
+    if opts.replacing != 0 && cmd != "restart" { fail usage_error() }
+    let starts = cmd == "server" || cmd == "start" || cmd == "restart" || cmd == "login"
+    if (!starts || (opts.stdio && !opts.http)) && has_listen(opts.listen) { fail usage_error() }
+    opts
+}
+
+priv fn has_listen(listen: Listen) -> bool {
+    listen.port.is_some() || !listen.host.is_empty() || !listen.public_host.is_empty()
+}

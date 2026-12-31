@@ -1,0 +1,10 @@
+Package {
+    name: "pi.roammcp"
+    deps: [
+        Dep { name: "pi.core" }
+        Dep { name: "pi.schema" }
+        Dep { name: "pi.contract" }
+        Dep { name: "pi.env", allow_ffi: true, caps: [.Env, .Fs] }
+        Dep { name: "pi.mcp", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Process] }
+    ]
+}

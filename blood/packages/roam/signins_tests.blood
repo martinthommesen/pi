@@ -165,10 +165,17 @@ test "PeopleSignIns counts each person's sign-ins for owners and refuses ending 
         assert rows.len() == 2
         assert pi.text(rows[0], "person") == "ada" && pi.count(rows[0], "count") == 2 && pi.count(rows[0], "lastUsedAt") > 0
         assert pi.text(rows[1], "person") == "bo" && pi.count(rows[1], "count") == 1
-        let refused_owner = match try invoke(mut host, w, mut db, owner, "endSignIns", pi.obj([("person", .Str("local"))])) {
-            .Ok(_) => "", .Err(e) => e.message.clone()
+        let refused = match try invoke(mut host, w, mut db, owner, "endSignIns", pi.obj([("person", .Str("local"))])) {
+            .Ok(_) => pi.obj([]), .Err(e) => pi.obj([
+                ("code", .Str(e.code.clone())), ("message", .Str(e.message.clone())),
+                ("details", if e.details_json.is_empty() { .Null } else { std.json.Value.parse(e.details_json) ?? .Null }),
+            ])
         }
-        assert refused_owner == "sign-in: local is an owner"
+        assert pi.text(refused, "code") == "invalid/args" && pi.text(refused, "message") == "sign-in: local is an owner"
+        let details = pi.field(refused, "details")
+        assert pi.text(pi.field(details, "message"), "namespace") == "pi.sign-in" &&
+            pi.text(pi.field(details, "message"), "key") == "ownerNotSignedOut" &&
+            pi.items(pi.field(pi.field(details, "message"), "params")).is_empty()
         assert revoke(mut db, "ada", pi.text(ada2, "signIn"))?
         let one = pi.items(pi.field(pi.field(initial(mut host, w, mut db, owner)?, "people"), "rows"))
         assert pi.count(one[0], "count") == 1
@@ -427,5 +434,80 @@ test "link pages carry the reference CSP, styles, paths, content validation and 
         assert status_of(signed) == 200 && pi.text(json_of(signed)?, "open") == "/"
         let token_principal = verify(mut db, pi.text(json_of(signed)?, "token"), now)? ?? pi.obj([])
         assert pi.text(token_principal, "person") == "ada" && pi.text(token_principal, "name") == "Ada"
+    }
+}
+
+
+test "flow identities complete, identify, groups, revoke and removal match the reference" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        prepare(mut db)?
+        let w = pi.things.open(mut db, 1000)?
+        let host = start(mut w, mut db, 1000)?
+        let first = flow_complete(mut db, w, "idp", "ada@idp", "Ada", "person", .Some(["Staff".clone(), "Admins".clone()].to_vec()),
+            "a browser", "browser", 1000)?
+        assert pi.text(first, "kind") == "signed-in"
+        let person = pi.text(first, "person")
+        assert pi.text(w.person(db, person.clone())?, "name") == "Ada"
+        assert pi.text(w.person(db, person.clone())?, "madeByKey") == "plugin/pi.sign-in/idp"
+        let first_sign_in = pi.text(pi.field(first, "issued"), "signIn")
+        let second = flow_complete(mut db, w, "idp", "ada@idp", "Ignored", "person", .None, "a browser", "browser", 1002)?
+        assert pi.text(second, "person") == person && pi.text(pi.field(second, "issued"), "signIn") != first_sign_in
+        let mine = pi.items(pi.field(rows(mut db, "ofIdentity", pi.obj([("provider", .Str("idp")), ("subject", .Str("ada@idp"))]), 10)?, "items"))
+        assert mine.len() == 2
+        let refused = flow_complete(mut db, w, "idp", "nobody", "Nobody", "none", .None, "", "browser", 1002)?
+        assert pi.text(refused, "kind") == "refused" && pi.text(refused, "reason") == "unknown"
+        identify(mut db, "idp", "leo@idp", person.clone())?
+        assert flow_person_of(mut db, w, "idp", "leo@idp")? == .Some(person.clone())
+        let leo = flow_complete(mut db, w, "idp", "leo@idp", "Ignored", "none", .None, "", "browser", 1003)?
+        assert pi.text(leo, "kind") == "signed-in"
+        let gm = "pi.things.store:pi.things.group-members"
+        let q = pi.store.Query { table: gm, filter: pi.obj([("eq", pi.strings(["person", person.clone()]))]), order: ["group", "sourceKey"], desc: false }
+        let groups = pi.items(pi.field(db.page(q.clone(), 10)?, "items"))
+        assert groups.len() == 2 && pi.text(groups[0], "sourceKey") == "plugin/pi.sign-in/idp"
+        let _ = flow_complete(mut db, w, "idp", "ada@idp", "Ignored", "none", .Some(["Staff".clone()].to_vec()), "", "browser", 1004)?
+        let groups_after = pi.items(pi.field(db.page(q, 10)?, "items"))
+        assert groups_after.len() == 1
+        let ended = flow_revoke_identity(mut db, "idp", "ada@idp")?
+        assert ended.len() == 3
+        assert verify(mut db, pi.text(pi.field(second, "issued"), "token"), 1005)?.is_none()
+        assert flow_lives_besides(mut db, "idp", "leo@idp", "missing")?
+        assert !flow_lives_besides(mut db, "idp", "leo@idp", pi.text(pi.field(leo, "issued"), "signIn"))?
+        let _ = w.invoke(mut db, pi.host.Context {
+            name: "pi.things.all-people", identity: "", principal: pi.things.person(w.owner), params: pi.obj([]),
+        }, "removePerson", pi.obj([("person", .Str(person.clone()))]))?
+        assert w.person(db, person.clone())?.is_null()
+        assert verify(mut db, pi.text(pi.field(leo, "issued"), "token"), 1006)?.is_none()
+        assert flow_person_of(mut db, w, "idp", "leo@idp")?.is_none()
+        let again = flow_complete(mut db, w, "idp", "leo@idp", "Leo New", "person", .None, "", "browser", 1007)?
+        assert pi.text(again, "kind") == "signed-in" && pi.text(again, "person") != person
+        assert host.advance(mut db, 1008)?
+    }
+}
+
+test "provider titles come from the host registry and built-ins, first registration kept" {
+    provide { std.sys.Host } {
+        let db = pi.store.open()?
+        defer pi.store.Store.close(move db)
+        prepare(mut db)?
+        let w = pi.things.open(mut db, 1000)?
+        w.enroll(mut db, "ada", "Ada", false)?
+        let host = Host.new()
+        let title = pi.obj([("namespace", .Str("test")), ("key", .Str("idp")), ("params", pi.array([]))])
+        host.add_provider("idp", title.clone())
+        host.add_provider("idp", pi.obj([("namespace", .Str("other")), ("key", .Str("x")), ("params", pi.array([]))]))
+        let ctx = mine_ctx("ada", "mine-provider")
+        let idp = issue_for(mut db, "ada", "idp", "idp", 100)?
+        let invite = issue_for(mut db, "ada", "invite", "invite", 100)?
+        let list = pi.items(pi.field(pi.field(initial(mut host, w, mut db, ctx)?, "list"), "rows"))
+        for row in list {
+            if pi.text(row, "signIn") == pi.text(idp, "signIn") {
+                assert pi.text(pi.field(row, "via"), "namespace") == "test" && pi.text(pi.field(row, "via"), "key") == "idp"
+            }
+            if pi.text(row, "signIn") == pi.text(invite, "signIn") {
+                assert pi.text(pi.field(row, "via"), "key") == "invite"
+            }
+        }
     }
 }

@@ -1,10 +1,13 @@
 Package {
     name: "pi.roam"
-    ffi: Ffi {}
+    ffi: Ffi {
+        symbols: ["getsockname"]
+        windows: Link { libs: ["ws2_32"] }
+    }
     deps: [
         Dep { name: "pi.core" }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "pi.files", allow_ffi: true, caps: [.Env, .Clock, .Fs, .Stdio] }
+        Dep { name: "pi.files", allow_ffi: true, caps: [.Env, .Clock, .Fs, .Process, .Stdio] }
         Dep { name: "pi.signin", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "pi.env", allow_ffi: true, caps: [.Env, .Fs] }
         Dep { name: "pi.search", caps: [.Clock, .Fs, .Stdio] }
@@ -14,13 +17,19 @@ Package {
         Dep { name: "pi.link" }
         Dep { name: "pi.remote" }
         Dep { name: "pi.schema" }
-        Dep { name: "pi.things", caps: [.Clock, .Fs, .Stdio] }
-        Dep { name: "pi.sessions", caps: [.Clock, .Fs, .Stdio] }
-        Dep { name: "pi.worker", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Stdio, .Process] }
+        Dep { name: "pi.things", caps: [.Clock, .Env, .Fs, .Process, .Stdio] }
+        Dep { name: "pi.sessions", caps: [.Clock, .Env, .Fs, .Process, .Stdio] }
+        Dep { name: "pi.worker", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Stdio, .Process, .Random] }
         Dep { name: "pi.preferences", caps: [.Clock, .Fs, .Stdio] }
-        Dep { name: "pi.terminals", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Stdio] }
-        Dep { name: "pi.vcs", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Stdio] }
-        Dep { name: "pi.onboarding", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "pi.secrets", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Process, .Stdio] }
+        Dep { name: "pi.terminals", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Process, .Stdio] }
+        Dep { name: "pi.vcs", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Process, .Stdio] }
+        Dep { name: "pi.onboarding", caps: [.Clock, .Env, .Fs, .Process, .Stdio] }
+        Dep { name: "pi.roammcp", caps: [.Clock, .Env, .Fs, .Process] }
+        Dep { name: "pi.mcp", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Process] }
+        Dep { name: "pi.ai", allow_ffi: true, caps: [.Env, .Fs] }
+        Dep { name: "pi.providers", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "pi.shell_env", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Process, .Random] }
         Dep { name: "pty", source: .Blood, allow_ffi: true }
     ]
 }

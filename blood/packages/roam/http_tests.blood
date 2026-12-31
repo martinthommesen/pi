@@ -4,13 +4,95 @@ priv fn cleanup(path: str) needs { std.sys.Fs } { if (try std.sys.Fs.remove_tree
 
 priv fn pause() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(5)) }
 
+priv fn connect_client(port: u16) -> std.os.Fd needs { std.sys.Net } fails { pi.core.Error } {
+    match try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) {
+        .Ok(fd) => move fd
+        .Err(_) => fail pi.host.error("unavailable", "connect failed")
+    }
+}
+
+priv fn read_head(client: std.os.Fd, mut response: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    match try std.sys.Net.recv_upto(client, mut response, 65536) {
+        .Ok(0) => return false,
+        .Ok(_) => (),
+        .Err(e) => if e.kind != .WouldBlock && e.kind != .TimedOut { return false }
+    }
+    let text = std.text.from_utf8_lossy(response.view_of())
+    match try std.text.find(text, "\r\n\r\n") {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+// The client keeps its socket open while the server answers early and then sends the body.
+priv fn early_error(mut host: HttpHost, mut s: Server, port: u16, now: u64, head: str, body_len: u64, expected: str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, pty.PtySys, HttpWinNet }
+    fails { pi.core.Error }
+{
+    let client = connect_client(port)?
+    let _ = try std.sys.Net.set_nonblocking(client, true)
+    let deadline = std.sys.Clock.now() + 5000000000
+    let head_bytes = std.bytes.Bytes.new()
+    head_bytes.push_str(head)
+    let sent = 0u64
+    while sent < head_bytes.len() && std.sys.Clock.now() < deadline {
+        let _ = HttpHost.poll(mut host, mut s, now)
+        match try std.sys.Net.send_from(client, head_bytes, sent) {
+            .Ok(n) => sent += n,
+            .Err(e) => if e.kind != .WouldBlock && e.kind != .TimedOut { assert false }
+        }
+        if sent < head_bytes.len() { pause() }
+    }
+    assert sent == head_bytes.len()
+    let response = std.bytes.Bytes.new()
+    let headed = false
+    while !headed && std.sys.Clock.now() < deadline {
+        let _ = HttpHost.poll(mut host, mut s, now)
+        headed = read_head(client, mut response)
+        if !headed { pause() }
+    }
+    assert headed
+    let text = std.text.from_utf8_lossy(response.view_of())
+    assert text.starts_with(expected)
+    assert host.pending.len_linear() == 1
+    let body = std.bytes.Bytes.with_capacity(body_len)
+    let pad = " ".repeat(65536)
+    let filled = 0u64
+    while body_len - filled >= 65536 {
+        body.push_str(pad)
+        filled += 65536
+    }
+    if filled < body_len { body.push_str(" ".repeat(body_len - filled)) }
+    let sent_body = 0u64
+    while sent_body < body.len() && std.sys.Clock.now() < deadline {
+        match try std.sys.Net.send_from(client, body, sent_body) {
+            .Ok(n) => sent_body += n,
+            .Err(e) => {
+                if e.kind != .WouldBlock && e.kind != .TimedOut { assert false }
+                pause()
+            }
+        }
+        let _ = HttpHost.poll(mut host, mut s, now)
+    }
+    assert sent_body == body.len()
+    std.sys.Net.close_quiet(move client)
+    let drained = false
+    let close_deadline = std.sys.Clock.now() + 5000000000
+    while !drained && std.sys.Clock.now() < close_deadline {
+        let _ = HttpHost.poll(mut host, mut s, now)
+        if host.pending.is_empty() { drained = true }
+        if !drained { pause() }
+    }
+    assert drained
+}
+
 priv fn send(mut s: Server, method: str, target: str, extra: str, body: str, now: u64) -> (u64, str)
     needs { std.sys.Fs, std.sys.Random, std.sys.Stdio }
 {
     let raw = "$method $target HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: ${body.len}\r\n$extra\r\n$body"
     let bytes = std.bytes.Bytes.new()
     bytes.push_str(raw)
-    let response = handle_http(mut s, bytes.view_of(), now)
+    let response = handle_http(mut s, bytes.view_of(), now, 80, true)
     let text = std.text.from_utf8_lossy(response.view_of())
     let .Ok(end) = try std.text.find(text, "\r\n\r\n") else { return (0u64, "") }
     let head = text[0..end].clone()
@@ -47,23 +129,25 @@ test "HTTP and WebSocket admission follows the listening port, forwarding header
         s.world.allow_host("https://App.Example:08443/home")?
         for host in ["localhost:8080", "[::1]:8080", "127.0.0.1:8080"] {
             let req = parse_request("GET /chord HTTP/1.1\r\nHost: $host\r\nOrigin: http://$host\r\n\r\n") ?? fail pi.host.error("invalid", host)
-            assert admission(s, req, 8080) is .Ok(source) && source.allowed.is_empty() && !source.foreign
-            assert admission(s, req, 8081) is .Err(403)
+            assert admission(s, req, 8080, true) is .Ok(source) && source.allowed.is_empty() && !source.foreign
+            assert admission(s, req, 8081, true) is .Err(403)
+            assert admission(s, req, 8080, false) is .Err(403)
         }
         let remote = parse_request("GET /chord HTTP/1.1\r\nHost: APP.example:8443\r\nX-Forwarded-Proto: https\r\nOrigin: https://app.example:8443\r\n\r\n") ?? fail pi.host.error("invalid", "remote")
-        assert admission(s, remote, 8080) is .Ok(source) && source.allowed == "app.example:8443" && !source.foreign
+        assert admission(s, remote, 8080, true) is .Ok(source) && source.allowed == "app.example:8443" && !source.foreign
+        assert admission(s, remote, 8080, false) is .Ok(source) && source.allowed == "app.example:8443" && !source.foreign
         for extra in ["Forwarded: ", "X-Forwarded-For: 127.0.0.1", "Host: localhost:8080", "Origin: null", "Origin: http://other.test", "Origin: http://localhost:8080\r\nOrigin: http://localhost:8080"] {
             let req = parse_request("GET /chord HTTP/1.1\r\nHost: localhost:8080\r\n$extra\r\n\r\n") ?? fail pi.host.error("invalid", "headers")
-            assert admission(s, req, 8080) is .Err(403)
+            assert admission(s, req, 8080, true) is .Err(403)
         }
         for extra in ["Sec-Fetch-Site: same-site", "Sec-Fetch-Site: cross-site", "Sec-Fetch-Dest: iframe"] {
             let req = parse_request("GET /chord HTTP/1.1\r\nHost: localhost:8080\r\n$extra\r\n\r\n") ?? fail pi.host.error("invalid", "fetch")
-            assert upgrade(mut s, req, 8080, 0, 0) is .Err(403)
+            assert upgrade(mut s, req, 8080, true, 0, 0) is .Err(403)
             assert call(mut s, "/x/pi.files/download/example", "$extra\r\n", 0).0 == 401
             assert call(mut s, pi.signin.LINK_PATH, "$extra\r\n", 0).0 == 200
         }
         let put = parse_request("PUT / HTTP/1.1\r\nHost: localhost:8080\r\nSec-Fetch-Site: same-origin\r\n\r\n") ?? fail pi.host.error("invalid", "put")
-        assert admission(s, put, 8080) is .Err(403)
+        assert admission(s, put, 8080, true) is .Err(403)
     }
 }
 
@@ -134,7 +218,7 @@ test "HTTP download and page routes authenticate, range, type and sandbox files"
             let raw = "GET $page_url HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
             let bytes = std.bytes.Bytes.new()
             bytes.push_str(raw)
-            std.text.from_utf8_lossy(handle_http(mut s, bytes.view_of(), now).view_of())
+            std.text.from_utf8_lossy(handle_http(mut s, bytes.view_of(), now, 80, true).view_of())
         }
         assert header_of(page_headers, "content-type") == "text/html"
         assert header_of(page_headers, "content-disposition").starts_with("inline;")
@@ -229,7 +313,7 @@ test "WebSocket joins partial binary messages around pings and rejects stray con
 }
 
 test "WebSocket /chord authenticates a sign-in, greets and answers ping frames" {
-    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HttpWinNet } {
         let s = open()?
         defer Server.close(move s)
         let now = pi.now()
@@ -327,5 +411,161 @@ test "WebSocket /chord authenticates a sign-in, greets and answers ping frames" 
         assert pi.signin.revoke(mut s.db, "local", pi.text(made, "signIn"))?
         let _ = host.poll(mut s, now)
         assert host.sockets.is_empty()
+    }
+}
+
+test "HTTP early errors deliver the response while the client is still sending the body" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HttpWinNet } {
+        let s = open()?
+        defer Server.close(move s)
+        let host = HttpHost.open(0)?
+        defer HttpHost.close(move host)
+        let port = HttpHost.port(host)
+        let now = pi.now()
+        let oversized = "POST /_pi-roam/sign-in/link/ HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Type: application/json\r\nContent-Length: 1048577\r\n\r\n"
+        early_error(mut host, mut s, port, now, oversized, 1048577, "HTTP/1.1 413 Payload Too Large")?
+        let denied = "POST /_pi-roam/sign-out HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Length: 200000\r\n\r\n"
+        early_error(mut host, mut s, port, now, denied, 200000, "HTTP/1.1 401 Unauthorized")?
+    }
+}
+
+test "HTTP completed requests deliver the response and close without waiting to drain" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HttpWinNet } {
+        let s = open()?
+        defer Server.close(move s)
+        let host = HttpHost.open(0)?
+        defer HttpHost.close(move host)
+        let port = HttpHost.port(host)
+        let now = pi.now()
+        let client = connect_client(port)?
+        defer std.sys.Net.close_quiet(move client)
+        let _ = match try std.sys.Net.set_nonblocking(client, true) {
+            .Ok(_) => ()
+            .Err(_) => assert false
+        }
+        let raw = "POST /_pi-roam/sign-in/link/ HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+        let request = std.bytes.Bytes.new()
+        request.push_str(raw)
+        let sent = 0u64
+        let deadline = std.sys.Clock.now() + 5000000000
+        while sent < request.len() && std.sys.Clock.now() < deadline {
+            let _ = HttpHost.poll(mut host, mut s, now)
+            match try std.sys.Net.send_from(client, request, sent) {
+                .Ok(n) => sent += n,
+                .Err(e) => if e.kind != .WouldBlock && e.kind != .TimedOut { assert false }
+            }
+            if sent < request.len() { pause() }
+        }
+        assert sent == request.len()
+        let response = std.bytes.Bytes.new()
+        let headed = false
+        while !headed && std.sys.Clock.now() < deadline {
+            let _ = HttpHost.poll(mut host, mut s, now)
+            headed = read_head(client, mut response)
+            if !headed { pause() }
+        }
+        assert headed && std.text.from_utf8_lossy(response.view_of()).starts_with("HTTP/1.1 ")
+        let closed = false
+        let close_deadline = std.sys.Clock.now() + 1000000000
+        while !closed && std.sys.Clock.now() < close_deadline {
+            let _ = HttpHost.poll(mut host, mut s, now)
+            if host.pending.is_empty() { closed = true }
+            if !closed { pause() }
+        }
+        assert closed
+    }
+}
+
+test "HTTP host binds loopback by default and 0.0.0.0 on request with listen diagnostics" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HttpWinNet } {
+        let s = open()?
+        defer Server.close(move s)
+        let now = pi.now()
+        let host = HttpHost.open(0)?
+        defer HttpHost.close(move host)
+        let port = HttpHost.port(host)
+        let address = local_sockaddr(host.listener) ?? fail pi.host.error("unavailable", "listener address")
+        assert loopback_address(address) && address.port() == port
+        let failed = try {
+            let extra = HttpHost.open(port)?
+            HttpHost.close(move extra)
+            ""
+        } catch {
+            pi.core.Error { message, .. } => message
+        }
+        assert failed == "cannot listen on 127.0.0.1:$port: the port is in use"
+        let wide = HttpHost.open(0, "0.0.0.0")?
+        defer HttpHost.close(move wide)
+        let wide_port = HttpHost.port(wide)
+        let wide_address = local_sockaddr(wide.listener) ?? fail pi.host.error("unavailable", "wide address")
+        assert !loopback_address(wide_address) && wide_address.port() == wide_port
+        let wide_failed = try {
+            let extra = HttpHost.open(wide_port, "0.0.0.0")?
+            HttpHost.close(move extra)
+            ""
+        } catch {
+            pi.core.Error { message, .. } => message
+        }
+        assert wide_failed == "cannot listen on 0.0.0.0:$wide_port: the port is in use"
+        let client = connect_client(wide_port)?
+        defer std.sys.Net.close_quiet(move client)
+        let _ = match try std.sys.Net.set_nonblocking(client, true) {
+            .Ok(_) => ()
+            .Err(_) => assert false
+        }
+        let accepted = false
+        let deadline = std.sys.Clock.now() + 5000000000
+        while !accepted && std.sys.Clock.now() < deadline {
+            let _ = HttpHost.poll(mut wide, mut s, now)
+            if wide.pending.len_linear() == 1 {
+                assert wide.pending[0].local_loopback
+                accepted = true
+            }
+            if !accepted { pause() }
+        }
+        assert accepted
+        let raw = "GET /_pi-roam/sign-in/link/ HTTP/1.1\r\nHost: 127.0.0.1:$wide_port\r\n\r\n"
+        let request = std.bytes.Bytes.new()
+        request.push_str(raw)
+        let sent = 0u64
+        while sent < request.len() && std.sys.Clock.now() < deadline {
+            let _ = HttpHost.poll(mut wide, mut s, now)
+            match try std.sys.Net.send_from(client, request, sent) {
+                .Ok(n) => sent += n,
+                .Err(e) => if e.kind != .WouldBlock && e.kind != .TimedOut { assert false }
+            }
+            if sent < request.len() { pause() }
+        }
+        assert sent == request.len()
+        let response = std.bytes.Bytes.new()
+        let headed = false
+        while !headed && std.sys.Clock.now() < deadline {
+            let _ = HttpHost.poll(mut wide, mut s, now)
+            headed = read_head(client, mut response)
+            if !headed { pause() }
+        }
+        assert headed && std.text.from_utf8_lossy(response.view_of()).starts_with("HTTP/1.1 200")
+    }
+}
+
+test "loopback admission requires a loopback connection address for HTTP and WebSocket" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HttpWinNet } {
+        let s = open()?
+        defer Server.close(move s)
+        for (text, expected) in [
+            ("127.0.0.1:80", true), ("127.8.9.10:80", true), ("0.0.0.0:80", false), ("192.168.1.2:80", false),
+            ("[::1]:80", true), ("[::ffff:127.0.0.1]:80", true), ("[::ffff:192.168.1.2]:80", false),
+        ] {
+            let addr = std.sys.SocketAddr.parse(text) ?? fail pi.host.error("invalid", text)
+            assert loopback_address(addr) == expected
+        }
+        let page = "GET /_pi-roam/sign-in/link/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        let page_bytes = std.bytes.Bytes.new()
+        page_bytes.push_str(page)
+        assert std.text.from_utf8_lossy(handle_http(mut s, page_bytes.view_of(), 0, 80, false).view_of()).starts_with("HTTP/1.1 403")
+        assert std.text.from_utf8_lossy(handle_http(mut s, page_bytes.view_of(), 0, 80, true).view_of()).starts_with("HTTP/1.1 200")
+        let chord = parse_request("GET /chord HTTP/1.1\r\nHost: localhost:8080\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n") ?? fail pi.host.error("invalid", "chord")
+        assert upgrade(mut s, chord, 8080, false, 0, 0) is .Err(403)
+        assert upgrade(mut s, chord, 8080, true, 0, 0) is .Err(401)
     }
 }

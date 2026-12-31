@@ -1,0 +1,503 @@
+// The background server's supervisor: runs the server as its child, starts it again after a crash, ends when it stops.
+// The detached supervisor leads a process group its server joins; the server is started with the pinned directories
+// and failed-start list in its environment. Its output goes to the state directory's server log.
+namespace pi.roamd
+
+const FIRST_DELAY_MS: u64 = 1000
+const LONGEST_DELAY_MS: u64 = 30_000
+const SETTLED_MS: u64 = 60_000
+const TRIES: u64 = 5
+const RESTART_EXIT: u8 = 75
+const TERM_SIGNAL: i32 = 15
+const START_FILE: str = "start.json"
+const FAILED_STARTS: str = "PI_ROAM_FAILED_STARTS"
+const SUPERVISED: str = "PI_ROAM_SUPERVISED"
+
+/// Starts this executable as a detached supervisor for `data_dir` and `state_dir`; returns its pid.
+pub fn launch_supervisor(data_dir: str, state_dir: str, args: Vec<str>) -> u32
+    needs { std.sys.Process }
+    fails { pi.core.Error, std.sys.IoError }
+{
+    let exe = std.sys.Process.self_path()?
+    let argv = Vec.with_capacity<str>(args.len() + 4)
+    argv.push(exe)
+    argv.push("--supervise")
+    argv.push(data_dir.clone())
+    argv.push(state_dir.clone())
+    for arg in args { argv.push(arg.clone()) }
+    let command = std.sys.argv_command(argv)
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true,
+    }
+    let child = std.sys.spawn_io(command, options)?
+    match child.detach() {
+        .Ok(pid) => pid
+        .Err(e) => {
+            let std.sys.IoDetachError { child: held, .. } = move e
+            held.abort()
+            fail pi.host.error("spawn_error", "Cannot detach the supervisor")
+        }
+    }
+}
+
+/// Runs `args` (the server's command line after the executable) under one supervisor until stopped or given up.
+pub fn supervise(data_dir: str, state_dir: str, args: Vec<str>) -> u8
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals,
+        std.sys.Net, std.sys.Unix, std.os.Libc, pi.env.KeptSys,
+    }
+    fails { pi.core.Error, std.sys.IoError }
+{
+    if args.is_empty() { fail pi.host.error("invalid/args", "The supervisor needs a command to run") }
+    let log_path = pi.env.join(pi.env.join(state_dir, "logs"), "server.log")
+    open_log(state_dir, log_path)?
+    let host = match try pi.roamcommands.Host.supervisor(data_dir) {
+        .Ok(value) => move value
+        .Err(e) => {
+            say(log_path, "could not take the supervisor socket on $data_dir: ${e.message}")
+            return 1u8
+        }
+    }
+    defer pi.roamcommands.Host.close(move host)
+    let watched: Vec<std.sys.Signal> = if std.os.target() is .Windows { [.Int] } else { [.Int, .Term] }
+    let signals = std.sys.Signals.open(watched)?
+    let exe = match try std.sys.Process.self_path() {
+        .Ok(value) => value
+        .Err(e) => {
+            say(log_path, "could not locate pi-roam: ${e.kind.message()}")
+            let _ = try std.sys.Signals.close(move signals)
+            return 1u8
+        }
+    }
+    let base_env = std.sys.Env.vars()
+    let starts = starts_new(FIRST_DELAY_MS)
+    let stopping = false
+    let code: u8 = 0
+    let status = status_json(args.clone(), .None)
+    while !stopping {
+        if stop_requested(mut host, status, signals) {
+            stopping = true
+            break
+        }
+        let started_ns = std.sys.Clock.now()
+        let scan_path = log_path
+        let scan = scan_new(scan_path)
+        let env = starts_env(starts, base_env)
+        let spawned = try spawn_server(exe, args, log_path, env)
+        let child: std.sys.IoChild = match spawned {
+            .Ok(value) => move value
+            .Err(e) => {
+                say(log_path, "the server did not start: ${e.kind.message()}")
+                diagnostics_forget(state_dir, log_path)
+                let ended = Ended { code: 1u8, signal: .None, listened: false, failure: Vec.new<str>() }
+                let ran_ms = (std.sys.Clock.now() - started_ns) / 1000000
+                let next = starts_next(mut starts, ended, ran_ms)
+                match next {
+                    .Restart { why } => { say(log_path, why); continue }
+                    .End { why } => { if why is .Some(text) { say(log_path, text) }; break }
+                    .Again { wait, why } => {
+                        say(log_path, why)
+                        let stopped = wait_for_next(mut host, status, signals, wait, log_path, state_dir)
+                        if stopped { stopping = true; code = 0u8 }
+                        continue
+                    }
+                }
+            }
+        }
+        let pid = child.pid()
+        status = status_json(args.clone(), .Some(pid))
+        say(log_path, "the server starts (pid $pid)")
+        let exit: Option<std.sys.Exit> = .None
+        let listened_before = scan.listened
+        while exit is .None {
+            if !stopping && stop_requested(mut host, status, signals) {
+                stopping = true
+                kill_child(pid)
+            }
+            scan_lines(mut scan, log_path)
+            if !listened_before && scan.listened { diagnostics_forget(state_dir, log_path) }
+            listened_before = scan.listened
+            match try child.try_wait() {
+                .Ok(value) => {
+                    if value is .Some(done) { exit = .Some(done) }
+                }
+                .Err(_) => { exit = .Some(.Unknown) }
+            }
+            if exit is .None { std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 }) }
+        }
+        scan_lines(mut scan, log_path)
+        if !listened_before && scan.listened { diagnostics_forget(state_dir, log_path) }
+        let done = match exit {
+            .Some(value) => value
+            .None => std.sys.Exit.Unknown,
+        }
+        let waited = match try child.wait() {
+            .Ok(value) => value
+            .Err(_) => done,
+        }
+        status = status_json(args.clone(), .None)
+        let (exit_code, signal_number) = exit_status(waited)
+        let listened = scan.listened
+        if !listened {
+            if scan.failures.is_empty() { diagnostics_forget(state_dir, log_path) }
+            else { diagnostics_keep(state_dir, log_path, scan.failures) }
+        }
+        code = if stopping && signal_number is .Some(TERM_SIGNAL) { 0u8 } else { exit_code }
+        if stopping { break }
+        let ran_ms = (std.sys.Clock.now() - started_ns) / 1000000
+        let ended = Ended { code: exit_code, signal: signal_number, listened, failure: move scan.failures }
+        let next = starts_next(mut starts, ended, ran_ms)
+        match next {
+            .Restart { why } => { say(log_path, why); continue }
+            .End { why } => { if why is .Some(text) { say(log_path, text) }; break }
+            .Again { wait, why } => {
+                say(log_path, why)
+                let stopped = wait_for_next(mut host, status, signals, wait, log_path, state_dir)
+                if stopped { stopping = true; code = 0u8 }
+            }
+        }
+    }
+    let _ = try std.sys.Signals.close(move signals)
+    code
+}
+
+priv struct FailedStart { at: u64, exit: str }
+
+priv struct Ended {
+    code: u8,
+    signal: Option<i32>,
+    listened: bool,
+    failure: Vec<str>,
+}
+
+priv enum Next {
+    Restart { why: str },
+    Again { wait: u64, why: str },
+    End { why: Option<str> },
+}
+
+priv struct Starts {
+    first_delay_ms: u64,
+    delay: u64,
+    served: bool,
+    failed: Vec<FailedStart>,
+}
+
+priv fn starts_new(first_delay_ms: u64) -> Starts {
+    Starts { first_delay_ms, delay: first_delay_ms, served: false, failed: Vec.new<FailedStart>() }
+}
+
+priv fn starts_env(s: Starts, base: Vec<(str, str)>) -> Vec<str> {
+    let vars = Vec.with_capacity<str>(base.len() + 2)
+    for pair in base {
+        let key = pair.0
+        let folded = if std.os.target() is .Windows { std.text.ascii_upper_str(key) } else { key.clone() }
+        if folded == SUPERVISED || folded == FAILED_STARTS { continue }
+        vars.push("$key=${pair.1}")
+    }
+    vars.push("$SUPERVISED=1")
+    if !s.failed.is_empty() {
+        vars.push("$FAILED_STARTS=${failed_json(s.failed)}")
+    }
+    vars
+}
+
+priv fn starts_next(mut s: Starts, ended: Ended, ran_ms: u64) -> Next needs { std.sys.Clock } {
+    if ended.listened {
+        s.served = true
+        s.failed.clear()
+    }
+    if ended.code == RESTART_EXIT && ended.listened {
+        s.delay = s.first_delay_ms
+        return .Restart { why: "the server restarts" }
+    }
+    if ended.code == 0 || (!ended.listened && !s.served) { return .End { why: .None } }
+    if ended.listened {
+        if ran_ms >= SETTLED_MS { s.delay = s.first_delay_ms }
+        let wait = s.delay
+        s.delay = pi.min(wait * 2, LONGEST_DELAY_MS)
+        return .Again { wait, why: "the server exited with ${ended.code}; starting it again in $wait ms" }
+    }
+    let exit = match ended.signal {
+        .Some(number) => "signal ${signal_name(number)}",
+        .None => "exit ${ended.code}",
+    }
+    s.failed.push(FailedStart { at: pi.now(), exit: exit.clone() })
+    let tries = s.failed.len()
+    if tries > TRIES {
+        return .End { why: .Some("the server died before it served $tries times in a row; giving up") }
+    }
+    let wait = s.first_delay_ms * power_of_two(tries - 1)
+    .Again {
+        wait,
+        why: "the server died before it served ($exit); starting it again in $wait ms ($tries of $TRIES)",
+    }
+}
+
+priv fn power_of_two(n: u64) -> u64 {
+    let value = 1u64
+    let i = 0u64
+    while i < n {
+        value *= 2
+        i += 1
+    }
+    value
+}
+
+priv fn signal_name(number: i32) -> str {
+    match number {
+        1 => "SIGHUP"
+        2 => "SIGINT"
+        3 => "SIGQUIT"
+        6 => "SIGABRT"
+        9 => "SIGKILL"
+        15 => "SIGTERM"
+        _ => "$number"
+    }
+}
+
+priv fn failed_json(failed: Vec<FailedStart>) -> str {
+    let values = Vec.with_capacity<std.json.Value>(failed.len())
+    for item in failed {
+        values.push(pi.obj([("at", pi.number(item.at)), ("exit", .Str(item.exit.clone()))]))
+    }
+    pi.array(move values).encode()
+}
+
+priv fn exit_status(exit: std.sys.Exit) -> (u8, Option<i32>) {
+    match exit {
+        .Code { code } => (code, .None)
+        .Signal { number } => (1u8, .Some(number.to_i32()))
+        .Unknown => (1u8, .None)
+    }
+}
+
+priv fn status_json(args: Vec<str>, server: Option<u32>) -> std.json.Value needs { std.sys.Process } {
+    let server_value: std.json.Value = match server {
+        .Some(pid) => pi.number(pid.to_u64()),
+        .None => .Null,
+    }
+    pi.obj([
+        ("kind", .Str("supervising")),
+        ("pid", pi.number(std.sys.Process.pid().to_u64())),
+        ("server", server_value),
+        ("command", pi.strings(args.clone())),
+    ])
+}
+
+priv fn stop_requested(
+    mut host: pi.roamcommands.Host, status: std.json.Value, signals: std.sys.SignalWatcher,
+) -> bool
+    needs {
+        std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Process,
+        std.os.Libc, pi.env.KeptSys,
+    }
+{
+    let now_ms = std.sys.Clock.now() / 1000000
+    let _ = pi.roamcommands.Host.poll_supervisor(mut host, status, now_ms)
+    if pi.roamcommands.Host.stopping(host) { return true }
+    let signalled = false
+    loop {
+        match try std.sys.Signals.try_recv(signals) {
+            .Ok(value) => {
+                if value is .None { break }
+                signalled = true
+            }
+            .Err(_) => break,
+        }
+    }
+    signalled
+}
+
+priv fn kill_child(pid: u32) needs { std.sys.Process } {
+    match try std.sys.Process.kill(pid.to_u64(), TERM_SIGNAL) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+}
+
+priv fn wait_for_next(
+    mut host: pi.roamcommands.Host, status: std.json.Value, signals: std.sys.SignalWatcher, wait_ms: u64,
+    log_path: str, state_dir: str,
+) -> bool
+    needs {
+        std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Random,
+        std.sys.Process, std.os.Libc, pi.env.KeptSys,
+    }
+{
+    let _ = log_path
+    let _ = state_dir
+    let deadline = std.sys.Clock.now() + wait_ms * 1000000
+    loop {
+        if stop_requested(mut host, status, signals) { return true }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return false }
+        let remaining = deadline - now
+        let step = pi.min(remaining, 10_000_000)
+        std.sys.Clock.sleep(std.time.Duration { ns: step.to_i64() })
+    }
+}
+
+priv fn spawn_server(exe: str, args: Vec<str>, log_path: str, env: Vec<str>) -> std.sys.IoChild
+    needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError }
+{
+    let argv = Vec.with_capacity<str>(args.len() + 1)
+    argv.push(exe.clone())
+    for arg in args { argv.push(arg.clone()) }
+    let command = std.sys.argv_command(argv)
+    command.env = .Some(env.clone())
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .File { path: log_path.clone(), append: true },
+        stderr: .File { path: log_path.clone(), append: true },
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    std.sys.spawn_io(command, options)?
+}
+
+priv struct Scan {
+    offset: u64 = 0,
+    pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+    listened: bool = false,
+    failures: Vec<str> = Vec.new<str>(),
+}
+
+priv fn scan_new(path: str) -> Scan needs { std.sys.Fs } {
+    let offset = match try std.sys.Fs.stat(path) {
+        .Ok(st) => st.len
+        .Err(_) => 0u64,
+    }
+    Scan { offset }
+}
+
+priv fn scan_lines(mut scan: Scan, path: str) needs { std.sys.Fs } {
+    let fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Read, 0) {
+        .Ok(value) => value
+        .Err(_) => return,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = match try std.sys.Fs.size(fd) {
+        .Ok(value) => value
+        .Err(_) => return,
+    }
+    if size <= scan.offset { return }
+    let want = pi.min(size - scan.offset, 65536u64)
+    let buf = std.bytes.Bytes.with_capacity(want)
+    let got = match try std.sys.Fs.read_at(fd, scan.offset, want, mut buf) {
+        .Ok(value) => value
+        .Err(_) => return,
+    }
+    if got == 0 { return }
+    scan.offset += got
+    scan.pending.push_bytes(buf.view_range(0, got))
+    let start = 0u64
+    let i = 0u64
+    while i < scan.pending.len() {
+        if scan.pending.byte(i) == 10u8 {
+            let raw = std.text.from_utf8_lossy(scan.pending.view_range(start, i))
+            let line = if raw.ends_with("\r") { raw[0..raw.len - 1].clone() } else { raw.clone() }
+            observe_line(line, mut scan)
+            start = i + 1
+        }
+        i += 1
+    }
+    if start > 0 { scan.pending.consume(start) }
+}
+
+priv fn observe_line(line: str, mut scan: Scan) {
+    if !scan.listened && is_listening_line(line) {
+        scan.listened = true
+        return
+    }
+    if line.starts_with("pi-roam: ") {
+        let text = line[9..line.len].trim().clone()
+        if !text.is_empty() && scan.failures.len() < 32 { scan.failures.push(text) }
+    }
+}
+
+priv fn is_listening_line(line: str) -> bool {
+    if !line.starts_with("Pi Roam on ") { return false }
+    match try line.find(", port ") {
+        .Ok(at) => {
+            let i = at + 7
+            let port = 0u64
+            let digits = 0u64
+            while i + digits < line.len {
+                let b = line.byte(i + digits)
+                if b < 48 || b > 57 { break }
+                port = port * 10 + (b - 48).to_u64()
+                digits += 1
+                if digits > 5 { return false }
+            }
+            digits > 0 && port > 0 && port <= 65535
+        }
+        .Err(_) => false,
+    }
+}
+
+priv fn open_log(state_dir: str, path: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    private_dir(state_dir)?
+    private_dir(pi.env.parent(path))?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o600)?
+    if !(std.os.target() is .Windows) {
+        match try std.os.fchmod(fd.borrow().raw_fd(), 0o600u32) {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+    }
+    std.sys.Fs.close(move fd)?
+}
+
+priv fn private_dir(path: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(path)?
+    if std.os.target() is .Windows { return }
+    let dir = match try std.os.DirFd.open_dir_nofollow(path) {
+        .Ok(value) => value
+        .Err(_) => return,
+    }
+    defer std.os.DirFd.close_quiet(move dir)
+    match try std.os.fchmod(dir.borrow_dir().raw_fd(), 0o700u32) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+}
+
+priv fn say(path: str, text: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let line = "${pi.iso_time(pi.now())} supervisor: $text\n"
+    let bytes = std.bytes.of_str(line)
+    match try pi.env.write_file(path, bytes.view_of(), .Append, false, 0o600) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+}
+
+priv fn diagnostics_forget(state_dir: str, log_path: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let path = pi.env.join(state_dir, START_FILE)
+    match try std.sys.Fs.remove(path) {
+        .Ok(_) => ()
+        .Err(e) => if e.kind != .NotFound {
+            say(log_path, "could not update $START_FILE: ${e.kind.message()}")
+        }
+    }
+}
+
+priv fn diagnostics_keep(state_dir: str, log_path: str, failures: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc }
+{
+    let problems = Vec.with_capacity<std.json.Value>(failures.len())
+    for line in failures {
+        problems.push(pi.obj([("text", .Str(line.clone()))]))
+    }
+    let document = pi.obj([
+        ("v", pi.number(1)),
+        ("at", pi.number(pi.now())),
+        ("failure", pi.obj([("code", .Str("other")), ("problems", pi.array(move problems))])),
+    ])
+    let path = pi.env.join(state_dir, START_FILE)
+    match try pi.env.save_private(path, document.encode()) {
+        .Ok(_) => ()
+        .Err(e) => say(log_path, "could not update $START_FILE: ${e.message}")
+    }
+}

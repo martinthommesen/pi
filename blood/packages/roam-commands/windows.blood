@@ -1,0 +1,850 @@
+// Windows named-pipe transport for the owner-only command channels: a fixed pipe name per socket path, a key file the
+// holder writes, and the proof a client checks before sending its request.
+namespace pi.roamcommands
+
+priv const WIN_INVALID_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+priv const WIN_PIPE_PREFIX: str = "\\\\.\\pipe\\"
+priv const PI_ROAM_PREFIX: str = "pi-roam"
+priv const PI_ROAM_LABEL: str = "pi-roam-channel-v1"
+priv const PRE_RENAME_PREFIX: str = "p4"
+priv const PRE_RENAME_LABEL: str = "p4-channel-v1"
+
+priv fn win_unavailable(message: str) -> pi.core.Error {
+    pi.core.Error { code: "unavailable", message: message.clone() }
+}
+
+priv fn win_cased(c: u32) -> bool {
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { return true }
+    if c >= 0xC0 && c <= 0x2AF && c != 0xD7 && c != 0xF7 { return true }
+    if (c >= 0x391 && c <= 0x3A9) || (c >= 0x3B1 && c <= 0x3C9) ||
+        (c >= 0x3D0 && c <= 0x3D1) || (c >= 0x3D5 && c <= 0x3D6) ||
+        (c >= 0x3F0 && c <= 0x3F1) || (c >= 0x3F4 && c <= 0x3F5) { return true }
+    if (c >= 0x410 && c <= 0x44F) || (c >= 0x460 && c <= 0x481) || (c >= 0x48A && c <= 0x4BF) ||
+        (c >= 0x4C1 && c <= 0x52F) { return true }
+    if c >= 0x531 && c <= 0x556 { return true }
+    if c >= 0x1E00 && c <= 0x1FFF { return true }
+    false
+}
+
+priv fn win_case_ignorable(c: u32) -> bool {
+    if c == 0x27 || c == 0x2E || c == 0x3A || c == 0xB7 || c == 0x2019 || c == 0xAD { return true }
+    if (c >= 0x300 && c <= 0x36F) || (c >= 0x483 && c <= 0x489) || (c >= 0x591 && c <= 0x5BD) ||
+        (c >= 0x1AB0 && c <= 0x1AFF) || (c >= 0x1DC0 && c <= 0x1DFF) || (c >= 0x20D0 && c <= 0x20FF) ||
+        (c >= 0xFE00 && c <= 0xFE0F) || (c >= 0xFE20 && c <= 0xFE2F) || (c >= 0xE0100 && c <= 0xE01EF) { return true }
+    false
+}
+
+priv fn win_final_sigma(text: str, at: u64) -> bool {
+    let prev_cased = false
+    let i = 0u64
+    while i < at {
+        let c = std.text.scalar_at(text, i)
+        let width = std.text.scalar_len(text.byte(i))
+        if !win_case_ignorable(c) { prev_cased = win_cased(c) }
+        i += width
+    }
+    if !prev_cased { return false }
+    let j = at + std.text.scalar_len(text.byte(at))
+    while j < text.len {
+        let c = std.text.scalar_at(text, j)
+        let width = std.text.scalar_len(text.byte(j))
+        if !win_case_ignorable(c) { return !win_cased(c) }
+        j += width
+    }
+    true
+}
+
+// JavaScript's String.prototype.toLowerCase: full Unicode lowercasing with the two context-sensitive cases paths can hit.
+priv fn windows_lower(text: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < text.len {
+        let c = std.text.scalar_at(text, i)
+        let width = std.text.scalar_len(text.byte(i))
+        if c < 128u32 {
+            if c >= 65 && c <= 90 { std.text.push_scalar(mut out, c + 32) }
+            else { std.text.push_scalar(mut out, c) }
+        } else if c == 0x0130u32 {
+            std.text.push_scalar(mut out, 105u32)
+            std.text.push_scalar(mut out, 0x0307u32)
+        } else if c == 0x03A3u32 {
+            std.text.push_scalar(mut out, if win_final_sigma(text, i) { 0x03C2u32 } else { 0x03C3u32 })
+        } else {
+            let piece = text[i..i + width].clone()
+            out.push(std.text.lower(piece))
+        }
+        i += width
+    }
+    out
+}
+
+priv fn pipe_name(path: str, prefix: str) -> str {
+    let lower = windows_lower(path)
+    let digest = std.enc.hex_32(std.crypto.sha256(lower))
+    "${WIN_PIPE_PREFIX}${prefix}-${digest[0..32]}"
+}
+
+priv fn key_file_of(path: str) -> str {
+    let parent = pi.env.parent(path)
+    let leaf = pi.env.name(path)
+    let stem = if leaf.ends_with(".sock") { leaf[0..leaf.len() - 5].clone() } else { leaf.clone() }
+    pi.env.join(parent, "${stem}.key")
+}
+
+priv fn random_hex(bytes: u64) -> Result<str, pi.core.Error> needs { std.sys.Random } {
+    let .Ok(raw) = try std.sys.Random.bytes(bytes) else {
+        return .Err(win_unavailable("Cannot generate the command key"))
+    }
+    .Ok(std.enc.hex_str(raw.view_of()))
+}
+
+priv fn new_key(path: str) -> Result<str, pi.core.Error> needs { std.sys.Fs, std.sys.Random } {
+    let key = match random_hex(32) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(e),
+    }
+    let file = key_file_of(path)
+    let .Ok(suffix_bytes) = try std.sys.Random.bytes(9) else {
+        return .Err(win_unavailable("Cannot generate the command key name"))
+    }
+    let suffix = std.enc.base64_str(suffix_bytes.view_of(), .UrlNoPad)
+    let temporary = pi.env.join(pi.env.parent(file), ".${suffix}.tmp")
+    let key_bytes = std.bytes.of_str(key)
+    match try pi.env.write_file(temporary, key_bytes.view_of(), .CreateNew, false, 0o600) {
+        .Ok(_) => ()
+        .Err(e) => return .Err(win_unavailable("Cannot write the command key $temporary: ${e.kind.message()}")),
+    }
+    match try std.sys.Fs.rename(temporary, file) {
+        .Ok(_) => .Ok(key)
+        .Err(e) => {
+            match try std.sys.Fs.remove(temporary) {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+            .Err(win_unavailable("Cannot place the command key $file: ${e.kind.message()}"))
+        }
+    }
+}
+
+priv fn drop_key(path: str, key: str) needs { std.sys.Fs } {
+    let file = key_file_of(path)
+    match try std.sys.Fs.read_regular_bounded(file, 4096) {
+        .Ok(bytes) => if std.text.from_utf8_lossy(bytes.view_of()) == key {
+            match try std.sys.Fs.remove(file) {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+        }
+        .Err(_) => ()
+    }
+}
+
+priv fn key_race(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .NotFound | .Denied | .NotPermitted => true
+        .Other { code } => code == std.os.EPERM || code == std.os.EACCES || code == std.os.EBUSY || code == std.os.ENOENT
+        _ => false
+    }
+}
+
+priv fn read_key(path: str) -> Result<Option<str>, pi.core.Error> needs { std.sys.Fs } {
+    let file = key_file_of(path)
+    match try std.sys.Fs.read_regular_bounded(file, 4096) {
+        .Ok(bytes) => .Ok(.Some(std.text.from_utf8_lossy(bytes.view_of())))
+        .Err(e) => if key_race(e.kind) {
+            .Ok(.None)
+        } else {
+            .Err(win_unavailable("Cannot read the command key $file: ${e.kind.message()}"))
+        }
+    }
+}
+
+priv fn new_nonce() -> Result<str, pi.core.Error> needs { std.sys.Random } {
+    let .Ok(raw) = try std.sys.Random.bytes(16) else {
+        return .Err(win_unavailable("Cannot generate a command nonce"))
+    }
+    .Ok(std.enc.hex_str(raw.view_of()))
+}
+
+priv fn is_nonce(line: str) -> bool {
+    if line.len != 32 { return false }
+    for i in 0..line.len {
+        let b = line.byte(i)
+        if (b >= 48 && b <= 57) || (b >= 97 && b <= 102) { continue }
+        return false
+    }
+    true
+}
+
+priv fn proof_of(key: str, nonce: str, label: str) -> str {
+    let mac = std.crypto.HmacSha256.new(key)
+    mac.update(label)
+    mac.update("\x00")
+    mac.update(nonce)
+    std.enc.hex_32(mac.finish())
+}
+
+priv fn is_proof(line: str, key: str, nonce: str, label: str = PI_ROAM_LABEL) -> bool {
+    if line.len != 64 { return false }
+    let expected = proof_of(key, nonce, label)
+    std.crypto.ct_eq(line, expected)
+}
+
+priv fn win_overlapped(event: u64) -> std.bytes.Bytes {
+    let ov = std.bytes.Bytes.zeroed(32)
+    ov.put_u64_le(24, event)
+    ov
+}
+
+priv fn win_new_pipe(name: str, first: bool) -> u64 needs { std.os.Libc, pi.env.KeptSys } {
+    let wide = std.sys.utf8_to_utf16_nul(name)
+    let attrs = std.bytes.Bytes.zeroed(24)
+    attrs.put_u32_le(0, 24)
+    let flags = if first { 0x4008_0003u32 } else { 0x4000_0003u32 }
+    let handle = pi.env.KeptSys.create_named_pipe(
+        wide.view_of(), flags, 8u32, 255u32, 65536u32, 65536u32, 0u32, attrs.view_of(),
+    )
+    let _keep = wide.len() + attrs.len()
+    handle
+}
+
+priv fn win_pipe_held(name: str) -> bool needs { std.os.Libc, pi.env.KeptSys } {
+    let wide = std.sys.utf8_to_utf16_nul(name)
+    let opened = pi.env.KeptSys.wait_named_pipe(wide.view_of(), 0u32)
+    let _keep = wide.len()
+    if opened != 0 { return true }
+    let error = pi.env.KeptSys.last_error()
+    error == 121u32 || error == 5u32 || error == 231u32
+}
+
+priv fn win_valid(handle: u64) -> bool { handle != 0 && handle != WIN_INVALID_HANDLE }
+
+priv fn win_cancel_listener(mut h: Host) needs { std.os.Libc, pi.env.KeptSys } {
+    if win_valid(h.win_listener) && h.win_pending {
+        let listener = h.win_listener
+        let ov_buf = h.win_ov.slice_mut(0, 32)
+        let _ = pi.env.KeptSys.cancel_io(listener, mut ov_buf)
+        let transferred: u32 = 0u32
+        let _ = pi.env.KeptSys.overlapped_result(listener, mut ov_buf, mut transferred, 1)
+    }
+    h.win_pending = false
+    h.win_ready = false
+}
+
+priv fn win_start_connect(mut h: Host) needs { std.os.Libc, pi.env.KeptSys } {
+    if !win_valid(h.win_listener) { return }
+    if h.win_event == 0 {
+        h.win_event = pi.env.KeptSys.create_event(.None, 1i32, 0i32, .None)
+        if h.win_event == 0 { return }
+    }
+    let _ = pi.env.KeptSys.reset_event(h.win_event)
+    h.win_ov = win_overlapped(h.win_event)
+    let listener = h.win_listener
+    let ov_buf = h.win_ov.slice_mut(0, 32)
+    let rc = pi.env.KeptSys.connect_named_pipe(listener, mut ov_buf)
+    if rc != 0 {
+        h.win_pending = false
+        h.win_ready = true
+        return
+    }
+    let error = pi.env.KeptSys.last_error()
+    if error == 535u32 {
+        h.win_pending = false
+        h.win_ready = true
+        return
+    }
+    if error == 997u32 {
+        h.win_pending = true
+        h.win_ready = false
+        return
+    }
+    let _ = win_replace_listener(mut h, true)
+}
+
+priv fn win_replace_listener(mut h: Host, disconnect: bool) -> bool needs { std.os.Libc, pi.env.KeptSys } {
+    let old = h.win_listener
+    let first = if win_valid(old) { false } else { h.connections.len() == 0 }
+    let fresh = win_new_pipe(h.win_name, first)
+    if !win_valid(fresh) { return false }
+    if win_valid(old) {
+        win_cancel_listener(mut h)
+        if disconnect { let _ = pi.env.KeptSys.disconnect_named_pipe(old) }
+        pi.env.kept_win_close(old)
+    }
+    h.win_listener = fresh
+    h.win_pending = false
+    h.win_ready = false
+    true
+}
+
+priv fn win_ensure_listener(mut h: Host) -> bool needs { std.os.Libc, pi.env.KeptSys } {
+    if win_valid(h.win_listener) { return true }
+    let first = h.connections.len() == 0
+    let fresh = win_new_pipe(h.win_name, first)
+    if !win_valid(fresh) { return false }
+    h.win_listener = fresh
+    h.win_pending = false
+    h.win_ready = false
+    win_start_connect(mut h)
+    true
+}
+
+priv fn win_take_connection(mut h: Host) -> u64 needs { std.os.Libc, pi.env.KeptSys } {
+    if !win_valid(h.win_listener) {
+        if !win_ensure_listener(mut h) { return 0 }
+    }
+    if h.win_pending {
+        if pi.env.KeptSys.wait_object(h.win_event, 0u32) != 0u32 { return 0 }
+        let listener = h.win_listener
+        let ov_buf = h.win_ov.slice_mut(0, 32)
+        let transferred: u32 = 0u32
+        let ok = pi.env.KeptSys.overlapped_result(listener, mut ov_buf, mut transferred, 0)
+        h.win_pending = false
+        if ok == 0 {
+            let error = pi.env.KeptSys.last_error()
+            if error == 995u32 { return 0 }
+            let _ = win_replace_listener(mut h, true)
+            return 0
+        }
+        h.win_ready = true
+    }
+    if !h.win_ready {
+        win_start_connect(mut h)
+        if !h.win_ready { return 0 }
+    }
+    let accepted = h.win_listener
+    // Keep at least one instance of the pipe alive while the accepted one becomes a connection.
+    let fresh = win_new_pipe(h.win_name, false)
+    if win_valid(fresh) {
+        h.win_listener = fresh
+        h.win_pending = false
+        h.win_ready = false
+        win_start_connect(mut h)
+    } else {
+        h.win_listener = 0
+        h.win_pending = false
+        h.win_ready = false
+    }
+    accepted
+}
+
+priv fn win_open_host(path: str, move status: std.json.Value) -> Host
+    needs { std.sys.Fs, std.sys.Random, std.os.Libc, pi.env.KeptSys } fails { pi.core.Error }
+{
+    let name = pipe_name(path, PI_ROAM_PREFIX)
+    let listener = win_new_pipe(name, true)
+    if !win_valid(listener) {
+        let error = pi.env.KeptSys.last_error()
+        if error == 5u32 || error == 183u32 || error == 231u32 {
+            fail win_unavailable("This Pi already has a command socket at $path")
+        }
+        fail win_unavailable("Cannot listen on the command pipe $name (Windows error $error)")
+    }
+    let event = pi.env.KeptSys.create_event(.None, 1i32, 0i32, .None)
+    if event == 0 {
+        pi.env.kept_win_close(listener)
+        fail win_unavailable("Cannot configure the command pipe $name")
+    }
+    let pre_rename = pipe_name(path, PRE_RENAME_PREFIX)
+    if win_pipe_held(pre_rename) {
+        pi.env.kept_win_close(event)
+        pi.env.kept_win_close(listener)
+        fail win_unavailable("Another process holds the pre-rename command pipe $pre_rename for $path")
+    }
+    let key = match new_key(path) {
+        .Ok(value) => value,
+        .Err(e) => {
+            pi.env.kept_win_close(event)
+            pi.env.kept_win_close(listener)
+            fail e
+        }
+    }
+    let host = Host { win_listener: listener, win_event: event, win_name: name, path: path.clone(), key, status }
+    win_start_connect(mut host)
+    host
+}
+
+priv fn win_close_host(move h: Host) needs { std.sys.Fs, std.os.Libc, pi.env.KeptSys } {
+    let Host { win_listener, win_event, win_pending, win_ov, path, key, connections, .. } = move h
+    // Drop the key while this holder still owns the pipe name, before any handle is released.
+    if !key.is_empty() { drop_key(path, key) }
+    if win_valid(win_listener) && win_pending {
+        let ov_buf = win_ov.slice_mut(0, 32)
+        let _ = pi.env.KeptSys.cancel_io(win_listener, mut ov_buf)
+        let transferred: u32 = 0u32
+        let _ = pi.env.KeptSys.overlapped_result(win_listener, mut ov_buf, mut transferred, 1)
+    }
+    for conn in move connections {
+        let c = conn
+        win_conn_close(mut c)
+    }
+    if win_valid(win_listener) {
+        let _ = pi.env.KeptSys.disconnect_named_pipe(win_listener)
+        pi.env.kept_win_close(win_listener)
+    }
+    if win_event != 0 { pi.env.kept_win_close(win_event) }
+}
+
+priv fn win_closed_error(code: u32) -> bool {
+    code == 109u32 || code == 232u32 || code == 233u32
+}
+
+priv enum WinIo {
+    Pending,
+    Progress { n: u64 },
+    NoProgress,
+    Gone,
+    Failed,
+}
+
+priv fn win_cancel_op(mut c: Conn) needs { std.os.Libc, pi.env.KeptSys } {
+    if c.op_kind == 0 { return }
+    if win_valid(c.handle) {
+        let handle = c.handle
+        let ov_buf = c.op_ov.slice_mut(0, 32)
+        let _ = pi.env.KeptSys.cancel_io(handle, mut ov_buf)
+        let transferred: u32 = 0u32
+        let _ = pi.env.KeptSys.overlapped_result(handle, mut ov_buf, mut transferred, 1)
+    }
+    c.op_kind = 0
+}
+
+priv fn win_conn_close(mut c: Conn) needs { std.os.Libc, pi.env.KeptSys } {
+    win_cancel_op(mut c)
+    if win_valid(c.handle) { pi.env.kept_win_close(c.handle) }
+    if c.event != 0 { pi.env.kept_win_close(c.event) }
+    c.handle = 0
+    c.event = 0
+    c.closed = true
+}
+
+priv fn win_start_read(mut c: Conn, max: u64) -> WinIo needs { std.os.Libc, pi.env.KeptSys } {
+    if !win_valid(c.handle) { return .Gone }
+    let want = pi.min(max, 65536u64)
+    if want == 0 { return .NoProgress }
+    let handle = c.handle
+    let event = c.event
+    c.op_buf = std.bytes.Bytes.zeroed(want)
+    c.op_ov = win_overlapped(event)
+    let _ = pi.env.KeptSys.reset_event(event)
+    let ov_buf = c.op_ov.slice_mut(0, 32)
+    let buf_slice = c.op_buf.slice_mut(0, want)
+    let buf_opt: Option<[u8]> = .Some(buf_slice)
+    let ov_opt: Option<[u8]> = .Some(ov_buf)
+    let ok = pi.env.KeptSys.read_file(
+        pi.env.kept_win_opt_ptr(handle), mut buf_opt, want.to_u32(), mut .None, ov_opt,
+    )
+    if ok != 0 {
+        let transferred: u32 = 0u32
+        if pi.env.KeptSys.overlapped_result(handle, mut ov_buf, mut transferred, 0) == 0 {
+            let error = pi.env.KeptSys.last_error()
+            if error == 995u32 { return .NoProgress }
+            if win_closed_error(error) { return .Gone }
+            return .Failed
+        }
+        if transferred == 0u32 { return .Gone }
+        return .Progress { n: transferred.to_u64() }
+    }
+    let error = pi.env.KeptSys.last_error()
+    if error == 997u32 {
+        c.op_kind = 1
+        return .Pending
+    }
+    if error == 995u32 { return .NoProgress }
+    if win_closed_error(error) { return .Gone }
+    .Failed
+}
+
+priv fn win_start_write(mut c: Conn, bytes: [u8]) -> WinIo needs { std.os.Libc, pi.env.KeptSys } {
+    if !win_valid(c.handle) { return .Gone }
+    let len = pi.min(bytes.len, 65536u64)
+    if len == 0 { return .NoProgress }
+    let handle = c.handle
+    let event = c.event
+    c.op_buf.clear()
+    c.op_buf.push_bytes(bytes[0..len])
+    c.op_ov = win_overlapped(event)
+    let _ = pi.env.KeptSys.reset_event(event)
+    let ov_buf = c.op_ov.slice_mut(0, 32)
+    let ov_opt: Option<[u8]> = .Some(ov_buf)
+    let ok = pi.env.KeptSys.write_file(
+        pi.env.kept_win_opt_ptr(handle), .Some(c.op_buf.view_of()), len.to_u32(), mut .None, ov_opt,
+    )
+    if ok != 0 {
+        let transferred: u32 = 0u32
+        if pi.env.KeptSys.overlapped_result(handle, mut ov_buf, mut transferred, 0) == 0 {
+            let error = pi.env.KeptSys.last_error()
+            if error == 995u32 { return .NoProgress }
+            if win_closed_error(error) { return .Gone }
+            return .Failed
+        }
+        if transferred == 0u32 { return .NoProgress }
+        return .Progress { n: transferred.to_u64() }
+    }
+    let error = pi.env.KeptSys.last_error()
+    if error == 997u32 {
+        c.op_kind = 2
+        return .Pending
+    }
+    if error == 995u32 { return .NoProgress }
+    if win_closed_error(error) { return .Gone }
+    .Failed
+}
+
+priv fn win_poll_op(mut c: Conn) -> WinIo needs { std.os.Libc, pi.env.KeptSys } {
+    if c.op_kind == 0 { return .NoProgress }
+    if !win_valid(c.handle) {
+        c.op_kind = 0
+        return .Gone
+    }
+    let handle = c.handle
+    let event = c.event
+    let wait = pi.env.KeptSys.wait_object(event, 0u32)
+    if wait != 0u32 {
+        if wait == 0xFFFF_FFFFu32 {
+            c.op_kind = 0
+            return .Failed
+        }
+        return .Pending
+    }
+    let kind = c.op_kind
+    let ov_buf = c.op_ov.slice_mut(0, 32)
+    let transferred: u32 = 0u32
+    let ok = pi.env.KeptSys.overlapped_result(handle, mut ov_buf, mut transferred, 0)
+    c.op_kind = 0
+    if ok != 0 {
+        if transferred == 0u32 {
+            if kind == 1 { return .Gone }
+            return .NoProgress
+        }
+        return .Progress { n: transferred.to_u64() }
+    }
+    let error = pi.env.KeptSys.last_error()
+    if error == 995u32 { return .NoProgress }
+    if win_closed_error(error) { return .Gone }
+    .Failed
+}
+
+priv fn win_accept(mut h: Host, now_ms: u64) -> bool needs { std.os.Libc, pi.env.KeptSys } {
+    let progress = false
+    for _ in 0..16 {
+        if h.connections.len() >= 128 { break }
+        let handle = win_take_connection(mut h)
+        if handle == 0 { break }
+        let event = pi.env.KeptSys.create_event(.None, 1i32, 0i32, .None)
+        if event == 0 {
+            let fresh = win_new_pipe(h.win_name, false)
+            if win_valid(fresh) {
+                h.win_listener = fresh
+                h.win_pending = false
+                h.win_ready = false
+                win_start_connect(mut h)
+            }
+            pi.env.kept_win_close(handle)
+            break
+        }
+        h.connections.push(Conn { handle, event, deadline: conn_deadline(now_ms) })
+        progress = true
+    }
+    progress
+}
+
+priv fn win_step_conn(mut h: Host, idx: u64, now_ms: u64) -> bool
+    needs { std.os.Libc, pi.env.KeptSys }
+{
+    let progress = false
+    if h.connections[idx].deadline <= now_ms {
+        h.connections[idx].closed = true
+        return true
+    }
+    loop {
+        if h.connections[idx].closed { return progress }
+        if h.connections[idx].op_kind != 0 {
+            let kind = h.connections[idx].op_kind
+            let io = win_poll_op(mut h.connections[idx])
+            match io {
+                .Pending => return progress,
+                .NoProgress => return progress,
+                .Gone => { h.connections[idx].closed = true; return true }
+                .Failed => { h.connections[idx].closed = true; return true }
+                .Progress { n } => {
+                    if kind == 1 {
+                        let chunk = h.connections[idx].op_buf.view_range(0, n).to_vec()
+                        h.connections[idx].input.push_bytes(chunk.view_of())
+                    } else {
+                        h.connections[idx].sent += n
+                    }
+                    progress = true
+                    continue
+                }
+            }
+        }
+        if !h.connections[idx].has_request && !h.connections[idx].answered && h.connections[idx].stage < 2 {
+            if h.connections[idx].input.len() > MAX_REQUEST_BYTES {
+                h.connections[idx].closed = true
+                return true
+            }
+            if find_newline(h.connections[idx].input.view_of()) is .Some(at) {
+                let line_bytes = h.connections[idx].input.view_of()[0..at].to_vec()
+                h.connections[idx].input.consume(at + 1)
+                let text = match try std.text.from_utf8_slice(line_bytes.view_of()) {
+                    .Ok(value) => value
+                    .Err(_) => ""
+                }
+                if h.connections[idx].stage == 0 {
+                    if !is_nonce(text) {
+                        h.connections[idx].closed = true
+                        return true
+                    }
+                    h.connections[idx].nonce = text.clone()
+                    h.connections[idx].stage = 1
+                    let proof = proof_of(h.key, h.connections[idx].nonce, PI_ROAM_LABEL)
+                    h.connections[idx].output.clear()
+                    h.connections[idx].output.push_str(proof)
+                    h.connections[idx].output.push_byte(10)
+                    h.connections[idx].sent = 0
+                    progress = true
+                    continue
+                }
+                h.connections[idx].request = text
+                h.connections[idx].has_request = true
+                return true
+            }
+        }
+        if h.connections[idx].op_kind == 0 && h.connections[idx].sent < h.connections[idx].output.len() {
+            let sent = h.connections[idx].sent
+            let end = pi.min(sent + 65536u64, h.connections[idx].output.len())
+            let chunk = h.connections[idx].output.view_range(sent, end).to_vec()
+            let io = win_start_write(mut h.connections[idx], chunk.view_of())
+            match io {
+                .Pending => { progress = true; return true }
+                .Progress { n } => {
+                    h.connections[idx].sent += n
+                    progress = true
+                    continue
+                }
+                .NoProgress => return progress,
+                .Gone => { h.connections[idx].closed = true; return true }
+                .Failed => { h.connections[idx].closed = true; return true }
+            }
+        }
+        if h.connections[idx].op_kind == 0 && !h.connections[idx].has_request && !h.connections[idx].answered &&
+            h.connections[idx].stage < 2 && h.connections[idx].sent >= h.connections[idx].output.len() {
+            let io = win_start_read(mut h.connections[idx], 65536u64)
+            match io {
+                .Pending => { progress = true; return true }
+                .Progress { n } => {
+                    let chunk = h.connections[idx].op_buf.view_range(0, n).to_vec()
+                    h.connections[idx].input.push_bytes(chunk.view_of())
+                    progress = true
+                    continue
+                }
+                .NoProgress => return progress,
+                .Gone => { h.connections[idx].closed = true; return true }
+                .Failed => { h.connections[idx].closed = true; return true }
+            }
+        }
+        if h.connections[idx].answered && h.connections[idx].stage == 2 &&
+            h.connections[idx].sent >= h.connections[idx].output.len() {
+            h.connections[idx].reply_sent = true
+            h.connections[idx].closed = true
+            return true
+        }
+        return progress
+    }
+}
+
+priv fn win_deadline(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let room = (std.u64.MAX - now) / 1000000u64
+    let wait = if timeout_ms < 1u64 { 1u64 } else if timeout_ms > room { room } else { timeout_ms }
+    now + wait * 1000000u64
+}
+
+priv fn win_connect(name: str, deadline: u64) -> Result<u64, Reply>
+    needs { std.sys.Clock, std.os.Libc, pi.env.KeptSys }
+{
+    let wide = std.sys.utf8_to_utf16_nul(name)
+    let handle = loop {
+        let h = pi.env.KeptSys.create_file(
+            wide.view_of(), 0xC000_0000u32, 0u32, .None, 3u32, 0x4011_0000u32, 0u64,
+        )
+        if h != WIN_INVALID_HANDLE { break h }
+        let error = pi.env.KeptSys.last_error()
+        if error == 231u32 {
+            let now = std.sys.Clock.now()
+            if now >= deadline { return .Err(.Silent) }
+            let remaining = (deadline - now) / 1000000u64
+            let wait_ms = if remaining < 1u64 { 1u64 } else if remaining > 100u64 { 100u64 } else { remaining }
+            if pi.env.KeptSys.wait_named_pipe(wide.view_of(), wait_ms.to_u32()) == 0 {
+                let wait_error = pi.env.KeptSys.last_error()
+                if wait_error == 2u32 || wait_error == 3u32 { return .Err(.None) }
+                if wait_error == 121u32 { continue }
+                if wait_error == 5u32 {
+                    return .Err(.Failed { error: "Cannot open the command pipe $name (Windows error $wait_error)" })
+                }
+                return .Err(.Failed { error: "Cannot wait for the command pipe $name (Windows error $wait_error)" })
+            }
+            continue
+        }
+        if error == 2u32 || error == 3u32 { return .Err(.None) }
+        return .Err(.Failed { error: "Cannot open the command pipe $name (Windows error $error)" })
+    }
+    .Ok(handle)
+}
+
+priv fn win_proven_exchange(path: str, request: std.json.Value, timeout_ms: u64, old: bool) -> Reply
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
+{
+    let key = match read_key(path) {
+        .Ok(value) => value,
+        .Err(e) => return .Failed { error: e.message },
+    }
+    let nonce = match new_nonce() {
+        .Ok(value) => value,
+        .Err(e) => return .Failed { error: e.message },
+    }
+    let prefix = if old { PRE_RENAME_PREFIX } else { PI_ROAM_PREFIX }
+    let label = if old { PRE_RENAME_LABEL } else { PI_ROAM_LABEL }
+    let name = pipe_name(path, prefix)
+    let deadline = win_deadline(timeout_ms)
+    let handle = match win_connect(name, deadline) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    }
+    let event = pi.env.KeptSys.create_event(.None, 1i32, 0i32, .None)
+    if event == 0 {
+        pi.env.kept_win_close(handle)
+        return .Failed { error: "Cannot create the command pipe event" }
+    }
+    let c = Conn { handle, event }
+    c.output.push_str(nonce)
+    c.output.push_byte(10)
+    c.sent = 0
+    let proven = false
+    let result: Reply = .Silent
+    let done = false
+    while !done {
+        let progress = false
+        if c.op_kind != 0 {
+            let kind = c.op_kind
+            let io = win_poll_op(mut c)
+            match io {
+                .Pending => ()
+                .NoProgress => ()
+                .Gone => { result = .None; done = true }
+                .Failed => { result = .Failed { error: "Cannot use the command pipe $name" }; done = true }
+                .Progress { n } => {
+                    if kind == 1 {
+                        let chunk = c.op_buf.view_range(0, n).to_vec()
+                        c.input.push_bytes(chunk.view_of())
+                        if c.input.len() > MAX_REQUEST_BYTES {
+                            result = .Failed { error: "Oversized command reply" }
+                            done = true
+                        }
+                        progress = true
+                    } else {
+                        c.sent += n
+                        progress = true
+                    }
+                }
+            }
+        }
+        if done { break }
+        if c.op_kind == 0 && c.sent >= c.output.len() && !c.input.is_empty() {
+            while true {
+                let at = match find_newline(c.input.view_of()) {
+                    .Some(value) => value
+                    .None => break
+                }
+                let line_bytes = c.input.view_of()[0..at].to_vec()
+                c.input.consume(at + 1)
+                let text = match try std.text.from_utf8_slice(line_bytes.view_of()) {
+                    .Ok(value) => value
+                    .Err(_) => ""
+                }
+                if !proven {
+                    let valid = match key {
+                        .Some(k) => is_proof(text, k, nonce, label)
+                        .None => false
+                    }
+                    if !valid {
+                        result = .Unproven
+                        done = true
+                        break
+                    }
+                    proven = true
+                    c.output.clear()
+                    c.output.push_str(request.encode())
+                    c.output.push_byte(10)
+                    c.sent = 0
+                    progress = true
+                } else {
+                    match try std.json.Value.parse(text) {
+                        .Ok(value) => result = .Answered { value }
+                        .Err(_) => result = .Failed { error: "pi-roam: $path answered no JSON" }
+                    }
+                    done = true
+                    break
+                }
+            }
+        }
+        if done { break }
+        if c.op_kind == 0 && c.sent < c.output.len() {
+            let end = pi.min(c.sent + 65536u64, c.output.len())
+            let chunk = c.output.view_range(c.sent, end).to_vec()
+            let io = win_start_write(mut c, chunk.view_of())
+            match io {
+                .Pending => progress = true,
+                .Progress { n } => { c.sent += n; progress = true }
+                .NoProgress => ()
+                .Gone => { result = .None; done = true }
+                .Failed => { result = .Failed { error: "Cannot write to the command pipe $name" }; done = true }
+            }
+        }
+        if done { break }
+        if c.op_kind == 0 && c.sent >= c.output.len() {
+            let io = win_start_read(mut c, 65536u64)
+            match io {
+                .Pending => progress = true,
+                .Progress { n } => {
+                    let chunk = c.op_buf.view_range(0, n).to_vec()
+                    c.input.push_bytes(chunk.view_of())
+                    if c.input.len() > MAX_REQUEST_BYTES {
+                        result = .Failed { error: "Oversized command reply" }
+                        done = true
+                    }
+                    progress = true
+                }
+                .NoProgress => ()
+                .Gone => { result = .None; done = true }
+                .Failed => { result = .Failed { error: "Cannot read from the command pipe $name" }; done = true }
+            }
+        }
+        if done { break }
+        if std.sys.Clock.now() >= deadline {
+            result = .Silent
+            break
+        }
+        if !progress { std.sys.Clock.sleep(std.time.Duration { ns: 1000000i64 }) }
+    }
+    win_conn_close(mut c)
+    result
+}
+
+priv fn win_exchange_path(path: str, request: std.json.Value, timeout_ms: u64, old: bool) -> Reply
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
+{
+    let wait = if timeout_ms < 1u64 { 1u64 } else { timeout_ms }
+    let deadline = win_deadline(wait)
+    let first = win_proven_exchange(path, request, wait, old)
+    match first {
+        .Unproven => {
+            let now = std.sys.Clock.now()
+            let remaining = if deadline > now { (deadline - now) / 1000000u64 } else { 0u64 }
+            let retry = if remaining < 1u64 { 1u64 } else { remaining }
+            win_proven_exchange(path, request, retry, old)
+        }
+        other => other
+    }
+}

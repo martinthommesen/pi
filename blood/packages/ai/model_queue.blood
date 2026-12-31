@@ -113,17 +113,39 @@ pub fn ModelQueue.close(move q: ModelQueue) needs { std.sys.Net, std.sys.Process
     Vec.drain_with<ActiveModel>(move active) { move job => cancel_call(move job) }
 }
 
+/// The waiting works' ids and models, for resolving request auth before they start.
+pub fn ModelQueue.waiting_models(q: ModelQueue) -> Vec<(u64, Model)> {
+    let result = Vec.new<(u64, Model)>()
+    for job in q.waiting { result.push((job.id, job.model.clone())) }
+    result
+}
+
 pub fn ModelQueue.poll(mut q: ModelQueue, auth: Credentials) -> Vec<ModelReply>
+    needs { std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs }
+{
+    q.poll_with(auth, Map.new<u64, Access>())
+}
+
+/// Fails waiting work `id` at once with value-free `message`.
+pub fn ModelQueue.fail(mut q: ModelQueue, id: u64, message: str) {
+    q.waiting.retain(|w: Work| -> bool { w.id != id })
+    q.ready.push(ModelReply { id, error: message.clone() })
+}
+
+/// Polls like `poll`, using each waiting work's prepared access when it has one.
+pub fn ModelQueue.poll_with(mut q: ModelQueue, auth: Credentials, accesses: Map<u64, Access>) -> Vec<ModelReply>
     needs { std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs }
 {
     while q.active.len_linear() < 4 {
         let .Some(w) = q.waiting.try_remove(0) else { break }
         let id = w.id
-        let access = match try auth.resolve(w.model) {
-            .Ok(value) => value
-            .Err(e) => {
-                q.ready.push(ModelReply { id, value: model_failure(w.model, pi.now(), e.message) })
-                continue
+        let access = if accesses.lookup(id) is .Some(prepared) { prepared.clone() } else {
+            match try auth.resolve(w.model) {
+                .Ok(value) => value
+                .Err(e) => {
+                    q.ready.push(ModelReply { id, value: model_failure(w.model, pi.now(), e.message) })
+                    continue
+                }
             }
         }
         match move try start_model(w.model, access, w.context, w.options) {

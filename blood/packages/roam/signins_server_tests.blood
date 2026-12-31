@@ -258,3 +258,220 @@ test "the server keeps a refused device link and serves link pages from its stor
         s.drive(4)?
     }
 }
+
+priv fn server_place(mut db: pi.store.Store, w: pi.things.World, name: str) -> str
+    needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let args = pi.obj([
+        ("kind", .Str(pi.things.PROJECT.clone())), ("name", .Str(name.clone())),
+        ("input", pi.obj([("folder", .Str("/src/project"))])),
+    ])
+    pi.text(w.make(mut db, pi.things.person(w.owner), w.root.clone(), args, true)?, "workspace")
+}
+
+priv fn server_invite(mut db: pi.store.Store, w: pi.things.World, place: str, args: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+{
+    let ctx = pi.host.Context {
+        name: pi.things.WORKSPACE.clone(), identity: "", principal: pi.things.person(w.owner),
+        params: pi.obj([("workspace", .Str(place.clone()))]),
+    }
+    w.invoke(mut db, ctx, "invite", args)?
+}
+
+priv fn server_token(issued: std.json.Value) -> str {
+    let url = pi.text(issued, "url")
+    let prefix = "/_pi-roam/invite/#"
+    assert url.starts_with(prefix)
+    url[prefix.len..url.len].clone()
+}
+
+priv fn relay_header(headers: Vec<(str, str)>, name: str) -> str {
+    for pair in headers { if pair.0 == name { return pair.1.clone() } }
+    ""
+}
+
+priv fn test_relay_verify(req: pi.signin.RelayRequest) -> bool {
+    relay_header(req.headers, "x-relayed-probe") == "secret"
+}
+
+priv fn test_relay_identity(req: pi.signin.RelayRequest) -> Option<pi.signin.RelayedIdentity> {
+    let subject = relay_header(req.headers, "x-relayed-probe-subject")
+    if subject.is_empty() { return Option.None }
+    let raw = relay_header(req.headers, "x-relayed-probe-identity")
+    let kind = if raw == "joiner" { "joining" } else { raw }
+    let provider = if kind == "admission" || (raw == "joiner") { "probe.admission" } else { "probe.user" }
+    Option.Some(pi.signin.RelayedIdentity { kind: kind.clone(), provider: provider.clone(), subject })
+}
+
+priv fn relay_extra(kind: str, subject: str) -> str {
+    "X-Forwarded-For: 203.0.113.9\r\nX-Relayed-Probe: secret\r\nX-Relayed-Probe-Identity: $kind\r\nX-Relayed-Probe-Subject: $subject\r\n"
+}
+
+test "trusted local owner keeps access after its local sign-in expires or is revoked" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, pi.env.Pipe } {
+        let s = open()?
+        defer Server.close(move s)
+        let now = pi.now()
+        let old = s.local_principal(now - pi.signin.IDLE_MS - 1000)?
+        let mine = signin_hold(mut s, pi.signin.MINE, old.clone())?
+        s.drive(1)?
+        assert s.host.status(mine) is .Live
+        assert s.db.count(pi.store.Query { table: pi.signin.SIGN_INS })? == 0
+        let more = s.host.call(mine, "more", pi.host.Value { json: .Null })?
+        s.drive(2)?
+        assert signin_ok(s.host.result(more))? is .Null
+        let fresh = s.local_principal(now)?
+        let id = pi.text(fresh, "signIn")
+        assert pi.signin.revoke(mut s.db, s.world.owner, id)?
+        s.drive(3)?
+        assert s.host.status(mine) is .Live
+        let again = s.host.call(mine, "revoke", pi.host.Value { json: pi.obj([("signIn", .Str("missing"))]) })?
+        s.drive(4)?
+        assert signin_ok(s.host.result(again))? is .Bool(false)
+        let renamed = pi.obj([("person", .Str(s.world.owner.clone()))])
+        let me = pi.host.Context { name: "pi.things.person", identity: "", principal: pi.things.person(s.world.owner), params: renamed }
+        let _ = s.world.invoke(mut s.db, me, "renamePerson", pi.obj([("name", .Str("Owner New"))]))?
+        let current = s.local_principal(now + 1)?
+        assert pi.text(current, "name") == "Owner New"
+        s.host.release(mine)
+        s.drive(5)?
+    }
+}
+
+test "a rename updates sign-in rows and each device keeps its own principal on the shared object" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, pi.env.Pipe } {
+        let s = open()?
+        defer Server.close(move s)
+        s.world.enroll(mut s.db, "ada", "Ada", false)?
+        let now = pi.now()
+        let laptop = pi.signin.issue(mut s.db, pi.signin.NewSignIn {
+            person: "ada", name: "Ada", provider: "test", subject: "ada", label: "laptop", kind: "browser",
+        }, now)?
+        let phone = pi.signin.issue(mut s.db, pi.signin.NewSignIn {
+            person: "ada", name: "Ada", provider: "test", subject: "ada", label: "phone", kind: "browser",
+        }, now)?
+        let laptop_principal = pi.signin.verify(mut s.db, pi.text(laptop, "token"), now)? ?? pi.obj([])
+        let phone_principal = pi.signin.verify(mut s.db, pi.text(phone, "token"), now)? ?? pi.obj([])
+        let a = signin_hold(mut s, pi.signin.MINE, laptop_principal)?
+        let b = signin_hold(mut s, pi.signin.MINE, phone_principal)?
+        s.drive(1)?
+        assert s.host.status(a) is .Live && s.host.status(b) is .Live
+        let me = pi.host.Context {
+            name: "pi.things.person", identity: "", principal: pi.things.person("ada"), params: pi.obj([("person", .Str("ada"))]),
+        }
+        let _ = s.world.invoke(mut s.db, me, "renamePerson", pi.obj([("name", .Str("Ada Lovelace"))]))?
+        s.drive(2)?
+        assert pi.text(pi.signin.verify(mut s.db, pi.text(laptop, "token"), now)? ?? pi.obj([]), "name") == "Ada Lovelace"
+        assert pi.text(pi.signin.verify(mut s.db, pi.text(phone, "token"), now)? ?? pi.obj([]), "name") == "Ada Lovelace"
+        assert pi.text(pi.signin.verify(mut s.db, pi.text(phone, "token"), now)? ?? pi.obj([]), "signIn") == pi.text(phone, "signIn")
+        assert s.host.status(a) is .Live && s.host.status(b) is .Live
+        let revoke_laptop = s.host.call(b, "revoke", pi.host.Value { json: pi.obj([("signIn", pi.field(laptop, "signIn"))]) })?
+        s.drive(3)?
+        assert signin_ok(s.host.result(revoke_laptop))? is .Bool(true)
+        assert pi.signin.verify(mut s.db, pi.text(laptop, "token"), now)?.is_none()
+        assert pi.signin.verify(mut s.db, pi.text(phone, "token"), now)?.is_some()
+        s.host.release(a)
+        s.host.release(b)
+        s.drive(4)?
+    }
+}
+
+test "invite links are served over HTTP at both prefixes and redeem through the page" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, pi.env.Pipe } {
+        let s = open()?
+        defer Server.close(move s)
+        let place = server_place(mut s.db, s.world, "Family")?
+        let issued = server_invite(mut s.db, s.world, place.clone(),
+            pi.obj([("role", .Str("editor")), ("note", .Str("for Leo"))]))?
+        let link = server_token(issued)
+        let now = pi.now()
+        let page = call(mut s, pi.signin.INVITE_PATH, "", now)
+        assert page.0 == 200 && page.1.contains("<form id=join hidden>") && page.1.contains("Your name")
+        let token_page = call(mut s, "${pi.signin.INVITE_PATH}$link", "", now)
+        assert token_page.0 == 200 && token_page.1.contains("location.pathname.slice")
+        let css = call(mut s, "${pi.signin.INVITE_PATH}link.css", "", now)
+        assert css.0 == 200 && css.1.contains("form {")
+        let old_page = call(mut s, pi.signin.OLD_INVITE_PATH, "", now)
+        assert old_page.0 == 200 && old_page.1.contains("fetch(\"/_p4/invite/\"")
+        let old_css = call(mut s, "${pi.signin.OLD_INVITE_PATH}link.css", "", now)
+        assert old_css.0 == 200
+        assert call(mut s, "/_pi-roam/sign-in/unknown/", "", now).0 == 404
+        let ask_body = pi.obj([("token", .Str(link.clone()))]).encode()
+        let ask = send(mut s, "POST", pi.signin.INVITE_PATH, "", ask_body, now)
+        assert ask.0 == 200 && ask.1 == "{\"ask\":{\"note\":\"for Leo\"}}"
+        let bad_name = pi.obj([("token", .Str(link.clone())), ("name", .Str("   ".clone()))]).encode()
+        assert send(mut s, "POST", pi.signin.INVITE_PATH, "", bad_name, now).0 == 400
+        let named = pi.obj([("token", .Str(link.clone())), ("name", .Str("  Leonardo ".clone()))]).encode()
+        let answer = send(mut s, "POST", pi.signin.INVITE_PATH, "", named, now)
+        assert answer.0 == 200
+        let body = std.json.Value.parse(answer.1) ?? .Null
+        let token = pi.text(body, "token")
+        assert pi.text(body, "open") == "/w/${s.world.root}/${place}"
+        let principal = pi.signin.verify(mut s.db, token, now)? ?? pi.obj([])
+        assert pi.text(principal, "name") == "Leonardo" && pi.text(principal, "kind") == "person"
+        let reused = send(mut s, "POST", pi.signin.INVITE_PATH, "", ask_body, now)
+        assert reused.0 == 403 && reused.1 == "{\"refused\":\"invalid\"}"
+        let kept_auth = "Authorization: Bearer $token\r\n"
+        let second = server_invite(mut s.db, s.world, place.clone(), pi.obj([("role", .Str("viewer"))]))?
+        let second_link = server_token(second)
+        let join = pi.obj([("token", .Str(second_link))]).encode()
+        let joined = send(mut s, "POST", pi.signin.INVITE_PATH, kept_auth, join, now)
+        assert joined.0 == 200 && !joined.1.contains("token") && joined.1.contains("\"open\":\"/w/")
+    }
+}
+
+test "relayed identities sign in, honour token identities, sign out to leave and redeem invites" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, pi.env.Pipe } {
+        let s = open()?
+        defer Server.close(move s)
+        s.signins.add_relay(pi.signin.RelaySource {
+            relay: "probe.relay", route: "probe", leave: "/__leave",
+            verify: test_relay_verify, identity_of: test_relay_identity, joined: .None,
+        })
+        let now = pi.now()
+        let route = "/_pi-roam/sign-in/probe/"
+        assert call(mut s, route, "", now).0 == 403
+        let owner_headers = relay_extra("owner", "owner-1")
+        let page = call(mut s, route, owner_headers.clone(), now)
+        assert page.0 == 200 && page.1.contains("<style>") && page.1.contains("place-items:center")
+        assert call(mut s, route, relay_extra("joining", "usr-x"), now).0 == 403
+        let signed = send(mut s, "POST", route, owner_headers.clone(), "", now)
+        assert signed.0 == 200
+        let body = std.json.Value.parse(signed.1) ?? .Null
+        let token = pi.text(body, "token")
+        assert pi.text(body, "open") == "/"
+        let principal = pi.signin.verify(mut s.db, token, now)? ?? pi.obj([])
+        assert pi.text(principal, "person") == s.world.owner
+        let auth = "Authorization: Bearer $token\r\n"
+        assert call(mut s, "/_pi-roam/signed-in", "${auth}${relay_extra("identity", "usr-x")}", now).0 == 401
+        assert call(mut s, "/_pi-roam/signed-in", "${auth}${owner_headers}", now) == (200u64, "null")
+        assert call(mut s, "/_pi-roam/signed-in", auth, now) == (200u64, "null")
+        let out = send(mut s, "POST", "/_pi-roam/sign-out", "${auth}${owner_headers}", "", now)
+        assert out == (200u64, "{\"leave\":\"/__leave\"}")
+        assert pi.signin.verify(mut s.db, token, now)?.is_none()
+        let signed_again = send(mut s, "POST", route, owner_headers, "", now)
+        let second_token = pi.text(std.json.Value.parse(signed_again.1) ?? .Null, "token")
+        let out_direct = send(mut s, "POST", "/_pi-roam/sign-out", "Authorization: Bearer $second_token\r\n", "", now)
+        assert out_direct == (204u64, "")
+        let place = server_place(mut s.db, s.world, "Family")?
+        let link = server_token(server_invite(mut s.db, s.world, place,
+            pi.obj([("role", .Str("editor")), ("uses", .Str("unlimited"))]))?)
+        let joiner = relay_extra("joiner", "adm-1")
+        let ask = send(mut s, "POST", pi.signin.INVITE_PATH, joiner.clone(),
+            pi.obj([("token", .Str(link.clone()))]).encode(), now)
+        assert ask.0 == 200 && ask.1 == "{\"ask\":{\"note\":\"\"}}"
+        let opened = send(mut s, "POST", pi.signin.INVITE_PATH, joiner.clone(),
+            pi.obj([("token", .Str(link)), ("name", .Str("Eve".clone()))]).encode(), now)
+        assert opened.0 == 200
+        let opened_body = std.json.Value.parse(opened.1) ?? .Null
+        let eve_token = pi.text(opened_body, "token")
+        let row = pi.signin.verify_row(mut s.db, eve_token.clone(), now)? ?? pi.obj([])
+        assert pi.text(row, "provider") == "probe.admission" && pi.text(row, "subject") == "adm-1"
+        let joined = s.signins.relay_joined()
+        assert joined.len() == 1 && joined[0].kind == "joining" && joined[0].subject == "adm-1"
+        let admission = relay_extra("admission", "adm-1")
+        assert call(mut s, "/_pi-roam/signed-in", "Authorization: Bearer $eve_token\r\n$admission", now) == (200u64, "null")
+        assert call(mut s, "/_pi-roam/signed-in", "Authorization: Bearer $eve_token\r\n${relay_extra("admission", "adm-2")}", now).0 == 401
+    }
+}

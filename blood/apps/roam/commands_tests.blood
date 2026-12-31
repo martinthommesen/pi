@@ -1,0 +1,159 @@
+// The command socket and client over a real Unix socket: status, owner-link, unknown/invalid requests, split lines,
+// stale socket replacement, non-socket refusal, live-holder refusal and stop.
+namespace pi.roamd
+
+priv fn cleanup(path: str) needs { std.sys.Fs } { if (try std.sys.Fs.remove_tree(path)).is_err() { assert false } }
+
+priv fn find_nl(bytes: [u8]) -> Option<u64> {
+    for i in 0..bytes.len {
+        if bytes[i] == 10 { return Option.Some(i) }
+    }
+    Option.None
+}
+
+priv fn ask_raw(mut h: pi.roamcommands.Host, mut app: pi.roam.Server, path: str, parts: Vec<str>) -> str
+    needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys } fails { pi.core.Error }
+{
+    let fd = match try std.sys.Unix.connect(path) {
+        .Ok(value) => move value
+        .Err(_) => fail pi.core.Error { code: "test", message: "connect failed" }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() { fail pi.core.Error { code: "test", message: "nonblocking" } }
+    for part in parts {
+        let tx = std.bytes.Bytes.new()
+        tx.push_str(part)
+        let sent = 0u64
+        let deadline = std.sys.Clock.now() + 3000000000
+        while sent < tx.len() {
+            match try std.sys.Net.send_from(fd, tx, sent) {
+                .Ok(n) => sent += n
+                .Err(e) => if e.kind == .WouldBlock || e.kind == .TimedOut {
+                    let _ = pi.roamcommands.Host.poll(mut h, mut app, std.sys.Clock.now() / 1000000)
+                    if std.sys.Clock.now() >= deadline { fail pi.core.Error { code: "test", message: "send timeout" } }
+                    std.sys.Clock.sleep(std.time.millis(1))
+                } else { fail pi.core.Error { code: "test", message: "send failed" } }
+            }
+        }
+        let _ = pi.roamcommands.Host.poll(mut h, mut app, std.sys.Clock.now() / 1000000)
+    }
+    let input = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 3000000000
+    while true {
+        let _ = pi.roamcommands.Host.poll(mut h, mut app, std.sys.Clock.now() / 1000000)
+        match try std.sys.Net.recv_upto(fd, mut input, 65536) {
+            .Ok(0) => break
+            .Ok(_) => if find_nl(input.view_of()) is .Some(at) {
+                let line = input.view_of()[0..at].to_vec()
+                let text = match try std.text.from_utf8_slice(line.view_of()) {
+                    .Ok(value) => value
+                    .Err(_) => ""
+                }
+                return text
+            }
+            .Err(e) => if e.kind != .WouldBlock && e.kind != .TimedOut {
+                fail pi.core.Error { code: "test", message: "recv failed" }
+            }
+        }
+        if std.sys.Clock.now() >= deadline { fail pi.core.Error { code: "test", message: "recv timeout" } }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    fail pi.core.Error { code: "test", message: "connection closed without a line" }
+}
+
+priv fn reply_json(text: str) -> std.json.Value fails { pi.core.Error } {
+    match try std.json.Value.parse(text) {
+        .Ok(value) => value
+        .Err(_) => fail pi.core.Error { code: "test", message: "answer is not JSON: $text" }
+    }
+}
+
+test "command socket answers status, owner-link, unknown and invalid over a real Unix socket" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc, pi.env.KeptSys, pty.PtySys } {
+        let id = pi.uuid()?
+        let base = pi.env.join(std.sys.temp_dir(), "rc-${id[0..12]}")
+        std.sys.Fs.create_dir(base)?
+        defer cleanup(base)
+        let dir = pi.env.join(base, "data")
+        let app = pi.roam.open(":memory:", pi.env.join(base, "scratch"))?
+        defer pi.roam.Server.close(move app)
+        let hosts = Vec.new<str>()
+        hosts.push("pi.example.com")
+        let started = pi.now()
+        let host = pi.roamcommands.Host.open(dir, 4242, move hosts, started)?
+        defer pi.roamcommands.Host.close(move host)
+        let path = pi.env.join(dir, "server.sock")
+        let dir_stat = std.sys.Fs.stat(dir)?
+        assert (dir_stat.mode & 0o077) == 0
+        let sock_stat = std.sys.Fs.stat(path)?
+        assert (sock_stat.mode & 0o077) == 0
+        // A second holder refuses while this socket answers.
+        let busy = try {
+            let other = pi.roamcommands.Host.open(dir, 4242, Vec.new<str>(), started)?
+            pi.roamcommands.Host.close(move other)
+            false
+        } catch { e => e.code == "unavailable" }
+        assert busy
+        let status = reply_json(ask_raw(mut host, mut app, path, ["{\"kind\":\"status\"}\n"]))?
+        assert pi.text(status, "kind") == "running"
+        assert pi.count(status, "pid") == std.sys.Process.pid().to_u64()
+        assert pi.count(status, "port") == 4242
+        assert pi.text(status, "host") == "127.0.0.1"
+        assert pi.text(status, "version") == pi.core.VERSION
+        assert pi.field(status, "build").is_null()
+        assert pi.field(status, "applying").is_null()
+        assert pi.string_list(pi.field(status, "publicHosts")) == ["pi.example.com"]
+        assert pi.items(pi.field(status, "workers")).is_empty()
+        let first = reply_json(ask_raw(mut host, mut app, path, ["{\"kind\":\"command\",\"name\":\"owner-link\"}\n"]))?
+        assert pi.text(first, "kind") == "answer"
+        let link = pi.text(first, "value")
+        assert link.starts_with("http://127.0.0.1:4242/_pi-roam/sign-in/owner/#")
+        let hash = link.rfind("#") ?? link.len
+        assert link.len - hash - 1 == 43
+        let second = reply_json(ask_raw(mut host, mut app, path, ["{\"kind\":\"command\",\"name\":\"owner-link\"}\n"]))?
+        assert pi.text(second, "value") != link
+        // A request split across writes still answers once.
+        let split = reply_json(ask_raw(mut host, mut app, path, ["{\"kind\":", "\"status\"}\n"]))?
+        assert pi.text(split, "kind") == "running"
+        let unknown = reply_json(ask_raw(mut host, mut app, path, ["{\"kind\":\"command\",\"name\":\"nope\"}\n"]))?
+        assert pi.text(unknown, "kind") == "unknown" && pi.text(unknown, "name") == "nope"
+        let invalid = reply_json(ask_raw(mut host, mut app, path, ["not json\n"]))?
+        assert pi.text(invalid, "kind") == "invalid"
+        let missing = reply_json(ask_raw(mut host, mut app, path, ["{\"kind\":\"command\"}\n"]))?
+        assert pi.text(missing, "kind") == "invalid"
+        let stop = reply_json(ask_raw(mut host, mut app, path, ["{\"kind\":\"command\",\"name\":\"stop\"}\n"]))?
+        assert pi.text(stop, "kind") == "answer" && pi.text(stop, "value") == "stopping"
+        assert pi.roamcommands.Host.stopping(host)
+    }
+}
+
+test "stale socket is replaced and a non-socket file is left untouched" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc, pi.env.KeptSys } {
+        let id = pi.uuid()?
+        let base = pi.env.join(std.sys.temp_dir(), "rs-${id[0..12]}")
+        std.sys.Fs.create_dir(base)?
+        defer cleanup(base)
+        let dir = pi.env.join(base, "data")
+        pi.env.mkdirs(dir)?
+        let path = pi.env.join(dir, "server.sock")
+        let stale = match try std.sys.Unix.listen_with_mode(path, 4, 0o600) {
+            .Ok(fd) => move fd
+            .Err(_) => fail pi.core.Error { code: "test", message: "cannot make stale socket" }
+        }
+        std.sys.Net.close_quiet(move stale)
+        assert std.sys.Fs.exists(path)?
+        let host = pi.roamcommands.Host.open(dir, 6060, Vec.new<str>(), pi.now())?
+        pi.roamcommands.Host.close(move host)
+        assert !std.sys.Fs.exists(path)?
+        pi.env.write_file(path, "not a socket")?
+        let refused = try {
+            let other = pi.roamcommands.Host.open(dir, 6060, Vec.new<str>(), pi.now())?
+            pi.roamcommands.Host.close(move other)
+            false
+        } catch { e => e.code == "unavailable" }
+        assert refused
+        assert std.sys.Fs.read_text(path)? == "not a socket"
+    }
+}

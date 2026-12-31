@@ -112,7 +112,8 @@ pub fn issue(mut db: pi.store.Store, who: NewSignIn, now: u64) -> std.json.Value
     pi.obj([("signIn", .Str(sign_in.clone())), ("token", .Str("$sign_in.$secret"))])
 }
 
-pub fn verify(mut db: pi.store.Store, token: str, now: u64) -> Option<std.json.Value>
+/// The sign-in row a token names, after checking its hash, ending it when idle and touching it at most once a minute.
+pub fn verify_row(mut db: pi.store.Store, token: str, now: u64) -> Option<std.json.Value>
     needs { std.sys.Fs } fails { pi.core.Error }
 {
     let sign_in = sign_in_of(token)
@@ -128,10 +129,18 @@ pub fn verify(mut db: pi.store.Store, token: str, now: u64) -> Option<std.json.V
     if now > last && now - last > TOUCH_MS {
         let _ = db.commit([pi.store.update(SIGN_INS, key(sign_in), pi.obj([("lastUsedAt", pi.number(now))]))])?
     }
+    Option.Some(row)
+}
+
+pub fn verify(mut db: pi.store.Store, token: str, now: u64) -> Option<std.json.Value>
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let .Some(row) = verify_row(mut db, token, now)? else { return Option.None }
     Option.Some(pi.field(row, "principal"))
 }
 
-pub fn principal_of(mut db: pi.store.Store, sign_in: str, now: u64) -> Option<std.json.Value>
+/// The sign-in row with id `sign_in`, ending it when idle.
+pub fn row_of_signin(mut db: pi.store.Store, sign_in: str, now: u64) -> Option<std.json.Value>
     needs { std.sys.Fs } fails { pi.core.Error }
 {
     let .Some(row) = db.get(SIGN_INS, key(sign_in))? else { return Option.None }
@@ -140,6 +149,13 @@ pub fn principal_of(mut db: pi.store.Store, sign_in: str, now: u64) -> Option<st
         let _ = db.commit([pi.store.remove(SIGN_INS, key(sign_in))])?
         return Option.None
     }
+    Option.Some(row)
+}
+
+pub fn principal_of(mut db: pi.store.Store, sign_in: str, now: u64) -> Option<std.json.Value>
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let .Some(row) = row_of_signin(mut db, sign_in, now)? else { return Option.None }
     Option.Some(pi.field(row, "principal"))
 }
 

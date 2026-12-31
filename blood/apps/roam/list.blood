@@ -1,0 +1,79 @@
+// Named Pis: inspect each directory separately, retaining the other rows when one is refused.
+namespace pi.roamd
+
+priv fn list_pis(json: bool)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
+    fails { pi.core.Error, std.sys.IoError }
+{
+    let root = pi.env.paths().pis
+    let entries = match try std.sys.Fs.list(root) {
+        .Ok(list) => list
+        .Err(e) => if e.kind == .NotFound { [] } else { fail failed("cannot list the Pis in $root: ${e.kind.message()}") }
+    }
+    let names = Vec.new<str>()
+    for entry in entries {
+        if entry.kind == .Dir && pi.roam.valid_pi_name(entry.name) { names.push(entry.name.clone()) }
+    }
+    names.sort()
+    let rows = Vec.new<std.json.Value>()
+    for name in names {
+        let folders = pi.env.paths(name).server
+        let dir = std.sys.Fs.resolve(folders.data) ?? folders.data.clone()
+        match try listed_pi(name, dir, folders.config) {
+            .Ok(.Some(row)) => rows.push(move row)
+            .Ok(.None) => ()
+            .Err(e) => rows.push(pi.obj([
+                ("name", .Str(name.clone())), ("state", .Str("unknown")), ("dataDir", .Str(dir)),
+                ("error", .Str("pi-roam: ${e.message}")),
+            ]))
+        }
+    }
+    if json {
+        let record = pi.obj([("v", pi.number(1)), ("pis", pi.array(move rows))])
+        std.sys.Stdio.write_out("${record.encode()}\n")?
+    } else { std.sys.Stdio.write_out(list_text(rows))? }
+}
+
+priv fn listed_pi(name: str, dir: str, config: str) -> Option<std.json.Value>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
+    fails { pi.core.Error }
+{
+    let server = probe(dir, .Server)?
+    let supervisor = if server is .Missing { probe(dir, .Supervisor)? } else { State.Missing }
+    let state = state_of(server, supervisor)
+    if state == "stopped" {
+        let known = (try std.sys.Fs.stat(pi.env.join(dir, "server"))) is .Ok(st) && st.kind == .Dir
+        if !known && !(std.sys.Fs.exists(pi.env.join(dir, "blood/store.sqlite")) ?? false) { return .None }
+    }
+    let port = if server is .Present(value) && state == "running" {
+        pi.count(value, "port")
+    } else {
+        binding(dir, config_listen(config)?, Listen {})?.port.to_u64()
+    }
+    let fields: Vec<(str, std.json.Value)> = [("name", .Str(name.clone())), ("state", .Str(state))]
+    if port > 0 { fields.push(("port", pi.number(port))) }
+    fields.push(("dataDir", .Str(dir.clone())))
+    .Some(pi.obj(move fields))
+}
+
+priv fn list_text(rows: Vec<std.json.Value>) -> str {
+    if rows.is_empty() { return "no Pi yet: `pi-roam` starts the default one (default)\n" }
+    let lines = Vec.new<(str, str, str, str)>()
+    let a = 0u64
+    let b = 0u64
+    let c = 0u64
+    for item in rows {
+        let name = pi.text(item, "name")
+        let state = label(pi.text(item, "state"))
+        let port = if pi.has(item, "port") { "${pi.count(item, "port")}" } else { "-" }
+        a = pi.max(a, name.len)
+        b = pi.max(b, state.len)
+        c = pi.max(c, port.len)
+        lines.push((name, state, port, pi.text(item, "error", pi.text(item, "dataDir"))))
+    }
+    let out = ""
+    for (name, state, port, dir) in lines {
+        out.push("${padded(name, a)}  ${padded(state, b)}  ${padded(port, c)}  $dir\n")
+    }
+    out
+}

@@ -1,0 +1,119 @@
+// Windows command-pipe naming, key file naming and proof against fixtures from the reference implementation.
+namespace pi.roamcommands
+
+priv const FIXTURE_PATH: str = r#"C:\Users\Owner\AppData\Local\Pi\pis\default\server.sock"#
+priv const FIXTURE_PIPE: str = r#"\\.\pipe\pi-roam-2a33ab95e1d5565703072c8d71046df4"#
+priv const FIXTURE_KEY: str = "a3f109bc09bc09bc09bc09bc09bc09bc09bc09bc09bc09bc09bc09bc09bc09bc"
+priv const FIXTURE_NONCE: str = "0123456789abcdef0123456789abcdef"
+priv const FIXTURE_PROOF: str = "4b4118e19dfe1d1117bedef5f6c70375f97ac3c6810b3bb294cb375339315b3c"
+
+priv fn fixture_cleanup(path: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.remove_tree(path)).is_err() { assert false }
+}
+
+test "Windows pipe names hash the lower-case socket path with the current and pre-rename prefixes" {
+    assert pipe_name(FIXTURE_PATH, PI_ROAM_PREFIX) == FIXTURE_PIPE
+    assert pipe_name("c:\\users\\owner\\appdata\\local\\pi\\pis\\default\\server.sock", PI_ROAM_PREFIX) == FIXTURE_PIPE
+    assert pipe_name(FIXTURE_PATH, PRE_RENAME_PREFIX) == r#"\\.\pipe\p4-2a33ab95e1d5565703072c8d71046df4"#
+}
+
+test "Windows key file sits beside the socket with the sock suffix replaced by key" {
+    provide { std.sys.Host } {
+        let base = pi.env.join(std.sys.temp_dir(), "pi-roam-key-fixture")
+        let path = pi.env.join(base, "server.sock")
+        assert key_file_of(path) == pi.env.join(base, "server.key")
+        let other = pi.env.join(base, "other")
+        assert key_file_of(other) == pi.env.join(base, "other.key")
+    }
+}
+
+test "Windows nonce is 32 lower-case hex digits" {
+    assert is_nonce(FIXTURE_NONCE)
+    assert !is_nonce("0123456789ABCDEF0123456789abcdef")
+    assert !is_nonce("0123456789abcdef0123456789abcde")
+    assert !is_nonce("0123456789abcdef0123456789abcdeg")
+    assert !is_nonce("")
+}
+
+test "Windows proof matches the reference HMAC under the hex key and channel label" {
+    assert proof_of(FIXTURE_KEY, FIXTURE_NONCE, PI_ROAM_LABEL) == FIXTURE_PROOF
+    assert is_proof(FIXTURE_PROOF, FIXTURE_KEY, FIXTURE_NONCE)
+    let p4 = proof_of(FIXTURE_KEY, FIXTURE_NONCE, "p4-channel-v1")
+    assert p4 != FIXTURE_PROOF && !is_proof(p4, FIXTURE_KEY, FIXTURE_NONCE)
+    assert !is_proof(FIXTURE_PROOF, FIXTURE_KEY, "1123456789abcdef0123456789abcdef")
+    assert !is_proof(FIXTURE_PROOF, "b3f109bc09bc09bc09bc09bc09bc09bc09bc09bc09bc09bc09bc09bc09bc09bc", FIXTURE_NONCE)
+    assert !is_proof("4B4118E19DFE1D1117BEDEF5F6C70375F97AC3C6810B3BB294CB375339315B3C", FIXTURE_KEY, FIXTURE_NONCE)
+    assert !is_proof("", FIXTURE_KEY, FIXTURE_NONCE)
+}
+
+test "Windows key reads and drops only the key it wrote" {
+    provide { std.sys.Host } {
+        let base = pi.env.join(std.sys.temp_dir(), "pi-roam-key-store-${pi.uuid()?}")
+        pi.env.mkdirs(base)?
+        defer fixture_cleanup(base)
+        let path = pi.env.join(base, "server.sock")
+        let key_file = key_file_of(path)
+        pi.env.write_file(key_file, FIXTURE_KEY)?
+        let found: Option<str> = match read_key(path) {
+            .Ok(value) => value,
+            .Err(_) => Option.None,
+        }
+        match found {
+            .Some(text) => assert text == FIXTURE_KEY,
+            .None => assert false,
+        }
+        drop_key(path, "another-key")
+        assert std.sys.Fs.exists(key_file)?
+        drop_key(path, FIXTURE_KEY)
+        assert !std.sys.Fs.exists(key_file)?
+        let missing: Option<str> = match read_key(path) {
+            .Ok(value) => value,
+            .Err(_) => Option.Some("error"),
+        }
+        match missing {
+            .None => (),
+            .Some(_) => assert false,
+        }
+    }
+}
+
+test "Windows new key writes a fresh 64-digit key file and replaces the old one" {
+    provide { std.sys.Host } {
+        let base = pi.env.join(std.sys.temp_dir(), "pi-roam-new-key-${pi.uuid()?}")
+        pi.env.mkdirs(base)?
+        defer fixture_cleanup(base)
+        let path = pi.env.join(base, "server.sock")
+        let first = match new_key(path) {
+            .Ok(value) => value,
+            .Err(_) => "",
+        }
+        assert first.len == 64 && is_nonce(first[0..32]) && is_nonce(first[32..64])
+        let second = match new_key(path) {
+            .Ok(value) => value,
+            .Err(_) => "",
+        }
+        assert second.len == 64 && second != first
+        let found: Option<str> = match read_key(path) {
+            .Ok(value) => value,
+            .Err(_) => Option.None,
+        }
+        match found {
+            .Some(text) => assert text == second,
+            .None => assert false,
+        }
+        drop_key(path, first)
+        assert std.sys.Fs.exists(key_file_of(path))?
+        drop_key(path, second)
+        assert !std.sys.Fs.exists(key_file_of(path))?
+    }
+}
+
+test "Windows paths lower like JavaScript for dotted I and final sigma" {
+    let dotted = "i"
+    std.text.push_scalar(mut dotted, 0x0307u32)
+    assert windows_lower("\u{130}") == dotted
+    assert windows_lower("\u{3a3}\u{39f}") == "\u{3c3}\u{3bf}"
+    assert windows_lower("\u{39f}\u{3a3}") == "\u{3bf}\u{3c2}"
+    assert windows_lower("\u{39f}\u{3a3}\u{391}") == "\u{3bf}\u{3c3}\u{3b1}"
+    assert windows_lower("C:\\Users\\Owner\\SERVER.SOCK") == "c:\\users\\owner\\server.sock"
+}

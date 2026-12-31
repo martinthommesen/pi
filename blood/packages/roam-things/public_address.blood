@@ -1,13 +1,19 @@
 // Hosts passed at startup are admitted for this process. Only the saved list determines copied links.
 namespace pi.things
 
-pub fn World.allow_host(mut w: World, typed: str) fails { pi.core.Error } {
+/// Canonicalize a startup or proxy host under the same rules as HTTP admission.
+pub fn public_host(typed: str) -> str fails { pi.core.Error } {
     let host = pi.publicaddress.host_name_of(typed) ?? fail invalid("Invalid --public-host")
     let name = host.split(":")[0]
     if name == "localhost" || name.ends_with(".localhost") || name == "0.0.0.0" ||
         (name.starts_with("127.") && name.split(".").len() == 4 && (std.num.parse_u64(name.replace(".", "")) ?? 0) != 0) {
         fail invalid("Invalid --public-host")
     }
+    host
+}
+
+pub fn World.allow_host(mut w: World, typed: str) fails { pi.core.Error } {
+    let host = public_host(typed)?
     if !w.start_hosts.contains(host) {
         w.start_hosts.push(host)
         w.start_hosts.sort()

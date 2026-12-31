@@ -80,7 +80,7 @@ priv fn configuration(w: pi.things.World, db: pi.store.Store, session: str, id: 
             }
         }
     }
-    let config = pi.obj([("tools", tools), ("instructions", .Str(instructions))])
+    let config = pi.obj([("tools", tools), ("instructions", .Str(instructions)), ("mcpTools", .Bool(true))])
     if !place.is_null() { config = pi.extend(move config, [("cwd", pi.field(place, "folder"))]) }
     let model = pi.field(choice, "model")
     let provider = pi.text(model, "provider")

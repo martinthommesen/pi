@@ -12,19 +12,22 @@ Package {
         Dep { name: "pi.host" }
         Dep { name: "pi.contract" }
         Dep { name: "pi.store", caps: [.Clock, .Fs, .Stdio] }
-        Dep { name: "pi.things", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "pi.things", caps: [.Clock, .Env, .Fs, .Process, .Stdio] }
         Dep { name: "pi.publicaddress", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "pi.roammcp", caps: [.Clock, .Env, .Fs, .Process] }
+        Dep { name: "pi.mcp", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Process] }
         Dep { name: "pi.agents", caps: [.Clock, .Fs, .Stdio] }
-        Dep { name: "pi.sessions", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "pi.sessions", caps: [.Clock, .Env, .Fs, .Process, .Stdio] }
         Dep { name: "pi.ai", allow_ffi: true, caps: [.Env, .Fs] }
         Dep { name: "pi.env", allow_ffi: true, caps: [.Env, .Fs] }
         Dep { name: "pi.tools", allow_ffi: true, caps: [.Env, .Fs] }
         Dep { name: "pi.storage" }
         Dep { name: "pi.durable", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Stdio] }
         Dep { name: "pi.transcript", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Stdio] }
-        Dep { name: "pi.harness", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Stdio, .Process] }
-        Dep { name: "pi.terminals", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Stdio] }
-        Dep { name: "pi.vcs", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Stdio] }
+        Dep { name: "pi.harness", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Stdio, .Process, .Random] }
+        Dep { name: "pi.providers", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "pi.terminals", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Process, .Stdio] }
+        Dep { name: "pi.vcs", allow_ffi: true, caps: [.Env, .Fs, .Clock, .Process, .Stdio] }
         Dep { name: "pty", source: .Blood, allow_ffi: true }
     ]
 }

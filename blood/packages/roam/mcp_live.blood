@@ -1,0 +1,232 @@
+// Live MCP connections for pi.mcp.server things held by the server, and their projected state.
+namespace pi.roam
+
+priv linear struct McpEntry {
+    id: str,
+    generation: u64,
+    reconnect: u64,
+    transport: std.json.Value,
+    connection: pi.mcp.Connection,
+    revision: u64 = 0,
+    ticket: u64 = 0,
+    started: u64 = 0,
+    backoff: u64 = 1000,
+}
+
+priv struct McpFailure {
+    generation: u64,
+    reconnect: u64,
+    retry_at: u64,
+    backoff: u64,
+}
+
+pub linear struct McpLive {
+    priv entries: Vec<McpEntry> = [],
+    priv failures: Map<str, McpFailure> = Map.new<str, McpFailure>(),
+}
+
+priv fn close_entry(move entry: McpEntry) needs { std.sys.Net, std.sys.Process } {
+    let McpEntry { connection, .. } = move entry
+    connection.close()
+}
+
+pub fn McpLive.new() -> McpLive { McpLive {} }
+
+pub fn McpLive.close(move live: McpLive) needs { std.sys.Net, std.sys.Process } {
+    let McpLive { entries, .. } = move live
+    Vec.drain_with<McpEntry>(move entries) { move e => close_entry(move e) }
+}
+
+priv fn transport_config(transport: std.json.Value) -> std.json.Value {
+    if pi.text(transport, "kind") == "http" { return pi.obj([("url", pi.field(transport, "url"))]) }
+    let fields = Vec.new<(str, std.json.Value)>()
+    fields.push(("command", pi.field(transport, "command")))
+    fields.push(("args", pi.field(transport, "args")))
+    let folder = pi.text(transport, "folder")
+    if !folder.is_empty() { fields.push(("cwd", .Str(folder))) }
+    pi.obj(move fields)
+}
+
+priv fn connect(now: u64, id: str, transport: std.json.Value) -> pi.mcp.Connection
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } fails { pi.core.Error }
+{
+    let cfg = transport_config(transport)
+    let server = pi.mcp.server(id, cfg, ".", "user")?
+    let connection = pi.mcp.connect(server)?
+    connection
+}
+
+priv fn problem_key(error: pi.core.Error, transport: std.json.Value) -> str {
+    if error.code == "auth" { return "signInNeeded" }
+    let m = std.text.ascii_lower_str(error.message)
+    if m.contains("timed out") || m.contains("timeout") { return "timedOut" }
+    if m.contains("closed its output") { return if pi.text(transport, "kind") == "http" { "closed" } else { "exited" } }
+    if m.contains("cannot start") || m.contains("not found") || m.contains("enoent") || m.contains("spawn") { return "noProgram" }
+    if m.contains("http 4") || m.contains("http 5") { return "httpStatus" }
+    if m.contains("refused") || m.contains("unreachable") || m.contains("connect") || m.contains("resolve") || m.contains("network") { return "unreachable" }
+    if m.contains("protocol") || m.contains("initialize") { return "notMcp" }
+    "connectFailed"
+}
+
+priv fn failed_fields(error: pi.core.Error, transport: std.json.Value) -> std.json.Value {
+    let key = problem_key(error, transport)
+    let kind = if key == "signInNeeded" { "signIn" } else { "failed" }
+    let problem = pi.obj([
+        ("message", pi.obj([("namespace", .Str("pi.mcp")), ("key", .Str(key)), ("params", pi.array([]))])),
+        ("details", .Str(error.message.clone())),
+    ])
+    pi.obj([("status", pi.obj([("kind", .Str(kind)), ("problem", problem)]))])
+}
+
+priv fn connected_fields(connection: pi.mcp.Connection) -> std.json.Value {
+    let tools = Vec.new<std.json.Value>()
+    let schemas = Vec.new<(str, std.json.Value)>()
+    for t in connection.tools {
+        let desc = pi.text(t.definition, "description")
+        tools.push(pi.obj([("name", .Str(t.original.clone())), ("title", .Str("")), ("description", .Str(desc))]))
+        schemas.push((t.original.clone(), pi.field(t.definition, "parameters")))
+    }
+    pi.obj([
+        ("status", pi.obj([("kind", .Str("connected"))])),
+        ("tools", pi.array(move tools)), ("inputSchemas", pi.obj(move schemas)),
+        ("outputSchemas", pi.obj([])), ("instructions", .Str(connection.instructions.clone())),
+    ])
+}
+
+priv fn connecting_fields() -> std.json.Value {
+    pi.obj([("status", pi.obj([("kind", .Str("connecting")), ("problem", .Null)]))])
+}
+
+priv fn same_transport(a: std.json.Value, b: std.json.Value) -> bool { pi.roammcp.same_transport(a, b) }
+
+priv fn failed_entry(mut live: McpLive, index: u64, now: u64, error: pi.core.Error, transport: std.json.Value)
+    -> (str, std.json.Value) needs { std.sys.Net, std.sys.Process }
+{
+    match move live.entries.try_remove(index) {
+        .None => return ("", pi.obj([]))
+        .Some(entry) => {
+            let McpEntry { id, generation, reconnect, transport: old_transport, connection, backoff, .. } = move entry
+            let retry = now + backoff
+            let next_backoff = pi.min(backoff * 2, 60000)
+            connection.close()
+            live.failures.insert(id.clone(), McpFailure {
+                generation, reconnect, retry_at: retry, backoff: next_backoff,
+            })
+            (id, failed_fields(error, old_transport))
+        }
+    }
+}
+
+pub fn McpLive.ensure(mut live: McpLive, now: u64, id: str, transport: std.json.Value, generation: u64, reconnect: u64)
+    -> Option<std.json.Value>
+    needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { pi.core.Error }
+{
+    let index: Option<u64> = .None
+    for i in 0..live.entries.len() {
+        if live.entries[i].id == id { index = .Some(i); break }
+    }
+    if index is .Some(i) {
+        let entry = live.entries[i]
+        if entry.generation == generation && entry.reconnect == reconnect && same_transport(entry.transport, transport) {
+            return .None
+        }
+        if move live.entries.try_remove(i) is .Some(old) { close_entry(move old) }
+        live.failures.remove(id)
+    } else if live.failures.get_view(id) is .Some(failure) {
+        if failure.generation == generation && failure.reconnect == reconnect && now < failure.retry_at {
+            return .None
+        }
+        live.failures.remove(id)
+    }
+    if transport.is_null() {
+        return .Some(connecting_fields())
+    }
+    match try connect(now, id, transport) {
+        .Ok(connection) => {
+            live.entries.push_linear(McpEntry {
+                id: id.clone(), generation, reconnect, transport: transport.clone(), connection, started: now,
+            })
+            .Some(connecting_fields())
+        }
+        .Err(error) => {
+            let backoff = if live.failures.get_view(id) is .Some(old) { pi.min(old.backoff * 2, 60000) } else { 1000 }
+            live.failures.insert(id.clone(), McpFailure {
+                generation, reconnect, retry_at: now + 1000, backoff,
+            })
+            .Some(failed_fields(error, transport))
+        }
+    }
+}
+
+pub fn McpLive.poll(mut live: McpLive, now: u64) -> Vec<(str, std.json.Value)>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net }
+{
+    let updates = Vec.new<(str, std.json.Value)>()
+    let auth = pi.ai.Credentials {}
+    let i = live.entries.len_linear()
+    while i > 0 {
+        i -= 1
+        let transport = live.entries[i].transport.clone()
+        match try live.entries[i].connection.poll(auth) {
+            .Ok(_) => {
+                let revision = live.entries[i].connection.revision
+                if revision != live.entries[i].revision {
+                    live.entries[i].revision = revision
+                    updates.push((live.entries[i].id.clone(), connected_fields(live.entries[i].connection)))
+                }
+            }
+            .Err(error) => {
+                let (id, fields) = failed_entry(mut live, i, now, error, transport)
+                if !id.is_empty() { updates.push((id, fields)) }
+            }
+        }
+    }
+    updates
+}
+
+pub fn McpLive.retain(mut live: McpLive, active: Set<str>)
+    needs { std.sys.Net, std.sys.Process }
+{
+    let i = live.entries.len_linear()
+    while i > 0 {
+        i -= 1
+        if !active.contains(live.entries[i].id) {
+            if move live.entries.try_remove(i) is .Some(entry) { close_entry(move entry) }
+        }
+    }
+    for id in live.failures.keys() {
+        if !active.contains(id) { live.failures.remove(id) }
+    }
+}
+
+pub fn McpLive.call(mut live: McpLive, now: u64, id: str, tool: str, args: std.json.Value)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net } fails { pi.core.Error }
+{
+    let index = for i in 0..live.entries.len() { if live.entries[i].id == id { break i } } else { live.entries.len() }
+    if index >= live.entries.len() || !live.entries[index].connection.ready {
+        fail pi.core.Error { code: "invalid/args", message: "mcp: the server isn't connected" }
+    }
+    live.entries[index].ticket += 1
+    let ticket = live.entries[index].ticket
+    live.entries[index].connection.call(ticket, tool, args)?
+    let auth = pi.ai.Credentials {}
+    let deadline = now + 30000
+    while pi.now() < deadline {
+        match try live.entries[index].connection.poll(auth) {
+            .Ok(_) => ()
+            .Err(error) => {
+                let transport = live.entries[index].transport.clone()
+                let _ = failed_entry(mut live, index, pi.now(), error.clone(), transport)
+                fail error
+            }
+        }
+        let replies = std.mem.replace(mut live.entries[index].connection.replies, Vec.new<pi.mcp.Reply>())
+        for reply in move replies {
+            if reply.ticket != ticket || reply.progress { continue }
+            if !reply.error.is_empty() { fail pi.core.Error { code: "mcp", message: reply.error.clone() } }
+            return reply.value.clone()
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    fail pi.core.Error { code: "mcp", message: "MCP request timed out" }
+}

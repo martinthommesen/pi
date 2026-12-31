@@ -1,0 +1,227 @@
+// Supervisor state machine, log scanning, start.json diagnostics and child logging.
+namespace pi.roamd
+
+priv fn supervisor_cleanup(path: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.remove_tree(path)).is_err() { assert false }
+}
+
+priv fn failed_start(code: u8, signal: Option<i32>) -> Ended {
+    Ended { code, signal, listened: false, failure: Vec.new<str>() }
+}
+
+priv fn served_start(code: u8, signal: Option<i32>) -> Ended {
+    Ended { code, signal, listened: true, failure: Vec.new<str>() }
+}
+
+priv fn env_value(vars: Vec<str>, name: str) -> Option<str> {
+    let prefix = "$name="
+    for entry in vars {
+        if entry.starts_with(prefix) { return .Some(entry[prefix.len..entry.len].clone()) }
+    }
+    .None
+}
+
+test "first start that dies before serving ends without retry" {
+    provide { std.sys.Host } {
+        let starts = starts_new(1000)
+        let next = starts_next(mut starts, failed_start(1u8, .None), 10)
+        match next {
+            .End { why } => assert why.is_none()
+            _ => assert false
+        }
+        let restarted = starts_new(1000)
+        let next = starts_next(mut restarted, failed_start(75u8, .None), 10)
+        match next {
+            .End { why } => assert why.is_none()
+            _ => assert false
+        }
+    }
+}
+
+test "crashes after serving back off and reset after a settled run or a restart request" {
+    provide { std.sys.Host } {
+        let starts = starts_new(1000)
+        let waits = [1000u64, 2000u64, 4000u64, 8000u64, 16000u64, 30000u64, 30000u64]
+        for i in 0..waits.len() {
+            let next = starts_next(mut starts, served_start(1u8, .None), 100)
+            match next {
+                .Again { wait, why } => {
+                    assert wait == waits[i]
+                    assert why == "the server exited with 1; starting it again in $wait ms"
+                }
+                _ => assert false
+            }
+        }
+        let settled = starts_next(mut starts, served_start(1u8, .None), 60_000)
+        match settled {
+            .Again { wait, .. } => assert wait == 1000
+            _ => assert false
+        }
+        let restart = starts_next(mut starts, served_start(75u8, .None), 100)
+        match restart {
+            .Restart { why } => assert why == "the server restarts"
+            _ => assert false
+        }
+        let after = starts_next(mut starts, served_start(1u8, .None), 100)
+        match after {
+            .Again { wait, .. } => assert wait == 1000
+            _ => assert false
+        }
+        let stopped = starts_next(mut starts, served_start(0u8, .None), 100)
+        match stopped {
+            .End { why } => assert why.is_none()
+            _ => assert false
+        }
+    }
+}
+
+test "failed starts retry five times with doubling waits and reach the next server through the environment" {
+    provide { std.sys.Host } {
+        let starts = starts_new(1000)
+        let _ = starts_next(mut starts, served_start(0u8, .None), 10)
+        let waits = [1000u64, 2000u64, 4000u64, 8000u64, 16000u64]
+        for i in 0..waits.len() {
+            let next = starts_next(mut starts, failed_start(1u8, .None), 10)
+            match next {
+                .Again { wait, why } => {
+                    assert wait == waits[i]
+                    assert why.contains("exit 1")
+                    assert why.contains("(${i + 1} of 5)")
+                }
+                _ => assert false
+            }
+        }
+        let base = Vec.new<(str, str)>()
+        base.push(("PI_ROAM_PI_DIRS", "{\"data\":\"/x\"}"))
+        base.push(("PI_ROAM_SUPERVISED", "old"))
+        base.push(("PI_ROAM_FAILED_STARTS", "stale"))
+        base.push(("KEEP", "yes"))
+        let env = starts_env(starts, base)
+        assert env_value(env, "PI_ROAM_SUPERVISED") is .Some("1")
+        assert env_value(env, "KEEP") is .Some("yes")
+        assert env_value(env, "PI_ROAM_PI_DIRS") is .Some("{\"data\":\"/x\"}")
+        let failed = env_value(env, "PI_ROAM_FAILED_STARTS") ?? ""
+        assert failed.starts_with("[")
+        let parsed = std.json.Value.parse(failed)?
+        let rows = pi.items(parsed)
+        assert rows.len() == 5
+        assert pi.count(rows[0], "at") > 0
+        assert pi.text(rows[0], "exit") == "exit 1"
+        let give_up = starts_next(mut starts, failed_start(1u8, .None), 10)
+        match give_up {
+            .End { why } => {
+                let text = why ?? ""
+                assert text.contains("6 times in a row")
+            }
+            _ => assert false
+        }
+        let killed = starts_new(1000)
+        let _ = starts_next(mut killed, served_start(0u8, .None), 10)
+        let _ = starts_next(mut killed, failed_start(1u8, .Some(9)), 10)
+        let killed_env = starts_env(killed, Vec.new<(str, str)>())
+        let killed_text = env_value(killed_env, "PI_ROAM_FAILED_STARTS") ?? ""
+        assert killed_text.contains("\"exit\":\"signal SIGKILL\"")
+        let _ = starts_next(mut killed, served_start(0u8, .None), 10)
+        let cleared = starts_env(killed, Vec.new<(str, str)>())
+        assert env_value(cleared, "PI_ROAM_FAILED_STARTS") is .None
+    }
+}
+
+test "listening lines require a positive port and failure lines keep their text" {
+    assert is_listening_line("Pi Roam on /data, port 4242. Open http://127.0.0.1:4242/")
+    assert is_listening_line("Pi Roam on /data, port 1")
+    assert !is_listening_line("Pi Roam on /data, port 0")
+    assert !is_listening_line("Pi Roam on /data, port 65536")
+    assert !is_listening_line("Pi Roam on /data, port x")
+    assert !is_listening_line("2026-01-01T00:00:00Z supervisor: Pi Roam on /data, port 4242")
+    let scan = Scan {}
+    observe_line("2026-01-01T00:00:00Z supervisor: the server starts (pid 7)", mut scan)
+    assert !scan.listened && scan.failures.is_empty()
+    observe_line("pi-roam: bad config", mut scan)
+    observe_line("Pi Roam on /data, port 4242", mut scan)
+    observe_line("pi-roam: port busy", mut scan)
+    assert scan.listened
+    assert scan.failures.len() == 2
+    assert scan.failures[0] == "bad config"
+    assert scan.failures[1] == "port busy"
+}
+
+test "log scan reads appended lines across partial writes and old lines stay ignored" {
+    provide { std.sys.Host } {
+        let base = pi.env.join(std.sys.temp_dir(), "pi-sup-scan-${pi.uuid()?}")
+        pi.env.mkdirs(base)?
+        defer supervisor_cleanup(base)
+        let log = pi.env.join(base, "server.log")
+        pi.env.write_file(log, "Pi Roam on /old, port 1111\n")?
+        let scan = scan_new(log)
+        let first = "2026 supervisor: the server starts (pid 1)\nPi Roam on /data, port 4242\npi-roam: bad"
+        pi.env.write_file(log, first, .Append, false, 0o600)?
+        scan_lines(mut scan, log)
+        assert scan.listened
+        assert scan.failures.is_empty()
+        pi.env.write_file(log, " config\n", .Append, false, 0o600)?
+        scan_lines(mut scan, log)
+        assert scan.failures.len() == 1
+        assert scan.failures[0] == "bad config"
+    }
+}
+
+test "start failure is kept as start.json v1 and removed when forgotten" {
+    provide { std.sys.Host, std.os.Libc } {
+        let base = pi.env.join(std.sys.temp_dir(), "pi-sup-start-${pi.uuid()?}")
+        pi.env.mkdirs(base)?
+        defer supervisor_cleanup(base)
+        let state = pi.env.join(base, "state")
+        let log = pi.env.join(state, "logs/server.log")
+        open_log(state, log)?
+        if !(std.os.target() is .Windows) {
+            let state_stat = std.sys.Fs.stat(state)?
+            let logs_stat = std.sys.Fs.stat(pi.env.parent(log))?
+            let log_stat = std.sys.Fs.stat(log)?
+            assert (state_stat.mode & 0o777) == 0o700
+            assert (logs_stat.mode & 0o777) == 0o700
+            assert (log_stat.mode & 0o777) == 0o600
+        }
+        let failures = Vec.new<str>()
+        failures.push("bad config".clone())
+        failures.push("port busy".clone())
+        diagnostics_keep(state, log, failures)
+        let path = pi.env.join(state, "start.json")
+        let document = std.json.Value.parse(std.sys.Fs.read_text(path)?)?
+        assert pi.count(document, "v") == 1
+        assert pi.count(document, "at") > 0
+        let failure = pi.field(document, "failure")
+        assert pi.text(failure, "code") == "other"
+        let problems = pi.items(pi.field(failure, "problems"))
+        assert problems.len() == 2
+        assert pi.text(problems[0], "text") == "bad config"
+        assert pi.text(problems[1], "text") == "port busy"
+        diagnostics_forget(state, log)
+        assert !(std.sys.Fs.exists(path)?)
+    }
+}
+
+test "spawned server receives supervisor variables and appends to the log" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let base = pi.env.join(std.sys.temp_dir(), "pi-sup-child-${pi.uuid()?}")
+        pi.env.mkdirs(base)?
+        defer supervisor_cleanup(base)
+        let state = pi.env.join(base, "state")
+        let log = pi.env.join(state, "logs/server.log")
+        open_log(state, log)?
+        let env = Vec.new<str>()
+        env.push("PI_ROAM_SUPERVISED=1")
+        env.push("PI_ROAM_FAILED_STARTS=[]")
+        let args = Vec.new<str>()
+        args.push("-c")
+        args.push(r#"printf 'Pi Roam on /x, port 4242\n'; printf 'pi-roam: boom\n' >&2; printf 'env:%s:%s' "$PI_ROAM_SUPERVISED" "$PI_ROAM_FAILED_STARTS""#)
+        let child = spawn_server("/bin/sh", args, log, env)?
+        let status = child.wait()?
+        assert status is .Code { code: 0 }
+        let text = std.sys.Fs.read_text(log)?
+        assert text.contains("Pi Roam on /x, port 4242")
+        assert text.contains("pi-roam: boom")
+        assert text.contains("env:1:[]")
+    }
+}

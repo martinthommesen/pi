@@ -1,0 +1,264 @@
+// Sign-in providers' titles and relayed identities: who stands behind a relay's request, and its sign-in route.
+namespace pi.signin
+
+pub struct ProviderTitle {
+    name: str,
+    title: std.json.Value,
+}
+
+/// The request fields a relay source verifies and reads identities from.
+pub struct RelayRequest {
+    pub method: str,
+    pub path: str,
+    pub query: str,
+    pub headers: Vec<(str, str)>,
+}
+
+/// Who stands behind a request a relay verified: the owner, an identity, an admission or a joining identity.
+pub struct RelayedIdentity {
+    pub kind: str,
+    pub provider: str,
+    pub subject: str,
+}
+
+/// One relay's identities and sign-in route.
+pub struct RelaySource {
+    pub relay: str,
+    pub route: str,
+    pub leave: str,
+    pub verify: fn(RelayRequest) -> bool,
+    pub identity_of: fn(RelayRequest) -> Option<RelayedIdentity>,
+    pub joined: Option<fn(RelayedIdentity)>,
+}
+
+/// What stands behind a request: no relay verified it, or one did with an optional identity.
+pub struct Relayed {
+    pub relayed: bool = false,
+    pub relay: str = "",
+    pub route: str = "",
+    pub leave: str = "",
+    pub identity: Option<RelayedIdentity> = .None,
+    pub source: Option<u64> = .None,
+}
+
+/// Add a provider's title for MySignIns; the first title of a name stays.
+pub fn Host.add_provider(mut host: Host, name: str, title: std.json.Value) {
+    for item in host.provider_titles {
+        if item.name == name { return }
+    }
+    host.provider_titles.push(ProviderTitle { name: name.clone(), title: title.clone() })
+}
+
+/// Add a relay source; the first of a relay name stays.
+pub fn Host.add_relay(mut host: Host, source: RelaySource) {
+    for item in host.relays {
+        if item.relay == source.relay { return }
+    }
+    host.relays.push(source.clone())
+}
+
+/// Whether a relay verifies this forwarded request.
+pub fn relay_verify(host: Host, req: RelayRequest) -> bool {
+    for source in host.relays {
+        if (source.verify)(req.clone()) { return true }
+    }
+    false
+}
+
+/// What `host`'s relays say stands behind `req`.
+pub fn relay_of(host: Host, req: RelayRequest) -> Relayed {
+    let i = 0u64
+    while i < host.relays.len() {
+        let source = host.relays[i]
+        if (source.verify)(req.clone()) {
+            let relay = source.relay.clone()
+            let route = source.route.clone()
+            let leave = source.leave.clone()
+            let identity = (source.identity_of)(req.clone())
+            return Relayed {
+                relayed: true, relay: relay.clone(), route: route.clone(), leave: leave.clone(),
+                identity: identity.clone(), source: .Some(i),
+            }
+        }
+        i += 1
+    }
+    Relayed {}
+}
+
+/// The joining identities relays were told of, in order.
+pub fn Host.relay_joined(host: Host) -> Vec<RelayedIdentity> { host.joined.clone() }
+
+/// Tell the relay that a joining identity was redeemed for, and remember it.
+pub fn notify_joined(mut host: Host, relayed: Relayed, identity: RelayedIdentity) {
+    if !relayed.relayed { return }
+    if relayed.source is .Some(i) {
+        let source = host.relays[i]
+        if source.joined is .Some(tell) { tell(identity.clone()) }
+    }
+    host.joined.push(identity.clone())
+}
+
+/// Whether relayed identity `identity` may sign in now: an admission only while another of its sign-ins lives.
+pub fn may_sign_in(mut db: pi.store.Store, identity: RelayedIdentity) -> bool needs { std.sys.Fs } fails { pi.core.Error } {
+    if identity.kind != "admission" { return true }
+    flow_lives_besides(mut db, identity.provider, identity.subject, "")?
+}
+
+priv fn sign_in_as(mut db: pi.store.Store, w: pi.things.World, identity: RelayedIdentity, label: str, now: u64)
+    -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let done = flow_complete(mut db, w, identity.provider.clone(), identity.subject.clone(), identity.subject.clone(),
+        "none", .None, label, "browser", now)?
+    if pi.text(done, "kind") != "signed-in" { return Option.None }
+    let issued = pi.field(done, "issued")
+    if identity.kind == "admission" &&
+        !flow_lives_besides(mut db, identity.provider.clone(), identity.subject.clone(), pi.text(issued, "signIn"))? {
+        let _ = revoke(mut db, pi.text(done, "person"), pi.text(issued, "signIn"))?
+        return Option.None
+    }
+    Option.Some(issued)
+}
+
+priv fn owner_sign_in(mut db: pi.store.Store, w: pi.things.World, identity: RelayedIdentity, label: str, now: u64)
+    -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let done = flow_issue_existing(mut db, w, w.owner.clone(), identity.provider, identity.subject, label, "browser", now)?
+    if pi.text(done, "kind") == "signed-in" { return Option.Some(pi.field(done, "issued")) }
+    Option.None
+}
+
+priv fn header_of(headers: Vec<(str, str)>, name: str) -> str {
+    for pair in headers { if pair.0 == name { return pair.1.clone() } }
+    ""
+}
+
+priv fn relay_path(path: str) -> Option<(str, str)> {
+    let rest = ""
+    if path.starts_with(SIGN_IN_PREFIX) { rest = path[SIGN_IN_PREFIX.len..path.len].clone() }
+    else if path.starts_with("/_p4/sign-in/") { rest = path[13..path.len].clone() }
+    else { return Option.None }
+    let slash = std.text.find_byte_in(rest, 0, rest.len, 47)
+    if slash >= rest.len { return Option.Some((rest.clone(), "/")) }
+    Option.Some((rest[0..slash].clone(), rest[slash + 1..rest.len].clone()))
+}
+
+priv fn relay_json_response(status: u16, reason: str, value: std.json.Value) -> Vec<u8> {
+    let headers = Vec.new<(str, str)>()
+    headers.push(("Content-Type", "application/json; charset=utf-8"))
+    headers.push(("Cache-Control", "no-store"))
+    pi.roam.http_respond(status, reason, headers, std.bytes.of_str(value.encode()))
+}
+
+/// Serve a relay's sign-in page and post under `/_pi-roam/sign-in/<route>/` (and the old prefix).
+pub fn relay_http(mut host: Host, mut db: pi.store.Store, w: pi.things.World, method: str, path: str,
+    req: RelayRequest, now: u64) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let .Some(parsed) = relay_path(path) else { return Option.None }
+    let name = parsed.0
+    let tail = parsed.1
+    let index: Option<u64> = .None
+    for i in 0..host.relays.len() {
+        if host.relays[i].route == name { index = .Some(i); break }
+    }
+    let .Some(i) = index else { return Option.None }
+    let key = if tail.is_empty() || tail == "/" { "/" } else { "/$tail" }
+    let relayed = relay_of(host, req)
+    let identity: Option<RelayedIdentity> = if relayed.relayed && relayed.relay == host.relays[i].relay {
+        relayed.identity.clone()
+    } else { Option.None }
+    let .Some(who) = identity else {
+        return Option.Some(pi.roam.http_respond(403, "Forbidden", [], []))
+    }
+    if who.kind == "joining" { return Option.Some(pi.roam.http_respond(403, "Forbidden", [], [])) }
+    if method == "GET" && key == "/" {
+        let at = if path.starts_with("/_p4/") {
+            "/_p4/sign-in/${name}/"
+        } else { "/_pi-roam/sign-in/${name}/" }
+        return Option.Some(relay_page(at, now)?)
+    }
+    if method == "POST" && key == "/" {
+        let label = browser_label(header_of(req.headers, "user-agent"))
+        let issued: Option<std.json.Value> = if who.kind == "owner" { owner_sign_in(mut db, w, who.clone(), label, now)? }
+            else {
+                let allowed = may_sign_in(mut db, who.clone())?
+                let person: Option<str> = if allowed {
+                    flow_person_of(mut db, w, who.provider.clone(), who.subject.clone())?
+                } else { Option.None }
+                match person {
+                    .Some(id) => if w.has_role(db, id)? {
+                        sign_in_as(mut db, w, who.clone(), label, now)?
+                    } else { Option.None },
+                    .None => Option.None,
+                }
+            }
+        if issued is .Some(made) {
+            return Option.Some(relay_json_response(200, "OK", pi.obj([
+                ("token", pi.field(made, "token")), ("open", .Str("/")),
+            ])))
+        }
+        let owner = pi.text(w.person(db, w.owner)?, "name")
+        return Option.Some(relay_json_response(403, "Forbidden", pi.obj([
+            ("refused", .Str("no-access")), ("owner", .Str(owner)),
+        ])))
+    }
+    Option.None
+}
+
+const STYLE: str = ":root{color-scheme:light dark;background:var(--semantic-color-background-canvas,oklch(99.14% 0 0));color:var(--semantic-color-text-primary,oklch(17.76% 0 0));font:var(--semantic-typography-ui-primary,400 1rem/1.5rem system-ui,sans-serif)}@media (prefers-color-scheme:dark){:root{background:var(--semantic-color-background-canvas,oklch(22.27% 0 0));color:var(--semantic-color-text-primary,oklch(97.31% 0 0))}}body{box-sizing:border-box;display:grid;place-items:center;min-height:100vh;min-height:100dvh;margin:0;padding:1.5rem}#status{max-width:28rem;margin:0;text-align:center}"
+
+priv fn relay_page(at: str, now: u64) -> Vec<u8> needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error } {
+    let nonce = hash_token(new_token(16)?)
+    let style_bytes = std.bytes.of_str(STYLE)
+    let style_hash = std.enc.base64_str(std.crypto.sha256(style_bytes.view_of()), .Standard)
+    let at_json = std.json.Value.Str(at.clone()).encode()
+    let no_access = std.json.Value.Str("You don't have access to this Pi. Ask \x00 to share it with you.".clone()).encode()
+    let failed = std.json.Value.Str("Couldn't sign you in to this Pi. Reload to try again.".clone()).encode()
+    let script = [
+        "const status = document.getElementById('status');",
+        "fetch(${at_json}, { method: 'POST' })",
+        "  .then((r) => (r.ok || r.status === 403 ? r.json().catch(() => undefined) : undefined), () => undefined)",
+        "  .then((answer) => {",
+        "    if (typeof answer?.token === 'string') { localStorage.setItem(\"pi.sign-in\", answer.token);",
+        "      const route = new URLSearchParams(location.hash.slice(1)).get('route');",
+        "      if (route?.startsWith('/') && route.length <= 2048 && !route.startsWith('//') && !route.startsWith('/_')) {",
+        "        const url = new URL(location.origin + route);",
+        "        if (url.pathname + url.search === route) { location.replace(url.href); return; }",
+        "      }",
+        "      location.replace(answer.open); return; }",
+        "    if (answer?.refused === 'no-access' && typeof answer.owner === 'string') {",
+        "      status.textContent = $no_access.split(String.fromCharCode(0)).join(answer.owner); return; }",
+        "    status.textContent = $failed; });",
+    ]
+    let body = ""
+    body = "${body}<script nonce=\"$nonce\">\n"
+    for line in script { body = "${body}$line\n" }
+    body = "${body}</script>"
+    let lines: Vec<str> = [
+        "<!doctype html>",
+        "<html lang=\"en\">",
+        "<meta charset=\"utf-8\">",
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
+        "<meta name=\"color-scheme\" content=\"light dark\">",
+        "<title>Pi Roam</title>",
+        "<style>$STYLE</style>",
+        "<p id=status>Signing in…</p>",
+        body,
+        "<link rel=\"stylesheet\" href=\"/fonts/elanor/niphra-sans.css\">",
+        "<link rel=\"stylesheet\" href=\"/tokens.css\">",
+        "</html>",
+    ]
+    let headers = Vec.new<(str, str)>()
+    headers.push(("Content-Type", "text/html; charset=utf-8"))
+    headers.push(("Cache-Control", "no-store"))
+    headers.push(("Content-Security-Policy", "default-src 'none'; script-src 'self' 'nonce-$nonce'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; style-src 'sha256-$style_hash'"))
+    pi.roam.http_respond(200, "OK", headers, std.bytes.of_str(std.text.join(lines, "\n")))
+}
+
+/// Serve a sign-in provider route: relays first, then the built-in owner and device link providers.
+pub fn signin_http(mut host: Host, mut db: pi.store.Store, w: pi.things.World, method: str, path: str, body: [u8],
+    req: RelayRequest, user_agent: str, principal: Option<std.json.Value>, now: u64) -> Option<Vec<u8>>
+    needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    if relay_http(mut host, mut db, w, method, path, req, now)? is .Some(response) { return Option.Some(response) }
+    public_http(mut host, mut db, w, method, path, body, user_agent, principal, now)?
+}

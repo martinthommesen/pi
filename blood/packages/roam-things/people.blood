@@ -112,6 +112,94 @@ priv fn manage_person(w: World, db: pi.store.Store, p: std.json.Value, method: s
     }
 }
 
+/// Make a person from the trusted identity service; answers their id.
+pub fn World.create_person(w: World, mut db: pi.store.Store, name: str, source: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let label = name.trim()
+    if label.is_empty() || label.contains("\x00") || pi.utf16_length(label) > 200 { fail invalid("Invalid person name") }
+    let id = pi.uuid()?
+    let _ = db.commit([made(id.clone(), label, source, false)])?
+    id
+}
+
+/// Replace the groups named source `source` puts `person` in with `names`, making missing groups managed by it.
+pub fn World.set_source_groups(w: World, mut db: pi.store.Store, source: std.json.Value, person: str, names: Vec<str>)
+    needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    if w.person(db, person)?.is_null() { fail invalid("no person $person") }
+    let source_key = key(source)
+    let by_name = Map.new<str, str>()
+    for row in by(w, db, "groups", "managedByKey", source_key)? {
+        by_name.insert(pi.text(row, "name"), pi.text(row, "group"))
+    }
+    let wanted = Vec.new<str>()
+    let writes = Vec.new<std.json.Value>()
+    for raw in names {
+        let name = raw.trim()
+        if name.is_empty() || name.contains("\x00") || pi.utf16_length(name) > 200 { fail invalid("Invalid group name") }
+        let group = match by_name.lookup(name.clone()) {
+            .Some(id) => id.clone(),
+            .None => {
+                let id = pi.uuid()?
+                by_name.insert(name.clone(), id.clone())
+                writes.push(put("groups", pi.obj([
+                    ("group", .Str(id.clone())), ("name", .Str(name.clone())),
+                    ("managedBy", source.clone()), ("managedByKey", .Str(source_key.clone())),
+                ])))
+                id
+            }
+        }
+        if !wanted.contains(group) { wanted.push(group) }
+    }
+    for row in by(w, db, "group-members", "person", person)? {
+        if pi.text(row, "sourceKey") != source_key { continue }
+        let group = pi.text(row, "group")
+        if wanted.contains(group) { wanted.retain(|id: str| -> bool { id != group }) }
+        else {
+            writes.push(drop("group-members", pi.obj([
+                ("group", .Str(group)), ("person", .Str(person.clone())), ("sourceKey", .Str(source_key.clone())),
+            ])))
+        }
+    }
+    for group in wanted {
+        let g = group.clone()
+        writes.push(put("group-members", pi.obj([
+            ("group", .Str(g)), ("person", .Str(person.clone())), ("source", source.clone()),
+            ("sourceKey", .Str(source_key.clone())), ("byKey", .Str(source_key.clone())),
+        ])))
+    }
+    if !writes.is_empty() { let _ = db.commit(writes)? }
+}
+
+priv fn live_place(w: World, db: pi.store.Store, at: str) -> bool fails { pi.core.Error } {
+    let line = w.place(db, at)?
+    if !line.is_null() { return live(line) }
+    if w.thing(db, at)?.is_null() { return false }
+    let home = w.home(db, at)?
+    !home.is_empty() && live(w.place(db, home)?)
+}
+
+priv fn placed_role(w: World, db: pi.store.Store, who: str) -> bool fails { pi.core.Error } {
+    for row in by(w, db, "roles", "partyKey", who)? {
+        if !live(row) || pi.text(row, "role") == "none" { continue }
+        if live_place(w, db, pi.text(row, "at"))? { return true }
+    }
+    false
+}
+
+/// Whether `person` is an owner or has a role giving a rung at a live place in this Pi.
+pub fn World.has_role(w: World, db: pi.store.Store, person: str) -> bool fails { pi.core.Error } {
+    let row = w.person(db, person)?
+    if row.is_null() { return false }
+    if pi.count(row, "owner") == 1 { return true }
+    if placed_role(w, db, "person/$person")? { return true }
+    for member in by(w, db, "group-members", "person", person)? {
+        if placed_role(w, db, "group/${pi.text(member, "group")}")? { return true }
+    }
+    false
+}
+
 /// Add a named person from the trusted identity service. An owner flag and the locked root grant change together.
 pub fn World.enroll(w: World, mut db: pi.store.Store, id: str, name: str, is_owner: bool = false)
     needs { std.sys.Fs } fails { pi.core.Error }

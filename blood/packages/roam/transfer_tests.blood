@@ -66,9 +66,9 @@ test "an in-flight PUT and GET lose access on revocation, cancelling removes onl
             defer close_exchange(move up)
             let down = Exchange {}
             defer close_exchange(move down)
-            assert serve_http(mut s, mut up, put, now, 80).is_empty()
+            assert serve_http(mut s, mut up, put, now, 80, true).is_empty()
             assert up.body.received == 4 && std.sys.Fs.list(base)?.len() == 2
-            let head = serve_http(mut s, mut down, get, now, 80)
+            let head = serve_http(mut s, mut down, get, now, 80, true)
             assert std.text.from_utf8_lossy(head.view_of()).starts_with("HTTP/1.1 200 ")
             assert down.remaining == 8 && transfer_allowed(mut up, mut s) && transfer_allowed(mut down, mut s)
             assert pi.signin.revoke(mut s.db, "local", pi.text(made, "signIn"))?

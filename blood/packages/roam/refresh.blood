@@ -6,7 +6,7 @@ priv fn refresh(mut s: Server) needs { std.sys.Fs } fails { pi.core.Error } {
     let changed = s.db.meta.seq != s.published || s.world.now >= s.expires
     if changed { s.world.expire(mut s.db)? }
     for pending in s.host.admissions(changed) {
-        let ctx = pending.context
+        let ctx = named_context(s.world, s.db, pending.context)?
         if ctx.name == pi.preferences.NAME {
             if s.world.person(s.db, pi.text(ctx.principal, "person"))?.is_null() {
                 s.host.decide(pending.reference, .Deny("denied"))?
@@ -23,23 +23,28 @@ priv fn refresh(mut s: Server) needs { std.sys.Fs } fails { pi.core.Error } {
             else if ctx.name == pi.vcs.NAME { pi.vcs.decide(s.world, s.db, ctx)? }
             else if ctx.name == pi.onboarding.NAME { pi.onboarding.decide(s.world, s.db, ctx)? }
             else if ctx.name == pi.signin.MINE || ctx.name == pi.signin.PEOPLE { pi.signin.decide(s.world, s.db, ctx)? }
+            else if pi.secrets.serves(ctx.name) { pi.secrets.decide(s.world, s.db, ctx)? }
+            else if provider_object(ctx.name) { decide_provider(s.world, s.db, ctx)? }
             else { s.world.decide(s.db, ctx)? }
         s.host.decide(pending.reference, move decision)?
     }
     let progress = s.pool.changed()
     let scan = s.world.now >= s.rescan
+    let provider_changed = s.provider_rev != s.provider_published
     if scan { s.rescan = s.world.now + 1000 }
-    if !changed && !s.membership_changed && !progress && !scan { return }
+    if !changed && !s.membership_changed && !progress && !scan && !provider_changed { return }
     s.pool.acknowledge()
     let held = s.membership_changed
     s.membership_changed = false
     for id in s.objects.keys() {
         if !s.host.active(id) { continue }
-        let .Some(ctx) = s.objects.lookup(id) else { continue }
+        let .Some(base) = s.objects.lookup(id) else { continue }
+        let ctx = named_context(s.world, s.db, base)?
         if !signins && (ctx.name == pi.signin.MINE || ctx.name == pi.signin.PEOPLE) { continue }
         if !changed && !(held && ctx.name == pi.things.BOARD) && ctx.name != pi.sessions.PRESENCE && ctx.name != pi.sessions.HERE &&
             !(progress && (pi.sessions.worker(ctx.name) || ctx.name == pi.things.WIDGET || ctx.name == pi.things.FRAME)) &&
-            !(scan && (pi.worker.prompt_object(ctx.name) || ctx.name == pi.terminals.NAME)) { continue }
+            !(scan && (pi.worker.prompt_object(ctx.name) || ctx.name == pi.terminals.NAME)) &&
+            !(provider_changed && provider_object(ctx.name)) { continue }
         match try initial(mut s, ctx) {
             .Err(why) => s.host.fail_object(id, move why, false)?
             .Ok(state) => {
@@ -51,4 +56,5 @@ priv fn refresh(mut s: Server) needs { std.sys.Fs } fails { pi.core.Error } {
     }
     if changed { s.expires = s.world.next_expiry(s.db)? }
     s.published = s.db.meta.seq
+    s.provider_published = s.provider_rev
 }

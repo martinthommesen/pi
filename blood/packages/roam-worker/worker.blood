@@ -20,6 +20,7 @@ priv linear struct Worker {
     source: str,
     h: pi.harness.Harness,
     models: pi.ai.ModelQueue = pi.ai.ModelQueue.new(),
+    prepared: Map<u64, pi.ai.Access> = Map.new<u64, pi.ai.Access>(),
     seq: u64 = 0,
     seen: u64 = pi.storage.CURRENT,
     configured: u64 = pi.storage.CURRENT,
@@ -31,6 +32,8 @@ priv linear struct Worker {
     activity: Map<u64, Activity> = Map.new<u64, Activity>(),
     last_used: u64 = 0,
     mail: Vec<pi.things.Delivery> = [],
+    mcp: pi.mcp.Config = pi.mcp.Config {},
+    mcp_seq: u64 = 0,
 }
 
 priv fn invalid(message: str) -> pi.core.Error { pi.host.error("invalid/args", "sessions: $message") }
@@ -107,12 +110,14 @@ priv fn start(mut pool: Pool, w: pi.things.World, db: pi.store.Store, id: str)
     let host = if pool.base is .Some(base) { base.clone() } else { memory()? }
     host.registry.install(extension()?)?
     let config = configuration(w, db, id, agent, "1")?
+    let servers = mcp_config(w, db, id, agent)?
     let path = if pool.root.is_empty() { "" } else { backend(pool.root, id)? }
     let session = pi.durable.open(if path.is_empty() { "memory" } else { "sqlite" }, path)?
-    let h = pi.harness.open(move session, move host, config)?
+    let h = pi.harness.open(move session, move host, config, servers.clone())?
     let i = pool.workers.len_linear()
     pool.workers.push_linear(Worker {
         session: id.clone(), agent, source, h: move h, last_used: w.now,
+        mcp: servers, mcp_seq: db.meta.seq,
     })
     i
 }

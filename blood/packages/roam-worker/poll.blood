@@ -58,7 +58,7 @@ priv fn revisit(mut pool: Pool, w: pi.things.World, db: pi.store.Store, mut inde
 }
 
 /// Progress resumable effects independently of incoming Chord traffic. An archived session never executes a tool.
-pub fn Pool.poll(mut pool: Pool, w: pi.things.World, mut db: pi.store.Store, mut host: pi.host.Host, mut terminals: pi.terminals.Host, held: Set<str>, mut index: pi.search.Index)
+pub fn Pool.poll(mut pool: Pool, mut w: pi.things.World, mut db: pi.store.Store, provider: pi.providers.ProviderRuntime, mut host: pi.host.Host, mut terminals: pi.terminals.Host, held: Set<str>, mut index: pi.search.Index)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random, pty.PtySys, std.os.Libc, pi.env.Pipe } fails { pi.core.Error }
 {
     revisit(mut pool, w, db, mut index)?
@@ -67,7 +67,16 @@ pub fn Pool.poll(mut pool: Pool, w: pi.things.World, mut db: pi.store.Store, mut
     while i < pool.workers.len_linear() {
         let id = pool.workers[i].session.clone()
         if !live(w, db, id)? { i += 1; continue }
+        match pool.base.clone() {
+            .Some(base) => {
+                pool.workers[i].h.host.catalog =
+                    pi.providers.apply_runtime_catalog(provider.clone(), base.catalog.clone())?
+            }
+            .None => ()
+        }
+        pool.workers[i].h.host.provider = .Some(provider.clone())
         configure(mut pool.workers[i], w, db)?
+        sync_mcp(mut pool.workers[i], w, db)?
         deliver(mut pool.workers[i], w, mut db)?
         pool.workers[i].h.poll()?
         forward(mut pool.workers[i], w, mut db)?

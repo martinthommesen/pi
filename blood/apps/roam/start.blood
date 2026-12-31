@@ -1,0 +1,227 @@
+// Resolve and retain the listening address. Only an undeclared port is remembered across starts.
+namespace pi.roamd
+
+priv struct Binding {
+    port: u16,
+    host: str,
+    remember: bool = false,
+}
+
+priv fn binding(dir: str, config: std.json.Value, listen: Listen) -> Binding
+    needs { std.sys.Env, std.sys.Fs } fails { pi.core.Error }
+{
+    let host = if listen.host.is_empty() { pi.text(config, "host", "127.0.0.1") } else { listen.host.clone() }
+    if !listen_host(host) { fail failed("Invalid Pi listen address") }
+    if listen.port is .Some(port) { return Binding { host, port } }
+    let declared = pi.count(config, "port")
+    if declared > 0 && declared <= 65535 { return Binding { host, port: declared.to_u16() } }
+    let path = pi.env.join(dir, "port.json")
+    if std.sys.Fs.exists(path) catch { e => fail failed("$path: ${e.kind.message()}") } {
+        let remembered = pi.env.read_json(path)?
+        let port = pi.count(remembered, "port")
+        if port == 0 || port > 65535 { fail failed("$path: \"port\" must be a port number") }
+        return Binding { host, port: port.to_u16() }
+    }
+    let default_dir = pi.env.paths().server.data
+    let canonical = std.sys.Fs.resolve(default_dir) ?? default_dir.clone()
+    Binding { host, port: if dir == canonical { 8799u16 } else { 0u16 }, remember: true }
+}
+
+priv fn open_folders(mut folders: pi.env.Folders)
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, pi.env.KeptSys } fails { pi.core.Error }
+{
+    folders.data = pi.roamcommands.open_dir(folders.data)?
+    folders.state = pi.roamcommands.open_dir(folders.state)?
+    folders.cache = pi.roamcommands.open_dir(folders.cache)?
+}
+
+priv fn listen_args(options: Options, dir: str) -> Vec<str> {
+    let args: Vec<str> = ["server"]
+    if options.dir.is_empty() {
+        args.push("--pi")
+        args.push(if options.name.is_empty() { "default" } else { options.name.clone() })
+    } else {
+        args.push("--dir")
+        args.push(dir.clone())
+    }
+    let listen = options.listen
+    if listen.port is .Some(port) { args.push("--port"); args.push("$port") }
+    if !listen.host.is_empty() { args.push("--host"); args.push(listen.host.clone()) }
+    if !listen.public_host.is_empty() { args.push("--public-host"); args.push(listen.public_host.clone()) }
+    args
+}
+
+priv fn listen_before(holder: std.json.Value) -> Listen {
+    let args = pi.string_list(pi.field(holder, "command"))
+    let out = Listen {}
+    let i = 0u64
+    while i < args.len() && args[i] != "server" { i += 1 }
+    i += 1
+    while i + 1 < args.len() {
+        let value = args[i + 1]
+        match args[i] {
+            "--port" => out.port = port_number(value)
+            "--host" => if listen_host(value) { out.host = value.clone() }
+            "--public-host" => out.public_host = pi.things.public_host(value) ?? ""
+            "--pi" | "--dir" => ()
+            _ => { i += 1; continue }
+        }
+        i += 2
+    }
+    out
+}
+
+priv fn every_interface(host: str) -> str {
+    if host == "0.0.0.0" { " on every IPv4 interface (0.0.0.0)" } else { "" }
+}
+
+priv fn announcement(dir: str, port: u64, host: str, link: Option<str>, public_host: str) -> str {
+    let out = "Pi Roam on $dir, port $port${every_interface(host)}"
+    if link is .Some(url) {
+        out.push(". Open $url")
+        if !public_host.is_empty() { out.push("\n${through_proxy(url, public_host)}") }
+    }
+    "$out\n"
+}
+
+priv fn check_listen(dir: str, listen: Listen, running: std.json.Value) fails { pi.core.Error } {
+    let host = pi.text(running, "host", "127.0.0.1")
+    let reason = if !listen.host.is_empty() && host != listen.host {
+        "on $host, not --host ${listen.host}"
+    } else if !listen.public_host.is_empty() && !pi.string_list(pi.field(running, "publicHosts")).contains(listen.public_host) {
+        "without --public-host ${listen.public_host}"
+    } else { return }
+    fail failed("the Pi on $dir runs already $reason: pi-roam restart with them to change it")
+}
+
+priv fn why_not_started(state_dir: str) -> pi.core.Error needs { std.sys.Fs } fails { pi.core.Error } {
+    let log = server_log(state_dir)
+    let .Some(kept) = read_failure(state_dir)? else {
+        return failed("the server did not start: it exited; see $log")
+    }
+    let out = "the server did not start:\n"
+    for line in kept.1 { out.push("  $line\n") }
+    failed("${out}see $log")
+}
+
+priv fn until_running(folders: pi.env.Folders, pid: u32) -> std.json.Value
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
+    fails { pi.core.Error }
+{
+    let dir = folders.data
+    let step = ""
+    let deadline = tick_ms() + 30000
+    let awaiting_socket = pid > 1
+    loop {
+        if awaiting_socket && (try std.sys.Process.kill(pid.to_u64(), 0)).is_err() { awaiting_socket = false }
+        match probe(dir, .Server)? {
+            .Present(value) => {
+                if pi.text(value, "kind") == "running" { return value }
+                let next = pi.text(value, "step")
+                if !next.is_empty() && step != next { std.sys.Stdio.eprintln("starting: $next") }
+                step = next
+                deadline = tick_ms() + 30000
+            }
+            .Missing => {
+                let supervisor = probe(dir, .Supervisor)?
+                if supervisor is .Present(_) { awaiting_socket = false }
+                if supervisor is .Missing && !awaiting_socket { fail why_not_started(folders.state)? }
+                if supervisor is .Unproven { fail failed(UNPROVEN) }
+            }
+            .Unproven => if !awaiting_socket { fail failed(UNPROVEN) }
+            .Silent => ()
+        }
+        if tick_ms() >= deadline {
+            fail failed("still starting after 30 s; `pi-roam status` says when it runs; see ${server_log(folders.state)}")
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+priv fn started_on(folders: pi.env.Folders, opts: Options) -> std.json.Value
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
+    fails { pi.core.Error, std.sys.IoError }
+{
+    let dir = folders.data
+    let server = probe(dir, .Server)?
+    if server is .Unproven { fail failed(UNPROVEN) }
+    if server is .Silent { fail failed("the server on $dir does not answer") }
+    if server is .Present(value) && pi.text(value, "kind") == "running" {
+        check_listen(dir, opts.listen, value)?
+        return value.clone()
+    }
+    let pid = 0u32
+    if server is .Missing && probe(dir, .Supervisor)? is .Missing {
+        pid = launch_supervisor(dir, folders.state, listen_args(opts, dir))?
+    }
+    let running = until_running(folders, pid)?
+    check_listen(dir, opts.listen, running)?
+    running
+}
+
+priv fn restart(folders: pi.env.Folders, mut opts: Options) -> std.json.Value
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
+    fails { pi.core.Error, std.sys.IoError }
+{
+    let dir = folders.data
+    let supervisor = probe(dir, .Supervisor)?
+    let server = probe(dir, .Server)?
+    let target = Vec.new<u64>()
+    if supervisor is .Present(holder) {
+        target.push(pi.count(holder, "pid"))
+        if pi.count(holder, "server") > 1 { target.push(pi.count(holder, "server")) }
+        if !has_listen(opts.listen) { opts.listen = listen_before(holder) }
+    }
+    if server is .Present(value) { target.push(pi.count(value, "pid")) }
+    if target.is_empty() && (!(supervisor is .Missing) || !(server is .Missing)) {
+        fail failed("not restarted: what runs the Pi on $dir does not answer")
+    }
+    if opts.replacing != 0 && !target.contains(opts.replacing) {
+        fail failed("not restarted: process ${opts.replacing} does not run the Pi any more")
+    }
+    let guard = std.sys.Fs.lock_path_within(pi.env.join(dir, ".restart.lock"), std.time.millis(60000))?
+    defer guard.release()
+    if target.is_empty() {
+        std.sys.Stdio.write_out("not running\n")?
+    } else {
+        // Recheck after acquiring the lock. Concurrent restarts may have replaced the process we saw.
+        let current = probe(dir, .Supervisor)?
+        let child = probe(dir, .Server)?
+        let same_supervisor = current is .Present(h) && target.contains(pi.count(h, "pid"))
+        let same_server = child is .Present(s) && target.contains(pi.count(s, "pid"))
+        if same_supervisor || same_server {
+            let _ = stop(dir, opts.wait_ms)?
+        } else if current is .Missing && child is .Missing {
+            fail failed("not restarted: the old server is gone")
+        }
+    }
+    let running = started_on(folders, opts)?
+    if opts.listen.port is .Some(port) && port > 0 && pi.count(running, "port") != port.to_u64() {
+        fail failed("another start came first: the Pi runs on port ${pi.count(running, "port")}, not $port")
+    }
+    running
+}
+
+priv fn start_command(mut folders: pi.env.Folders, mut opts: Options)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
+    fails { pi.core.Error, std.sys.IoError }
+{
+    let _ = config_listen(folders.config)?
+    open_folders(mut folders)?
+    let running = if opts.command == "restart" { restart(folders, mut opts)? } else { started_on(folders, opts)? }
+    let which = which_pi(!opts.name.is_empty(), opts.name, opts.dir)
+    let dir = folders.data
+    if opts.command == "login" {
+        if opts.radius { fail failed("this Pi has no Radius sign-in: its Radius plugin is off") }
+        if !opts.link && !(std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)) {
+            fail failed("not interactive: add --link (opens on this machine)")
+        }
+        login_link(dir, opts.listen.public_host, which)?
+        return
+    }
+    let out = announcement(dir, pi.count(running, "port"), pi.text(running, "host"), owner_link(dir)?, opts.listen.public_host)
+    let failing = failing_text(running, folders.state)
+    if !failing.is_empty() { out.push("failing: $failing\n") }
+    if std.sys.Stdio.is_tty(1) { out.push("A new link, or a way in from any browser: pi-roam login$which\n") }
+    std.sys.Stdio.write_out(out)?
+}

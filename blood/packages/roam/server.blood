@@ -7,7 +7,9 @@ pub linear struct Server {
     world: pi.things.World,
     priv pool: pi.worker.Pool,
     priv terminals: pi.terminals.Host = pi.terminals.Host.new(),
+    priv mcp: McpLive = McpLive.new(),
     priv signins: pi.signin.Host,
+    priv local_signins: Set<str> = Set.new<str>(),
     priv tokens: pi.signin.Tokens = pi.signin.Tokens.new(),
     priv slots: pi.files.AttachSlots = pi.files.AttachSlots.new(),
     priv assets: Map<str, PageAsset> = Map.new<str, PageAsset>(),
@@ -21,6 +23,13 @@ pub linear struct Server {
     priv views: Map<u64, std.json.Value> = Map.new<u64, std.json.Value>(),
     db: pi.store.Store,
     preferences: pi.preferences.Settings,
+    data_dir: str,
+    priv memory_dir: str = "",
+    priv providers: pi.providers.ProviderRuntime,
+    priv shell: pi.shell_env.ShellEnv,
+    priv models_watch: Option<pi.providers.ModelsFileWatch> = .None,
+    priv provider_rev: u64 = 0,
+    priv provider_published: u64 = 0,
     incarnation: str,
     address: pi.contract.Address,
     priv objects: Map<u64, pi.host.Context> = Map.new<u64, pi.host.Context>(),
@@ -43,7 +52,17 @@ priv fn revocations(p: std.json.Value) -> Vec<std.json.Value> {
     }
 }
 
-pub fn open(path: str = ":memory:", scratch: str = "") -> Server needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error } {
+priv fn discard_memory(path: str) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    match try std.sys.Fs.remove_tree(path) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+}
+
+pub fn open(path: str = ":memory:", scratch: str = "") -> Server
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Process, std.os.Libc } fails { pi.core.Error }
+{
     if path == ":memory:" { return open_store(path, scratch)? }
     // The desktop and daemon both cache Chord state across commits. Exclude a second
     // writer for the entire lifetime, including startup migrations and shutdown.
@@ -61,7 +80,9 @@ pub fn open(path: str = ":memory:", scratch: str = "") -> Server needs { std.sys
     server
 }
 
-priv fn open_store(path: str, scratch: str) -> Server needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error } {
+priv fn open_store(path: str, scratch: str) -> Server
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Process, std.os.Libc } fails { pi.core.Error }
+{
     let addr = pi.contract.host_kind("server")?.address(pi.obj([]))?
     let incarnation = pi.uuid()?
     let preferences = pi.preferences.builtins()?
@@ -70,14 +91,31 @@ priv fn open_store(path: str, scratch: str) -> Server needs { std.sys.Fs, std.sy
         routes: [pi.sessions.route()?],
         principal: pi.obj([("kind", .Str("server"))]), principal_key: identity, revoked_by: .Some(revocations),
     })
-    let db = pi.store.open(path)?
-    let world = match try load(mut host, mut db) {
-        .Err(why) => { db.close(); fail why }
+    let memory_root = if path == ":memory:" {
+        let root = pi.env.join(std.sys.temp_dir(), "pi-roam-memory-${pi.uuid()?}")
+        match try std.sys.Fs.create_dir_mode(root, 0o700) {
+            .Ok(_) => ()
+            .Err(_) => fail pi.core.Error { code: "unavailable", message: "Cannot create temporary server directory" }
+        }
+        root
+    } else { "" }
+    let data_dir = if !memory_root.is_empty() {
+        pi.env.join(memory_root, "data")
+    } else {
+        let parent = pi.env.parent(path)
+        std.sys.Fs.resolve(parent) ?? parent
+    }
+    let db = match try pi.store.open(path) {
+        .Ok(value) => value
+        .Err(why) => { discard_memory(memory_root); fail why }
+    }
+    let world = match try load(mut host, mut db, data_dir) {
+        .Err(why) => { db.close(); discard_memory(memory_root); fail why }
         .Ok(value) => value.clone()
     }
     world.scratch = scratch.clone()
     let signins = pi.signin.start(mut world, mut db, pi.now()) catch {
-        why => { db.close(); fail why }
+        why => { db.close(); discard_memory(memory_root); fail why }
     }
     let published = db.meta.seq
     let name = std.path.file_name_in(std.path.host_flavor(), path) ?? ""
@@ -87,28 +125,69 @@ priv fn open_store(path: str, scratch: str) -> Server needs { std.sys.Fs, std.sy
     let opened = try pi.search.open(file)
     let messages = match move opened {
         .Ok(index) => index
-        .Err(why) => { db.close(); fail why }
+        .Err(why) => { db.close(); discard_memory(memory_root); fail why }
     }
-    Server { host, db, world, messages, signins, pool: pi.worker.empty(), terminals: pi.terminals.Host.new(), preferences, address: addr, incarnation, published }
+    let providers = pi.providers.ProviderRuntime.new()
+    let shell = pi.shell_env.ShellEnv.new(pi.shell_env.system_shell_setup())
+    Server {
+        host, db, world, messages, signins, pool: pi.worker.empty(), terminals: pi.terminals.Host.new(),
+        mcp: McpLive.new(), data_dir, memory_dir: memory_root,
+        preferences, providers, shell, address: addr, incarnation, published,
+    }
 }
 
 pub fn Server.start(mut s: Server, root: str, agent_dir: str)
-    needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { pi.core.Error }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.os.Libc } fails { pi.core.Error }
 {
     s.pool.configure(mut s.world, root, agent_dir)?
+    let catalog = match try pi.ai.catalog() {
+        .Ok(found) => found
+        .Err(_) => pi.ai.Catalog {}
+    }
+    s.providers.set_catalog(catalog)
+    for pair in pi.providers.list_configs(mut s.db)? { s.providers.put_config(pair.provider, pair.config) }
+    if !agent_dir.is_empty() {
+        let path = pi.env.join(agent_dir, pi.providers.MODELS_FILE_NAME)
+        let _ = s.providers.apply_event(pi.providers.read_models_file(path.clone(), "pi"))
+        match pi.providers.ModelsFileWatch.start(path) {
+            .Ok(watch) => {
+                let old = std.mem.replace<Option<pi.providers.ModelsFileWatch>>(mut s.models_watch, .Some(move watch))
+                match move old {
+                    .Some(previous) => previous.close()
+                    .None => ()
+                }
+            }
+            .Err(_) => ()
+        }
+    }
+    let _ = s.providers.sync_shell(mut s.shell, 1)
+    s.provider_rev += 1
 }
 
 pub fn Server.busy(s: Server) -> bool { s.pool.busy() }
 
-priv fn load(mut host: pi.host.Host, mut db: pi.store.Store) -> pi.things.World
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error }
+/// Dispatches one server-local Secrets operation; `restore_attempt` is required only for `stageRecoveryKey`.
+pub fn Server.secrets(mut s: Server, restore_attempt: str, method: str, args: pi.host.Value) -> pi.host.Value
+    needs { std.sys.Fs, std.sys.Random, std.os.Libc } fails { pi.core.Error }
+{
+    pi.secrets.dispatch(s.world, mut s.db, s.data_dir, restore_attempt, method, args)?
+}
+
+priv fn load(mut host: pi.host.Host, mut db: pi.store.Store, data_dir: str) -> pi.things.World
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } fails { pi.core.Error }
 {
     pi.preferences.prepare(mut db)?
     pi.terminals.prepare(mut db)?
     pi.vcs.prepare(mut db)?
     pi.signin.prepare(mut db)?
     pi.onboarding.prepare(mut db)?
+    pi.secrets.prepare(mut db)?
+    pi.providers.prepare(mut db)?
     let world = pi.things.open(mut db, pi.now())?
+    world.retire_tables.push(pi.secrets.ENCRYPTED_VALUES.clone())
+    world.retire_tables.push(pi.secrets.BINDINGS.clone())
+    let _ = pi.secrets.ensure_file_vault(world, mut db, data_dir)?
+    pi.secrets.recover_writes(mut db)?
     let providers = world.providers()?
     pi.sessions.register(mut providers)?
     pi.files.register(mut providers)?
@@ -121,24 +200,56 @@ priv fn load(mut host: pi.host.Host, mut db: pi.store.Store) -> pi.things.World
     providers.append_cloned(pi.vcs.providers()?)
     providers.append_cloned(pi.onboarding.providers()?)
     providers.append_cloned(pi.signin.providers()?)
+    providers.append_cloned(pi.secrets.providers()?)
+    providers.append_cloned(provider_contracts()?)
     host.load(providers)?
     world
 }
 
 pub fn Server.close(move s: Server) needs { std.sys.Fs, std.sys.Net, std.sys.Process, pty.PtySys, std.os.Libc } {
-    let Server { host, db, pool, messages, terminals, writer, .. } = move s
+    let Server { host, db, pool, messages, terminals, writer, memory_dir, mcp, shell, models_watch, .. } = move s
+    mcp.close()
+    match move models_watch {
+        .Some(watch) => watch.close()
+        .None => ()
+    }
+    shell.close()
     terminals.close()
     messages.close()
     host.close()
     pool.close()
     db.close()
     if move writer is .Some(lock) { lock.release() }
+    discard_memory(memory_dir)
+}
+
+priv fn named_principal(w: pi.things.World, db: pi.store.Store, p: std.json.Value) -> std.json.Value
+    fails { pi.core.Error }
+{
+    if pi.text(p, "kind") != "person" { return p.clone() }
+    let row = w.person(db, pi.text(p, "person"))?
+    if row.is_null() { return p.clone() }
+    let name = pi.text(row, "name")
+    if name == pi.text(p, "name") { return p.clone() }
+    pi.extend(p.clone(), [("name", .Str(name))])
+}
+
+priv fn named_context(w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context) -> pi.host.Context
+    fails { pi.core.Error }
+{
+    pi.host.Context {
+        name: ctx.name.clone(), identity: ctx.identity.clone(), params: ctx.params.clone(),
+        principal: named_principal(w, db, ctx.principal)?, admitted: ctx.admitted.clone(),
+    }
 }
 
 /// Accept a local client. The transport and the client never supply the principal on the wire.
 pub fn Server.local_principal(mut s: Server, now: u64) -> std.json.Value needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error } {
     let name = pi.text(s.world.person(s.db, s.world.owner)?, "name")
-    pi.signin.local(mut s.db, s.world.owner, name, now)?
+    let principal = pi.signin.local(mut s.db, s.world.owner, name, now)?
+    let id = pi.text(principal, "signIn")
+    if !id.is_empty() { s.local_signins.insert(id) }
+    principal
 }
 
 /// Renew the owner link from a trusted local command, invalidating the previous link.
@@ -151,6 +262,22 @@ pub fn Server.accept(s: Server, move principal: std.json.Value, now: u64) -> pi.
         fail pi.host.error("forbidden", "A personal connection needs a person")
     }
     pi.remote.attach(s.incarnation, now, s.address.clone(), pi.remote.Peer { role: .Child, principal, incarnation: "" })?
+}
+
+priv fn sync_mcp_server(mut s: Server, id: str, now: u64)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock } fails { pi.core.Error }
+{
+    let state = pi.roammcp.server_settings(s.world.input(s.db, id)?)
+    let update = s.mcp.ensure(now, id, pi.field(state, "transport"), pi.count(state, "generation"), pi.count(state, "reconnect"))?
+    if update is .Some(fields) { s.world.merge_input(mut s.db, id, fields)? }
+}
+
+priv fn poll_mcp(mut s: Server, now: u64)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock } fails { pi.core.Error }
+{
+    for (id, fields) in s.mcp.poll(now) {
+        s.world.merge_input(mut s.db, id, fields)?
+    }
 }
 
 priv fn initial(mut s: Server, ctx: pi.host.Context) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error } {
@@ -187,12 +314,13 @@ priv fn initial(mut s: Server, ctx: pi.host.Context) -> std.json.Value needs { s
         name if name == pi.vcs.NAME => pi.vcs.initial(mut s.db, ctx)?
         name if name == pi.onboarding.NAME => pi.onboarding.initial(mut s.db, ctx)?
         name if name == pi.signin.MINE || name == pi.signin.PEOPLE => pi.signin.initial(mut s.signins, s.world, mut s.db, ctx)?
+        name if pi.secrets.serves(name) => pi.secrets.initial(s.world, mut s.db, s.data_dir, ctx)?
+        name if provider_object(name) => initial_provider(mut s.providers, mut s.db, ctx)?
         _ => s.world.view_of(s.db, ctx)?
     }
 }
 
-priv fn invoke(mut s: Server, request: pi.host.Invocation) -> pi.host.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error } {
-    let .Some(ctx) = s.objects.get_view(request.object) else { fail pi.host.error("released", "Object ended") }
+priv fn invoke(mut s: Server, ctx: pi.host.Context, request: pi.host.Invocation) -> pi.host.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { pi.core.Error } {
     match ctx.name {
         name if name == pi.preferences.NAME => {
             let who = pi.text(ctx.admitted, "person")
@@ -203,13 +331,13 @@ priv fn invoke(mut s: Server, request: pi.host.Invocation) -> pi.host.Value need
             pi.host.Value {}
         }
         name if paged(name) => {
-            let held = ctx.to_owned()
+            let held = ctx.clone()
             change_page(mut s, held, request)?
         }
         _ => {
             if identity(ctx.principal) != identity(request.principal) { fail pi.host.error("forbidden", "denied") }
             if ctx.name == pi.things.BOARD_VIEWER || (ctx.name == pi.things.BOARD && (request.name == "point" || request.name == "sketch")) {
-                let held = ctx.to_owned()
+                let held = ctx.clone()
                 if held.name == pi.things.BOARD_VIEWER { look(mut s, held, request)? }
                 else { sketch(mut s, held, request)? }
                 return pi.host.Value {}
@@ -234,57 +362,89 @@ priv fn invoke(mut s: Server, request: pi.host.Invocation) -> pi.host.Value need
 }
 
 priv fn activate(mut s: Server, ctx: pi.host.Context) -> std.json.Value
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { pi.core.Error }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random } fails { pi.core.Error }
 {
-    if pi.sessions.worker(ctx.name) { s.pool.begin(s.world, mut s.db, ctx)? }
+    let ctx = named_context(s.world, s.db, ctx)?
+    if pi.sessions.worker(ctx.name) { s.pool.begin(s.world, mut s.db, ctx.clone())? }
+    if ctx.name == pi.roammcp.SERVER { sync_mcp_server(mut s, pi.text(ctx.params, "thing"), pi.now())? }
     initial(mut s, ctx)?
 }
 
 priv fn respond(mut s: Server, request: pi.host.Invocation) -> Option<pi.host.Value>
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Process, pty.PtySys, std.os.Libc, pi.env.Pipe } fails { pi.core.Error }
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Net, pty.PtySys, std.os.Libc, pi.env.Pipe } fails { pi.core.Error }
 {
     let .Some(ctx) = s.objects.get_view(request.object) else { fail pi.host.error("released", "Object ended") }
     if identity(ctx.principal) != identity(request.principal) { fail pi.host.error("forbidden", "denied") }
-    if !s.signins.active(s.db, request.principal)? { fail pi.host.error("forbidden", "Sign-in ended") }
+    let caller = named_principal(s.world, s.db, request.principal)?
+    let id = pi.text(caller, "signIn")
+    if s.local_signins.contains(id) {
+        if !s.signins.active(s.db, caller.clone())? {
+            let fresh = pi.signin.local(mut s.db, s.world.owner, pi.text(caller, "name"), pi.now())?
+            let fresh_id = pi.text(fresh, "signIn")
+            if !fresh_id.is_empty() { s.local_signins.insert(fresh_id) }
+            caller = fresh
+        }
+    } else if !s.signins.active(s.db, caller.clone())? {
+        fail pi.host.error("forbidden", "Sign-in ended")
+    }
+    let call = pi.host.Context {
+        name: ctx.name.clone(), identity: ctx.identity.clone(), params: ctx.params.clone(),
+        principal: caller.clone(), admitted: ctx.admitted.clone(),
+    }
+    if ctx.name == pi.roammcp.SERVER {
+        let id = pi.text(ctx.params, "thing")
+        sync_mcp_server(mut s, id, pi.now())?
+        if request.name == "call" {
+            let result = s.mcp.call(pi.now(), id, pi.text(request.args.json, "tool"), pi.field(request.args.json, "arguments"))?
+            poll_mcp(mut s, pi.now())?
+            return .Some(pi.host.Value { json: result })
+        }
+        let answer = s.world.invoke(mut s.db, call, request.name, request.args.json)?
+        sync_mcp_server(mut s, id, pi.now())?
+        poll_mcp(mut s, pi.now())?
+        return .Some(pi.host.Value { json: answer })
+    }
     if ctx.name == pi.terminals.NAME || ctx.name == pi.terminals.TOOLS {
         if ctx.name == pi.terminals.NAME && request.name == "attach" {
-            let path = pi.terminals.attach_path(s.terminals, s.world, s.db, request.principal,
+            let path = pi.terminals.attach_path(s.terminals, s.world, s.db, caller,
                 pi.text(ctx.params, "session"), pi.text(request.args.json, "terminal"))?
-            let json = pi.signin.issue_url(mut s.tokens, pi.text(request.principal, "signIn"), path, "once", pi.now())?
+            let json = pi.signin.issue_url(mut s.tokens, pi.text(caller, "signIn"), path, "once", pi.now())?
             return .Some(pi.host.Value { json })
         }
-        let json = pi.terminals.invoke(s.world, mut s.db, mut s.terminals, ctx, request.name, request.args.json)?
+        let json = pi.terminals.invoke(s.world, mut s.db, mut s.terminals, call, request.name, request.args.json)?
         return .Some(pi.host.Value { json })
     }
     if ctx.name == pi.vcs.NAME {
         if request.name == "send" {
-            return .Some(pi.host.Value { json: send_review(mut s, ctx, request.args.json)? })
+            return .Some(pi.host.Value { json: send_review(mut s, call, request.args.json)? })
         }
-        let json = pi.vcs.invoke(s.world, mut s.db, ctx, request.name, request.args.json)?
+        let json = pi.vcs.invoke(s.world, mut s.db, call, request.name, request.args.json)?
         return .Some(pi.host.Value { json })
     }
     if ctx.name == pi.onboarding.NAME {
-        let json = pi.onboarding.invoke(s.world, mut s.db, ctx, request.name, request.args.json)?
+        let json = pi.onboarding.invoke(s.world, mut s.db, call, request.name, request.args.json)?
         return .Some(pi.host.Value { json })
     }
     if ctx.name == pi.signin.MINE || ctx.name == pi.signin.PEOPLE {
-        let json = pi.signin.invoke(mut s.signins, s.world, mut s.db, ctx, request.name, request.args.json)?
+        let json = pi.signin.invoke(mut s.signins, s.world, mut s.db, call, request.name, request.args.json)?
         if request.name == "more" {
-            let state = pi.signin.initial(mut s.signins, s.world, mut s.db, ctx)?
+            let state = pi.signin.initial(mut s.signins, s.world, mut s.db, call)?
             s.host.publish(request.object, state)?
             s.views.insert(request.object, move state)
         }
         return .Some(pi.host.Value { json })
     }
+    if pi.secrets.serves(ctx.name) {
+        let json = pi.secrets.invoke(s.world, mut s.db, s.data_dir, call, request.name, request.args.json)?
+        return .Some(pi.host.Value { json })
+    }
     if pi.files.serves(ctx.name) {
         // One object may serve several devices. A URL must belong to the sign-in that called it.
-        let caller = ctx.to_owned()
-        caller.principal = request.principal.clone()
-        let json = pi.files.invoke_with_tokens(s.world, s.db, caller, request.name, request.args.json, mut s.tokens, mut s.slots)?
+        let json = pi.files.invoke_with_tokens(s.world, s.db, call, request.name, request.args.json, mut s.tokens, mut s.slots)?
         if request.name == "refresh" || request.name == "more" {
             let page = s.pages.lookup(ctx.identity) ?? Page { limit: pi.files.PAGE }
             if request.name == "more" { page.limit += pi.files.PAGE }
-            let state = pi.files.view_of(s.world, s.db, ctx, page.limit)?
+            let state = pi.files.view_of(s.world, s.db, call, page.limit)?
             s.pages.insert(ctx.identity.clone(), page)
             s.host.publish(request.object, state)?
             s.views.insert(request.object, state.clone())
@@ -292,30 +452,36 @@ priv fn respond(mut s: Server, request: pi.host.Invocation) -> Option<pi.host.Va
         return .Some(pi.host.Value { json })
     }
     if ctx.name == pi.things.FRAME || (ctx.name == pi.things.WIDGET && request.name == "run") {
-        return s.pool.frame_call(s.world, s.db, ctx, request)?
+        return s.pool.frame_call(s.world, s.db, call, request)?
     }
     if (ctx.name == pi.things.BOARD || ctx.name == pi.things.WIDGET) && request.name == "send" {
-        s.pool.forward_selection(s.world, mut s.db, ctx, request.args.json)?
+        s.pool.forward_selection(s.world, mut s.db, call, request.args.json)?
         return .Some(pi.host.Value {})
     }
     if ctx.name == pi.things.MESSAGES && request.name != "switchTool" {
-        let answer = s.pool.broker(s.world, mut s.db, ctx, request.name, request.args.json)?
+        let answer = s.pool.broker(s.world, mut s.db, call, request.name, request.args.json)?
         return .Some(pi.host.Value { json: answer })
     }
     if ctx.name == pi.worker.DOCS {
-        let answer = s.pool.docs(s.world, s.db, ctx, request.name, request.args.json)?
+        let answer = s.pool.docs(s.world, s.db, call, request.name, request.args.json)?
         return .Some(pi.host.Value { json: answer })
     }
     if pi.worker.search_object(ctx.name) {
-        let results = pi.worker.search(mut s.messages, s.world, s.db, ctx, request.args.json)?
+        let results = pi.worker.search(mut s.messages, s.world, s.db, call, request.args.json)?
         return .Some(pi.host.Value { json: results })
     }
     if ctx.name == pi.worker.MODELS {
-        let models = s.pool.models(s.world, s.db, ctx, request.name, request.args.json)?
+        let models = s.pool.models(s.world, s.db, call, request.name, request.args.json)?
         return .Some(pi.host.Value { json: models })
     }
-    if pi.sessions.worker(ctx.name) { return s.pool.invoke(s.world, mut s.db, ctx, request)? }
-    .Some(invoke(mut s, request)?)
+    if provider_object(ctx.name) {
+        let json = invoke_provider(mut s.providers, s.world, mut s.db, call, request.name, request.args.json)?
+        s.provider_rev += 1
+        let _ = s.providers.sync_shell(mut s.shell, 1)
+        return .Some(pi.host.Value { json })
+    }
+    if pi.sessions.worker(ctx.name) { return s.pool.invoke(s.world, mut s.db, call, request)? }
+    .Some(invoke(mut s, call, request)?)
 }
 
 
@@ -351,8 +517,45 @@ pub fn Server.drive(mut s: Server, now: u64)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Process, pty.PtySys, std.os.Libc, pi.env.Pipe } fails { pi.core.Error }
 {
     s.world.now = pi.now()
+    let shell_tick = s.shell.pump(std.sys.Clock.now())
+    let shell_changed = !shell_tick.calls.is_empty()
+    s.providers.apply_tick(shell_tick)
+    if shell_changed { s.provider_rev += 1 }
+    let saved_watch = std.mem.replace<Option<pi.providers.ModelsFileWatch>>(mut s.models_watch, .None)
+    match move saved_watch {
+        .Some(watch) => {
+            let event = watch.pump(std.sys.Clock.now())
+            let old_watch = std.mem.replace<Option<pi.providers.ModelsFileWatch>>(mut s.models_watch, .Some(move watch))
+            match move old_watch {
+                .Some(previous) => previous.close()
+                .None => ()
+            }
+            match move event {
+                .Some(changed) => {
+                    let _ = s.providers.apply_event(changed)
+                    s.provider_rev += 1
+                    let _ = s.providers.sync_shell(mut s.shell, 1)
+                }
+                .None => ()
+            }
+        }
+        .None => ()
+    }
     s.terminals.poll(s.world.now)
     s.terminals.record_exits(mut s.db)?
+    let server_ids = Vec.new<str>()
+    let active = Set.new<str>()
+    for obj in s.objects.keys() {
+        if !s.host.active(obj) { continue }
+        let .Some(ctx) = s.objects.get_view(obj) else { continue }
+        if ctx.name == pi.roammcp.SERVER {
+            let id = pi.text(ctx.params, "thing")
+            server_ids.push(id.clone())
+            active.insert(id)
+        }
+    }
+    for id in server_ids { sync_mcp_server(mut s, id, now)? }
+    s.mcp.retain(active)
     s.host.tick(now)
     refresh(mut s)?
     loop {
@@ -380,7 +583,9 @@ pub fn Server.drive(mut s: Server, now: u64)
                         .Ok(.Some(value)) => { let _ = s.host.complete(request.id, .Ok(value)) }
                         .Ok(.None) => ()
                     }
-                    if s.db.meta.seq != s.published || s.pool.changed() { refresh(mut s)? }
+                    if s.db.meta.seq != s.published || s.pool.changed() || s.provider_rev != s.provider_published {
+                        refresh(mut s)?
+                    }
                 }
                 .Close { object, .. } => {
                     if s.objects.remove(object) is .Some(ctx) {
@@ -398,15 +603,20 @@ pub fn Server.drive(mut s: Server, now: u64)
                 .Live(_) | .Interest { .. } | .Cancel(_) => ()
             }
         }
-        if s.membership_changed || s.db.meta.seq != s.published || s.pool.changed() { refresh(mut s)? }
+        if s.membership_changed || s.db.meta.seq != s.published || s.pool.changed() ||
+            s.provider_rev != s.provider_published { refresh(mut s)? }
     }
+    poll_mcp(mut s, now)?
+    if s.db.meta.seq != s.published { refresh(mut s)? }
     let held = Set.new<str>()
     for id in s.objects.keys() {
         let .Some(ctx) = s.objects.get_view(id) else { continue }
         if pi.sessions.worker(ctx.name) { held.insert(pi.text(ctx.params, "session")) }
     }
-    s.pool.poll(s.world, mut s.db, mut s.host, mut s.terminals, held, mut s.messages)?
-    if s.db.meta.seq != s.published || s.pool.changed() { refresh(mut s)? }
+    s.pool.poll(mut s.world, mut s.db, s.providers.clone(), mut s.host, mut s.terminals, held, mut s.messages)?
+    if s.db.meta.seq != s.published || s.pool.changed() || s.provider_rev != s.provider_published {
+        refresh(mut s)?
+    }
     for (session, thing) in s.pool.presentations() {
         for target in s.objects.keys() {
             let .Some(ctx) = s.objects.get_view(target) else { continue }

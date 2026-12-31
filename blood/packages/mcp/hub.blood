@@ -34,6 +34,24 @@ pub fn Hub.open(move config: Config) -> Hub needs { std.sys.Env, std.sys.Clock, 
     h
 }
 
+/// Replace the configured servers, closing old connections and connecting the new ones.
+pub fn Hub.reconfigure(mut h: Hub, move config: Config) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Net } {
+    let old = std.mem.replace(mut h.connections, Vec.new<Connection>())
+    Vec.drain_with<Connection>(move old) { move c => c.close() }
+    h.config = config
+    h.failures = Map.new<str, str>()
+    h.replies.clear()
+    h.resources.clear()
+    h.revision += 1
+    for s in h.config.servers {
+        if !s.enabled { continue }
+        match try connect(s) {
+            .Ok(c) => h.connections.push_linear(move c)
+            .Err(e) => h.failures.insert(s.name.clone(), e.message.clone())
+        }
+    }
+}
+
 pub fn Hub.close(move h: Hub) needs { std.sys.Process, std.sys.Net } {
     let Hub { connections, .. } = move h
     Vec.drain_with<Connection>(move connections) { move c => c.close() }

@@ -200,7 +200,16 @@ pub fn Registry.resolve(registry: Registry, config: std.json.Value, servers: pi.
     let enabled = Vec.new<str>()
     for tool in all { enabled.push(pi.text(tool.definition, "name")) }
     let available = Vec.new<str>()
-    for name in selection(enabled, pi.field(config, "tools")) {
+    let edit = pi.field(config, "tools")
+    if pi.flag(config, "mcpTools") && edit.is_array() {
+        let allowed = pi.string_list(edit)
+        for t in servers.tools {
+            if t.exposure == "hidden" || registry.tools.contains(t.name) { continue }
+            if !allowed.contains(t.name) { allowed.push(t.name.clone()) }
+        }
+        edit = pi.strings(allowed)
+    }
+    for name in selection(enabled, edit) {
         let .Some(t) = lookup_tool(all, name) else { continue }
         if !t.parameters_from.is_empty() {
             let params = pi.field(config, t.parameters_from)

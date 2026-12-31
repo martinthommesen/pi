@@ -1,0 +1,129 @@
+// Providers plugin objects on the server: owner key values, provider setup, followed variables and a provider's models.
+namespace pi.roam
+
+priv fn provider_waiting(_ctx: pi.host.Context) -> pi.host.Decision {
+    .Wait(pi.host.error("unavailable", "Waiting for providers access"))
+}
+
+/// The provider contracts the server hosts: owner key values and model lists remotely, setup and variables locally.
+pub fn provider_contracts() -> Vec<pi.host.Provider> fails { pi.core.Error } {
+    let result = Vec.new<pi.host.Provider>()
+    for name in [pi.providers.KEYS, pi.providers.MODEL_PROVIDER_MODELS] {
+        result.push(pi.host.Provider {
+            plugin: "pi.providers", revision: "1", history: pi.contract.history(pi.providers.contract(name)?),
+            admit: .Some(provider_waiting),
+        })
+    }
+    for name in [pi.providers.PROVIDER_VARIABLES, pi.providers.PROVIDER_SETUP] {
+        result.push(pi.host.Provider {
+            plugin: "pi.providers", revision: "1", history: pi.contract.history(pi.providers.contract(name)?),
+        })
+    }
+    result
+}
+
+/// Whether `name` is one of the providers plugin's server objects.
+pub fn provider_object(name: str) -> bool {
+    name == pi.providers.KEYS || name == pi.providers.MODEL_PROVIDER_MODELS ||
+        name == pi.providers.PROVIDER_VARIABLES || name == pi.providers.PROVIDER_SETUP
+}
+
+/// Authorizes the provider objects: owner key values are owner-only; model lists go to signed-in callers.
+pub fn decide_provider(w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context) -> pi.host.Decision
+    fails { pi.core.Error }
+{
+    if ctx.name == pi.providers.KEYS {
+        let p = ctx.principal
+        if pi.text(p, "kind") == "person" {
+            let person = pi.text(p, "person")
+            let row = w.person(db, person)?
+            if !row.is_null() && pi.count(row, "owner") == 1 { return .Allow { ticks: [], data: pi.obj([]) } }
+        }
+        return .Deny("providers: owner only")
+    }
+    if ctx.name == pi.providers.MODEL_PROVIDER_MODELS {
+        let kind = pi.text(ctx.principal, "kind")
+        if kind == "server" || kind == "person" || kind == "worker" || kind == "agent" {
+            return .Allow { ticks: [], data: pi.obj([]) }
+        }
+        return .Deny("denied")
+    }
+    .Allow { ticks: [], data: pi.obj([]) }
+}
+
+priv fn provider_type_of(runtime: pi.providers.ProviderRuntime, mut db: pi.store.Store, provider: str)
+    -> str needs { std.sys.Fs } fails { pi.core.Error }
+{
+    if runtime.kept_provider_type(provider.clone()) is .Some(found) { return found }
+    if pi.providers.load_provider(mut db, provider.clone())? is .Some(record) { return record.provider_type }
+    if pi.providers.is_builtin_provider(provider.clone()) { return provider.clone() }
+    "compatible"
+}
+
+/// Initial state of a provider object.
+pub fn initial_provider(mut runtime: pi.providers.ProviderRuntime, mut db: pi.store.Store, ctx: pi.host.Context)
+    -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
+{
+    if ctx.name == pi.providers.MODEL_PROVIDER_MODELS {
+        let provider = pi.text(ctx.params, "provider")
+        let provider_type = provider_type_of(runtime, mut db, provider.clone())?
+        let name = if provider_type == "compatible" { "Compatible endpoint"
+            } else if pi.providers.is_builtin_provider(provider_type.clone()) {
+                pi.providers.builtin_provider_name(provider_type)
+            } else { provider.clone() }
+        return runtime.model_provider_state(provider, provider_type, name)
+    }
+    if ctx.name == pi.providers.PROVIDER_SETUP {
+        return runtime.setup_json(pi.text(ctx.params, "provider"))
+    }
+    pi.obj([])
+}
+
+/// Invokes a method on a provider object.
+pub fn invoke_provider(
+    mut runtime: pi.providers.ProviderRuntime, w: pi.things.World, mut db: pi.store.Store, ctx: pi.host.Context,
+    method: str, args: std.json.Value,
+) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Process } fails { pi.core.Error }
+{
+    let c = pi.providers.contract(ctx.name)?
+    let .Some(i) = c.find(method) else { fail pi.host.error("invalid/args", "providers: unknown method") }
+    if !c.members[i].accepts(args) { fail pi.host.error("invalid/args", "providers: invalid $method arguments") }
+    if ctx.name == pi.providers.KEYS {
+        if !(decide_provider(w, db, ctx)? is .Allow { .. }) {
+            fail pi.host.error("forbidden", "providers: owner only")
+        }
+        match method {
+            "setKey" => {
+                let provider = pi.text(args, "provider")
+                let config = pi.providers.set_key_value_for(
+                    mut db, provider.clone(), pi.text(args, "value"), pi.text(args, "revision"),
+                )?
+                runtime.put_config(provider, config.clone())
+                pi.obj([("revision", .Str(config.revision.clone()))])
+            }
+            "setHeader" => {
+                let provider = pi.text(args, "provider")
+                let value: Option<str> = if pi.field(args, "value").is_null() { .None } else {
+                    .Some(pi.text(args, "value"))
+                }
+                let config = pi.providers.set_header_value_for(
+                    mut db, provider.clone(), pi.text(args, "name"), value, pi.text(args, "revision"),
+                )?
+                runtime.put_config(provider, config.clone())
+                pi.obj([("revision", .Str(config.revision.clone()))])
+            }
+            "values" => pi.providers.owner_values(mut db, pi.text(args, "provider"))?,
+            _ => fail pi.host.error("invalid/args", "providers: unknown method")
+        }
+    } else if ctx.name == pi.providers.PROVIDER_VARIABLES {
+        if method != "read" { fail pi.host.error("invalid/args", "providers: unknown method") }
+        let names = pi.string_list(pi.field(args, "names"))
+        match runtime.read_variables(names) {
+            .Some(answer) => pi.providers.read_answer_json(answer),
+            .None => fail pi.host.error("unavailable", "providers: waiting for login shell variables")
+        }
+    } else {
+        fail pi.host.error("invalid/args", "providers: unknown method")
+    }
+}

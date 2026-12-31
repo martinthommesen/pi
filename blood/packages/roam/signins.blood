@@ -14,6 +14,9 @@ pub struct Host {
     priv cache: u64 = 0,
     priv revision: u64 = 0,
     priv due: u64 = 0,
+    priv provider_titles: Vec<ProviderTitle> = Vec.new<ProviderTitle>(),
+    priv relays: Vec<RelaySource> = Vec.new<RelaySource>(),
+    priv joined: Vec<RelayedIdentity> = Vec.new<RelayedIdentity>(),
 }
 
 /// An empty sign-in host.
@@ -148,7 +151,10 @@ pub fn invoke(mut host: Host, w: pi.things.World, mut db: pi.store.Store, ctx: p
     fail invalid("unknown sign-in object")
 }
 
-priv fn provider_title(provider: str) -> Option<std.json.Value> {
+priv fn provider_title(host: Host, provider: str) -> Option<std.json.Value> {
+    for item in host.provider_titles {
+        if item.name == provider { return Option.Some(item.title.clone()) }
+    }
     match provider {
         "owner" | "link" | "invite" => Option.Some(pi.obj([
             ("namespace", .Str("pi.sign-in")), ("key", .Str(provider.clone())),
@@ -158,11 +164,11 @@ priv fn provider_title(provider: str) -> Option<std.json.Value> {
     }
 }
 
-priv fn mine_row(row: std.json.Value) -> std.json.Value {
+priv fn mine_row(host: Host, row: std.json.Value) -> std.json.Value {
     let fields = Vec.new<(str, std.json.Value)>()
     fields.push(("signIn", pi.field(row, "signIn")))
     fields.push(("provider", pi.field(row, "provider")))
-    if provider_title(pi.text(row, "provider")) is .Some(via) { fields.push(("via", via)) }
+    if provider_title(host, pi.text(row, "provider")) is .Some(via) { fields.push(("via", via)) }
     fields.push(("label", pi.field(row, "label")))
     fields.push(("kind", pi.field(row, "kind")))
     fields.push(("createdAt", pi.field(row, "createdAt")))
@@ -185,7 +191,7 @@ priv fn mine_state(mut host: Host, mut db: pi.store.Store, ctx: pi.host.Context)
     let all = pi.items(pi.field(page, "items"))
     let more = pi.has(page, "next")
     let rows = Vec.new<std.json.Value>()
-    for row in all { rows.push(mine_row(row)) }
+    for row in all { rows.push(mine_row(host, row)) }
     pi.obj([("list", pi.obj([("rows", pi.array(move rows)), ("moreAfter", .Bool(more))]))])
 }
 
@@ -262,7 +268,12 @@ pub fn end_sign_ins(mut db: pi.store.Store, w: pi.things.World, person: str) -> 
     needs { std.sys.Fs } fails { pi.core.Error }
 {
     if is_owner(w, db, person)? {
-        fail pi.host.error("invalid/args", "sign-in: $person is an owner")
+        let details = pi.obj([("message", pi.obj([
+            ("namespace", .Str("pi.sign-in")), ("key", .Str("ownerNotSignedOut")), ("params", pi.array([])),
+        ]))]).encode()
+        fail pi.core.Error {
+            code: "invalid/args", message: "sign-in: $person is an owner", details_json: details,
+        }
     }
     revoke_of(mut db, [person.clone()])?
 }

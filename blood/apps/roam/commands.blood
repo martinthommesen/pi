@@ -1,0 +1,179 @@
+// Owner-link requests and the status lines shared by the local command clients.
+namespace pi.roamd
+
+priv fn failed(message: str) -> pi.core.Error { pi.host.error("unavailable", message) }
+
+priv fn clean_error(message: str) -> str {
+    let text = message.clone()
+    if (try std.text.split_once(message, ": ")) is .Ok(pair) && pair.before.ends_with("Error") {
+        let simple = true
+        for i in 0..pair.before.len {
+            let b = pair.before.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != 95 { simple = false; break }
+        }
+        if simple { text = pair.after.clone() }
+    }
+    if text.starts_with("pi-roam: ") { return text[9..text.len].clone() }
+    text
+}
+
+priv fn command_error(message: str) -> pi.core.Error {
+    pi.host.error("unavailable", clean_error(message))
+}
+
+/// The flags naming this Pi, as typed after a command this one prints.
+pub fn which_pi(pi_given: bool, name: str, dir: str) -> str {
+    if pi_given { return " --pi $name" }
+    if !dir.is_empty() { return " --dir ${std.json.Value.Str(dir.clone()).encode()}" }
+    ""
+}
+
+priv const UNPROVEN: str = "held by a process that could not prove it is this Pi's server"
+
+/// The line with owner link `link` at the host name a proxy forwards; the fragment stays the same one-time token.
+pub fn through_proxy(link: str, public_host: str) -> str {
+    let after_scheme = 0u64
+    for i in 0..link.len {
+        if i + 2 < link.len && link.byte(i) == 58 && link.byte(i + 1) == 47 && link.byte(i + 2) == 47 {
+            after_scheme = i + 3
+            break
+        }
+    }
+    let slash = link.len
+    for i in after_scheme..link.len {
+        if link.byte(i) == 47 { slash = i; break }
+    }
+    let path = if slash < link.len { link[slash..link.len].clone() } else { "/" }
+    let hash = std.text.find(path, "#") ?? path.len
+    let end = pi.min(hash, std.text.find(path, "?") ?? path.len)
+    "or through the proxy: https://${public_host}${path[0..end]}${path[hash..path.len]}"
+}
+
+priv fn owner_link(data_dir: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys } fails { pi.core.Error }
+{
+    let request = pi.obj([("kind", .Str("command")), ("name", .Str("owner-link"))])
+    match ask(data_dir, .Server, request, pi.roamcommands.ASK_MS)? {
+        .Present(value) => {
+            let kind = pi.text(value, "kind")
+            if kind == "unknown" { return .None }
+            if kind == "failed" { fail command_error(pi.text(value, "error")) }
+            if kind != "answer" {
+                fail failed("the server on $data_dir gave no owner link (${described(value)})")
+            }
+            pi.field(value, "value").as_str()
+        }
+        .Missing => fail failed("the server on $data_dir gave no owner link (nobody holds its socket)")
+        .Silent => fail failed("the server on $data_dir does not answer")
+        .Unproven => fail failed(UNPROVEN)
+    }
+}
+
+priv fn login_link(data_dir: str, public_host: str, which: str)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys } fails { pi.core.Error, std.sys.IoError }
+{
+    let link = owner_link(data_dir)? ?? fail failed("this Pi makes no sign-in links: its sign-in plugin is off")
+    std.sys.Stdio.write_out("Open $link\n")?
+    if !public_host.is_empty() {
+        std.sys.Stdio.write_out("${through_proxy(link, public_host)}\n")?
+    }
+    std.sys.Stdio.write_out("It works once, for 10 minutes. `pi-roam login$which` makes a new one.\n")?
+}
+
+priv fn padded(label: str, width: u64) -> str {
+    let padded = label.clone()
+    while padded.len < width { padded.push(" ") }
+    padded
+}
+
+priv fn row(label: str, value: str) -> str { "  ${padded(label, 16)}$value\n" }
+
+priv fn server_log(state_dir: str) -> str { pi.env.join(state_dir, "logs/server.log") }
+
+priv fn failing_text(value: std.json.Value, state_dir: str) -> str {
+    let names = pi.string_list(pi.field(value, "failing"))
+    if names.is_empty() { return "" }
+    "${std.text.join(names, ", ")} (the Plugins page, or ${server_log(state_dir)})"
+}
+
+priv fn running_rows(dir: str, state_dir: str, value: std.json.Value, supervisor: State) -> str {
+    let out = "running\n"
+    out.push(row("data directory", dir))
+    out.push(row("port", "${pi.count(value, "port")}"))
+    let host = pi.text(value, "host", "127.0.0.1")
+    out.push(row("listens on", if host == "0.0.0.0" { "0.0.0.0 (every IPv4 interface)" } else { host }))
+    let hosts = pi.string_list(pi.field(value, "publicHosts"))
+    if !hosts.is_empty() { out.push(row("start's hosts", std.text.join(hosts, " "))) }
+    out.push(row("pid", "${pi.count(value, "pid")}"))
+    if supervisor is .Present(holder) { out.push(row("supervisor", "${pi.count(holder, "pid")}")) }
+    let workers = Vec.new<str>()
+    for worker in pi.items(pi.field(value, "workers")) { workers.push(worker.encode()) }
+    out.push(row("workers", if workers.is_empty() { "none" } else { std.text.join(workers, " ") }))
+    out.push(row("version", pi.text(value, "version")))
+    if pi.field(value, "build").is_str() { out.push(row("build", pi.text(value, "build"))) }
+    out.push(row("started", timestamp(pi.count(value, "startedAt"))))
+    let starts = Vec.new<str>()
+    for start in pi.items(pi.field(value, "failedStarts")) {
+        starts.push("${pi.text(start, "exit")} at ${timestamp(pi.count(start, "at"))}")
+    }
+    if !starts.is_empty() {
+        out.push(row("failed starts", "${starts.len()} before this one: ${std.text.join(starts, ", ")} (the log says why)"))
+    }
+    let failing = failing_text(value, state_dir)
+    if !failing.is_empty() { out.push(row("failing", failing)) }
+    out
+}
+
+priv fn state_of(server: State, supervisor: State) -> str {
+    match server {
+        .Present(value) => pi.text(value, "kind")
+        .Silent => "notAnswering"
+        .Unproven => "unproven"
+        .Missing => match supervisor {
+            .Silent => "supervisorNotAnswering"
+            .Unproven => "supervisorUnproven"
+            .Present(_) => "starting"
+            .Missing => "stopped"
+        }
+    }
+}
+
+priv fn label(state: str) -> str {
+    match state {
+        "notAnswering" => "not answering"
+        "unproven" => UNPROVEN.clone()
+        "supervisorNotAnswering" => "supervisor not answering"
+        "supervisorUnproven" => "supervisor's pipe held by a process that could not prove it is this Pi's"
+        _ => state.clone()
+    }
+}
+
+priv fn canonical_dir(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(dir)? { return std.sys.Fs.resolve(dir)? }
+    dir.clone()
+}
+
+priv fn status(folders: pi.env.Folders) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys } fails { pi.core.Error, std.sys.IoError }
+{
+    let dir = canonical_dir(folders.data)?
+    let server = probe(dir, .Server)?
+    if server is .Present(value) && pi.text(value, "kind") == "running" {
+        std.sys.Stdio.write_out(running_rows(dir, folders.state, value, probe(dir, .Supervisor)?))?
+        return 0
+    }
+    let supervisor = if server is .Missing { probe(dir, .Supervisor)? } else { State.Missing }
+    let state = state_of(server, supervisor)
+    let shown = if state == "stopped" { "not running" } else { label(state) }
+    let out = "$shown\n  data directory  $dir\n"
+    if state == "stopped" {
+        if read_failure(folders.state)? is .Some(kept) {
+            out.push("  last start      failed ${kept.0}\n")
+            for line in kept.1 {
+                out.push("    $line\n")
+            }
+        }
+    }
+    std.sys.Stdio.write_out(out)?
+    1
+}

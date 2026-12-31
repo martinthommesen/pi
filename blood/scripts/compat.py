@@ -78,8 +78,11 @@ def main():
                    cwd=ROOT / "blood", timeout=180, check=True)
     sessions()
     harness()
+    # This differential suite runs the native fixture itself. Give it exclusive use of the compiler.
+    subprocess.run(["node", VITEST, "--run", "test/telemetry.test.ts"], cwd=ROOT / "blood",
+                   timeout=900, check=True)
     subprocess.run(["node", "--conditions=source", "--import", "./test/roam-source.ts",
-                    "--test", "test/roam.test.ts"],
+                    "--test", "--test-concurrency=1", "test/roam.test.ts", "test/roam-commands.test.ts"],
                    cwd=ROOT / "blood", timeout=180, check=True)
     subprocess.run(["node", VITEST, "--run", "test/storage.test.ts", "test/evals.test.ts", "test/chord-link.test.ts",
                     "test/contracts.test.ts", "test/chord-store.test.ts"], cwd=ROOT / "blood", timeout=300, check=True)

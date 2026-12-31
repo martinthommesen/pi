@@ -1,0 +1,300 @@
+// Public invite page, stylesheet and redemption over the things layer's invites and the sign-in store.
+namespace pi.signin
+
+pub const INVITE_PATH: str = "/_pi-roam/invite/"
+pub const OLD_INVITE_PATH: str = "/_p4/invite/"
+priv const INVITE_PROVIDER: str = "invite"
+priv const NAME_MAX: u64 = 200
+
+/// Whether `path` is an invite address that accepts a POST body.
+pub fn invite_path(path: str) -> bool {
+    path == INVITE_PATH || path == OLD_INVITE_PATH
+}
+
+/// Whether `path` belongs to the invite page or its stylesheet.
+pub fn invite_route(path: str) -> bool {
+    path.starts_with(INVITE_PATH) || path.starts_with(OLD_INVITE_PATH)
+}
+
+/// Serve the public invite page, stylesheet and token posts. A signed-in person joins as themself; an anonymous
+/// newcomer is asked their name first, then made, put in, signed in and a one-use link spent.
+pub fn invite_http(mut host: Host, mut db: pi.store.Store, w: pi.things.World, method: str, path: str, body: [u8],
+    req: RelayRequest, user_agent: str, principal: Option<std.json.Value>, now: u64) -> Option<Vec<u8>>
+    needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let css = path == "${INVITE_PATH}link.css" || path == "${OLD_INVITE_PATH}link.css"
+    if css {
+        if method != "GET" { return Option.None }
+        let headers = Vec.new<(str, str)>()
+        headers.push(("Content-Type", "text/css; charset=utf-8"))
+        headers.push(("Cache-Control", "public, max-age=86400"))
+        return Option.Some(pi.roam.http_respond(200, "OK", headers, std.bytes.of_str(link_stylesheet())))
+    }
+    let .Some(at) = invite_page_path(path) else { return Option.None }
+    let post = invite_path(path)
+    if method == "GET" {
+        let nonce = hash_token(new_token(16)?)
+        let headers = Vec.new<(str, str)>()
+        headers.push(("Content-Type", "text/html; charset=utf-8"))
+        headers.push(("Cache-Control", "no-store"))
+        headers.push(("X-Frame-Options", "DENY"))
+        headers.push(("Content-Security-Policy", "default-src 'none'; script-src 'self' 'nonce-$nonce'; connect-src 'self'; style-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"))
+        return Option.Some(pi.roam.http_respond(200, "OK", headers, std.bytes.of_str(invite_page(at, nonce))))
+    }
+    if !post || method != "POST" { return Option.None }
+    let .Ok(value) = try std.json.Value.parse_bytes(body) else {
+        return Option.Some(pi.roam.http_respond(400, "Bad Request", [], []))
+    }
+    let .Str(link) = pi.field(value, "token") else {
+        return Option.Some(invite_refusal(db, w, Option.None, "invalid")?)
+    }
+    let posted = posted_name(value)
+    if posted is .Bad { return Option.Some(pi.roam.http_respond(400, "Bad Request", [], [])) }
+    let relayed = relay_of(host, req)
+    if signed_in_person(db, w, principal)? is .Some(person) {
+        let redeemed = w.redeem(mut db, link.clone(), person, .None)?
+        if pi.text(redeemed, "kind") == "joined" {
+            if relayed.relayed && relayed.identity is .Some(identity) && identity.kind == "joining" {
+                notify_joined(mut host, relayed, identity)
+            }
+            return Option.Some(invite_json_response(200, "OK", pi.obj([("open", .Str(open_path(redeemed)))])))
+        }
+        let reason = if pi.text(redeemed, "kind") == "refused" { pi.text(redeemed, "reason") } else { "" }
+        let reason = if reason.is_empty() { "invalid" } else { reason }
+        return Option.Some(invite_refusal(db, w, principal, reason)?)
+    }
+    if relayed.relayed {
+        let .Some(identity) = relayed.identity.clone() else {
+            return Option.Some(invite_refusal(db, w, Option.None, "invalid")?)
+        }
+        if identity.kind == "owner" || !may_sign_in(mut db, identity.clone())? {
+            return Option.Some(invite_refusal(db, w, Option.None, "invalid")?)
+        }
+        let known = flow_person_of(mut db, w, identity.provider.clone(), identity.subject.clone())?
+        if known is .Some(person) {
+            return Option.Some(join_as(mut host, mut db, w, link, person, identity, relayed, user_agent, now)?)
+        }
+        return Option.Some(newcomer(mut host, mut db, w, link, posted, .Some(identity), relayed, user_agent, now)?)
+    }
+    Option.Some(newcomer(mut host, mut db, w, link, posted, .None, relayed, user_agent, now)?)
+}
+
+priv fn invite_page_path(path: str) -> Option<str> {
+    if path == INVITE_PATH || path == OLD_INVITE_PATH { return Option.Some(path.clone()) }
+    for base in [INVITE_PATH, OLD_INVITE_PATH] {
+        if !path.starts_with(base) { continue }
+        let tail = path[base.len()..path.len()].clone()
+        if tail.is_empty() || tail == "link.css" || tail.contains("/") { return Option.None }
+        return Option.Some(base.clone())
+    }
+    Option.None
+}
+
+priv fn signed_in_person(db: pi.store.Store, w: pi.things.World, principal: Option<std.json.Value>) -> Option<str>
+    fails { pi.core.Error }
+{
+    let .Some(p) = principal else { return Option.None }
+    if !p.is_object() || pi.text(p, "kind") != "person" { return Option.None }
+    let person = pi.text(p, "person")
+    if person.is_empty() || w.person(db, person.clone())?.is_null() { return Option.None }
+    Option.Some(person)
+}
+
+priv fn invite_json_response(status: u16, reason: str, value: std.json.Value) -> Vec<u8> {
+    let headers = Vec.new<(str, str)>()
+    headers.push(("Content-Type", "application/json; charset=utf-8"))
+    headers.push(("Cache-Control", "no-store"))
+    pi.roam.http_respond(status, reason, headers, std.bytes.of_str(value.encode()))
+}
+
+priv fn invite_refusal(db: pi.store.Store, w: pi.things.World, principal: Option<std.json.Value>, reason: str)
+    -> Vec<u8> fails { pi.core.Error }
+{
+    let fields = Vec.new<(str, std.json.Value)>()
+    if !reason.is_empty() { fields.push(("refused", .Str(reason.clone()))) }
+    if signed_in_name(db, w, principal)? is .Some(name) { fields.push(("signedIn", .Str(name))) }
+    invite_json_response(403, "Forbidden", pi.obj(move fields))
+}
+
+priv fn join_as(mut host: Host, mut db: pi.store.Store, w: pi.things.World, link: str, person: str,
+    identity: RelayedIdentity, relayed: Relayed, user_agent: str, now: u64) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let joined = w.redeem(mut db, link, person, .None)?
+    if pi.text(joined, "kind") != "joined" {
+        let reason = if pi.text(joined, "kind") == "refused" { pi.text(joined, "reason") } else { "" }
+        let reason = if reason.is_empty() { "invalid" } else { reason }
+        return invite_refusal(db, w, Option.None, reason)?
+    }
+    let label = browser_label(user_agent)
+    let issued = sign_in_as(mut db, w, identity.clone(), label, now)?
+    let .Some(made) = issued else { return invite_refusal(db, w, Option.None, "invalid")? }
+    if identity.kind == "joining" { notify_joined(mut host, relayed, identity) }
+    invite_json_response(200, "OK", pi.obj([
+        ("token", pi.field(made, "token")), ("open", .Str(open_path(joined))),
+    ]))
+}
+
+priv fn newcomer(mut host: Host, mut db: pi.store.Store, w: pi.things.World, link: str, posted: PostedName,
+    identity: Option<RelayedIdentity>, relayed: Relayed, user_agent: str, now: u64) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let name: Option<str> = match posted {
+        .Named(named) => .Some(named.clone()),
+        _ => .None
+    }
+    let made = w.redeem(mut db, link.clone(), "", name)?
+    match pi.text(made, "kind") {
+        "asks" => invite_json_response(200, "OK", pi.obj([
+            ("ask", pi.obj([("note", .Str(pi.text(made, "note")))])),
+        ])),
+        "refused" => {
+            let reason = pi.text(made, "reason")
+            let reason = if reason.is_empty() { "invalid" } else { reason }
+            invite_refusal(db, w, Option.None, reason)?
+        }
+        "made" => {
+            let person = pi.text(made, "person")
+            let provider = if identity is .Some(id) { id.provider.clone() } else { INVITE_PROVIDER.clone() }
+            let subject = if identity is .Some(id) { id.subject.clone() } else { person.clone() }
+            identify(mut db, provider.clone(), subject.clone(), person.clone())?
+            let done = flow_complete(mut db, w, provider, subject, pi.text(made, "name"), "none", .None,
+                browser_label(user_agent), "browser", now)?
+            if pi.text(done, "kind") != "signed-in" { return invite_refusal(db, w, Option.None, "invalid")? }
+            let issued = pi.field(done, "issued")
+            if !pi.flag(made, "several") {
+                match try w.spend(mut db, link, person.clone()) {
+                    .Ok(true) => ()
+                    .Ok(false) => {
+                        let _ = try revoke(mut db, person.clone(), pi.text(issued, "signIn"))
+                        return invite_refusal(db, w, Option.None, "invalid")?
+                    }
+                    .Err(err) => {
+                        let _ = try revoke(mut db, person.clone(), pi.text(issued, "signIn"))
+                        fail err.clone()
+                    }
+                }
+            }
+            if identity is .Some(id) && id.kind == "joining" { notify_joined(mut host, relayed, id) }
+            invite_json_response(200, "OK", pi.obj([
+                ("token", pi.field(issued, "token")), ("open", .Str(open_path(made))),
+            ]))
+        }
+        _ => invite_refusal(db, w, Option.None, "invalid")?
+    }
+}
+
+priv enum PostedName { Missing, Named(str), Bad }
+
+priv fn posted_name(value: std.json.Value) -> PostedName {
+    if !pi.has(value, "name") { return .Missing }
+    let name = match pi.field(value, "name") {
+        .Str(text) => text,
+        _ => return .Bad
+    }
+    let trimmed = name.trim()
+    if trimmed.is_empty() || trimmed.contains("\x00") || pi.utf16_length(trimmed) > NAME_MAX { return .Bad }
+    .Named(trimmed)
+}
+
+priv fn encode_component(text: str) -> str {
+    let result = ""
+    std.enc.push_percent(mut result, text, .Component)
+    result
+}
+
+priv fn open_path(redeemed: std.json.Value) -> str {
+    let segments = Vec.new<str>()
+    for id in pi.string_list(pi.field(redeemed, "path")) { segments.push(encode_component(id)) }
+    let workspace = "/w/${std.text.join(segments, "/")}"
+    let thing = pi.text(redeemed, "thing")
+    if thing.is_empty() { workspace } else { "${workspace}/t/${encode_component(thing)}" }
+}
+
+priv fn invite_page(path: str, nonce: str) -> str {
+    let at = std.json.Value.Str(path.clone()).encode()
+    let storage = std.json.Value.Str(SIGN_IN_STORAGE.clone()).encode()
+    let refusals = pi.obj([
+        ("invalid", .Str("This link is used up or isn't a valid invite link.")),
+        ("expired", .Str("This link has expired. Ask whoever sent it for a new one.")),
+        ("gone", .Str("The place this link leads to is gone.")),
+        ("inviter", .Str("Whoever made this link can no longer invite people here. Ask someone there for a new link.")),
+        ("groupGone", .Str("The group this link adds you to is gone. Ask whoever sent it for a new link.")),
+    ]).encode()
+    let script = [
+        "const token = location.hash.slice(1) || location.pathname.slice(${at}.length);",
+        "history.replaceState(null, '', at);",
+        "const status = document.getElementById('status');",
+        "const headers = { 'content-type': 'application/json' };",
+        "const kept = localStorage.getItem(${storage});",
+        "if (kept) headers.authorization = 'Bearer ' + kept;",
+        "const still = (answer) => { if (typeof answer?.signedIn !== 'string' || answer.signedIn === '') return;",
+        "  document.getElementById('who').textContent = answer.signedIn;",
+        "  document.getElementById('address').textContent = location.host;",
+        "  document.getElementById('still').hidden = false; };",
+        "const post = (body) => fetch(${at}, { method: 'POST', headers, body: JSON.stringify(body) })",
+        "  .then((r) => r.ok || r.status === 403 ? r.json().catch(() => undefined) : undefined, () => undefined);",
+        "const host = (() => { if (parent === window) return undefined;",
+        "  try { void parent.location.href; return undefined; } catch { return parent; } })();",
+        "let shell; let sequence = 0; let shown = false;",
+        "const tell = (message) => host.postMessage({ channel: 'pi-host', message: { ...message, version: 1 } }, shell);",
+        "const ready = () => { if (!shown || shell === undefined) return;",
+        "  requestAnimationFrame(() => requestAnimationFrame(() => tell({ kind: 'ready', sequence }))); };",
+        "if (host) {",
+        "  addEventListener('message', (event) => { const data = event.data;",
+        "    if (event.source !== host || (shell !== undefined && event.origin !== shell)) return;",
+        "    if (typeof data !== 'object' || data === null || data.channel !== 'pi-host' || Object.keys(data).length !== 2) return;",
+        "    const message = data.message;",
+        "    if (message?.version !== 1 || !Number.isSafeInteger(message.sequence) || message.sequence < 1) return;",
+        "    if (message.kind === 'hello') { shell = event.origin; sequence = Math.max(sequence, message.sequence); ready(); }",
+        "    else if (message.kind === 'values' && shell !== undefined) sequence = Math.max(sequence, message.sequence); });",
+        "  host.postMessage({ channel: 'pi-host', message: { kind: 'hello', version: 1, appearance: 'system' } }, '*');",
+        "}",
+        "const show = () => { shown = true; ready(); };",
+        "const leave = (address) => { if (shell !== undefined) tell({ kind: 'bye' }); location.replace(address); };",
+        "const form = document.getElementById('join');",
+        "const name = document.getElementById('name');",
+        "const done = (answer) => { if (answer?.token) localStorage.setItem(${storage}, answer.token);",
+        "  if (answer?.open) { leave(answer.open); return; }",
+        "  if (answer?.ask) { status.hidden = true; form.hidden = false; name.value = answer.ask.note; name.focus();",
+        "    form.querySelector('button').disabled = false; show(); return; }",
+        "  const refusals = ${refusals};",
+        "  form.hidden = true; status.hidden = false;",
+        "  status.textContent = refusals[answer?.refused] ?? \"Something went wrong. Reload the page to try again.\"; still(answer); show(); };",
+        "form.addEventListener('submit', (event) => { event.preventDefault();",
+        "  const typed = name.value.trim(); if (typed === '') return;",
+        "  form.querySelector('button').disabled = true; post({ token, name: typed }).then(done); });",
+        "post({ token }).then(done);",
+    ]
+    let body = ""
+    body = "${body}<script nonce=\"$nonce\">\n"
+    for line in script { body = "${body}$line\n" }
+    body = "${body}</script>"
+    let lines: Vec<str> = [
+        "<!doctype html>",
+        "<html lang=\"en\">",
+        "<meta charset=\"utf-8\">",
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content\">",
+        "<title>Pi Roam</title>",
+        "<link rel=\"stylesheet\" href=\"${path}fonts/elanor/niphra-sans.css\">",
+        "<link rel=\"stylesheet\" href=\"${path}tokens.css\">",
+        "<link rel=\"stylesheet\" href=\"link.css\">",
+        "<main>",
+        "<p id=status>Signing in…</p>",
+        "<div id=still hidden>",
+        "<p>You're already signed in as <strong id=who></strong>.</p>",
+        "<p>Next time, open Pi at <a id=address href=\"/\"></a>: this browser stays signed in.</p>",
+        "<a id=open href=\"/\">Continue to Pi</a>",
+        "</div>",
+        "<form id=join hidden>",
+        "<label for=name>Your name</label>",
+        "<input id=name name=name required maxlength=200 autocomplete=name>",
+        "<p class=hint>The name the others here see.</p>",
+        "<button type=submit>Join</button>",
+        "</form>",
+        "</main>",
+        body,
+        "</html>",
+    ]
+    std.text.join(lines, "\n")
+}

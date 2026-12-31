@@ -62,7 +62,7 @@ priv fn launch(mut h: Harness, task: std.json.Value, model: pi.ai.Model, context
             options.payload = pi.field(edited, "payload")
             if !options.payload.is_object() { fail error("beforeProviderRequest must return a JSON object payload") }
         }
-        let access = h.host.credentials.resolve(model)?
+        let access = h.host.access_for(model.clone())?
         pi.ai.stream(model, access, context, options, false)?
     } catch { pi.core.Error { message, code } => {
         let assistant = pi.ai.Assistant.new(model, now, options.thinking)

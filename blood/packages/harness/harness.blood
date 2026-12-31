@@ -7,6 +7,33 @@ pub struct Host {
     registry: Registry,
     settings: std.json.Value = .Null,
     tools: pi.tools.Settings,
+    provider: Option<pi.providers.ProviderRuntime> = .None,
+}
+
+/// The provider runtime's access for `model`, or none when it does not configure the model's provider.
+pub fn Host.provider_access(mut h: Host, model: pi.ai.Model) -> Result<Option<pi.ai.Access>, pi.core.Error>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Env }
+{
+    let saved = std.mem.replace<Option<pi.providers.ProviderRuntime>>(mut h.provider, .None)
+    match move saved {
+        .Some(runtime) => {
+            let outcome = pi.providers.resolve_model_access(mut runtime, model.clone())
+            h.provider = .Some(move runtime)
+            outcome
+        }
+        .None => .Ok(.None)
+    }
+}
+
+/// The access for `model`: from the provider runtime when it configures the model's provider, else credentials.
+pub fn Host.access_for(mut h: Host, model: pi.ai.Model) -> pi.ai.Access
+    needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net } fails { pi.core.Error }
+{
+    match h.provider_access(model.clone()) {
+        .Ok(.Some(access)) => access,
+        .Ok(.None) => h.credentials.resolve(model)?,
+        .Err(why) => fail why
+    }
 }
 
 pub linear struct Harness {
@@ -24,6 +51,7 @@ pub linear struct Harness {
     priv requests: Vec<Request> = [],
     priv runners: Vec<Runner> = [],
     priv models: pi.ai.ModelQueue = pi.ai.ModelQueue.new(),
+    priv prepared: Map<u64, pi.ai.Access> = Map.new<u64, pi.ai.Access>(),
     priv scripts: Vec<Script> = [],
     priv remote: Vec<Ticket> = [],
     priv hosted: Vec<Call> = [],
@@ -60,6 +88,16 @@ priv fn initialize(mut session: pi.durable.Session, agent: std.json.Value)
     if session.db.store.read_only { return }
     session.ensure_root(agent)?
     session.recover(pi.now())?
+}
+
+/// Replace the MCP servers of this session, closing old connections and opening the new configuration.
+pub fn Harness.reconfigure(mut h: Harness, move servers: pi.mcp.Config)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock }
+{
+    h.hub.reconfigure(move servers)
+    h.servers = pi.mcp.Snapshot {}
+    h.revision = 0
+    h.checked = pi.storage.CURRENT
 }
 
 /// Release transports and children. A host shutdown leaves unfinished checkpoints recoverable.

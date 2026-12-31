@@ -26,6 +26,8 @@ import { FileMention } from "../../apps/roam/plugins/files/file-mention.ts";
 import { Terminals } from "../../apps/roam/plugins/terminals/own.ts";
 import { Vcs } from "../../apps/roam/plugins/vcs/contract.ts";
 import { Onboarding } from "../../apps/roam/plugins/onboarding/contract.ts";
+import { FileVaultKind, VaultRecovery } from "../../apps/roam/plugins/secrets/contract.ts";
+import { VaultSettings, VaultSettingsKind } from "../../apps/roam/plugins/secrets/vault-settings.ts";
 import { CodemodeKind } from "../../apps/roam/plugins/harness/codemode-kind.ts";
 import { ShownThings } from "../../apps/roam/plugins/harness/contract.ts";
 import { type FrameId, WidgetFrame, type WidgetId, WidgetKind } from "../../apps/roam/plugins/html-widgets/contract.ts";
@@ -2427,7 +2429,17 @@ it("redeems device links over HTTP, publishes counts and ends only the chosen br
 			const people = await client.get(PeopleSignIns, {}, context, { follow: "all" });
 			assert.deepEqual(mine.list.value.rows.map(({ provider, label, kind }) => ({ provider, label, kind })),
 				[{ provider: "owner", label: "Local", kind: "device" }]);
-			await assert.rejects(people.endSignIns({ person: people.people.value.rows[0]!.person }, context), { code: "invalid" });
+			await assert.rejects(
+				people.endSignIns({ person: people.people.value.rows[0]!.person }, context),
+				(error: unknown) => {
+					const e = error as { code?: string; details?: unknown };
+					assert.equal(e.code, "invalid");
+					assert.deepEqual(e.details, {
+						message: { namespace: "pi.sign-in", key: "ownerNotSignedOut", params: [] },
+					});
+					return true;
+				},
+			);
 			const first = await mine.linkDevice({ origin }, context);
 			const second = await mine.linkDevice({ origin }, context);
 			assert.ok(second.url.startsWith(`${path}#`) && second.expiresAt > Date.now());
@@ -2495,8 +2507,79 @@ it("redeems device links over HTTP, publishes counts and ends only the chosen br
 			assert.equal((await fetch(signOut, { method: "POST", headers: fresh })).status, 204);
 			assert.equal((await fetch(signOut, { method: "POST", headers: fresh })).status, 401);
 			await eventually(() => people.people.value.rows[0]?.count === 1 && mine.list.value.rows.length === 1, () => people.people.value);
+			// The trusted local owner keeps its access after its own local sign-in is revoked.
+			const localRow = mine.list.value.rows.find((row) => row.provider === "owner");
+			assert.ok(localRow);
+			assert.equal(await mine.revoke({ signIn: localRow.signIn }, context), true);
+			await eventually(() => people.people.value.rows.length === 0, () => people.people.value);
+			const afterLocal = await mine.linkDevice({ origin }, context);
+			assert.ok(afterLocal.url.startsWith(path));
 			mine.release();
 			people.release();
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("redeems browser invite links over HTTP, asks a newcomer's name and signs them in once", { timeout: 35000 }, async () => {
+	const dir = mkdtempSync(join(tmpdir(), "roam-invite-http-"));
+	try {
+		await runHttp(dir, async (client, port) => {
+			const origin = `http://127.0.0.1:${port}`;
+			const home = withTicks(await client.get(Workspace, { workspace: PI_WORKSPACE }, context), "make");
+			assert.ok(home);
+			const place = await home.makeWorkspace(
+				{ kind: Project.name, name: "Family", input: { folder: dir } },
+				context,
+			);
+			const placeHome = withTicks(await client.get(Workspace, place, context), "share");
+			assert.ok(placeHome);
+			const issued = await placeHome.invite({ role: "editor", note: "for Leo" }, context);
+			const link = issued.url.split("#")[1]!;
+			const page = await fetch(`${origin}/_pi-roam/invite/`);
+			assert.equal(page.status, 200);
+			const html = await page.text();
+			assert.match(html, /<form id=join hidden>/);
+			assert.match(html, /location\.hash/);
+			const tokenPage = await fetch(`${origin}/_pi-roam/invite/${link}`);
+			assert.equal(tokenPage.status, 200);
+			assert.match(await tokenPage.text(), /location\.pathname\.slice/);
+			const css = await fetch(`${origin}/_p4/invite/link.css`);
+			assert.equal(css.status, 200);
+			assert.match(await css.text(), /form \{/);
+			const post = (body: object, headers: Record<string, string> = {}) =>
+				fetch(`${origin}/_pi-roam/invite/`, {
+					method: "POST",
+					headers: { "content-type": "application/json", ...headers },
+					body: JSON.stringify(body),
+				});
+			const asked = await post({ token: link });
+			assert.equal(asked.status, 200);
+			assert.deepEqual(await asked.json(), { ask: { note: "for Leo" } });
+			assert.equal((await post({ token: link, name: "   " })).status, 400);
+			const joined = await post({ token: link, name: "  Leonardo " });
+			assert.equal(joined.status, 200);
+			assert.equal(joined.headers.get("set-cookie"), null);
+			const answer = (await joined.json()) as { token: string; open: string };
+			assert.match(answer.open, new RegExp(`^/w/[^/]+/${place.workspace}$`));
+			const probe = `${origin}/_pi-roam/signed-in`;
+			const signedIn = await fetch(probe, { headers: { authorization: `Bearer ${answer.token}` } });
+			assert.equal(signedIn.status, 200);
+			assert.equal(await signedIn.json(), null);
+			const reused = await post({ token: link }, { authorization: `Bearer ${answer.token}` });
+			assert.equal(reused.status, 403);
+			assert.deepEqual(await reused.json(), { refused: "invalid", signedIn: "Leonardo" });
+			const second = await placeHome.invite({ role: "viewer" }, context);
+			const secondLink = second.url.split("#")[1]!;
+			const again = await post({ token: secondLink }, { authorization: `Bearer ${answer.token}` });
+			assert.equal(again.status, 200);
+			assert.match(((await again.json()) as { open: string }).open, new RegExp(`^/w/[^/]+/${place.workspace}$`));
+			const oldPage = await fetch(`${origin}/_p4/invite/${link}`);
+			assert.equal(oldPage.status, 200);
+			assert.match(await oldPage.text(), /fetch\("\/_p4\/invite\/"/);
+			placeHome.release();
+			home.release();
 		});
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -2810,6 +2893,71 @@ it("records the owner's onboarding progress and reuses the track's live session 
 			]);
 			assert.equal(await onboarding.open({ track: "coding" }, context), session);
 			onboarding.release();
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("serves the original Vault settings and recovery clients, rotates the file vault and persists the selection", { timeout: 35000 }, async () => {
+	const dir = mkdtempSync(join(tmpdir(), "roam-vault-"));
+	try {
+		let primary = "";
+		let recoveryKey = "";
+		await run(dir, async (client) => {
+			const things = await client.get(ThingsList, { workspace: PI_WORKSPACE, from: "here", kind: NO_KIND }, context, {
+				follow: "all",
+			});
+			const fixed = things.list.value.rows.filter((row) => row.kind === VaultSettingsKind.name);
+			assert.deepEqual(
+				fixed.map((row) => [row.kind, row.name, row.fixed]),
+				[[VaultSettingsKind.name, "Vault", true]],
+			);
+			assert.equal(readdirSync(dir).filter((name) => name.startsWith(".blood.secrets-key-")).length, 1);
+			const settings = await client.get(VaultSettings, {}, context, { follow: "all" });
+			const recovery = await client.get(VaultRecovery, {}, context);
+			const status = settings.status.value;
+			assert.ok(status);
+			assert.equal(status.at.kind, "idle");
+			assert.equal(status.primaryKind, FileVaultKind.name);
+			assert.deepEqual(settings.backends.value, [{ kind: FileVaultKind.name, label: "File vault", selectable: true }]);
+			assert.deepEqual(await settings.inventory({}, context), []);
+			const oldKey = await recovery.recoveryKey({}, context);
+			assert.match(oldKey, /^([0-9A-HJKMNP-TV-Z]{4}-){12}[0-9A-HJKMNP-TV-Z]{4}$/);
+			const request = { at: status.at, action: { kind: "start", destination: FileVaultKind.name } } as const;
+			const changed = await settings.change(request, context);
+			assert.equal(changed?.destination, FileVaultKind.name);
+			assert.equal(changed?.rotated, true);
+			assert.ok(changed?.recoveryKey);
+			assert.notEqual(changed.recoveryKey, oldKey);
+			assert.equal(changed.recoveryKey, await recovery.recoveryKey({}, context));
+			let after = settings.status.value;
+			for (let i = 0; i < 100 && !(after?.at.kind === "idle" && after.at.primary !== status.at.primary); i++) {
+				await delay(20);
+				after = settings.status.value;
+			}
+			assert.ok(after?.at.kind === "idle");
+			assert.notEqual(after.at.primary, status.at.primary);
+			assert.equal(after.primaryKind, FileVaultKind.name);
+			primary = after.at.primary;
+			recoveryKey = changed.recoveryKey;
+			await assert.rejects(settings.change(request, context), { code: "pi.secrets.vault-changed" });
+			assert.equal(readdirSync(dir).filter((name) => name.startsWith(".blood.secrets-key-")).length, 2);
+			settings.release();
+			recovery.release();
+			things.release();
+		});
+		await run(dir, async (client) => {
+			const settings = await client.get(VaultSettings, {}, context, { follow: "all" });
+			const recovery = await client.get(VaultRecovery, {}, context);
+			const status = settings.status.value;
+			assert.equal(status?.at.kind, "idle");
+			assert.equal(status?.at.primary, primary);
+			assert.equal(status?.primaryKind, FileVaultKind.name);
+			assert.equal(await recovery.recoveryKey({}, context), recoveryKey);
+			assert.deepEqual(await settings.inventory({}, context), []);
+			settings.release();
+			recovery.release();
 		});
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

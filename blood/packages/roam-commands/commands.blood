@@ -1,0 +1,760 @@
+// The data directory's owner-only command channels (`server.sock`, `supervisor.sock`): one JSON request and answer
+// per connection, on a private Unix socket or a Windows named pipe with a key proof.
+namespace pi.roamcommands
+
+pub const SERVER_SOCKET: str = "server.sock"
+pub const SUPERVISOR_SOCKET: str = "supervisor.sock"
+pub const ASK_MS: u64 = 5000
+priv const GUARD_MS: u64 = 10000
+priv const MAX_REQUEST_BYTES: u64 = 1048576
+
+/// What a client got from a command channel.
+pub enum Reply {
+    Answered { value: std.json.Value },
+    None,
+    Silent,
+    Unproven,
+    Failed { error: str },
+}
+
+/// A held command channel; `poll` serves clients while the server's or supervisor's own loop runs.
+pub linear struct Host {
+    priv listener: i32 = -1,
+    priv path: str = "",
+    priv status: std.json.Value = .Null,
+    priv dev: u64 = 0,
+    priv inode: u64 = 0,
+    priv win_listener: u64 = 0,
+    priv win_event: u64 = 0,
+    priv win_pending: bool = false,
+    priv win_ready: bool = false,
+    priv win_ov: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv win_name: str = "",
+    priv key: str = "",
+    priv connections: Vec<Conn> = Vec.new<Conn>(),
+    priv stopping: bool = false,
+}
+
+priv struct Conn {
+    raw: i32 = -1,
+    handle: u64 = 0,
+    event: u64 = 0,
+    nonce: str = "",
+    stage: u8 = 0,
+    op_kind: u8 = 0,
+    op_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    op_ov: std.bytes.Bytes = std.bytes.Bytes.new(),
+    input: std.bytes.Bytes = std.bytes.Bytes.new(),
+    output: std.bytes.Bytes = std.bytes.Bytes.new(),
+    sent: u64 = 0,
+    deadline: u64 = 0,
+    request: str = "",
+    has_request: bool = false,
+    answered: bool = false,
+    reply_sent: bool = false,
+    stop: bool = false,
+    closed: bool = false,
+}
+
+priv fn unavailable(message: str) -> pi.core.Error { pi.core.Error { code: "unavailable", message: message.clone() } }
+
+/// Check the data directory before the server opens any databases in it.
+pub fn open_dir(path: str) -> str
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, pi.env.KeptSys } fails { pi.core.Error }
+{
+    pi.env.ensure_parent(path) catch { e => fail unavailable("Cannot create $path: ${e.kind.message()}") }
+    if (try std.sys.Fs.create_dir_mode(path, 0o700)) is .Err(e) && e.kind != .Exists {
+        fail unavailable("Cannot create $path: ${e.kind.message()}")
+    }
+    let .Ok(dir) = try std.sys.Fs.resolve(path) else { fail unavailable("Cannot resolve $path") }
+    check_dir(dir)?
+    if !(std.os.target() is .Windows) {
+        make_private(dir)?
+        check_socket_paths(dir)?
+    }
+    dir
+}
+
+priv fn check_dir(dir: str) needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { pi.core.Error } {
+    let parent = pi.env.parent(dir)
+    let home = std.sys.Fs.resolve(pi.env.home()) ?? pi.env.home()
+    if parent == "." || parent == dir || dir == home || pi.env.name(dir).is_empty() {
+        fail unavailable("the directory $dir must be a directory of Pi Roam's own")
+    }
+    let .Ok(st) = try std.sys.Fs.lstat(dir) else { fail unavailable("Cannot read $dir") }
+    if st.kind != .Dir { fail unavailable("$dir is not a directory") }
+    if std.os.target() is .Windows { return }
+    let euid = std.os.current_euid() ?? fail unavailable("Cannot determine the current user")
+    let .Ok(raw) = try std.os.lstat(dir) else { fail unavailable("Cannot read $dir") }
+    if std.sys.stat_uid(raw) != euid { fail unavailable("$dir belongs to another user") }
+    let .Ok(above) = try std.os.lstat(parent) else { fail unavailable("Cannot read $parent") }
+    let uid = std.sys.stat_uid(above)
+    let mode = std.sys.stat_mode(above)
+    if (uid != 0 && uid != euid) || (mode & 0o1002) == 0o002 {
+        fail unavailable("the directory $dir is in $parent, which other users may change; choose another")
+    }
+}
+
+priv fn make_private(dir: str) needs { std.os.Libc } fails { pi.core.Error } {
+    let .Ok(fd) = try std.os.DirFd.open_dir_nofollow(dir) else { fail unavailable("Cannot open $dir as a private directory") }
+    defer std.os.DirFd.close_quiet(move fd)
+    if (try std.os.fchmod(fd.borrow_dir().raw_fd(), 0o700u32)).is_err() {
+        fail unavailable("Cannot make $dir private")
+    }
+}
+
+priv fn hash16(text: str) -> str {
+    let full = std.enc.hex_str(std.crypto.sha256(text))
+    full[0..16].clone()
+}
+
+priv fn max_socket_path() -> u64 {
+    if std.os.target() is .Linux { 108 } else { 103 }
+}
+
+priv fn octal(mode: u64) -> str {
+    let n = mode & 0o777
+    if n == 0 { return "0" }
+    let out = ""
+    let started = false
+    for shift in [9u64, 6u64, 3u64, 0u64] {
+        let digit = (n >> shift) & 7
+        if digit != 0 || started {
+            started = true
+            out.push("${digit}")
+        }
+    }
+    out
+}
+
+priv fn link_folder() -> Option<str> needs { std.sys.Env, std.os.Libc, pi.env.KeptSys } {
+    if std.os.target() is .Windows { return .None }
+    let base = if std.os.target() is .MacOs { pi.env.kept_user_temp() ?? "" } else { pi.env.variable("XDG_RUNTIME_DIR") }
+    if !base.starts_with("/") { return .None }
+    Option.Some(pi.env.join(base, "pi"))
+}
+
+priv fn check_private(dir: str) needs { std.sys.Fs, std.os.Libc } fails { pi.core.Error } {
+    let real = match try std.sys.Fs.resolve(dir) {
+        .Ok(value) => value
+        .Err(e) => fail unavailable("Cannot inspect $dir: ${e.kind.message()}")
+    }
+    let .Ok(raw) = try std.os.lstat(real) else { fail unavailable("Cannot inspect $dir") }
+    let euid = std.os.current_euid() ?? fail unavailable("Cannot determine the current user")
+    let mode = std.sys.stat_mode(raw)
+    if std.sys.stat_uid(raw) == euid && (mode & 0o077) == 0 { return }
+    fail unavailable("pi-roam: $dir is not private to this user (mode ${octal((mode & 0o777).to_u64())}); it can hold no short link")
+}
+
+priv fn short_link(dir: str) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.os.Libc, pi.env.KeptSys } fails { pi.core.Error }
+{
+    let folder = match link_folder() {
+        .Some(value) => value
+        .None => fail unavailable("pi-roam: no folder for a short link to $dir: XDG_RUNTIME_DIR is not set")
+    }
+    check_private(pi.env.parent(folder))?
+    if (try std.sys.Fs.create_dir_mode(folder, 0o700)) is .Err(e) && e.kind != .Exists {
+        fail unavailable("Cannot create $folder: ${e.kind.message()}")
+    }
+    let .Ok(raw) = try std.os.lstat(folder) else { fail unavailable("Cannot read $folder") }
+    if (std.sys.stat_mode(raw) & 0o170000) != 0o040000 || std.os.current_euid() != .Some(std.sys.stat_uid(raw)) {
+        fail unavailable("pi-roam: $folder is not a directory of this user's; remove it")
+    }
+    make_private(folder)?
+    let link = pi.env.join(folder, hash16(dir))
+    let current = match try std.sys.Fs.read_link(link) {
+        .Ok(target) => target
+        .Err(_) => ""
+    }
+    if current == dir { return link }
+    let .Ok(suffix_bytes) = try std.sys.Random.bytes(9) else { fail unavailable("Cannot generate a link name") }
+    let suffix = std.enc.base64_str(suffix_bytes.view_of(), .UrlNoPad)
+    let temp = pi.env.join(folder, ".$suffix")
+    match try std.sys.Fs.symlink(dir, temp) {
+        .Ok(_) => ()
+        .Err(e) => fail unavailable("Cannot link $link: ${e.kind.message()}")
+    }
+    match try std.sys.Fs.rename(temp, link) {
+        .Ok(_) => ()
+        .Err(e) => {
+            unlink(temp)
+            fail unavailable("Cannot place the short link $link: ${e.kind.message()}")
+        }
+    }
+    link
+}
+
+priv fn check_socket_paths(data_dir: str) -> ()
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, pi.env.KeptSys } fails { pi.core.Error }
+{
+    if std.os.target() is .Windows { return }
+    let path = pi.env.join(data_dir, SUPERVISOR_SOCKET)
+    if path.len <= max_socket_path() { return }
+    let folder = link_folder()
+    let linked: Option<str> = match folder {
+        .Some(f) => Option.Some(pi.env.join(pi.env.join(f, hash16(data_dir)), SUPERVISOR_SOCKET))
+        .None => Option.None
+    }
+    match linked {
+        .Some(addr) => if addr.len <= max_socket_path() { return },
+        .None => ()
+    }
+    let why = match linked {
+        .Some(addr) => "and so is its short link $addr"
+        .None => "and XDG_RUNTIME_DIR names no folder for a short link to it"
+    }
+    fail unavailable("the socket path $path is ${path.len} bytes, longer than the ${max_socket_path()} this system allows, $why; use a data directory with a shorter path")
+}
+
+priv fn socket_address(path: str) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.os.Libc, pi.env.KeptSys } fails { pi.core.Error }
+{
+    if path.len <= max_socket_path() { return path.clone() }
+    let link = short_link(pi.env.parent(path))?
+    let addr = pi.env.join(link, pi.env.name(path))
+    if addr.len > max_socket_path() {
+        fail unavailable("the socket path $path is ${path.len} bytes, longer than the ${max_socket_path()} this system allows, and so is its short link $addr; use a data directory with a shorter path")
+    }
+    addr
+}
+
+priv fn unlink(path: str) needs { std.sys.Fs } {
+    // A failed cleanup leaves a stale socket; the next start verifies it before replacement.
+    match try std.sys.Fs.remove(path) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+}
+
+priv fn try_lock_dir(raw: i32) -> i32 needs { std.os.Libc } {
+    match try std.os.Libc.flock(raw, std.os.LOCK_EX | std.os.LOCK_NB) {
+        .Ok(_) => 0
+        .Err(e) => e.code
+    }
+}
+
+priv fn lock_dir(dir: str, path: str) -> std.os.DirFd
+    needs { std.sys.Clock, std.os.Libc } fails { pi.core.Error }
+{
+    let .Ok(fd) = try std.os.DirFd.open_dir_nofollow(dir) else { fail unavailable("Cannot open $dir as a private directory") }
+    let raw = fd.borrow_dir().raw_fd()
+    let deadline = std.sys.Clock.now() + GUARD_MS * 1000000
+    loop {
+        let code = try_lock_dir(raw)
+        if code == 0 { return fd }
+        if code != std.os.EAGAIN && code != std.os.EACCES {
+            std.os.DirFd.close_quiet(move fd)
+            fail unavailable("Cannot lock the command channel in $dir (error $code)")
+        }
+        if std.sys.Clock.now() >= deadline {
+            std.os.DirFd.close_quiet(move fd)
+            fail unavailable("the take guard of $path stayed held for 10 s: another process holds it (on Linux and Android any local user can)")
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+/// Take the server's command channel, refusing a live holder and replacing only a stale socket.
+pub fn Host.open(data_dir: str, port: u16, move public_hosts: Vec<str>, started_at: u64, listen_host: str = "127.0.0.1", failed_starts: std.json.Value = .Null) -> Host
+    needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock, std.os.Libc, pi.env.KeptSys }
+    fails { pi.core.Error }
+{
+    let dir = open_dir(data_dir)?
+    let status = status_of(port, public_hosts, started_at, listen_host, failed_starts)
+    open_channel(dir, SERVER_SOCKET, move status)?
+}
+
+/// Take the supervisor's command channel.
+pub fn Host.supervisor(data_dir: str) -> Host
+    needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock, std.os.Libc, pi.env.KeptSys }
+    fails { pi.core.Error }
+{
+    let dir = open_dir(data_dir)?
+    open_channel(dir, SUPERVISOR_SOCKET, .Null)?
+}
+
+priv fn open_channel(dir: str, socket_name: str, move status: std.json.Value) -> Host
+    needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock, std.os.Libc, pi.env.KeptSys }
+    fails { pi.core.Error }
+{
+    let path = pi.env.join(dir, socket_name)
+    if std.os.target() is .Windows { return win_open_host(path, move status)? }
+    posix_open_host(dir, path, move status)?
+}
+
+priv fn posix_open_host(dir: str, path: str, move status: std.json.Value) -> Host
+    needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Clock, std.os.Libc, pi.env.KeptSys }
+    fails { pi.core.Error }
+{
+    let addr = socket_address(path)?
+    let guard = lock_dir(dir, path)?
+    defer std.os.DirFd.close_quiet(move guard)
+    match try std.os.lstat(path) {
+        .Ok(st) => {
+            if (std.sys.stat_mode(st) & 0o170000) != 0o140000 { fail unavailable("$path is not a socket; it was left untouched") }
+            if can_connect(addr)? { fail unavailable("This Pi already has a command socket at $path") }
+        }
+        .Err(e) => if e.code != std.os.ENOENT { fail unavailable("Cannot inspect $path") }
+    }
+    // Place a fully listening socket at once, even when replacing a crashed holder.
+    let .Ok(suffix_bytes) = try std.sys.Random.bytes(9) else { fail unavailable("Cannot generate a socket name") }
+    let suffix = std.enc.base64_str(suffix_bytes.view_of(), .UrlNoPad)
+    let temp = pi.env.join(pi.env.parent(path), ".$suffix")
+    let addr_temp = socket_address(temp)?
+    let listener = match try std.sys.Unix.listen_with_mode(addr_temp, 64, 0o600) {
+        .Ok(fd) => fd
+        .Err(e) => {
+            unlink(temp)
+            fail unavailable("Cannot listen on the command socket $addr: ${e.kind.message()}")
+        }
+    }
+    if (try std.sys.Net.set_nonblocking(listener, true)).is_err() {
+        std.sys.Net.close_quiet(move listener)
+        unlink(temp)
+        fail unavailable("Cannot configure the command socket")
+    }
+    let .Ok(st) = try std.sys.Fs.lstat(temp) else {
+        std.sys.Net.close_quiet(move listener)
+        unlink(temp)
+        fail unavailable("Cannot inspect the command socket $temp")
+    }
+    if (try std.sys.Fs.rename(temp, path)) is .Err(e) {
+        std.sys.Net.close_quiet(move listener)
+        unlink(temp)
+        fail unavailable("Cannot place $path: ${e.kind.message()}")
+    }
+    Host { listener: std.os.into_raw(move listener), path: path.clone(), status, dev: st.dev, inode: st.inode }
+}
+
+/// Release the channel, end open client connections and remove only the socket this holder placed.
+pub fn Host.close(move h: Host) needs { std.sys.Net, std.sys.Fs, std.os.Libc, pi.env.KeptSys } {
+    if std.os.target() is .Windows { win_close_host(move h); return }
+    let Host { listener, path, dev, inode, connections, .. } = move h
+    for conn in connections {
+        if conn.raw >= 0 { std.sys.Net.close_quiet(std.os.from_raw(conn.raw)) }
+    }
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => if st.dev == dev && st.inode == inode { unlink(path) }
+        .Err(_) => ()
+    }
+    if listener >= 0 { std.sys.Net.close_quiet(std.os.from_raw(listener)) }
+}
+
+/// Whether a `stop` command asked the server or supervisor loop to end.
+pub fn Host.stopping(h: Host) -> bool { h.stopping }
+
+/// Serve ready server command clients, returning whether any progress was made.
+pub fn Host.poll(mut h: Host, mut app: pi.roam.Server, now_ms: u64) -> bool
+    needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
+{
+    let progress = host_accept(mut h, now_ms)
+    let idx = h.connections.len()
+    while idx > 0 {
+        idx -= 1
+        if host_step(mut h, idx, now_ms) { progress = true }
+        if h.connections[idx].has_request && !h.connections[idx].answered {
+            let request = h.connections[idx].request.clone()
+            let (response, stop) = handle_server(h.status, mut app, request)
+            h.connections[idx].output.clear()
+            h.connections[idx].output.push_str(response)
+            h.connections[idx].output.push_byte(10)
+            h.connections[idx].sent = 0
+            h.connections[idx].answered = true
+            h.connections[idx].stage = 2
+            h.connections[idx].stop = stop
+            if host_step(mut h, idx, now_ms) { progress = true }
+        }
+        if h.connections[idx].closed {
+            if move h.connections.try_remove(idx) is .Some(done) {
+                if done.stop && done.reply_sent { h.stopping = true }
+                host_close_conn(mut done)
+                progress = true
+            }
+        }
+    }
+    progress
+}
+
+/// Serve ready supervisor command clients with the supervisor's current status, without a server object.
+pub fn Host.poll_supervisor(mut h: Host, status: std.json.Value, now_ms: u64) -> bool
+    needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
+{
+    let progress = host_accept(mut h, now_ms)
+    let idx = h.connections.len()
+    while idx > 0 {
+        idx -= 1
+        if host_step(mut h, idx, now_ms) { progress = true }
+        if h.connections[idx].has_request && !h.connections[idx].answered {
+            let request = h.connections[idx].request.clone()
+            let (response, stop) = handle_supervisor(status, request)
+            h.connections[idx].output.clear()
+            h.connections[idx].output.push_str(response)
+            h.connections[idx].output.push_byte(10)
+            h.connections[idx].sent = 0
+            h.connections[idx].answered = true
+            h.connections[idx].stage = 2
+            h.connections[idx].stop = stop
+            if host_step(mut h, idx, now_ms) { progress = true }
+        }
+        if h.connections[idx].closed {
+            if move h.connections.try_remove(idx) is .Some(done) {
+                if done.stop && done.reply_sent { h.stopping = true }
+                host_close_conn(mut done)
+                progress = true
+            }
+        }
+    }
+    progress
+}
+
+priv fn host_accept(mut h: Host, now_ms: u64) -> bool
+    needs { std.sys.Net, std.sys.Unix, std.os.Libc, pi.env.KeptSys }
+{
+    if std.os.target() is .Windows { return win_accept(mut h, now_ms) }
+    posix_accept(mut h, now_ms)
+}
+
+priv fn host_step(mut h: Host, idx: u64, now_ms: u64) -> bool
+    needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
+{
+    if std.os.target() is .Windows { return win_step_conn(mut h, idx, now_ms) }
+    posix_step_conn(mut h, idx, now_ms)
+}
+
+priv fn host_close_conn(mut c: Conn) needs { std.sys.Net, std.os.Libc, pi.env.KeptSys } {
+    if std.os.target() is .Windows { win_conn_close(mut c); return }
+    if c.raw >= 0 {
+        std.sys.Net.close_quiet(std.os.from_raw(c.raw))
+        c.raw = -1
+    }
+    c.closed = true
+}
+
+priv fn posix_accept(mut h: Host, now_ms: u64) -> bool
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc }
+{
+    let progress = false
+    for _ in 0..16 {
+        if h.connections.len() >= 128 { break }
+        let raw = match accept_raw(h) {
+            .Some(value) => value
+            .None => break
+        }
+        let fd = std.os.from_raw(raw)
+        let peer = try std.sys.Unix.peer(fd)
+        if !(peer is .Ok(p) && std.os.current_euid() == .Some(p.uid())) || (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        let _ = std.os.into_raw(move fd)
+        h.connections.push(Conn { raw, deadline: conn_deadline(now_ms) })
+        progress = true
+    }
+    progress
+}
+
+priv fn conn_deadline(now_ms: u64) -> u64 {
+    if now_ms > std.u64.MAX - ASK_MS { std.u64.MAX } else { now_ms + ASK_MS }
+}
+
+priv fn posix_step_conn(mut h: Host, idx: u64, now_ms: u64) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc }
+{
+    if h.connections[idx].closed { return false }
+    if h.connections[idx].deadline <= now_ms {
+        h.connections[idx].closed = true
+        return true
+    }
+    if !h.connections[idx].has_request && !h.connections[idx].answered {
+        let from = h.connections[idx].input.len()
+        let n = recv_raw(h.connections[idx].raw, mut h.connections[idx].input)
+        if n < 0 || h.connections[idx].input.len() > MAX_REQUEST_BYTES {
+            h.connections[idx].closed = true
+            return true
+        }
+        if n == 0 { return false }
+        if find_newline(h.connections[idx].input.view_of(), from) is .Some(at) {
+            let text = std.text.from_utf8_slice(h.connections[idx].input.view_range(0, at)) ?? ""
+            h.connections[idx].request = text
+            h.connections[idx].has_request = true
+            h.connections[idx].input.clear()
+        }
+        return true
+    }
+    if h.connections[idx].answered && h.connections[idx].sent < h.connections[idx].output.len() {
+        let n = send_raw(h.connections[idx].raw, h.connections[idx].output, h.connections[idx].sent)
+        if n < 0 {
+            h.connections[idx].closed = true
+            return true
+        }
+        h.connections[idx].sent += n.to_u64()
+        if h.connections[idx].sent >= h.connections[idx].output.len() {
+            h.connections[idx].reply_sent = true
+            h.connections[idx].closed = true
+            return true
+        }
+        return n > 0
+    }
+    false
+}
+
+priv fn handle_server(status: std.json.Value, mut app: pi.roam.Server, line: str) -> (str, bool)
+    needs { std.sys.Clock, std.sys.Random }
+{
+    let parsed = try std.json.Value.parse(line)
+    let request = match move parsed {
+        .Ok(value) => value
+        .Err(_) => return (invalid(), false)
+    }
+    if !request.is_object() { return (invalid(), false) }
+    let kind = pi.text(request, "kind")
+    if kind == "status" { return (status.encode(), false) }
+    if kind != "command" { return (invalid(), false) }
+    let .Some(name) = pi.field(request, "name").as_str() else { return (invalid(), false) }
+    match name {
+        "owner-link" => {
+            let port = pi.count(status, "port")
+            match try app.owner_link("http://127.0.0.1:$port", pi.now()) {
+                .Ok(link) => (answer(.Str(move link)), false)
+                .Err(e) => (failed(move e.message), false)
+            }
+        }
+        "stop" => (answer(.Str("stopping")), true),
+        _ => (pi.obj([("kind", .Str("unknown")), ("name", .Str(name.clone()))]).encode(), false)
+    }
+}
+
+priv fn handle_supervisor(status: std.json.Value, line: str) -> (str, bool) {
+    let parsed = try std.json.Value.parse(line)
+    let request = match move parsed {
+        .Ok(value) => value
+        .Err(_) => return (invalid(), false)
+    }
+    if !request.is_object() { return (invalid(), false) }
+    let kind = pi.text(request, "kind")
+    if kind == "status" { return (status.encode(), false) }
+    if kind == "stop" { return ("{\"kind\":\"stopping\"}", true) }
+    (invalid(), false)
+}
+
+priv fn answer(move value: std.json.Value) -> str {
+    pi.obj([("kind", .Str("answer")), ("value", value)]).encode()
+}
+
+priv fn failed(move message: str) -> str {
+    pi.obj([("kind", .Str("failed")), ("error", .Str(message))]).encode()
+}
+
+priv fn invalid() -> str { "{\"kind\":\"invalid\"}" }
+
+priv fn status_of(port: u16, public_hosts: Vec<str>, started_at: u64, listen_host: str, failed_starts: std.json.Value) -> std.json.Value
+    needs { std.sys.Process }
+{
+    let failed = if failed_starts.is_null() { pi.array(Vec.new<std.json.Value>()) } else { failed_starts.clone() }
+    pi.obj([
+        ("kind", .Str("running")),
+        ("pid", pi.number(std.sys.Process.pid().to_u64())),
+        ("workers", pi.array(Vec.new<std.json.Value>())),
+        ("port", pi.number(port.to_u64())),
+        ("host", .Str(listen_host.clone())),
+        ("publicHosts", pi.strings(public_hosts)),
+        ("version", .Str(pi.core.VERSION.clone())),
+        ("build", .Null),
+        ("startedAt", pi.number(started_at)),
+        ("applying", .Null),
+        ("failedStarts", failed),
+        ("failing", pi.array(Vec.new<std.json.Value>())),
+    ])
+}
+
+priv fn find_newline(bytes: [u8], from: u64 = 0) -> Option<u64> {
+    for i in from..bytes.len {
+        if bytes[i] == 10 { return Option.Some(i) }
+    }
+    Option.None
+}
+
+priv fn accept_raw(h: Host) -> Option<i32> needs { std.sys.Unix } {
+    let borrowed = std.os.from_raw(h.listener)
+    defer { let _ = std.os.into_raw(move borrowed); }
+    match try std.sys.Unix.accept(borrowed) {
+        .Ok(fd) => Option.Some(std.os.into_raw(move fd))
+        .Err(_) => Option.None
+    }
+}
+
+priv fn recv_raw(raw: i32, mut buffer: std.bytes.Bytes) -> i64 needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd); }
+    match try std.sys.Net.recv_upto(fd, mut buffer, 65536) {
+        .Ok(0) => -1i64
+        .Ok(n) => n.to_i64()
+        .Err(e) => if e.kind == .WouldBlock || e.kind == .TimedOut { 0i64 } else { -1i64 }
+    }
+}
+
+priv fn send_raw(raw: i32, bytes: std.bytes.Bytes, from: u64) -> i64 needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd); }
+    match try std.sys.Net.send_from(fd, bytes, from) {
+        .Ok(n) => n.to_i64(),
+        .Err(e) => if e.kind == .WouldBlock || e.kind == .TimedOut { 0i64 } else { -1i64 }
+    }
+}
+
+priv fn connect_none(code: i32) -> bool {
+    code == std.os.ENOENT || code == std.os.ECONNREFUSED || code == std.os.ENOTSOCK
+}
+
+priv fn gone_kind(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .NotFound | .BrokenPipe => true
+        .Other { code } => code == std.os.ENOENT || code == std.os.ECONNREFUSED || code == std.os.ENOTSOCK ||
+            code == std.os.ECONNRESET || code == std.os.EPIPE,
+        _ => false
+    }
+}
+
+priv fn can_connect(addr: str) -> bool needs { std.os.Libc } fails { pi.core.Error } {
+    match try std.os.unix_connect_nonblocking(addr) {
+        .Ok(fd) => {
+            std.os.close_quiet(move fd)
+            true
+        }
+        .Err(e) => {
+            if connect_none(e.code) { return false }
+            fail unavailable("Cannot check $addr: ${e.name()}: ${e.message()}")
+        }
+    }
+}
+
+/// Ask the running server on `data_dir`; `None` when no holder answers, `Silent` when it misses `timeout_ms`.
+pub fn exchange(data_dir: str, request: std.json.Value, timeout_ms: u64 = ASK_MS) -> Reply
+    needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
+{
+    exchange_channel(data_dir, request, timeout_ms, false, false)
+}
+
+/// Ask the running supervisor on `data_dir`.
+pub fn exchange_supervisor(data_dir: str, request: std.json.Value, timeout_ms: u64 = ASK_MS) -> Reply
+    needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
+{
+    exchange_channel(data_dir, request, timeout_ms, true, false)
+}
+
+/// Ask a pre-rename Windows build's server or supervisor channel on `data_dir`; on POSIX the names did not change.
+pub fn exchange_old(data_dir: str, request: std.json.Value, timeout_ms: u64 = ASK_MS, supervisor: bool = false) -> Reply
+    needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
+{
+    exchange_channel(data_dir, request, timeout_ms, supervisor, true)
+}
+
+priv fn exchange_channel(data_dir: str, request: std.json.Value, timeout_ms: u64, supervisor: bool, old: bool) -> Reply
+    needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
+{
+    let dir = match try std.sys.Fs.resolve(data_dir) {
+        .Ok(value) => value
+        .Err(e) => if e.kind == .NotFound {
+            return .None
+        } else {
+            return .Failed { error: "pi-roam: Cannot resolve $data_dir: ${e.kind.message()}" }
+        }
+    }
+    if (try check_dir(dir)) is .Err(e) { return .Failed { error: "pi-roam: ${e.message}" } }
+    let socket_name = if supervisor { SUPERVISOR_SOCKET } else { SERVER_SOCKET }
+    let path = pi.env.join(dir, socket_name)
+    if std.os.target() is .Windows { return win_exchange_path(path, request, timeout_ms, old) }
+    if (try check_socket_paths(dir)) is .Err(e) { return .Failed { error: "pi-roam: ${e.message}" } }
+    let .Ok(raw) = try std.os.lstat(dir) else { return .Failed { error: "pi-roam: Cannot read $dir" } }
+    let mode = std.sys.stat_mode(raw)
+    if (mode & 0o077) != 0 {
+        return .Failed { error: "pi-roam: the data directory $dir is not private (mode ${octal((mode & 0o777).to_u64())}; Pi Roam makes it 0700 at every start)" }
+    }
+    let addr = try { socket_address(path)? } catch { e => return .Failed { error: "pi-roam: ${e.message}" } }
+    posix_exchange(addr, path, request, timeout_ms)
+}
+
+priv fn posix_exchange(addr: str, path: str, request: std.json.Value, timeout_ms: u64) -> Reply
+    needs { std.sys.Net, std.sys.Clock, std.os.Libc }
+{
+    let raw = match try std.os.unix_connect_nonblocking(addr) {
+        .Ok(fd) => std.os.into_raw(move fd)
+        .Err(e) => {
+            if connect_none(e.code) { return .None }
+            return .Failed { error: "Cannot connect to $path: ${e.name()}: ${e.message()}" }
+        }
+    }
+    let fd = std.os.from_raw(raw)
+    defer std.sys.Net.close_quiet(move fd)
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(request.encode())
+    tx.push_byte(10)
+    let deadline = deadline_after_ms(timeout_ms)
+    let sent = 0u64
+    let input = std.bytes.Bytes.new()
+    let result: Reply = .None
+    loop {
+        let progress = false
+        if sent < tx.len() {
+            match try std.sys.Net.send_from(fd, tx, sent) {
+                .Ok(n) => if n > 0 { sent += n; progress = true }
+                .Err(e) => {
+                    if e.kind == .WouldBlock || e.kind == .TimedOut {
+                        ()
+                    } else if gone_kind(e.kind) {
+                        result = .None
+                        break
+                    } else {
+                        result = .Failed { error: "Cannot send to $path: ${e.kind.message()}" }
+                        break
+                    }
+                }
+            }
+        }
+        match try std.sys.Net.recv_upto(fd, mut input, 65536) {
+            .Ok(0) => { result = .None; break }
+            .Ok(n) => {
+                if n > 0 { progress = true }
+                if input.len() > MAX_REQUEST_BYTES { result = .Failed { error: "Oversized command reply" }; break }
+                if find_newline(input.view_of()) is .Some(at) {
+                    result = parse_reply(input.view_of()[0..at], path)
+                    break
+                }
+            }
+            .Err(e) => {
+                if e.kind == .WouldBlock || e.kind == .TimedOut {
+                    ()
+                } else if gone_kind(e.kind) {
+                    result = .None
+                    break
+                } else {
+                    result = .Failed { error: "Cannot read from $path: ${e.kind.message()}" }
+                    break
+                }
+            }
+        }
+        if std.sys.Clock.now() >= deadline { result = .Silent; break }
+        if !progress { std.sys.Clock.sleep(std.time.Duration { ns: 2000000 }) }
+    }
+    move result
+}
+
+priv fn deadline_after_ms(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    let wait = if timeout_ms < 1u64 { 1u64 } else { timeout_ms }
+    let now = std.sys.Clock.now()
+    let room = (std.u64.MAX - now) / 1000000u64
+    if wait > room { return std.u64.MAX }
+    now + wait * 1000000u64
+}
+
+priv fn parse_reply(bytes: [u8], addr: str) -> Reply {
+    let text = match try std.text.from_utf8_slice(bytes) {
+        .Ok(value) => value
+        .Err(_) => return .Failed { error: "pi-roam: $addr answered no JSON" }
+    }
+    match try std.json.Value.parse(text) {
+        .Ok(value) => .Answered { value }
+        .Err(_) => .Failed { error: "pi-roam: $addr answered no JSON" }
+    }
+}

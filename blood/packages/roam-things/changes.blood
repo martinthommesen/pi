@@ -39,7 +39,7 @@ priv fn thing_change(w: World, db: pi.store.Store, p: std.json.Value, id: str, m
     match method {
         "removeThing" => {
             if pi.flag(row, "fixed") { fail invalid("A fixed thing stays in place") }
-            cut_thing(mut writes, target, pi.text(row, "kind"))
+            cut_thing(w, mut writes, target, pi.text(row, "kind"))
         }
         "renameThing" => writes.push(patch("things", one("thing", target), one("name", check_name(args)?)))
         "setView" => writes.push(patch("things", one("thing", target), one("view", pi.text(args, "view"))))
@@ -180,6 +180,18 @@ pub fn World.invoke(w: World, mut db: pi.store.Store, ctx: pi.host.Context, meth
         }
         "pi.things.archived-list" => return .Null
         "pi.sessions.agent" => result = change_agent(w, db, p, pi.text(params, "thing"), method, args, mut writes)?
+        name if name == pi.roammcp.SERVER => {
+            let id = pi.text(params, "thing")
+            let change = pi.roammcp.server_change(w.input(db, id)?, method, args)?
+            result = pi.field(change, "result")
+            writes.push(input_row(id, pi.field(change, "state")))
+        }
+        name if name == pi.roammcp.FILES => {
+            let id = pi.text(params, "thing")
+            let change = pi.roammcp.files_change(w.input(db, id)?, method, args)?
+            result = pi.field(change, "result")
+            writes.push(input_row(id, pi.field(change, "state")))
+        }
         name if name == pi.publicaddress.NAME => {
             result = pi.publicaddress.edit(mut db, w.address_id, method, args, mut writes)?
             let field = if method == "change" { "hosts" } else { "disabled" }

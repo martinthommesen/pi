@@ -8,6 +8,7 @@ Package {
         Dep { name: "pi.schema" }
         Dep { name: "pi.host" }
         Dep { name: "pi.publicaddress", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "pi.roammcp", caps: [.Clock, .Env, .Fs, .Process] }
         Dep { name: "pi.texts" }
         Dep { name: "pi.agents", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "pi.store", caps: [.Clock, .Fs, .Stdio] }

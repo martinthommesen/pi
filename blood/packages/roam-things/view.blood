@@ -14,6 +14,14 @@ pub fn World.view_of(w: World, db: pi.store.Store, ctx: pi.host.Context, query: 
             let base: std.json.Value = if origin.is_empty() { .Null } else { .Str(origin) }
             pi.obj([("base", base.clone()), ("host", base)])
         }
+        name if name == pi.roammcp.SERVER => {
+            let view = pi.roammcp.server_view(w.input(db, target)?)
+            pi.extend(view, [("name", pi.field(w.thing(db, target)?, "name"))])
+        }
+        name if name == pi.roammcp.FILES => {
+            let view = pi.roammcp.files_view(w.input(db, target)?)
+            pi.extend(view, [("name", pi.field(w.thing(db, target)?, "name"))])
+        }
         name if name == pi.publicaddress.NAME => {
             let current = w.input(db, target)?
             let hosts = pi.string_list(pi.field(current, "hosts"))

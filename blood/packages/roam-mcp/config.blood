@@ -1,0 +1,471 @@
+// Validation and worker configuration for mcp.json files and pi.mcp.server things.
+namespace pi.roammcp
+
+priv fn invalid(message: str) -> pi.core.Error { pi.core.Error { code: "invalid/args", message: message.clone() } }
+
+priv fn problem(server: Option<str>, reason: str) -> std.json.Value {
+    let fields = Vec.new<(str, std.json.Value)>()
+    match server {
+        .Some(name) => fields.push(("server", .Str(name.clone())))
+        .None => fields.push(("server", .Null))
+    }
+    fields.push(("reason", .Str(reason.clone())))
+    pi.obj(move fields)
+}
+
+priv fn result(ok: bool, reason: str, entries: std.json.Value) -> std.json.Value {
+    pi.obj([("ok", .Bool(ok)), ("reason", .Str(reason.clone())), ("entries", entries.clone())])
+}
+
+priv fn has_variable(text: str) -> bool { text.contains("$${") }
+
+priv fn carries_credentials(url: str) -> bool {
+    let start = if url.starts_with("https") { 8u64 } else if url.starts_with("http") { 7u64 } else { 0u64 }
+    if start == 0 { return false }
+    let authority = ""
+    let i = start
+    while i < url.len {
+        let c = url.byte(i)
+        if c == 47 || c == 63 || c == 35 { break }
+        authority.push(url[i..i + 1].clone())
+        i += 1
+    }
+    authority.contains("@")
+}
+
+priv fn names_alike(a: str, b: str) -> bool {
+    return normalized_name(a) == normalized_name(b)
+}
+
+priv fn normalized_name(text: str) -> str {
+    let out = ""
+    let underscore = false
+    for i in 0..text.len {
+        let c = text.byte(i)
+        if std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) {
+            out.push(text[i..i + 1].clone())
+            underscore = false
+        } else if !underscore {
+            out.push("_")
+            underscore = true
+        }
+    }
+    out
+}
+
+pub fn name_part(name: str) -> str {
+    let out = ""
+    let underscore = false
+    let kept = 0u64
+    for i in 0..name.len {
+        if kept >= 30 { break }
+        let c = name.byte(i)
+        if std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) {
+            out.push(name[i..i + 1].clone())
+            underscore = false
+            kept += 1
+        } else if !underscore && kept > 0 {
+            out.push("_")
+            underscore = true
+            kept += 1
+        }
+    }
+    while out.ends_with("_") { out = out[0..out.len - 1].clone() }
+    if out.is_empty() { "server" } else { out }
+}
+
+pub fn hashed_part(plain: str, seed: str, mut taken: Set<str>) -> str {
+    let hash = std.enc.hex_32(std.crypto.sha256(seed))
+    let length = 6u64
+    while taken.contains("${plain}_${hash[0..length]}") && length < 32 { length += 2 }
+    let part = "${plain}_${hash[0..length]}"
+    taken.insert(part.clone())
+    part
+}
+
+priv fn string_map(raw: std.json.Value, key: str) -> Option<str> {
+    if !pi.has(raw, key) { return .None }
+    let fields = pi.field(raw, key)
+    if !fields.is_object() { return .Some("${key} must map names to strings") }
+    for name in pi.keys(fields) {
+        if pi.field(fields, name).as_str().is_none() { return .Some("Expected a string for ${key}.${name}") }
+    }
+    .None
+}
+
+priv fn refused_field(raw: std.json.Value) -> str {
+    for field in ["auth", "oauth", "headers"] {
+        if pi.has(raw, field) {
+            return "a file doesn't choose where a credential goes; sign in from the mcp.json settings instead".clone()
+        }
+    }
+    for field in ["runOn", "shared"] {
+        if pi.has(raw, field) {
+            if field == "runOn" { return "\"runOn\" is refused: a server of an mcp.json file runs where the agents work" }
+            return "\"shared\" is refused: a server of an mcp.json file runs for its session alone"
+        }
+    }
+    ""
+}
+
+priv fn entries_of(text: str) -> std.json.Value {
+    let clean = text.replace("\r\n", "\n")
+    if clean.starts_with("\u{feff}") { clean = clean[3..clean.len].clone() }
+    if clean.trim().is_empty() { return result(true, "", pi.array([])) }
+    let parsed = match try std.json.Value.parse(clean) {
+        .Ok(value) => value
+        .Err(_) => return result(false, "not valid JSON", pi.array([]))
+    }
+    if !parsed.is_object() {
+        return result(false, r#"expected an object with an "mcpServers" object"#, pi.array([]))
+    }
+    let servers = pi.field(parsed, "mcpServers")
+    if pi.has(parsed, "mcpServers") && !servers.is_object() {
+        return result(false, r#"expected an object with an "mcpServers" object"#, pi.array([]))
+    }
+    let entries = Vec.new<std.json.Value>()
+    if pi.has(parsed, "mcpServers") {
+        for name in pi.keys(servers) {
+            entries.push(pi.obj([("name", .Str(name.clone())), ("value", pi.field(servers, name))]))
+        }
+    }
+    result(true, "", pi.array(move entries))
+}
+
+priv fn valid_url(url: str) -> Option<str> {
+    if url.is_empty() { return .Some("Expected one stdio command or streamable HTTP URL") }
+    if carries_credentials(url) { return .Some("the server address carries credentials: a file doesn't choose where a credential goes; sign in from the mcp.json settings instead") }
+    if has_variable(url) { return .Some("Pi expands no variables in mcp.json (in the address)") }
+    match try std.url.parse(url) {
+        .Ok(parsed) => {
+            if (parsed.scheme != "http" && parsed.scheme != "https") || parsed.host.is_empty() || !parsed.userinfo.is_empty() {
+                return .Some("Expected an HTTP or HTTPS URL without user information")
+            }
+        }
+        .Err(_) => return .Some("Expected an HTTP or HTTPS URL without user information")
+    }
+    .None
+}
+
+priv fn server_of(name: str, raw: std.json.Value) -> std.json.Value {
+    if !pi.mcp.valid_name(name) {
+        return pi.obj([("kind", .Str("invalid")), ("reason", .Str("Expected letters, digits, - or _ in the server name"))])
+    }
+    if !raw.is_object() {
+        return pi.obj([("kind", .Str("invalid")), ("reason", .Str("Expected a server configuration object"))])
+    }
+    let refused = refused_field(raw)
+    if !refused.is_empty() { return pi.obj([("kind", .Str("invalid")), ("reason", .Str(refused))]) }
+    for field in ["type", "protocol", "description", "exposure", "url", "command", "cwd"] {
+        if pi.has(raw, field) && pi.field(raw, field).as_str().is_none() {
+            return pi.obj([("kind", .Str("invalid")), ("reason", .Str("$field must be a string"))])
+        }
+    }
+    if pi.has(raw, "enabled") && pi.field(raw, "enabled").as_bool().is_none() {
+        return pi.obj([("kind", .Str("invalid")), ("reason", .Str("enabled must be a boolean"))])
+    }
+    let kind = pi.text(raw, "type")
+    if kind == "sse" {
+        return pi.obj([("kind", .Str("invalid")), ("reason", .Str("Use a streamable HTTP URL for this server"))])
+    }
+    let protocol = pi.text(raw, "protocol", "auto")
+    if protocol != pi.mcp.MODERN && protocol != "auto" {
+        return pi.obj([("kind", .Str("invalid")), ("reason", .Str("Expected protocol auto or ${pi.mcp.MODERN}"))])
+    }
+    let timeout = pi.real(raw, "timeout", 60.0)
+    if pi.has(raw, "timeout") && (pi.field(raw, "timeout").as_f64().is_none() || timeout <= 0.0 || timeout > 31536000.0) {
+        return pi.obj([("kind", .Str("invalid")), ("reason", .Str("timeout must be a positive number of seconds up to one year"))])
+    }
+    let url = pi.text(raw, "url")
+    let command = pi.text(raw, "command")
+    let transport = std.json.Value.Null
+    if !url.is_empty() && command.is_empty() && (kind.is_empty() || kind == "http" || kind == "streamable-http") {
+        match valid_url(url) {
+            .Some(reason) => return pi.obj([("kind", .Str("invalid")), ("reason", .Str(reason))])
+            .None => ()
+        }
+        if string_map(raw, "headers") is .Some(reason) {
+            return pi.obj([("kind", .Str("invalid")), ("reason", .Str(reason))])
+        }
+        transport = pi.obj([("kind", .Str("http")), ("url", .Str(url))])
+    } else if !command.is_empty() && url.is_empty() && (kind.is_empty() || kind == "stdio") {
+        if string_map(raw, "env") is .Some(reason) {
+            return pi.obj([("kind", .Str("invalid")), ("reason", .Str(reason))])
+        }
+        let args = pi.field(raw, "args")
+        if pi.has(raw, "args") {
+            if !args.is_array() || pi.items(args).len() != pi.string_list(args).len() {
+                return pi.obj([("kind", .Str("invalid")), ("reason", .Str("args must be an array of strings"))])
+            }
+        }
+        if has_variable(command) { return pi.obj([("kind", .Str("invalid")), ("reason", .Str("Pi expands no variables in mcp.json (in the command, its arguments or its folder)"))]) }
+        for word in pi.string_list(args) {
+            if has_variable(word) { return pi.obj([("kind", .Str("invalid")), ("reason", .Str("Pi expands no variables in mcp.json (in the command, its arguments or its folder)"))]) }
+        }
+        let cwd = pi.text(raw, "cwd")
+        if !cwd.is_empty() && has_variable(cwd) {
+            return pi.obj([("kind", .Str("invalid")), ("reason", .Str("Pi expands no variables in mcp.json (in the command, its arguments or its folder)"))])
+        }
+        let env = pi.obj([])
+        if pi.has(raw, "env") {
+            let fields = Vec.new<(str, std.json.Value)>()
+            let source = pi.field(raw, "env")
+            for variable in pi.keys(source) {
+                let value = pi.text(source, variable)
+                if value == "$${${variable}}" { continue }
+                if has_variable(value) {
+                    return pi.obj([("kind", .Str("invalid")), ("reason", .Str(r#"Pi expands no variables in mcp.json (in an environment value; write "NAME": "${NAME}" for one the machine sets)"#))])
+                }
+                fields.push((variable.clone(), .Str(value)))
+            }
+            env = pi.obj(move fields)
+        }
+        let fields = Vec.new<(str, std.json.Value)>()
+        fields.push(("kind", .Str("stdio")))
+        fields.push(("command", .Str(command)))
+        fields.push(("args", pi.strings(pi.string_list(args))))
+        fields.push(("env", env))
+        if !cwd.is_empty() { fields.push(("cwd", .Str(cwd))) }
+        transport = pi.obj(move fields)
+    } else {
+        return pi.obj([("kind", .Str("invalid")), ("reason", .Str("Expected one stdio command or streamable HTTP URL"))])
+    }
+    let fields = Vec.new<(str, std.json.Value)>()
+    fields.push(("name", .Str(name.clone())))
+    fields.push(("transport", transport))
+    fields.push(("description", .Str(pi.text(raw, "description").trim().clone())))
+    if pi.has(raw, "timeout") { fields.push(("timeoutMs", pi.number((timeout * 1000.0 + 0.5).to_u64()))) }
+    fields.push(("protocol", .Str(protocol)))
+    fields.push(("enabled", .Bool(pi.flag(raw, "enabled", true))))
+    pi.obj([("kind", .Str("server")), ("server", pi.obj(move fields))])
+}
+
+priv fn shares_names(name: str, servers: Vec<std.json.Value>, mut problems: Vec<std.json.Value>) -> bool {
+    for existing in servers {
+        let other = pi.text(existing, "name")
+        if names_alike(other, name) {
+            problems.push(problem(.Some(name.clone()), "its tools would be named like those of \"$other\""))
+            return true
+        }
+    }
+    false
+}
+
+pub fn parse_machine(text: str) -> std.json.Value {
+    let parsed = entries_of(text)
+    let servers = Vec.new<std.json.Value>()
+    let problems = Vec.new<std.json.Value>()
+    if !pi.flag(parsed, "ok") {
+        problems.push(problem(.None, pi.text(parsed, "reason")))
+        return pi.obj([("servers", pi.array(move servers)), ("problems", pi.array(move problems))])
+    }
+    for entry in pi.items(pi.field(parsed, "entries")) {
+        let name = pi.text(entry, "name")
+        let made = server_of(name, pi.field(entry, "value"))
+        if pi.text(made, "kind") == "server" {
+            let server = pi.field(made, "server")
+            if !shares_names(name, servers, mut problems) { servers.push(server) }
+        } else {
+            problems.push(problem(.Some(name), pi.text(made, "reason")))
+        }
+    }
+    pi.obj([("servers", pi.array(move servers)), ("problems", pi.array(move problems))])
+}
+
+priv fn is_override(raw: std.json.Value) -> bool {
+    raw.is_object() && !pi.has(raw, "command") && !pi.has(raw, "url") && !pi.has(raw, "type")
+}
+
+pub fn parse_project(text: str, machine: Vec<std.json.Value>) -> std.json.Value {
+    let parsed = entries_of(text)
+    let servers = Vec.new<std.json.Value>()
+    let enabled = Vec.new<(str, std.json.Value)>()
+    let problems = Vec.new<std.json.Value>()
+    if !pi.flag(parsed, "ok") {
+        problems.push(problem(.None, pi.text(parsed, "reason")))
+        return pi.obj([("servers", pi.array(move servers)), ("enabled", pi.obj(move enabled)), ("problems", pi.array(move problems))])
+    }
+    for entry in pi.items(pi.field(parsed, "entries")) {
+        let name = pi.text(entry, "name")
+        let raw = pi.field(entry, "value")
+        if is_override(raw) {
+            let defined = for server in machine { if pi.text(server, "name") == name { break true } } else { false }
+            if !defined {
+                problems.push(problem(.Some(name), r#"needs "command", or a server of the machine's mcp.json to turn on or off"#))
+                continue
+            }
+            let wide = for key in pi.keys(raw) { if key != "enabled" { break true } } else { false }
+            if wide {
+                problems.push(problem(.Some(name), r#"an entry without "command" sets only "enabled""#))
+                continue
+            }
+            if pi.has(raw, "enabled") && pi.field(raw, "enabled").as_bool().is_none() {
+                problems.push(problem(.Some(name), "enabled must be a boolean"))
+                continue
+            }
+            if pi.has(raw, "enabled") { enabled.push((name.clone(), .Bool(pi.flag(raw, "enabled")))) }
+            continue
+        }
+        let defined = for server in machine { if pi.text(server, "name") == name { break true } } else { false }
+        if defined {
+            problems.push(problem(.Some(name.clone()), "the machine's mcp.json defines \"$name\"; the project's can only turn it on or off (\"enabled\")"))
+            continue
+        }
+        let made = server_of(name, raw)
+        if pi.text(made, "kind") == "server" {
+            let server = pi.field(made, "server")
+            let all = Vec.new<std.json.Value>()
+            for item in machine { all.push(item.clone()) }
+            for item in servers { all.push(item.clone()) }
+            if !shares_names(name, all, mut problems) { servers.push(server) }
+        } else {
+            problems.push(problem(.Some(name), pi.text(made, "reason")))
+        }
+    }
+    pi.obj([("servers", pi.array(move servers)), ("enabled", pi.obj(move enabled)), ("problems", pi.array(move problems))])
+}
+
+pub fn location_config(machine: std.json.Value, project: std.json.Value) -> std.json.Value {
+    let servers = Vec.new<std.json.Value>()
+    let problems = Vec.new<std.json.Value>()
+    let enabled = if project.is_null() { pi.obj([]) } else { pi.field(project, "enabled") }
+    for item in pi.items(pi.field(machine, "problems")) { problems.push(item.clone()) }
+    if !project.is_null() {
+        for item in pi.items(pi.field(project, "problems")) { problems.push(item.clone()) }
+    }
+    for server in pi.items(pi.field(machine, "servers")) {
+        let name = pi.text(server, "name")
+        let on = if pi.has(enabled, name) { pi.flag(enabled, name) } else { pi.flag(server, "enabled", true) }
+        if on {
+            if pi.has(enabled, name) { servers.push(pi.extend(server.clone(), [("enabled", .Bool(true))])) }
+            else { servers.push(server.clone()) }
+        }
+    }
+    if !project.is_null() {
+        for server in pi.items(pi.field(project, "servers")) {
+            if pi.flag(server, "enabled", true) { servers.push(server.clone()) }
+        }
+    }
+    pi.obj([("servers", pi.array(move servers)), ("problems", pi.array(move problems))])
+}
+
+priv fn raw_server(server: std.json.Value, thing: bool) -> std.json.Value {
+    let transport = if thing { pi.field(server, "transport") } else { pi.field(server, "transport") }
+    let kind = pi.text(transport, "kind")
+    let fields = Vec.new<(str, std.json.Value)>()
+    if kind == "http" {
+        fields.push(("url", pi.field(transport, "url")))
+    } else {
+        fields.push(("command", pi.field(transport, "command")))
+        fields.push(("args", pi.field(transport, "args")))
+        if thing {
+            let folder = pi.text(transport, "folder")
+            if !folder.is_empty() { fields.push(("cwd", .Str(folder))) }
+        } else {
+            let env = pi.field(transport, "env")
+            if env.is_object() && !pi.keys(env).is_empty() { fields.push(("env", env)) }
+            let cwd = pi.text(transport, "cwd")
+            if !cwd.is_empty() { fields.push(("cwd", .Str(cwd))) }
+        }
+    }
+    let description = pi.text(server, "description")
+    if !description.is_empty() { fields.push(("description", .Str(description))) }
+    let timeout = pi.count(server, "timeoutMs")
+    if timeout > 0 { fields.push(("timeout", pi.decimal(timeout.to_f64() / 1000.0))) }
+    let protocol = pi.text(server, "protocol", "auto")
+    if protocol != "auto" { fields.push(("protocol", .Str(protocol))) }
+    pi.obj(move fields)
+}
+
+priv fn add_problem(mut problems: Vec<str>, text: str) {
+    if !text.is_empty() { problems.push(text.clone()) }
+}
+
+pub fn config_from_text(rows: Vec<std.json.Value>, cwd: str, machine_text: str, project_text: str) -> pi.mcp.Config {
+    let machine = parse_machine(machine_text)
+    let machine_servers = pi.items(pi.field(machine, "servers")).to_vec()
+    let project = parse_project(project_text, machine_servers)
+    let active = location_config(machine, project)
+    let cfg = pi.mcp.Config {}
+    for p in pi.items(pi.field(machine, "problems")) {
+        let name = pi.text(p, "server")
+        add_problem(mut cfg.problems, if name.is_empty() { "mcp.json: ${pi.text(p, "reason")}" } else { "mcp.json: $name: ${pi.text(p, "reason")}" })
+    }
+    for p in pi.items(pi.field(project, "problems")) {
+        let name = pi.text(p, "server")
+        add_problem(mut cfg.problems, if name.is_empty() { ".pi/mcp.json: ${pi.text(p, "reason")}" } else { ".pi/mcp.json: $name: ${pi.text(p, "reason")}" })
+    }
+    let taken = Set.new<str>()
+    let things = Vec.new<std.json.Value>()
+    for row in rows {
+        let thing = pi.text(row, "thing")
+        let alias = pi.text(row, "alias")
+        let plain = name_part(if alias.is_empty() { pi.text(row, "name") } else { alias })
+        things.push(pi.obj([("row", row.clone()), ("plain", .Str(plain.clone()))]))
+    }
+    let nearest = Map.new<str, str>()
+    for item in things {
+        let row = pi.field(item, "row")
+        nearest.insert(pi.text(item, "plain"), pi.text(row, "thing"))
+    }
+    for item in things {
+        let row = pi.field(item, "row")
+        let plain = pi.text(item, "plain")
+        let thing = pi.text(row, "thing")
+        let part = if nearest.lookup(plain) == .Some(thing.clone()) { plain.clone() } else { hashed_part(plain, thing, mut taken) }
+        taken.insert(part.clone())
+        match try pi.mcp.server(part, raw_server(row, true), cwd, "user") {
+            .Ok(server) => {
+                let s = server
+                s.name = part
+                cfg.servers.push(s)
+            }
+            .Err(e) => add_problem(mut cfg.problems, "${pi.text(row, "name")}: ${e.message}")
+        }
+    }
+    for server in pi.items(pi.field(active, "servers")) {
+        let name = pi.text(server, "name")
+        let plain = name_part(name)
+        let part = if taken.contains(plain) { hashed_part(plain, name, mut taken) } else { plain.clone() }
+        taken.insert(part.clone())
+        match try pi.mcp.server(part, raw_server(server, false), cwd, "user") {
+            .Ok(server) => {
+                let s = server
+                s.name = part
+                cfg.servers.push(s)
+            }
+            .Err(e) => add_problem(mut cfg.problems, "$name: ${e.message}")
+        }
+    }
+    cfg
+}
+
+pub fn machine_path() -> str needs { std.sys.Env } { pi.env.join(pi.env.home(), ".config/pi/mcp.json") }
+
+pub fn project_path(cwd: str) -> str { pi.env.join(cwd, ".pi/mcp.json") }
+
+pub fn read_config(rows: Vec<std.json.Value>, cwd: str, machine_enabled: bool, project_enabled: bool)
+    -> pi.mcp.Config needs { std.sys.Fs, std.sys.Env }
+{
+    let machine_text = ""
+    if machine_enabled {
+        let path = machine_path()
+        if (try std.sys.Fs.exists(path)) is .Ok(true) {
+            machine_text = match try pi.env.read_text(path, 1048576) {
+                .Ok(text) => text
+                .Err(_) => ""
+            }
+        }
+    }
+    let project_text = ""
+    if project_enabled && !cwd.is_empty() {
+        let path = project_path(cwd)
+        if (try std.sys.Fs.exists(path)) is .Ok(true) {
+            project_text = match try pi.env.read_text(path, 1048576) {
+                .Ok(text) => text
+                .Err(_) => ""
+            }
+        }
+    }
+    config_from_text(rows, cwd, machine_text, project_text)
+}
