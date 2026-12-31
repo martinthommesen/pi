@@ -9,6 +9,7 @@ pub struct Credentials {
     runtime_provider: str = "",
     // A host can resolve credentials once and transfer only the chosen provider's access to an isolated worker.
     resolved: Option<Access> = .None,
+    dir: str = "",
 }
 
 pub struct Access {
@@ -19,13 +20,20 @@ pub struct Access {
     headers: std.json.Value = .Null,
 }
 
+pub struct CredentialInfo {
+    provider_id: str,
+    kind: str,
+}
+
+pub fn auth_path(dir: str) -> str { pi.env.join(dir, "auth.json") }
+
 pub fn credentials(dir: str, runtime: str = "", provider: str = "") -> Credentials needs { std.sys.Fs } fails { pi.core.Error } {
     let models = pi.env.read_json(pi.env.join(dir, "models.json"))?
     let providers = pi.field(models, "providers")
     if !models.is_null() && !(providers is .Object { .. }) { fail settings_error("models.json must contain a providers object") }
     let stored = pi.env.read_json(pi.env.join(dir, "auth.json"))?
     if !stored.is_null() && !(stored is .Object { .. }) { fail settings_error("auth.json must contain a provider map") }
-    Credentials { providers, stored, runtime: runtime.clone(), runtime_provider: provider.clone() }
+    Credentials { providers, stored, runtime: runtime.clone(), runtime_provider: provider.clone(), dir: dir.clone() }
 }
 
 priv fn key_of(c: Credentials, name: str) -> Access needs { std.sys.Env } {
@@ -104,9 +112,16 @@ pub fn resolve_secret(value: str) -> str needs { std.sys.Process, std.sys.Env, s
     text.trim().clone()
 }
 
-pub fn Credentials.resolve(c: Credentials, m: Model) -> Access needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { pi.core.Error } {
+pub fn Credentials.resolve(c: Credentials, m: Model) -> Access needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { pi.core.Error } {
     if m.provider == c.runtime_provider && c.resolved is .Some(access) { return access.clone() }
     let a = key_of(c, m.provider)
+    if a.source == "oauth" && !c.dir.is_empty() {
+        let fresh = auth_refresh_oauth(auth_path(c.dir), m.provider, 0, false, true)?
+        if fresh.is_object() {
+            a.key = pi.text(fresh, "access")
+            a.account = pi.text(fresh, "accountId")
+        }
+    }
     if a.source == "auth.json" || a.source == "models.json" { a.key = resolve_secret(a.key)? }
     let h = pi.merge(pi.field(pi.field(c.providers, m.provider), "headers"), m.headers)
     let fields = Vec.new<(str, std.json.Value)>()
@@ -121,4 +136,288 @@ pub fn Credentials.resolve(c: Credentials, m: Model) -> Access needs { std.sys.P
         fail pi.core.Error { code: "auth", message: "No API key for ${m.provider}. Use pi auth login ${m.provider} or configure models.json." }
     }
     a
+}
+
+// --- auth.json persistence and resolution helpers ---
+
+priv fn auth_error(message: str) -> pi.core.Error {
+    pi.core.Error { code: "auth", message: message.clone() }
+}
+
+priv fn valid_credential(value: std.json.Value) -> bool {
+    if !value.is_object() { return false }
+    let kind = pi.text(value, "type")
+    if kind == "api_key" {
+        if pi.has(value, "key") && pi.field(value, "key").as_str().is_none() { return false }
+        if pi.has(value, "env") {
+            let env = pi.field(value, "env")
+            if !env.is_object() { return false }
+            for name in pi.keys(env) {
+                if pi.field(env, name).as_str().is_none() { return false }
+            }
+        }
+        return true
+    }
+    if kind == "oauth" {
+        if pi.field(value, "access").as_str().is_none() { return false }
+        if pi.field(value, "refresh").as_str().is_none() { return false }
+        let expires = pi.field(value, "expires").as_f64() ?? return false
+        return expires.is_finite()
+    }
+    false
+}
+
+priv fn validate_auth_map(value: std.json.Value) fails { pi.core.Error } {
+    if !value.is_object() { fail auth_error("Invalid auth.json: expected an object") }
+    for provider in pi.keys(value) {
+        let credential = pi.field(value, provider)
+        if !valid_credential(credential) {
+            fail auth_error("Invalid auth.json credential for provider \"$provider\"")
+        }
+    }
+}
+
+priv fn parse_auth_bytes(bytes: [u8]) -> std.json.Value fails { pi.core.Error } {
+    let text = std.text.from_utf8_lossy(bytes)
+    if text.starts_with("\u{feff}") { text = text[3..text.len].clone() }
+    let .Ok(value) = try std.json.Value.parse(text) else {
+        fail auth_error("Failed to read auth.json: Invalid JSON")
+    }
+    validate_auth_map(value)?
+    value
+}
+
+priv fn read_auth_bytes(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { pi.core.Error } {
+    match try std.sys.Fs.read_regular_bounded(path, 33554432) {
+        .Ok(bytes) => bytes
+        .Err(e) => {
+            if e.kind == .NotFound { return std.bytes.Bytes.new() }
+            fail auth_error("Failed to read auth.json: ${e.kind.message()}")
+        }
+    }
+}
+
+/// Read and validate auth.json without creating it. A missing file is an empty provider map.
+pub fn auth_read_map(path: str) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error } {
+    let bytes = read_auth_bytes(path)?
+    if bytes.is_empty() { return pi.obj([]) }
+    parse_auth_bytes(bytes.view_of())?
+}
+
+/// Read one validated credential without resolving or executing its key. Missing entries are JSON null.
+pub fn auth_read_raw(path: str, provider: str) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error } {
+    let map = auth_read_map(path)?
+    map.get(provider) ?? .Null
+}
+
+/// List stored credential metadata in file order without exposing secrets or executing commands.
+pub fn auth_list(path: str) -> Vec<CredentialInfo> needs { std.sys.Fs } fails { pi.core.Error } {
+    let map = auth_read_map(path)?
+    let result = Vec.new<CredentialInfo>()
+    for provider in pi.keys(map) {
+        result.push(CredentialInfo { provider_id: provider.clone(), kind: pi.text(pi.field(map, provider), "type") })
+    }
+    result
+}
+
+priv fn ensure_private_dir(path: str) needs { std.sys.Fs } fails { pi.core.Error } {
+    if path.is_empty() || path == "." || path == "/" { return }
+    match try std.sys.Fs.lstat(path) {
+        .Ok(info) => {
+            if info.kind != .Dir { fail auth_error("Cannot create $path: Not a directory") }
+        }
+        .Err(e) => {
+            if e.kind != .NotFound { fail auth_error("Cannot create $path: ${e.kind.message()}") }
+            let parent = pi.env.parent(path)
+            if !parent.is_empty() && parent != "." && parent != path { ensure_private_dir(parent)? }
+            match try std.sys.Fs.create_dir_mode(path, 0o700) {
+                .Ok(_) => ()
+                .Err(again) => if again.kind != .Exists { fail auth_error("Cannot create $path: ${again.kind.message()}") }
+            }
+        }
+    }
+}
+
+priv fn lock_auth(path: str, create: bool) -> Option<std.os.Fd> needs { std.sys.Fs } fails { pi.core.Error } {
+    if !create {
+        match try std.sys.Fs.lstat(path) {
+            .Ok(_) => ()
+            .Err(e) => {
+                if e.kind == .NotFound { return Option.None }
+                fail auth_error("Failed to read auth.json: ${e.kind.message()}")
+            }
+        }
+    } else {
+        ensure_private_dir(pi.env.parent(path))?
+    }
+    let fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, 0o600) {
+        .Ok(handle) => move handle
+        .Err(e) => {
+            if !create && e.kind == .NotFound { return Option.None }
+            fail auth_error("Failed to open auth.json: ${e.kind.message()}")
+        }
+    }
+    match try std.sys.Fs.lock(fd, .Exclusive) {
+        .Ok(_) => ()
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail auth_error("Failed to lock auth.json: ${e.kind.message()}")
+        }
+    }
+    Option.Some(move fd)
+}
+
+priv fn map_from_fd(fd: std.os.Fd) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error } {
+    let bytes = match try std.sys.Fs.read_regular_bounded_fd(fd, 33554432) {
+        .Ok(data) => data
+        .Err(e) => fail auth_error("Failed to read auth.json: ${e.kind.message()}")
+    }
+    if bytes.is_empty() { return pi.obj([]) }
+    parse_auth_bytes(bytes.view_of())?
+}
+
+priv fn write_map_fd(fd: std.os.Fd, value: std.json.Value) needs { std.sys.Fs } fails { pi.core.Error } {
+    let text = std.json.encode_pretty(value)
+    if (try std.sys.Fs.truncate(fd, 0)).is_err() { fail auth_error("Failed to write auth.json") }
+    if (try std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())).is_err() {
+        fail auth_error("Failed to write auth.json")
+    }
+    let _ = try std.sys.Fs.sync(fd, .Stable)
+}
+
+/// Store one credential, merging into the current file under an exclusive file lock.
+pub fn auth_put(path: str, provider: str, credential: std.json.Value) needs { std.sys.Fs } fails { pi.core.Error } {
+    let probe = pi.obj([(provider.clone(), credential.clone())])
+    validate_auth_map(probe)?
+    let .Some(fd) = lock_auth(path, true)? else { fail auth_error("Failed to open auth.json") }
+    defer std.sys.Fs.close_quiet(move fd)
+    let current = map_from_fd(fd)?
+    let next = pi.extend(current, [(provider.clone(), credential.clone())])
+    write_map_fd(fd, next)?
+}
+
+/// Remove one credential, preserving every other entry and unrelated external edits.
+pub fn auth_delete(path: str, provider: str) needs { std.sys.Fs } fails { pi.core.Error } {
+    let .Some(fd) = lock_auth(path, true)? else { fail auth_error("Failed to open auth.json") }
+    defer std.sys.Fs.close_quiet(move fd)
+    let current = map_from_fd(fd)?
+    let next = pi.without(current, [provider.clone()])
+    write_map_fd(fd, next)?
+}
+
+priv fn env_value(name: str, env: std.json.Value) -> Option<str> needs { std.sys.Env } {
+    if pi.has(env, name) {
+        if pi.field(env, name).as_str() is .Some(value) && !value.is_empty() { return Option.Some(value) }
+    }
+    match std.sys.Env.var(name) {
+        .Some(value) => if value.is_empty() { Option.None } else { Option.Some(value) }
+        .None => Option.None
+    }
+}
+
+priv fn valid_env_name(name: str) -> bool {
+    if name.is_empty() || !var_letter(name.byte(0)) { return false }
+    for i in 1..name.len {
+        let c = name.byte(i)
+        if !var_letter(c) && !std.text.is_ascii_digit(c) { return false }
+    }
+    true
+}
+
+/// Resolve a literal, environment template or !command value. Missing variables and failed commands give None.
+pub fn resolve_config_value(value: str, env: std.json.Value = .Null) -> Option<str>
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs }
+{
+    if value.starts_with("!") {
+        let spec = pi.obj([("command", .Str(value[1..value.len].clone())), ("timeoutMs", pi.number(10000))])
+        let .Ok(cmd) = try pi.env.command(spec) else { return Option.None }
+        let .Ok(r) = try std.sys.run_bytes(cmd, 65536) else { return Option.None }
+        if r.timed_out || r.truncated || pi.env.exit_code(r.status) != 0 { return Option.None }
+        let text = std.text.from_utf8_lossy(r.stdout.view_of()).trim().clone()
+        if text.is_empty() { return Option.None }
+        return Option.Some(text)
+    }
+    let out = ""
+    let i = 0u64
+    while i < value.len {
+        let c = value.byte(i)
+        if c != 36 { out.push(value[i..i + 1].clone()); i += 1; continue }
+        if i + 1 >= value.len { out.push("$"); i += 1; continue }
+        let next = value.byte(i + 1)
+        if next == 36 || next == 33 { out.push(value[i + 1..i + 2].clone()); i += 2; continue }
+        if next == 123 {
+            let close = std.text.find_byte_in(value, i + 2, value.len, 125)
+            if close >= value.len { out.push("$"); i += 1; continue }
+            let name = value[i + 2..close].clone()
+            if !valid_env_name(name) { out.push(value[i..close + 1].clone()); i = close + 1; continue }
+            let .Some(resolved) = env_value(name, env) else { return Option.None }
+            out.push(resolved)
+            i = close + 1
+            continue
+        }
+        if var_letter(next) {
+            let at = i + 1
+            let j = at
+            while j < value.len && (var_letter(value.byte(j)) || std.text.is_ascii_digit(value.byte(j))) { j += 1 }
+            let name = value[at..j].clone()
+            let .Some(resolved) = env_value(name, env) else { return Option.None }
+            out.push(resolved)
+            i = j
+            continue
+        }
+        out.push("$")
+        i += 1
+    }
+    Option.Some(out)
+}
+
+/// Resolve a stored API key credential (templates and !commands included).
+pub fn stored_api_key(credential: std.json.Value, execute_commands: bool = true) -> Option<str>
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs }
+{
+    if pi.text(credential, "type") != "api_key" { return Option.None }
+    if !pi.has(credential, "key") { return Option.None }
+    let .Some(key) = pi.field(credential, "key").as_str() else { return Option.None }
+    if key.is_empty() { return Option.None }
+    if !execute_commands && key.starts_with("!") { return Option.Some(key) }
+    let env = pi.field(credential, "env")
+    let resolved = resolve_config_value(key, env)
+    if resolved is .Some(value) && !value.is_empty() { return resolved }
+    Option.None
+}
+
+priv fn oauth_expires_soon(credential: std.json.Value, window_ms: u64) -> bool needs { std.sys.Clock } {
+    let expires = pi.field(credential, "expires").as_f64() ?? 0.0
+    pi.now().to_f64() + window_ms.to_f64() >= expires
+}
+
+/// Return a stored OAuth credential, refreshing it under the auth.json lock when it is inside the validity window.
+/// `explicit_min` makes a refreshed token that still expires inside `min_validity_ms` an error.
+pub fn auth_refresh_oauth(path: str, provider: str, min_validity_ms: u64, explicit_min: bool, allow_refresh: bool) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env } fails { pi.core.Error }
+{
+    let raw = auth_read_raw(path, provider)?
+    if raw.is_null() || pi.text(raw, "type") != "oauth" { return .Null }
+    if !allow_refresh { return raw }
+    let window = pi.max(300000u64, min_validity_ms)
+    if !oauth_expires_soon(raw, window) { return raw }
+    let .Some(fd) = lock_auth(path, false)? else { return .Null }
+    defer std.sys.Fs.close_quiet(move fd)
+    let current_map = map_from_fd(fd)?
+    let current = current_map.get(provider) ?? .Null
+    if current.is_null() || pi.text(current, "type") != "oauth" { return .Null }
+    if !oauth_expires_soon(current, window) { return current }
+    let updated = match try oauth_refresh(provider, current) {
+        .Ok(value) => value
+        .Err(e) => fail auth_error("OAuth refresh failed for $provider: ${e.message}")
+    }
+    let next = pi.extend(current_map, [(provider.clone(), updated.clone())])
+    write_map_fd(fd, next)?
+    if explicit_min {
+        let expires = pi.field(updated, "expires").as_f64() ?? 0.0
+        if pi.now().to_f64() + min_validity_ms.to_f64() >= expires {
+            fail auth_error("OAuth refresh returned a token that expires too soon for $provider")
+        }
+    }
+    updated
 }

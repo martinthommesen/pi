@@ -2,7 +2,7 @@
 namespace pi.eval
 
 priv fn compare(flags: std.json.Value) -> u8 needs {
-    std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc,
+    std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Net,
 } fails { pi.core.Error, std.sys.IoError } {
     let selection = selection(flags)?
     let defs = filter(json(required(flags, "--cases")?)?, pi.text(flags, "--testNamePattern"))?

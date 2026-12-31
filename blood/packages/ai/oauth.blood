@@ -1,0 +1,1778 @@
+// OAuth sign-in and token refresh for the built-in providers. Only the selected provider's
+// flow runs, and interactive flows share one terminal abstraction for CLI and tests.
+namespace pi.ai
+
+pub struct SelectOption {
+    id: str,
+    label: str,
+    description: str = "",
+}
+
+pub struct Interaction {
+    pub scripted: bool = false,
+    pub browser: bool = true,
+    pub auth_type: str = "oauth",
+    pub provider_id: str = "",
+    pub device_id: str = "",
+    pub cancelled: bool = false,
+    pub answers: Vec<str> = [],
+    pub lines: Vec<str> = [],
+    pub errors: Vec<str> = [],
+    pub questions: Vec<str> = [],
+    pub opened: Vec<str> = [],
+    pub skipped_methods: Vec<str> = [],
+    priv input: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+pub struct CallbackOutcome {
+    kind: str,
+    input: str,
+}
+
+pub struct DevicePoll {
+    status: str,
+    value: str = "",
+    message: str = "",
+    interval: Option<u64> = .None,
+}
+
+pub struct HttpResponse {
+    status: u64,
+    text: str,
+    body: std.json.Value,
+    headers: Vec<pi.http.Header>,
+}
+
+priv fn oauth_error(message: str) -> pi.core.Error {
+    pi.core.Error { code: "auth", message: message.clone() }
+}
+
+// --- terminal interaction ---
+pub fn interaction(scripted: bool = false, browser: bool = true) -> Interaction {
+    Interaction { scripted, browser }
+}
+
+
+pub fn Interaction.write(mut i: Interaction, line: str) needs { std.sys.Stdio } {
+    if i.scripted { i.lines.push(line.clone()); return }
+    let _ = try std.sys.Stdio.write_out("$line\n")
+}
+
+pub fn Interaction.error(mut i: Interaction, line: str) needs { std.sys.Stdio } {
+    if i.scripted { i.errors.push(line.clone()); return }
+    std.sys.Stdio.eprintln(line)
+}
+
+priv fn next_answer(mut i: Interaction, message: str) -> str fails { pi.core.Error } {
+    if i.cancelled { fail oauth_error("Login cancelled") }
+    i.questions.push(message.clone())
+    let .Some(answer) = i.answers.try_remove(0) else { fail oauth_error("Unexpected prompt: $message") }
+    answer
+}
+
+pub fn Interaction.question(mut i: Interaction, message: str) -> str
+    needs { std.sys.Stdio } fails { pi.core.Error }
+{
+    if i.scripted { return next_answer(mut i, message)? }
+    if i.cancelled { fail oauth_error("Login cancelled") }
+    i.questions.push(message.clone())
+    let _ = try std.sys.Stdio.write_out(message)
+    loop {
+        let nl = std.bytes.find_byte(i.input.view_of(), 0, i.input.len(), 10)
+        if nl < i.input.len() {
+            let raw = std.text.from_utf8_lossy(i.input.view_range(0, nl))
+            i.input.consume(nl + 1)
+            if raw.ends_with("\r") { return raw[0..raw.len - 1].clone() }
+            return raw
+        }
+        let n = match try std.sys.Stdio.read_in(mut i.input) {
+            .Ok(count) => count
+            .Err(_) => fail oauth_error("Login cancelled")
+        }
+        if n == 0 { fail oauth_error("Login cancelled") }
+    }
+}
+
+pub fn Interaction.secret(mut i: Interaction, message: str) -> str
+    needs { std.sys.Stdio } fails { pi.core.Error }
+{
+    // Scripted terminals use the shared answer queue. Live terminals read a line; the prompt
+    // still hides the value from output. Raw no-echo input remains a platform terminal concern.
+    Interaction.question(mut i, message)?
+}
+
+priv fn open_browser(url: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let program = if std.os.target() is .MacOs { "open" }
+                  else if std.os.target() is .Windows { "rundll32" }
+                  else { "xdg-open" }
+    let args = Vec.new<str>()
+    if std.os.target() is .Windows { args.push("url.dll,FileProtocolHandler") }
+    args.push(url.clone())
+    let cmd = std.sys.Command {
+        program, args, cwd: ".", stdout: .Null, stderr: .Null, timeout_ns: 1000000000,
+    }
+    let _ = try std.sys.run_bytes(cmd, 4096)
+}
+
+pub fn Interaction.open_url(mut i: Interaction, url: str)
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs }
+{
+    if trusted_http_url(url) is .None { return }
+    i.opened.push(url.clone())
+    if !i.scripted { open_browser(url) }
+}
+
+pub fn Interaction.select(mut i: Interaction, message: str, options: Vec<SelectOption>) -> str
+    needs { std.sys.Stdio } fails { pi.core.Error }
+{
+    if options.is_empty() { fail oauth_error("No sign-in methods available") }
+    if i.auth_type == "oauth" {
+        if i.browser {
+            let first = options[0].id.clone()
+            for index in 1..options.len() { i.skipped_methods.push(options[index].label.clone()) }
+            return first
+        }
+        if options.len() > 1 {
+            if options.len() == 2 {
+                i.write("$message ${options[1].label}")
+                return options[1].id.clone()
+            }
+            i.write(message)
+            for index in 1..options.len() {
+                let option = options[index]
+                let extra = if option.description.is_empty() { "" } else { " - ${option.description}" }
+                i.write("  ${index}. ${option.label}$extra")
+            }
+            let count = options.len() - 1
+            loop {
+                let answer = i.question("Select 1-$count: ")?.trim().clone()
+                let parsed: Option<u64> = try std.num.parse_u64(answer)
+                let .Some(number) = parsed else {
+                    i.write("Enter a number from 1 to $count.")
+                    continue
+                }
+                if number < 1 || number > count {
+                    i.write("Enter a number from 1 to $count.")
+                    continue
+                }
+                return options[number].id.clone()
+            }
+        }
+        return options[0].id.clone()
+    }
+    i.write(message)
+    for index in 0..options.len() {
+        let option = options[index]
+        let extra = if option.description.is_empty() { "" } else { " - ${option.description}" }
+        i.write("  ${index + 1}. ${option.label}$extra")
+    }
+    loop {
+        let answer = i.question("Select 1-${options.len()}: ")?.trim().clone()
+        let parsed: Option<u64> = try std.num.parse_u64(answer)
+        let .Some(number) = parsed else {
+            i.write("Enter a number from 1 to ${options.len()}.")
+            continue
+        }
+        if number < 1 || number > options.len() {
+            i.write("Enter a number from 1 to ${options.len()}.")
+            continue
+        }
+        return options[number - 1].id.clone()
+    }
+}
+
+pub fn Interaction.notify_auth_url(mut i: Interaction, url: str, instructions: str)
+    needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs }
+{
+    i.write("Open this URL to sign in:\n  ${display_url(url)}")
+    if !instructions.is_empty() { i.write(instructions) }
+    let target = trusted_http_url(url)
+    if target is .Some(href) && i.browser { i.open_url(href) }
+    let rerun = "\"pi auth login ${i.provider_id} --no-browser\""
+    if i.skipped_methods.len() == 1 {
+        i.write("To use \"${i.skipped_methods[0]}\" instead, run $rerun")
+    } else if i.skipped_methods.len() > 1 {
+        let labels = ""
+        for index in 0..i.skipped_methods.len() {
+            if index > 0 { labels.push(", ") }
+            labels.push("\"${i.skipped_methods[index]}\"")
+        }
+        i.write("Other sign-in methods: $labels. Run $rerun to choose one.")
+    }
+}
+
+pub fn Interaction.notify_device_code(mut i: Interaction, user_code: str, uri: str, open_browser: bool)
+    needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs }
+{
+    i.write("Open ${display_url(uri)} and enter code: $user_code")
+    let target = trusted_http_url(uri)
+    if target is .Some(href) && i.browser && open_browser { i.open_url(href) }
+    i.write("Waiting for authentication...")
+}
+
+pub fn Interaction.notify_info(mut i: Interaction, message: str, links: Vec<(str, str)>)
+    needs { std.sys.Stdio }
+{
+    i.write(message)
+    for link in links {
+        let prefix = if link.0.is_empty() { "" } else { "${link.0}: " }
+        i.write("  $prefix${display_url(link.1)}")
+    }
+}
+
+pub fn Interaction.notify_progress(mut i: Interaction, message: str) needs { std.sys.Stdio } {
+    i.write(message)
+}
+
+// --- URLs, JSON and HTTP helpers ---
+
+pub fn trusted_http_url(value: str) -> Option<str> {
+    let .Ok(url) = try std.url.parse(value.trim()) else { return Option.None }
+    if url.scheme != "http" && url.scheme != "https" { return Option.None }
+    Option.Some(url.href())
+}
+
+priv fn trusted_https_url(value: str) -> Option<str> {
+    let .Ok(url) = try std.url.parse(value.trim()) else { return Option.None }
+    if url.scheme != "https" { return Option.None }
+    Option.Some(url.href())
+}
+
+pub fn display_url(value: str) -> str {
+    if trusted_http_url(value) is .Some(href) { return href }
+    pi.visible(value)
+}
+
+pub fn form_encode(fields: Vec<(str, str)>) -> str {
+    let out = ""
+    for index in 0..fields.len() {
+        if index > 0 { out.push("&") }
+        std.url.encode_form(mut out, fields[index].0)
+        out.push("=")
+        std.url.encode_form(mut out, fields[index].1)
+    }
+    out
+}
+
+pub fn url_with_query(base: str, fields: Vec<(str, str)>) -> str {
+    let out = base.clone()
+    let first = !base.contains("?")
+    for index in 0..fields.len() {
+        out.push(if first && index == 0 { "?" } else { "&" })
+        std.url.encode_form(mut out, fields[index].0)
+        out.push("=")
+        std.url.encode_form(mut out, fields[index].1)
+    }
+    out
+}
+
+priv fn query_value(query: str, key: str) -> str {
+    for part in query.split("&") {
+        if part.is_empty() { continue }
+        let name = part.clone()
+        let value = ""
+        if (try std.text.split_once(part, "=")) is .Ok(pair) {
+            name = pair.before.clone()
+            value = pair.after.clone()
+        }
+        let decoded_name = ""
+        if (try std.enc.push_percent_decode_form(mut decoded_name, name)).is_err() { continue }
+        if decoded_name != key { continue }
+        let decoded_value = ""
+        if (try std.enc.push_percent_decode_form(mut decoded_value, value)).is_err() { return "" }
+        return decoded_value
+    }
+    ""
+}
+
+pub fn parse_redirect_input(input: str) -> (str, str) {
+    let value = input.trim()
+    if value.is_empty() { return ("", "") }
+    let .Ok(url) = try std.url.parse(value) else {
+        if value.contains("#") {
+            let .Ok(pair) = try std.text.split_once(value, "#") else { return (value.clone(), "") }
+            return (pair.before.clone(), pair.after.clone())
+        }
+        if value.contains("code=") {
+            let query = if value.contains("?") {
+                match try std.text.split_once(value, "?") { .Ok(pair) => pair.after.clone(), .Err(_) => value.clone() }
+            } else { value.clone() }
+            return (query_value(query, "code"), query_value(query, "state"))
+        }
+        return (value.clone(), "")
+    }
+    let query = url.query ?? ""
+    (query_value(query, "code"), query_value(query, "state"))
+}
+
+pub fn authorization_code_from_redirect(address: str, provider_name: str, state: Option<str>) -> str
+    fails { pi.core.Error }
+{
+    let value = address.trim()
+    let .Ok(url) = try std.url.parse(value) else {
+        fail oauth_error("Expected the full address from the browser's address bar")
+    }
+    let query = url.query ?? ""
+    if state is .Some(expected) && query_value(query, "state") != expected {
+        fail oauth_error("State mismatch")
+    }
+    let error = query_value(query, "error")
+    if !error.is_empty() {
+        let description = query_value(query, "error_description")
+        if description.is_empty() { fail oauth_error("$provider_name authorization failed: $error") }
+        fail oauth_error("$provider_name authorization failed: $description")
+    }
+    let code = query_value(query, "code")
+    if code.is_empty() { fail oauth_error("Missing authorization code") }
+    code
+}
+
+priv fn json_required_string(body: std.json.Value, field: str, message: str) -> str fails { pi.core.Error } {
+    let .Some(value) = pi.field(body, field).as_str() else { fail oauth_error(message) }
+    if value.is_empty() { fail oauth_error(message) }
+    value
+}
+
+priv fn json_positive_number(body: std.json.Value, field: str, message: str) -> f64 fails { pi.core.Error } {
+    let .Some(value) = pi.field(body, field).as_f64() else { fail oauth_error(message) }
+    if !value.is_finite() || value <= 0.0 { fail oauth_error(message) }
+    value
+}
+
+pub fn http_json(
+    method: str, url: str, headers: Vec<(str, str)>, body: str, timeout_ms: u64 = 30000,
+) -> HttpResponse needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock } fails { pi.core.Error } {
+    let req = pi.http.Request { url: url.clone(), method: method.clone(), timeout_ms }
+    for pair in headers { req.set(pair.0, pair.1) }
+    if !body.is_empty() || method == "POST" {
+        req.body = std.bytes.of_str(body)
+    }
+    let response = pi.http.fetch(req, 16777216)?
+    let text = response.text()
+    let parsed: std.json.Value = if text.trim().is_empty() { .Null } else {
+        match try std.json.Value.parse(text) { .Ok(value) => value, .Err(_) => .Null }
+    }
+    HttpResponse { status: response.head.status, text, body: parsed, headers: response.head.headers }
+}
+
+priv fn json_post(url: str, body: std.json.Value, timeout_ms: u64 = 30000) -> HttpResponse
+    needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock } fails { pi.core.Error }
+{
+    let headers = Vec.new<(str, str)>()
+    headers.push(("Content-Type", "application/json"))
+    headers.push(("Accept", "application/json"))
+    http_json("POST", url, headers.clone(), body.encode(), timeout_ms)?
+}
+
+priv fn form_post(url: str, fields: Vec<(str, str)>, extra: Vec<(str, str)> = [], timeout_ms: u64 = 30000) -> HttpResponse
+    needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock } fails { pi.core.Error }
+{
+    let headers = Vec.new<(str, str)>()
+    headers.push(("Content-Type", "application/x-www-form-urlencoded"))
+    headers.push(("Accept", "application/json"))
+    for pair in extra { headers.push((pair.0.clone(), pair.1.clone())) }
+    http_json("POST", url, headers.clone(), form_encode(fields), timeout_ms)?
+}
+
+priv fn get_json(url: str, headers: Vec<(str, str)>, timeout_ms: u64 = 30000) -> HttpResponse
+    needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock } fails { pi.core.Error }
+{
+    let all = Vec.new<(str, str)>()
+    all.push(("Accept", "application/json"))
+    for pair in headers { all.push((pair.0.clone(), pair.1.clone())) }
+    http_json("GET", url, all.clone(), "", timeout_ms)?
+}
+
+priv fn error_detail(body: std.json.Value) -> str {
+    for field in ["error_description", "detail", "message", "error"] {
+        let text = pi.text(body, field).trim().clone()
+        if !text.is_empty() { return ": $text" }
+    }
+    ""
+}
+
+pub fn random_token(bytes: u64) -> str needs { std.sys.Random } fails { pi.core.Error } {
+    let .Ok(raw) = try std.sys.Random.bytes(bytes) else { fail oauth_error("Cannot generate a random token") }
+    std.enc.base64_str(raw.view_of(), .UrlNoPad)
+}
+
+pub fn random_hex(bytes: u64) -> str needs { std.sys.Random } fails { pi.core.Error } {
+    let .Ok(raw) = try std.sys.Random.bytes(bytes) else { fail oauth_error("Cannot generate a random token") }
+    std.enc.hex_str(raw.view_of())
+}
+
+pub struct Pkce {
+    verifier: str,
+    challenge: str,
+}
+
+pub fn generate_pkce() -> Pkce needs { std.sys.Random } fails { pi.core.Error } {
+    let verifier = random_token(32)?
+    let digest = std.crypto.sha256(std.bytes.of_str(verifier).view_of())
+    let challenge = std.enc.base64_str(digest[0..32], .UrlNoPad)
+    Pkce { verifier, challenge }
+}
+
+// --- OAuth callback server ---
+
+priv struct CallbackServer {
+    listener: std.os.Fd,
+    port: u16,
+    path: str,
+    redirect_uri: str,
+    state: Option<str>,
+    provider_name: str,
+}
+
+pub fn callback_port_free(port: u16) -> bool needs { std.sys.Net } {
+    match try std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 4 }) {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn start_callback(provider_name: str, host: str, port: u16, path: str, redirect_host: str, state: Option<str>) -> CallbackServer
+    needs { std.sys.Net } fails { pi.core.Error }
+{
+    let .Ok(listener) = try std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 8 }) else {
+        fail oauth_error("$provider_name sign-in could not listen on port $port")
+    }
+    let bound = match try std.sys.Net.local_port(listener) {
+        .Ok(value) => value
+        .Err(_) => port
+    }
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let host_text = if redirect_host.contains(":") { "[$redirect_host]" } else { redirect_host }
+    let redirect_uri = "http://$host_text:$bound$path"
+    CallbackServer {
+        listener: move listener, port: bound, path: path.clone(), redirect_uri,
+        state: state.clone(), provider_name: provider_name.clone(),
+    }
+}
+
+priv fn callback_close(move server: CallbackServer) needs { std.sys.Net } {
+    let CallbackServer { listener, .. } = move server
+    std.sys.Net.close_quiet(move listener)
+}
+
+priv fn oauth_page(success: bool, message: str, details: str) -> str {
+    let title = if success { "Authentication successful" } else { "Authentication failed" }
+    let escaped_message = html_escape(message)
+    let extra = if details.is_empty() { "" } else { "<div class=\"details\">${html_escape(details)}</div>" }
+    "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\" /><title>$title</title></head><body><main><svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 800 800\" width=\"72\" height=\"72\"><path fill=\"#F09082\" d=\"M165.29 165.29H517.36V400H400V282.65H165.29Z\"/><path fill=\"#4D9ABF\" d=\"M165.29 282.65H282.65V400H400V517.36H282.65V634.72H165.29Z\"/><path fill=\"#F1BE58\" d=\"M517.36 400H634.72V634.72H517.36Z\"/></svg><h1>$title</h1><p>$escaped_message</p>$extra</main></body></html>"
+}
+
+priv fn html_escape(value: str) -> str {
+    value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+priv fn send_page(fd: std.os.Fd, status: u16, reason: str, html: str) needs { std.sys.Net } {
+    let body = std.bytes.of_str(html)
+    let head = "HTTP/1.1 $status $reason\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    let out = std.bytes.Bytes.with_capacity(head.len + body.len())
+    out.push_str(head)
+    out.push_bytes(body.view_of())
+    let _ = try std.sys.Net.send(fd, out.view_of())
+}
+
+priv fn read_http_request(fd: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock } {
+    let data = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 2000000000
+    while std.sys.Clock.now() < deadline {
+        match try std.sys.Net.recv_upto(fd, mut data, 65536) {
+            .Ok(0) => break
+            .Ok(_) => {
+                if std.bytes.find(data.view_of(), 0, data.len(), "\r\n\r\n") < data.len() ||
+                   std.bytes.find(data.view_of(), 0, data.len(), "\n\n") < data.len() { break }
+            }
+            .Err(e) => {
+                if e.kind == .WouldBlock || e.kind == .TimedOut {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 5000000 })
+                    continue
+                }
+                break
+            }
+        }
+    }
+    std.text.from_utf8_lossy(data.view_of())
+}
+
+priv fn try_accept_callback(mut server: CallbackServer) -> Option<CallbackOutcome>
+    needs { std.sys.Net, std.sys.Clock } fails { pi.core.Error }
+{
+    let .Ok(client) = try std.sys.Net.accept_nonblocking(server.listener) else { return Option.None }
+    defer std.sys.Net.close_quiet(move client)
+    let _ = try std.sys.Net.set_nonblocking(client, true)
+    let raw = read_http_request(client)
+    if raw.is_empty() { return Option.None }
+    let lines = raw.split("\n")
+    if lines.is_empty() { return Option.None }
+    let parts = lines[0].trim().split(" ")
+    if parts.len() < 2 { return Option.None }
+    let method = parts[0].clone()
+    let target = parts[1].clone()
+    let qmark = std.text.find_byte_in(target, 0, target.len, 63)
+    let path = if qmark < target.len { target[0..qmark].clone() } else { target.clone() }
+    let query = if qmark < target.len { target[qmark + 1..target.len].clone() } else { "" }
+    if method != "GET" || path != server.path {
+        send_page(client, 404, "Not Found", oauth_page(false, "Callback route not found.", ""))
+        return Option.None
+    }
+    if server.state is .Some(expected) && query_value(query, "state") != expected {
+        send_page(client, 400, "Bad Request", oauth_page(false, "State mismatch.", ""))
+        return Option.None
+    }
+    let error = query_value(query, "error")
+    if !error.is_empty() {
+        let description = query_value(query, "error_description")
+        if description.is_empty() { description = error.clone() }
+        send_page(client, 400, "Bad Request", oauth_page(false, "${server.provider_name} authorization failed.", description))
+        fail oauth_error("${server.provider_name} authorization failed: $description")
+    }
+    let code = query_value(query, "code")
+    if code.is_empty() {
+        send_page(client, 400, "Bad Request", oauth_page(false, "Missing authorization code.", ""))
+        return Option.None
+    }
+    send_page(client, 200, "OK", oauth_page(true, "Signed in to ${server.provider_name}. You may now close this page.", ""))
+    let .Ok(url) = try std.url.parse(server.redirect_uri) else { return Option.Some(CallbackOutcome { kind: "callback", input: target }) }
+    let host = url.host
+    let port = url.port ?? 80
+    let authority = if port == 80 { host } else { "$host:$port" }
+    Option.Some(CallbackOutcome { kind: "callback", input: "http://$authority$target" })
+}
+
+priv fn read_stdin_line(mut interaction: Interaction) -> Option<CallbackOutcome> needs { std.sys.Stdio } fails { pi.core.Error } {
+    let nl = std.bytes.find_byte(interaction.input.view_of(), 0, interaction.input.len(), 10)
+    if nl == interaction.input.len() {
+        let n = match try std.sys.Stdio.read_in(mut interaction.input) {
+            .Ok(count) => count
+            .Err(_) => 0
+        }
+        if n == 0 { return Option.None }
+        nl = std.bytes.find_byte(interaction.input.view_of(), 0, interaction.input.len(), 10)
+        if nl == interaction.input.len() { return Option.None }
+    }
+    let line = std.text.from_utf8_lossy(interaction.input.view_range(0, nl))
+    interaction.input.consume(nl + 1)
+    if line.ends_with("\r") { line = line[0..line.len - 1].clone() }
+    Option.Some(CallbackOutcome { kind: "manual", input: line })
+}
+
+priv fn wait_callback(mut server: CallbackServer, mut interaction: Interaction, prompt_message: str, placeholder: str, timeout_ms: u64)
+    -> CallbackOutcome needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Fs }
+    fails { pi.core.Error }
+{
+    let prompt = "$prompt_message${if placeholder.is_empty() { "" } else { " ($placeholder)" }}: "
+    let _ = try std.sys.Stdio.write_out(prompt)
+    let deadline = std.sys.Clock.now() + timeout_ms * 1000000
+    if !(std.os.target() is .Windows) {
+        let .Ok(poller) = try std.sys.Poll.open() else { fail oauth_error("Cannot wait for sign-in") }
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let listener_raw = server.listener.borrow().raw_fd()
+        let _ = try std.sys.Poll.register(mut poller, listener_raw, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))
+        let _ = try std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))
+        while std.sys.Clock.now() < deadline {
+            if interaction.cancelled { fail oauth_error("Login cancelled") }
+            let events = Vec.new<std.sys.PollEvent>()
+            match try std.sys.Poll.wait(mut poller, mut events, .Some(50000000)) {
+                .Ok(_) => ()
+                .Err(_) => continue
+            }
+            let listener_ready = false
+            let stdin_ready = false
+            for event in events {
+                if event.token.raw == 1 { listener_ready = true }
+                if event.token.raw == 2 { stdin_ready = true }
+            }
+            if stdin_ready {
+                if (read_stdin_line(mut interaction)?) is .Some(result) { return result }
+            }
+            if listener_ready {
+                if (try_accept_callback(mut server)?) is .Some(result) { return result }
+            }
+        }
+        fail oauth_error("${server.provider_name} sign-in timed out")
+    }
+    while std.sys.Clock.now() < deadline {
+        if interaction.cancelled { fail oauth_error("Login cancelled") }
+        std.sys.Clock.sleep(std.time.Duration { ns: 20000000 })
+        if (try_accept_callback(mut server)?) is .Some(result) { return result }
+    }
+    fail oauth_error("${server.provider_name} sign-in timed out")
+}
+
+priv fn wait_callback_or_manual(
+    move server: Option<CallbackServer>, mut interaction: Interaction, prompt_message: str, placeholder: str, timeout_ms: u64,
+) -> CallbackOutcome
+    needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Fs }
+    fails { pi.core.Error }
+{
+    match move server {
+        .Some(listener) => {
+            defer callback_close(move listener)
+            wait_callback(mut listener, mut interaction, prompt_message, placeholder, timeout_ms)?
+        }
+        .None => {
+            let answer = interaction.question("$prompt_message${if placeholder.is_empty() { "" } else { " ($placeholder)" }}: ")?
+            CallbackOutcome { kind: "manual", input: answer }
+        }
+    }
+}
+
+// --- device code polling ---
+
+priv fn device_wait(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: (ms * 1000000).to_i64() })
+}
+
+priv fn device_interval(interval_seconds: Option<u64>, fallback_seconds: u64) -> u64 {
+    let seconds = fallback_seconds
+    if interval_seconds is .Some(value) { if value > 0 { seconds = value } }
+    pi.max(1000u64, seconds * 1000)
+}
+
+priv fn slow_down_interval(current_ms: u64, server_seconds: Option<u64>) -> u64 {
+    if server_seconds is .Some(value) {
+        if value > 0 { return pi.max(1000u64, value * 1000) }
+    }
+    pi.max(1000u64, current_ms + 5000)
+}
+
+// --- Anthropic ---
+
+priv const ANTHROPIC_CLIENT_ID: str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+priv const ANTHROPIC_SCOPES: str = "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload"
+
+priv fn anthropic_exchange(code: str, state: str, verifier: str, redirect_uri: str, token_url: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock } fails { pi.core.Error }
+{
+    let response = json_post(token_url, pi.obj([
+        ("grant_type", .Str("authorization_code")), ("client_id", .Str(ANTHROPIC_CLIENT_ID)),
+        ("code", .Str(code.clone())), ("state", .Str(state.clone())), ("redirect_uri", .Str(redirect_uri.clone())),
+        ("code_verifier", .Str(verifier.clone())),
+    ]))?
+    if response.status < 200 || response.status >= 300 {
+        fail oauth_error("Token exchange request failed. url=$token_url; status=${response.status}; body=${response.text}")
+    }
+    if !response.body.is_object() { fail oauth_error("Token exchange returned invalid JSON. url=$token_url; body=${response.text}") }
+    let access = json_required_string(response.body, "access_token", "Anthropic token exchange response missing fields")?
+    let refresh = json_required_string(response.body, "refresh_token", "Anthropic token exchange response missing fields")?
+    let expires_in = json_positive_number(response.body, "expires_in", "Anthropic token exchange response missing fields")?
+    pi.obj([
+        ("type", .Str("oauth")), ("access", .Str(access)), ("refresh", .Str(refresh)),
+        ("expires", pi.number((pi.now().to_f64() + expires_in * 1000.0 - 300000.0).to_u64())),
+    ])
+}
+
+priv fn anthropic_login(mut interaction: Interaction, base: str) -> std.json.Value
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.os.Libc }
+    fails { pi.core.Error }
+{
+    let token_url = if base.is_empty() { "https://platform.claude.com/v1/oauth/token" } else { "$base/v1/oauth/token" }
+    let authorize_url = if base.is_empty() { "https://claude.ai/oauth/authorize" } else { "$base/oauth/authorize" }
+    let copy_redirect = "https://platform.claude.com/oauth/code/callback"
+    let options = Vec.new<SelectOption>()
+    options.push(SelectOption { id: "browser", label: "Browser login (default)" })
+    options.push(SelectOption { id: "copy_code", label: "Copy code login (headless)" })
+    let method = interaction.select("Select Anthropic login method:", options)?
+    let pkce = generate_pkce()?
+    if method == "copy_code" {
+        let url = url_with_query(authorize_url, [
+            ("code", "true"), ("client_id", ANTHROPIC_CLIENT_ID), ("response_type", "code"),
+            ("redirect_uri", copy_redirect.clone()), ("scope", ANTHROPIC_SCOPES),
+            ("code_challenge", pkce.challenge), ("code_challenge_method", "S256"), ("state", pkce.verifier.clone()),
+        ])
+        interaction.notify_auth_url(url, "Complete login in your browser, then copy the code Anthropic shows and paste it here.")
+        let answer = interaction.question("Paste the code Anthropic shows after you sign in: (code#state): ")?
+        let (code, state) = parse_redirect_input(answer)
+        if !state.is_empty() && state != pkce.verifier { fail oauth_error("OAuth state mismatch") }
+        if code.is_empty() { fail oauth_error("Missing authorization code") }
+        interaction.notify_progress("Exchanging authorization code for tokens...")
+        return anthropic_exchange(code, if state.is_empty() { pkce.verifier.clone() } else { state }, pkce.verifier, copy_redirect, token_url)?
+    }
+    let host = pi.env.variable("PI_OAUTH_CALLBACK_HOST", "127.0.0.1")
+    let server: Option<CallbackServer> = if interaction.scripted { Option.None } else {
+        match try start_callback("Anthropic", host, 53692, "/callback", "localhost", .Some(pkce.verifier.clone())) {
+            .Ok(started) => Option.Some(started)
+            .Err(_) => match try start_callback("Anthropic", host, 0, "/callback", "localhost", .Some(pkce.verifier.clone())) {
+                .Ok(started) => Option.Some(started)
+                .Err(_) => Option.None
+            }
+        }
+    }
+    let redirect_uri = if server is .Some(started) { started.redirect_uri.clone() } else { "http://localhost:53692/callback" }
+    let url = url_with_query(authorize_url, [
+        ("code", "true"), ("client_id", ANTHROPIC_CLIENT_ID), ("response_type", "code"),
+        ("redirect_uri", redirect_uri.clone()), ("scope", ANTHROPIC_SCOPES),
+        ("code_challenge", pkce.challenge), ("code_challenge_method", "S256"), ("state", pkce.verifier.clone()),
+    ])
+    interaction.notify_auth_url(url, "Complete login in your browser. If the browser is on another machine, paste the final redirect URL here.")
+    let result = wait_callback_or_manual(move server, mut interaction, "Complete login in your browser, or paste the authorization code / redirect URL here:", redirect_uri, 300000)?
+    let (code, parsed_state) = parse_redirect_input(result.input)
+    if !parsed_state.is_empty() && parsed_state != pkce.verifier { fail oauth_error("OAuth state mismatch") }
+    if code.is_empty() { fail oauth_error("Missing authorization code") }
+    interaction.notify_progress("Exchanging authorization code for tokens...")
+    anthropic_exchange(code, if parsed_state.is_empty() { pkce.verifier.clone() } else { parsed_state }, pkce.verifier, redirect_uri, token_url)?
+}
+
+priv fn anthropic_refresh(credential: std.json.Value, base: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock } fails { pi.core.Error }
+{
+    let token_url = if base.is_empty() { "https://platform.claude.com/v1/oauth/token" } else { "$base/v1/oauth/token" }
+    let response = json_post(token_url, pi.obj([
+        ("grant_type", .Str("refresh_token")), ("client_id", .Str(ANTHROPIC_CLIENT_ID)),
+        ("refresh_token", .Str(pi.text(credential, "refresh"))),
+    ]))?
+    if response.status < 200 || response.status >= 300 {
+        fail oauth_error("Anthropic token refresh request failed. url=$token_url; status=${response.status}; body=${response.text}")
+    }
+    if !response.body.is_object() { fail oauth_error("Anthropic token refresh returned invalid JSON. url=$token_url; body=${response.text}") }
+    let access = json_required_string(response.body, "access_token", "Anthropic token refresh response missing fields")?
+    let refresh = json_required_string(response.body, "refresh_token", "Anthropic token refresh response missing fields")?
+    let expires_in = json_positive_number(response.body, "expires_in", "Anthropic token refresh response missing fields")?
+    pi.obj([
+        ("type", .Str("oauth")), ("access", .Str(access)), ("refresh", .Str(refresh)),
+        ("expires", pi.number((pi.now().to_f64() + expires_in * 1000.0 - 300000.0).to_u64())),
+    ])
+}
+
+// --- OpenRouter ---
+
+priv fn openrouter_exchange(code: str, verifier: str, base: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock } fails { pi.core.Error }
+{
+    let token_url = if base.is_empty() { "https://openrouter.ai/api/v1/auth/keys" } else { "$base/api/v1/auth/keys" }
+    let response = json_post(token_url, pi.obj([
+        ("code", .Str(code.clone())), ("code_verifier", .Str(verifier.clone())), ("code_challenge_method", .Str("S256")),
+    ]))?
+    if response.status < 200 || response.status >= 300 {
+        fail oauth_error("OpenRouter OAuth key exchange failed (HTTP ${response.status})${error_detail(response.body)}")
+    }
+    if !response.body.is_object() { fail oauth_error("OpenRouter OAuth returned invalid JSON") }
+    let key = json_required_string(response.body, "key", "OpenRouter OAuth response carries no \"key\"")?
+    pi.obj([
+        ("type", .Str("oauth")), ("access", .Str(key)), ("refresh", .Str("")),
+        ("expires", pi.number(9007199254740991u64)),
+    ])
+}
+
+priv fn openrouter_login(mut interaction: Interaction, base: str) -> std.json.Value
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.os.Libc }
+    fails { pi.core.Error }
+{
+    let authorize_url = if base.is_empty() { "https://openrouter.ai/auth" } else { "$base/auth" }
+    let pkce = generate_pkce()?
+    let host = pi.env.variable("PI_OAUTH_CALLBACK_HOST", "127.0.0.1")
+    let path = "/oauth/callback/${pi.uuid()?}"
+    let server: Option<CallbackServer> = if interaction.scripted { Option.None } else {
+        match try start_callback("OpenRouter", host, 0, path, host, .None) {
+            .Ok(started) => Option.Some(started)
+            .Err(_) => Option.None
+        }
+    }
+    let redirect_uri = if server is .Some(started) { started.redirect_uri.clone() } else { "http://127.0.0.1:0$path" }
+    let url = url_with_query(authorize_url, [
+        ("callback_url", redirect_uri.clone()), ("code_challenge", pkce.challenge), ("code_challenge_method", "S256"),
+    ])
+    interaction.notify_progress("Listening for OpenRouter OAuth callback on $redirect_uri")
+    interaction.notify_auth_url(url, "Complete sign-in in your browser. If the browser is on another machine, paste the final redirect URL here.")
+    let result = wait_callback_or_manual(move server, mut interaction, "Complete sign-in in your browser, or paste the authorization code / redirect URL here:", redirect_uri, 300000)?
+    let (code, _) = parse_redirect_input(result.input)
+    if code.is_empty() { fail oauth_error("Missing authorization code") }
+    interaction.notify_progress("Exchanging authorization code for an API key...")
+    openrouter_exchange(code, pkce.verifier, base)?
+}
+
+// --- OpenAI Codex ---
+
+priv const CODEX_CLIENT_ID: str = "app_EMoamEEZ73f0CkXaXp7hrann"
+priv const CODEX_SCOPE: str = "openid profile email offline_access"
+priv const CODEX_JWT_CLAIM: str = "https://api.openai.com/auth"
+
+priv fn jwt_account_id(token: str) -> str {
+    let parts = token.split(".")
+    if parts.len() != 3 { return "" }
+    let payload = parts[1].clone()
+    let .Ok(bytes) = try std.enc.base64_decode_vec_with(payload, .UrlNoPad, .Lenient) else { return "" }
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    let .Ok(value) = try std.json.Value.parse(text) else { return "" }
+    let auth = pi.field(value, CODEX_JWT_CLAIM)
+    pi.text(auth, "chatgpt_account_id")
+}
+
+priv fn codex_token_credentials(token: std.json.Value, operation: str) -> std.json.Value needs { std.sys.Clock } fails { pi.core.Error } {
+    let access = pi.text(token, "access")
+    let refresh = pi.text(token, "refresh")
+    let account = jwt_account_id(access)
+    if account.is_empty() { fail oauth_error("Failed to extract accountId from token") }
+    pi.obj([
+        ("type", .Str("oauth")), ("access", .Str(access)), ("refresh", .Str(refresh)),
+        ("expires", pi.number((pi.now().to_f64() + pi.real(token, "expires_in") * 1000.0).to_u64())),
+        ("accountId", .Str(account)),
+    ])
+}
+
+priv fn codex_exchange(code: str, verifier: str, redirect_uri: str, base: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock } fails { pi.core.Error }
+{
+    let token_url = if base.is_empty() { "https://auth.openai.com/oauth/token" } else { "$base/oauth/token" }
+    let response = form_post(token_url, [
+        ("grant_type", "authorization_code"), ("client_id", CODEX_CLIENT_ID), ("code", code.clone()),
+        ("code_verifier", verifier.clone()), ("redirect_uri", redirect_uri.clone()),
+    ])?
+    if response.status < 200 || response.status >= 300 {
+        fail oauth_error("OpenAI Codex token exchange failed (${response.status}): ${response.text}")
+    }
+    if !response.body.is_object() { fail oauth_error("OpenAI Codex token exchange response missing fields: ${response.text}") }
+    let access = pi.text(response.body, "access_token")
+    let refresh = pi.text(response.body, "refresh_token")
+    let expires = pi.field(response.body, "expires_in").as_f64()
+    if access.is_empty() || refresh.is_empty() || expires is .None {
+        fail oauth_error("OpenAI Codex token exchange response missing fields: ${response.text}")
+    }
+    let token = pi.obj([
+        ("access", .Str(access)), ("refresh", .Str(refresh)),
+        ("expires_in", pi.decimal(expires ?? 0.0)),
+    ])
+    codex_token_credentials(token, "exchange")?
+}
+
+priv fn codex_login_device(mut interaction: Interaction, base: str) -> std.json.Value
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.os.Libc }
+    fails { pi.core.Error }
+{
+    let base_url = if base.is_empty() { "https://auth.openai.com" } else { base }
+    let response = json_post("$base_url/api/accounts/deviceauth/usercode", pi.obj([("client_id", .Str(CODEX_CLIENT_ID))]))?
+    if response.status == 404 {
+        fail oauth_error("OpenAI Codex device code login is not enabled for this server. Use browser login or verify the server URL.")
+    }
+    if response.status < 200 || response.status >= 300 {
+        fail oauth_error("OpenAI Codex device code request failed with status ${response.status}${if response.text.is_empty() { "" } else { ": ${response.text}" }}")
+    }
+    let device_id = json_required_string(response.body, "device_auth_id", "Invalid OpenAI Codex device code response: ${response.text}")?
+    let user_code = json_required_string(response.body, "user_code", "Invalid OpenAI Codex device code response: ${response.text}")?
+    let interval_field = pi.field(response.body, "interval")
+    let interval: Option<u64> = if interval_field.as_str() is .Some(text) {
+        try std.num.parse_u64(text.trim())
+    } else if interval_field.as_f64() is .Some(value) && value >= 0.0 {
+        Option.Some(value.to_u64())
+    } else { Option.None }
+    if interval is .None { fail oauth_error("Invalid OpenAI Codex device code response: ${response.text}") }
+    interaction.notify_device_code(user_code, "$base_url/codex/device", true)
+    let interval_ms = device_interval(interval, 5)
+    let deadline = pi.now() + 900000
+    loop {
+        if pi.now() >= deadline { fail oauth_error("Device flow timed out") }
+        if interaction.cancelled { fail oauth_error("Login cancelled") }
+        device_wait(interval_ms)
+        let poll = json_post("$base_url/api/accounts/deviceauth/token", pi.obj([
+            ("device_auth_id", .Str(device_id.clone())), ("user_code", .Str(user_code.clone())),
+        ]))?
+        if poll.status == 200 {
+            if poll.body.is_object() {
+                let code = pi.text(poll.body, "authorization_code")
+                let verifier = pi.text(poll.body, "code_verifier")
+                if code.is_empty() || verifier.is_empty() {
+                    fail oauth_error("Invalid OpenAI Codex device auth token response: ${poll.text}")
+                }
+                return codex_exchange(code, verifier, "$base_url/deviceauth/callback", base)?
+            }
+        }
+        if poll.status == 403 || poll.status == 404 { continue }
+        let error = pi.text(pi.field(poll.body, "error"), "code")
+        if error.is_empty() { error = pi.text(poll.body, "error") }
+        if error == "deviceauth_authorization_pending" { continue }
+        if error == "slow_down" { interval_ms = slow_down_interval(interval_ms, .None); continue }
+        fail oauth_error("OpenAI Codex device auth failed with status ${poll.status}${if poll.text.is_empty() { "" } else { ": ${poll.text}" }}")
+    }
+}
+
+priv fn codex_login(mut interaction: Interaction, base: str) -> std.json.Value
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.os.Libc }
+    fails { pi.core.Error }
+{
+    let base_url = if base.is_empty() { "https://auth.openai.com" } else { base }
+    let options = Vec.new<SelectOption>()
+    options.push(SelectOption { id: "browser", label: "Browser login (default)" })
+    options.push(SelectOption { id: "device_code", label: "Device code login (headless)" })
+    let method = interaction.select("Select OpenAI Codex login method:", options)?
+    if method == "device_code" { return codex_login_device(mut interaction, base)? }
+    let pkce = generate_pkce()?
+    let state = random_hex(16)?
+    let redirect_uri = "http://localhost:1455/auth/callback"
+    let host = pi.env.variable("PI_OAUTH_CALLBACK_HOST", "127.0.0.1")
+    let server: Option<CallbackServer> = if interaction.scripted { Option.None } else {
+        match try start_callback("OpenAI", host, 1455, "/auth/callback", host, .Some(state.clone())) {
+            .Ok(started) => Option.Some(started)
+            .Err(_) => Option.None
+        }
+    }
+    let url = url_with_query("$base_url/oauth/authorize", [
+        ("response_type", "code"), ("client_id", CODEX_CLIENT_ID), ("redirect_uri", redirect_uri.clone()),
+        ("scope", CODEX_SCOPE), ("code_challenge", pkce.challenge), ("code_challenge_method", "S256"),
+        ("state", state.clone()), ("id_token_add_organizations", "true"), ("codex_cli_simplified_flow", "true"),
+        ("originator", "pi"),
+    ])
+    interaction.notify_auth_url(url, "A browser window should open. Complete login to finish.")
+    let result = wait_callback_or_manual(move server, mut interaction, "Complete login in your browser, or paste the authorization code / redirect URL here:", redirect_uri, 300000)?
+    let (code, parsed_state) = parse_redirect_input(result.input)
+    if !parsed_state.is_empty() && parsed_state != state { fail oauth_error("State mismatch") }
+    if code.is_empty() { fail oauth_error("Missing authorization code") }
+    codex_exchange(code, pkce.verifier, redirect_uri, base)?
+}
+
+priv fn codex_refresh(credential: std.json.Value, base: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock } fails { pi.core.Error }
+{
+    let token_url = if base.is_empty() { "https://auth.openai.com/oauth/token" } else { "$base/oauth/token" }
+    let response = form_post(token_url, [
+        ("grant_type", "refresh_token"), ("refresh_token", pi.text(credential, "refresh")),
+        ("client_id", CODEX_CLIENT_ID),
+    ])?
+    if response.status < 200 || response.status >= 300 {
+        fail oauth_error("OpenAI Codex token refresh failed (${response.status}): ${if response.text.is_empty() { "HTTP ${response.status}" } else { response.text }}")
+    }
+    if !response.body.is_object() { fail oauth_error("OpenAI Codex token refresh response missing fields: ${response.text}") }
+    let access = pi.text(response.body, "access_token")
+    let refresh = pi.text(response.body, "refresh_token")
+    let expires = pi.field(response.body, "expires_in").as_f64()
+    if access.is_empty() || refresh.is_empty() || expires is .None {
+        fail oauth_error("OpenAI Codex token refresh response missing fields: ${response.text}")
+    }
+    let token = pi.obj([("access", .Str(access)), ("refresh", .Str(refresh)), ("expires_in", pi.decimal(expires ?? 0.0))])
+    codex_token_credentials(token, "refresh")?
+}
+
+// --- OpenAI ChatGPT (Sign in with ChatGPT) ---
+
+priv const CHATGPT_DIRECT_SCOPE: str = "chatgpt.tokens.use.direct"
+priv const CHATGPT_SCOPE: str = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+priv const CHATGPT_REDIRECT_URI: str = "http://127.0.0.1:1455/auth/callback"
+priv const CHATGPT_RESOURCE: str = "https://api.openai.com/v1"
+
+priv fn chatgpt_credential(token: std.json.Value, client_id: str) -> std.json.Value needs { std.sys.Clock } fails { pi.core.Error } {
+    let access = json_required_string(token, "access_token", "OpenAI OAuth token response has invalid access_token")?
+    let refresh = json_required_string(token, "refresh_token", "OpenAI OAuth token response has invalid refresh_token")?
+    let scope = json_required_string(token, "scope", "OpenAI OAuth token response has invalid scope")?
+    let expires_in = json_positive_number(token, "expires_in", "OpenAI OAuth token response has invalid expires_in")?
+    let scopes = Vec.new<str>()
+    let found = false
+    for part in scope.split(" ") {
+        let item = part.trim()
+        if item.is_empty() { continue }
+        if item == CHATGPT_DIRECT_SCOPE { found = true }
+        scopes.push(item.clone())
+    }
+    if !found { fail oauth_error("OpenAI OAuth grant did not include $CHATGPT_DIRECT_SCOPE") }
+    pi.obj([
+        ("type", .Str("oauth")), ("access", .Str(access)), ("refresh", .Str(refresh)),
+        ("expires", pi.number((pi.now().to_f64() + expires_in * 1000.0 - 180000.0).to_u64())),
+        ("clientId", .Str(client_id.clone())), ("scopes", pi.strings(scopes)),
+    ])
+}
+
+priv fn chatgpt_token_request(base: str, fields: Vec<(str, str)>) -> HttpResponse
+    needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock } fails { pi.core.Error }
+{
+    let token_url = if base.is_empty() { "https://auth.openai.com/api/accounts/oauth/token" } else { "$base/api/accounts/oauth/token" }
+    let response = form_post(token_url, fields)?
+    if response.status < 200 || response.status >= 300 {
+        fail oauth_error("OpenAI OAuth token request failed (${response.status}): ${if response.text.is_empty() { "HTTP ${response.status}" } else { response.text }}")
+    }
+    if !response.body.is_object() { fail oauth_error("OpenAI OAuth token response must be an object") }
+    response
+}
+
+priv fn chatgpt_exchange(code: str, verifier: str, client_id: str, base: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock } fails { pi.core.Error }
+{
+    let response = chatgpt_token_request(base, [
+        ("grant_type", "authorization_code"), ("client_id", client_id.clone()), ("code", code.clone()),
+        ("code_verifier", verifier.clone()), ("redirect_uri", CHATGPT_REDIRECT_URI), ("resource", CHATGPT_RESOURCE),
+    ])?
+    let id_token = pi.text(response.body, "id_token").trim().clone()
+    if id_token.is_empty() { fail oauth_error("OpenAI OAuth token response did not contain an ID token") }
+    chatgpt_credential(response.body, client_id)?
+}
+
+priv fn chatgpt_authorization(input: str, expected_state: str, manual: bool) -> (str, str) fails { pi.core.Error } {
+    let value = input.trim()
+    let .Ok(url) = try std.url.parse(value) else {
+        if manual { fail oauth_error("Paste the full callback URL from the browser") }
+        fail oauth_error("Missing authorization code")
+    }
+    if manual {
+        let .Ok(expected) = try std.url.parse(CHATGPT_REDIRECT_URI) else { fail oauth_error("Invalid callback URL") }
+        if url.origin() != expected.origin() || url.path != expected.path {
+            fail oauth_error("The pasted callback URL must start with $CHATGPT_REDIRECT_URI")
+        }
+        let error = query_value(url.query ?? "", "error")
+        if !error.is_empty() { fail oauth_error("ChatGPT authorization failed: $error") }
+    }
+    let query = url.query ?? ""
+    let code = query_value(query, "code")
+    if code.is_empty() { fail oauth_error("Missing authorization code") }
+    let state = query_value(query, "state")
+    if state.is_empty() { fail oauth_error("Missing OAuth state") }
+    if state != expected_state { fail oauth_error("OAuth state mismatch") }
+    let client_id = query_value(query, "client_id").trim().clone()
+    if client_id.is_empty() { fail oauth_error("OpenAI OAuth registration callback did not contain an issued client ID") }
+    (code, client_id)
+}
+
+priv fn chatgpt_login(mut interaction: Interaction, base: str) -> std.json.Value
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.os.Libc }
+    fails { pi.core.Error }
+{
+    let device = std.text.ascii_lower_str(interaction.device_id)
+    let valid_uuid = device.len == 36 && device.byte(8) == 45 && device.byte(13) == 45 && device.byte(18) == 45 && device.byte(23) == 45
+    if !valid_uuid { fail oauth_error("Sign in with ChatGPT requires a device ID (UUID) for this installation") }
+    let base_url = if base.is_empty() { "https://auth.openai.com" } else { base }
+    let pkce = generate_pkce()?
+    let state = random_token(32)?
+    let nonce = random_token(32)?
+    let host = pi.env.variable("PI_OAUTH_CALLBACK_HOST", "127.0.0.1")
+    let server: Option<CallbackServer> = if interaction.scripted { Option.None } else {
+        match try start_callback("OpenAI", host, 1455, "/auth/callback", host, .Some(state.clone())) {
+            .Ok(started) => Option.Some(started)
+            .Err(_) => fail oauth_error("Port 1455 is in use, probably by an unfinished login in another pi session or by the Codex CLI. Cancel that login and try again.")
+        }
+    }
+    let url = url_with_query("$base_url/api/accounts/authorize", [
+        ("client_id", "dynamic_agent_client"), ("agent_name_hint", "Pi"),
+        ("ext_agent_host_id", "urn:uuid:$device"), ("response_type", "code"),
+        ("redirect_uri", CHATGPT_REDIRECT_URI), ("resource", CHATGPT_RESOURCE), ("scope", CHATGPT_SCOPE),
+        ("state", state.clone()), ("code_challenge", pkce.challenge), ("code_challenge_method", "S256"), ("nonce", nonce),
+    ])
+    interaction.notify_auth_url(url, "Complete sign-in in your browser. If the callback does not complete, paste the final redirect URL here.")
+    let result = wait_callback_or_manual(move server, mut interaction, "Complete login in your browser, or paste the final redirect URL here:", CHATGPT_REDIRECT_URI, 300000)?
+    let (code, client_id) = chatgpt_authorization(result.input, state, result.kind == "manual")?
+    interaction.notify_progress("Exchanging authorization code for tokens...")
+    chatgpt_exchange(code, pkce.verifier, client_id, base)?
+}
+
+priv fn chatgpt_refresh(credential: std.json.Value, base: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock } fails { pi.core.Error }
+{
+    let client_id = pi.text(credential, "clientId").trim().clone()
+    if client_id.is_empty() {
+        fail oauth_error("Stored OpenAI OAuth credential does not contain an issued client ID; reconnect ChatGPT")
+    }
+    let response = chatgpt_token_request(base, [
+        ("grant_type", "refresh_token"), ("client_id", client_id.clone()), ("refresh_token", pi.text(credential, "refresh")),
+        ("resource", CHATGPT_RESOURCE),
+    ])?
+    chatgpt_credential(response.body, client_id)?
+}
+
+// --- GitHub Copilot ---
+
+priv const COPILOT_CLIENT_ID: str = "Iv1.b507a08c87ecfe98"
+priv const COPILOT_API_VERSION: str = "2026-06-01"
+
+priv fn copilot_headers() -> Vec<(str, str)> {
+    let headers = Vec.new<(str, str)>()
+    headers.push(("User-Agent", "GitHubCopilotChat/0.35.0"))
+    headers.push(("Editor-Version", "vscode/1.107.0"))
+    headers.push(("Editor-Plugin-Version", "copilot-chat/0.35.0"))
+    headers.push(("Copilot-Integration-Id", "vscode-chat"))
+    headers
+}
+
+priv fn normalize_github_domain(input: str) -> Option<str> {
+    let trimmed = input.trim()
+    if trimmed.is_empty() { return Option.Some("") }
+    let text = if trimmed.contains("://") { trimmed.clone() } else { "https://$trimmed" }
+    let .Ok(url) = try std.url.parse(text) else { return Option.None }
+    if url.host.is_empty() { return Option.None }
+    Option.Some(url.host)
+}
+
+priv fn copilot_urls(domain: str, base: str) -> (str, str, str, str) {
+    if !base.is_empty() {
+        return ("$base/login/device/code", "$base/login/oauth/access_token", "$base/copilot_internal/v2/token", "$base/models")
+    }
+    ("https://$domain/login/device/code", "https://$domain/login/oauth/access_token",
+     "https://api.$domain/copilot_internal/v2/token", "https://api.$domain/models")
+}
+
+priv fn copilot_base_url(token: str, enterprise: str, base: str) -> str {
+    if !base.is_empty() { return base.clone() }
+    if !token.is_empty() {
+        if (try std.text.split_once(token, "proxy-ep=")) is .Ok(pair) {
+            let end = std.text.find_byte_in(pair.after, 0, pair.after.len, 59)
+            let proxy = if end < pair.after.len { pair.after[0..end].clone() } else { pair.after.clone() }
+            if !proxy.is_empty() {
+                let host = if proxy.starts_with("proxy.") { "api.${proxy[6..proxy.len]}" } else { proxy }
+                return "https://$host"
+            }
+        }
+    }
+    if !enterprise.is_empty() { return "https://copilot-api.$enterprise" }
+    "https://api.individual.githubcopilot.com"
+}
+
+priv fn copilot_refresh_access(refresh_token: str, enterprise: str, base: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock } fails { pi.core.Error }
+{
+    let (_, _, token_url, _) = copilot_urls(if enterprise.is_empty() { "github.com" } else { enterprise }, base)
+    let headers = copilot_headers()
+    headers.push(("Authorization", "Bearer $refresh_token"))
+    let response = get_json(token_url, headers)?
+    if response.status < 200 || response.status >= 300 {
+        fail oauth_error("${response.status} ${response.text}")
+    }
+    if !response.body.is_object() { fail oauth_error("Invalid Copilot token response") }
+    let token = pi.text(response.body, "token")
+    let expires = pi.field(response.body, "expires_at").as_f64()
+    if token.is_empty() || expires is .None { fail oauth_error("Invalid Copilot token response fields") }
+    let fields = Vec.new<(str, std.json.Value)>()
+    fields.push(("type", .Str("oauth")))
+    fields.push(("refresh", .Str(refresh_token.clone())))
+    fields.push(("access", .Str(token)))
+    fields.push(("expires", pi.number(if (expires ?? 0.0) * 1000.0 - 300000.0 > 0.0 { ((expires ?? 0.0) * 1000.0 - 300000.0).to_u64() } else { 0u64 })))
+    if !enterprise.is_empty() { fields.push(("enterpriseUrl", .Str(enterprise.clone()))) }
+    pi.obj(move fields)
+}
+
+priv fn copilot_fetch_models(token: str, enterprise: str, base: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock } fails { pi.core.Error }
+{
+    let copilot_base = copilot_base_url(token, enterprise, base)
+    let headers = copilot_headers()
+    headers.push(("Authorization", "Bearer $token"))
+    headers.push(("X-GitHub-Api-Version", COPILOT_API_VERSION))
+    let response = get_json("$copilot_base/models", headers)?
+    if response.status < 200 || response.status >= 300 {
+        fail oauth_error("${response.status} ${response.text}")
+    }
+    let data = pi.field(response.body, "data")
+    if !data.is_array() { fail oauth_error("Invalid Copilot models response") }
+    let allow_fallback = base.is_empty() && copilot_base == "https://api.individual.githubcopilot.com"
+    let available = Vec.new<str>()
+    let classifiers = Vec.new<str>()
+    let pickers = Vec.new<str>()
+    let enabled = Vec.new<str>()
+    let policy = Vec.new<str>()
+    for item in pi.items(data) {
+        let id = pi.text(item, "id")
+        if id.is_empty() { continue }
+        let capabilities = pi.field(item, "capabilities")
+        let supports = pi.field(capabilities, "supports")
+        if pi.field(supports, "tool_calls").as_bool() == .Some(false) { continue }
+        let kind = pi.text(capabilities, "type")
+        let picker = pi.flag(item, "model_picker_enabled")
+        let state = pi.text(pi.field(item, "policy"), "state")
+        if kind == "decisions" && state != "disabled" { classifiers.push(id.clone()) }
+        if picker && state != "disabled" { pickers.push(id.clone()) }
+        if state == "enabled" { enabled.push(id.clone()) }
+        if state == "unconfigured" && (picker || allow_fallback) { policy.push(id.clone()) }
+    }
+    if !pickers.is_empty() || !allow_fallback { available.append_cloned(pickers) }
+    else { available.append_cloned(enabled) }
+    pi.obj([
+        ("availableModelIds", pi.strings(available)),
+        ("availableClassifierModelIds", pi.strings(classifiers)),
+        ("policyModelIds", pi.strings(policy)),
+    ])
+}
+
+priv fn copilot_login(mut interaction: Interaction, base: str) -> std.json.Value
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.os.Libc }
+    fails { pi.core.Error }
+{
+    let answer = interaction.question("GitHub Enterprise URL/domain (blank for github.com) (company.ghe.com): ")?
+    let trimmed = answer.trim().clone()
+    let normalized = normalize_github_domain(answer)
+    if normalized is .None { fail oauth_error("Invalid GitHub Enterprise URL/domain") }
+    let enterprise = normalized ?? ""
+    if !trimmed.is_empty() && enterprise.is_empty() { fail oauth_error("Invalid GitHub Enterprise URL/domain") }
+    let domain = if enterprise.is_empty() { "github.com" } else { enterprise }
+    let (device_url, token_url, _, _) = copilot_urls(domain, base)
+    let response = form_post(device_url, [("client_id", COPILOT_CLIENT_ID), ("scope", "read:user")], [("User-Agent", "GitHubCopilotChat/0.35.0")])?
+    if response.status < 200 || response.status >= 300 { fail oauth_error("${response.status} ${response.text}") }
+    if !response.body.is_object() { fail oauth_error("Invalid device code response") }
+    let device_code = pi.text(response.body, "device_code")
+    let user_code = pi.text(response.body, "user_code")
+    let raw_uri = pi.text(response.body, "verification_uri")
+    let expires = pi.field(response.body, "expires_in").as_f64()
+    let interval = pi.field(response.body, "interval")
+    if device_code.is_empty() || user_code.is_empty() || raw_uri.is_empty() || expires is .None ||
+       (!interval.is_null() && interval.as_f64() is .None) {
+        fail oauth_error("Invalid device code response fields")
+    }
+    let .Some(uri) = trusted_http_url(raw_uri) else { fail oauth_error("Untrusted verification_uri in device code response") }
+    let interval_seconds: Option<u64> = if interval.as_f64() is .Some(value) && value >= 0.0 { Option.Some(value.to_u64()) } else { Option.None }
+    interaction.notify_device_code(user_code, uri, true)
+    let interval_ms = device_interval(interval_seconds, 5)
+    let deadline = pi.now() + (expires ?? 900.0).to_u64() * 1000
+    let github_token = loop {
+        if pi.now() >= deadline { fail oauth_error("Device flow timed out") }
+        if interaction.cancelled { fail oauth_error("Login cancelled") }
+        device_wait(interval_ms)
+        let poll = form_post(token_url, [
+            ("client_id", COPILOT_CLIENT_ID), ("device_code", device_code.clone()),
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+        ], [("User-Agent", "GitHubCopilotChat/0.35.0")])?
+        if poll.status < 200 || poll.status >= 300 { fail oauth_error("${poll.status} ${poll.text}") }
+        if poll.body.is_object() {
+            let access = pi.text(poll.body, "access_token")
+            if !access.is_empty() { break access }
+            let error = pi.text(poll.body, "error")
+            if error == "authorization_pending" { continue }
+            if error == "slow_down" {
+                let next_interval = pi.field(poll.body, "interval").as_f64()
+                interval_ms = slow_down_interval(interval_ms, if next_interval is .Some(v) { Option.Some(v.to_u64()) } else { Option.None })
+                continue
+            }
+            if !error.is_empty() {
+                let description = pi.text(poll.body, "error_description")
+                if description.is_empty() { fail oauth_error("Device flow failed: $error") }
+                fail oauth_error("Device flow failed: $error: $description")
+            }
+        }
+        fail oauth_error("Invalid device token response")
+    }
+    let credentials = copilot_refresh_access(github_token, enterprise, base)?
+    let models = copilot_fetch_models(pi.text(credentials, "access"), enterprise, base)?
+    pi.extend(credentials, [
+        ("availableModelIds", pi.field(models, "availableModelIds")),
+        ("availableClassifierModelIds", pi.field(models, "availableClassifierModelIds")),
+    ])
+}
+
+priv fn copilot_refresh(credential: std.json.Value, base: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock } fails { pi.core.Error }
+{
+    let enterprise = pi.text(credential, "enterpriseUrl")
+    let normalized = normalize_github_domain(enterprise)
+    let domain = normalized ?? ""
+    let credentials = copilot_refresh_access(pi.text(credential, "refresh"), domain, base)?
+    let models = copilot_fetch_models(pi.text(credentials, "access"), domain, base)?
+    pi.extend(credentials, [
+        ("availableModelIds", pi.field(models, "availableModelIds")),
+        ("availableClassifierModelIds", pi.field(models, "availableClassifierModelIds")),
+    ])
+}
+
+// --- Kimi Code ---
+
+priv const KIMI_CLIENT_ID: str = "17e5f671-d194-4dfb-9706-5516cb48c098"
+
+priv fn kimi_host(base: str) -> str needs { std.sys.Env } {
+    let host = base.clone()
+    if host.is_empty() { host = pi.env.variable("KIMI_CODE_OAUTH_HOST", pi.env.variable("KIMI_OAUTH_HOST", "https://auth.kimi.com")) }
+    while host.ends_with("/") { host = host[0..host.len - 1].clone() }
+    host.clone()
+}
+
+priv fn kimi_token_credentials(body: std.json.Value, operation: str) -> std.json.Value needs { std.sys.Clock } fails { pi.core.Error } {
+    let access = pi.text(body, "access_token")
+    let refresh = pi.text(body, "refresh_token")
+    let expires = pi.field(body, "expires_in").as_f64()
+    if access.is_empty() || refresh.is_empty() || expires is .None || !(expires ?? 0.0).is_finite() || (expires ?? 0.0) <= 0.0 {
+        fail oauth_error("Kimi Code token $operation response missing fields: ${body.encode()}")
+    }
+    pi.obj([
+        ("type", .Str("oauth")), ("access", .Str(access)), ("refresh", .Str(refresh)),
+        ("expires", pi.number((pi.now().to_f64() + (expires ?? 0.0) * 1000.0).to_u64())),
+    ])
+}
+
+priv fn kimi_login(mut interaction: Interaction, base: str) -> std.json.Value
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.os.Libc }
+    fails { pi.core.Error }
+{
+    let host = kimi_host(base)
+    let response = form_post("$host/api/oauth/device_authorization", [("client_id", KIMI_CLIENT_ID)])?
+    if response.status < 200 || response.status >= 300 {
+        fail oauth_error("Kimi Code device authorization failed with status ${response.status}${if response.text.is_empty() { "" } else { ": ${response.text}" }}")
+    }
+    if !response.body.is_object() { fail oauth_error("Invalid Kimi Code device authorization response: ${response.text}") }
+    let device_code = pi.text(response.body, "device_code")
+    let user_code = pi.text(response.body, "user_code")
+    let verification = trusted_http_url(pi.text(response.body, "verification_uri"))
+    let complete = trusted_http_url(pi.text(response.body, "verification_uri_complete"))
+    if device_code.is_empty() || user_code.is_empty() || verification is .None || complete is .None {
+        fail oauth_error("Invalid Kimi Code device authorization response: ${response.text}")
+    }
+    let interval_seconds: Option<u64> = if pi.field(response.body, "interval").as_f64() is .Some(v) && v > 0.0 { Option.Some(v.to_u64()) } else { Option.Some(5) }
+    let expires_seconds: u64 = if pi.field(response.body, "expires_in").as_f64() is .Some(v) && v > 0.0 { v.to_u64() } else { 900 }
+    interaction.notify_device_code(user_code, complete ?? "", true)
+    let interval_ms = device_interval(interval_seconds, 5)
+    let deadline = pi.now() + expires_seconds * 1000
+    loop {
+        if pi.now() >= deadline { fail oauth_error("Device flow timed out") }
+        if interaction.cancelled { fail oauth_error("Login cancelled") }
+        device_wait(interval_ms)
+        let poll = form_post("$host/api/oauth/token", [
+            ("client_id", KIMI_CLIENT_ID), ("device_code", device_code.clone()),
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+        ])?
+        if poll.status >= 500 {
+            fail oauth_error("Kimi Code device token request failed with status ${poll.status}${if poll.text.is_empty() { "" } else { ": ${poll.text}" }}")
+        }
+        if poll.status >= 200 && poll.status < 300 && poll.body.is_object() && !pi.text(poll.body, "access_token").is_empty() {
+            return kimi_token_credentials(poll.body, "poll")?
+        }
+        let error = pi.text(poll.body, "error")
+        let description = if pi.text(poll.body, "error_description").is_empty() { "" } else { ": ${pi.text(poll.body, "error_description")}" }
+        if error == "authorization_pending" { continue }
+        if error == "slow_down" {
+            let next_interval = pi.field(poll.body, "interval").as_f64()
+            interval_ms = slow_down_interval(interval_ms, if next_interval is .Some(v) && v > 0.0 { Option.Some(v.to_u64()) } else { Option.None })
+            continue
+        }
+        if error == "expired_token" { fail oauth_error("Kimi Code device authorization expired. Please restart login.") }
+        if error == "access_denied" { fail oauth_error("Kimi Code login was denied.") }
+        fail oauth_error("Kimi Code device token request failed (status ${poll.status})${if error.is_empty() { "" } else { ": $error$description" }}")
+    }
+}
+
+priv fn kimi_refresh(credential: std.json.Value, base: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock } fails { pi.core.Error }
+{
+    let host = kimi_host(base)
+    let last_error = ""
+    for attempt in 0..4 {
+        if attempt > 0 { device_wait(1000 * (1u64 << (attempt - 1))) }
+        let response = match try form_post("$host/api/oauth/token", [
+            ("client_id", KIMI_CLIENT_ID), ("grant_type", "refresh_token"), ("refresh_token", pi.text(credential, "refresh")),
+        ]) {
+            .Ok(value) => value
+            .Err(e) => {
+                last_error = e.message
+                if attempt < 3 { continue }
+                fail oauth_error(last_error)
+            }
+        }
+        if response.status >= 200 && response.status < 300 {
+            return kimi_token_credentials(response.body, "refresh")?
+        }
+        if response.status == 401 || response.status == 403 || pi.text(response.body, "error") == "invalid_grant" {
+            let description = pi.text(response.body, "error_description")
+            fail oauth_error("Kimi Code token refresh unauthorized (status ${response.status})${if description.is_empty() { "" } else { ": $description" }}")
+        }
+        if (response.status == 429 || response.status >= 500) && attempt < 3 {
+            last_error = "Kimi Code token refresh failed with status ${response.status}"
+            continue
+        }
+        fail oauth_error("Kimi Code token refresh failed with status ${response.status}${if response.text.is_empty() { "" } else { ": ${response.text}" }}")
+    }
+    fail oauth_error(if last_error.is_empty() { "Kimi Code token refresh failed" } else { last_error })
+}
+
+// --- Meta ---
+
+priv const META_CLIENT_ID: str = "1031625952748946"
+
+priv fn meta_device(base: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock } fails { pi.core.Error }
+{
+    let root = if base.is_empty() { "https://auth.meta.com" } else { base }
+    let response = form_post("$root/oidc/device/authorization/", [("client_id", META_CLIENT_ID)])?
+    if response.status < 200 || response.status >= 300 {
+        fail oauth_error("Meta device authorization failed with status ${response.status}${error_detail(response.body)}")
+    }
+    if !response.body.is_object() { fail oauth_error("Invalid Meta device authorization response: ${response.text}") }
+    let device_code = pi.text(response.body, "device_code")
+    let user_code = pi.text(response.body, "user_code")
+    let complete = trusted_http_url(pi.text(response.body, "verification_uri_complete"))
+    let verification = trusted_http_url(pi.text(response.body, "verification_uri"))
+    let uri = if complete is .Some(value) { value } else { verification ?? "" }
+    if device_code.is_empty() || user_code.is_empty() || uri.is_empty() {
+        fail oauth_error("Invalid Meta device authorization response: ${response.text}")
+    }
+    pi.obj([
+        ("device_code", .Str(device_code)), ("user_code", .Str(user_code)), ("verification_uri", .Str(uri)),
+        ("interval", pi.field(response.body, "interval")), ("expires_in", pi.field(response.body, "expires_in")),
+    ])
+}
+
+priv fn meta_mint(identity_token: str, base: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock } fails { pi.core.Error }
+{
+    let mint_url = if base.is_empty() { "https://api.meta.ai/muse-code/key" } else { "$base/muse-code/key" }
+    let headers = Vec.new<(str, str)>()
+    headers.push(("Accept", "application/json"))
+    headers.push(("Authorization", "Bearer $identity_token"))
+    headers.push(("Content-Type", "application/json"))
+    headers.push(("x-api-version", "1.0.0"))
+    let response = http_json("POST", mint_url, headers, "{}")?
+    if response.status == 401 || response.status == 403 {
+        fail oauth_error("Meta session expired (status ${response.status}). Run `/login meta` to sign in again.${error_detail(response.body)}")
+    }
+    if response.status < 200 || response.status >= 300 {
+        fail oauth_error("Meta API key mint failed with status ${response.status}${error_detail(response.body)}")
+    }
+    let api_key = pi.text(response.body, "api_key")
+    if api_key.is_empty() {
+        let action = trusted_http_url(pi.text(response.body, "action_url"))
+        if action is .Some(url) { fail oauth_error("Meta did not issue an API key. Complete setup at $url") }
+        fail oauth_error("Meta did not issue an API key.")
+    }
+    pi.obj([
+        ("type", .Str("oauth")), ("refresh", .Str(identity_token.clone())), ("access", .Str(api_key)),
+        ("expires", pi.number(pi.now() + 86400000)),
+    ])
+}
+
+priv fn meta_login(mut interaction: Interaction, base: str) -> std.json.Value
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.os.Libc }
+    fails { pi.core.Error }
+{
+    let root = if base.is_empty() { "https://auth.meta.com" } else { base }
+    let device = meta_device(base)?
+    let device_code = pi.text(device, "device_code")
+    let user_code = pi.text(device, "user_code")
+    let interval_seconds: Option<u64> = if pi.field(device, "interval").as_f64() is .Some(v) && v > 0.0 { Option.Some(v.to_u64()) } else { Option.None }
+    let expires_seconds: u64 = if pi.field(device, "expires_in").as_f64() is .Some(v) && v > 0.0 { v.to_u64() } else { 900 }
+    interaction.notify_device_code(user_code, pi.text(device, "verification_uri"), true)
+    let interval_ms = device_interval(interval_seconds, 5)
+    let deadline = pi.now() + expires_seconds * 1000
+    let identity = loop {
+        if pi.now() >= deadline { fail oauth_error("Device flow timed out") }
+        if interaction.cancelled { fail oauth_error("Login cancelled") }
+        device_wait(interval_ms)
+        let poll = form_post("$root/oidc/device/token/", [
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"), ("device_code", device_code.clone()),
+            ("client_id", META_CLIENT_ID),
+        ])?
+        if poll.status >= 200 && poll.status < 300 && !pi.text(poll.body, "access_token").is_empty() {
+            break pi.text(poll.body, "access_token")
+        }
+        let error = pi.text(poll.body, "error")
+        if error == "authorization_pending" { continue }
+        if error == "slow_down" {
+            let next = pi.field(poll.body, "interval").as_f64()
+            interval_ms = slow_down_interval(interval_ms, if next is .Some(v) && v > 0.0 { Option.Some(v.to_u64()) } else { Option.None })
+            continue
+        }
+        if error == "access_denied" { fail oauth_error("Meta login was denied.") }
+        if error == "expired_token" { fail oauth_error("Meta device authorization expired. Please restart login.") }
+        fail oauth_error("Meta device token request failed with status ${poll.status}${error_detail(poll.body)}")
+    }
+    interaction.notify_progress("Enabling Meta Model API access...")
+    meta_mint(identity, base)?
+}
+
+// --- xAI ---
+
+priv const XAI_CLIENT_ID: str = "b1a00492-073a-4ea-816f-4c329264a828"
+priv const XAI_SCOPE: str = "openid profile email offline_access grok-cli:access api:access"
+
+priv fn xai_credentials(body: std.json.Value, previous_refresh: str) -> std.json.Value needs { std.sys.Clock } fails { pi.core.Error } {
+    let access = json_required_string(body, "access_token", "Invalid xAI OAuth response field: access_token")?
+    let refresh_value = pi.field(body, "refresh_token")
+    let refresh = if refresh_value.is_null() && !previous_refresh.is_empty() { previous_refresh } else {
+        json_required_string(body, "refresh_token", "Invalid xAI OAuth response field: refresh_token")?
+    }
+    let expires_value = pi.field(body, "expires_in")
+    let expires_seconds = if expires_value.is_null() { 3600.0 } else {
+        json_positive_number(body, "expires_in", "Invalid xAI OAuth response field: expires_in")?
+    }
+    pi.obj([
+        ("type", .Str("oauth")), ("access", .Str(access)), ("refresh", .Str(refresh)),
+        ("expires", pi.number((pi.now().to_f64() + expires_seconds * 1000.0 - 300000.0).to_u64())),
+    ])
+}
+
+priv fn xai_failure(action: str, response: HttpResponse) -> str {
+    let error = pi.text(response.body, "error")
+    let description = pi.text(response.body, "error_description")
+    let detail = if !error.is_empty() && !description.is_empty() { ": $error: $description" }
+                 else if !error.is_empty() { ": $error" }
+                 else if !description.is_empty() { ": $description" }
+                 else { "" }
+    "xAI OAuth $action failed (HTTP ${response.status})$detail"
+}
+
+priv fn xai_login(mut interaction: Interaction, base: str) -> std.json.Value
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.os.Libc }
+    fails { pi.core.Error }
+{
+    let root = if base.is_empty() { "https://auth.x.ai" } else { base }
+    let response = form_post("$root/oauth2/device/code", [
+        ("client_id", XAI_CLIENT_ID), ("scope", XAI_SCOPE), ("referrer", "pi"),
+    ])?
+    if response.status < 200 || response.status >= 300 { fail oauth_error(xai_failure("device authorization", response)) }
+    if !response.body.is_object() { fail oauth_error("xAI OAuth returned invalid JSON (HTTP ${response.status})") }
+    let device_code = json_required_string(response.body, "device_code", "Invalid xAI OAuth response field: device_code")?
+    let user_code = json_required_string(response.body, "user_code", "Invalid xAI OAuth response field: user_code")?
+    let raw_uri = json_required_string(response.body, "verification_uri", "Invalid xAI OAuth response field: verification_uri")?
+    let .Some(uri) = trusted_https_url(raw_uri) else { fail oauth_error("Untrusted verification URI in xAI OAuth response") }
+    let complete_raw = pi.text(response.body, "verification_uri_complete")
+    let complete: Option<str> = if complete_raw.is_empty() { Option.None } else {
+        let .Some(value) = trusted_https_url(complete_raw) else { fail oauth_error("Untrusted verification URI in xAI OAuth response") }
+        Option.Some(value)
+    }
+    let expires_seconds = json_positive_number(response.body, "expires_in", "Invalid xAI OAuth response field: expires_in")?
+    let interval_seconds: Option<u64> = if pi.field(response.body, "interval").as_f64() is .Some(v) && v > 0.0 { Option.Some(v.to_u64()) } else { Option.None }
+    interaction.notify_device_code(user_code, if complete is .Some(value) { value } else { uri }, true)
+    let interval_ms = device_interval(interval_seconds, 5)
+    let deadline = pi.now() + (expires_seconds.to_u64()) * 1000
+    loop {
+        if pi.now() >= deadline { fail oauth_error("Device flow timed out") }
+        if interaction.cancelled { fail oauth_error("Login cancelled") }
+        device_wait(interval_ms)
+        let poll = form_post("$root/oauth2/token", [
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"), ("client_id", XAI_CLIENT_ID),
+            ("device_code", device_code.clone()),
+        ])?
+        if poll.status >= 200 && poll.status < 300 {
+            if poll.body.is_object() { return xai_credentials(poll.body, "")? }
+            fail oauth_error("xAI OAuth returned invalid JSON (HTTP ${poll.status})")
+        }
+        let error = pi.text(poll.body, "error")
+        if error == "authorization_pending" { continue }
+        if error == "slow_down" {
+            let next = pi.field(poll.body, "interval").as_f64()
+            interval_ms = slow_down_interval(interval_ms, if next is .Some(v) && v > 0.0 { Option.Some(v.to_u64()) } else { Option.None })
+            continue
+        }
+        if error == "access_denied" || error == "authorization_denied" { fail oauth_error("xAI device authorization was denied") }
+        if error == "expired_token" { fail oauth_error("xAI device code expired") }
+        fail oauth_error(xai_failure("device token polling", poll))
+    }
+}
+
+priv fn xai_refresh(credential: std.json.Value, base: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock } fails { pi.core.Error }
+{
+    let root = if base.is_empty() { "https://auth.x.ai" } else { base }
+    let refresh_token = pi.text(credential, "refresh")
+    let response = form_post("$root/oauth2/token", [
+        ("grant_type", "refresh_token"), ("client_id", XAI_CLIENT_ID), ("refresh_token", refresh_token.clone()),
+    ])?
+    if response.status < 200 || response.status >= 300 { fail oauth_error(xai_failure("token refresh", response)) }
+    xai_credentials(response.body, refresh_token)?
+}
+
+// --- Radius ---
+
+priv const RADIUS_CLIENT_ID: str = "pi-gateway"
+priv const RADIUS_SCOPE: str = "gateway offline_access"
+
+priv fn radius_gateway(base: str, configured: str) -> str needs { std.sys.Env } {
+    let value = base.clone()
+    if value.is_empty() { value = pi.env.variable("PI_RADIUS_GATEWAY", configured) }
+    if value.is_empty() { value = "https://radius.pi.dev" }
+    if !value.starts_with("http://") && !value.starts_with("https://") { value = "https://$value" }
+    while value.ends_with("/") { value = value[0..value.len - 1].clone() }
+    value.clone()
+}
+
+priv fn radius_origin(gateway: str) -> str {
+    let .Ok(url) = try std.url.parse(gateway) else { return gateway.clone() }
+    url.origin()
+}
+
+priv fn radius_error(response: HttpResponse, message: str) -> pi.core.Error {
+    let code = pi.text(response.body, "error")
+    let description = pi.text(response.body, "error_description")
+    if !code.is_empty() && !description.is_empty() {
+        return oauth_error("$message: $code: $description")
+    }
+    if !code.is_empty() { return oauth_error("$message: $code") }
+    if !description.is_empty() { return oauth_error("$message: $description") }
+    if !response.text.is_empty() { return oauth_error("$message: ${response.text}") }
+    oauth_error("$message: ${response.status}")
+}
+
+priv fn radius_token_from_body(body: std.json.Value, gateway: str) -> std.json.Value needs { std.sys.Clock } fails { pi.core.Error } {
+    if !body.is_object() { fail oauth_error("Radius OAuth token response is invalid") }
+    let access = json_required_string(body, "access_token", "Radius OAuth token response is missing access_token")?
+    let refresh = json_required_string(body, "refresh_token", "Radius OAuth token response is missing refresh_token")?
+    let expires_in = json_positive_number(body, "expires_in", "Radius OAuth token response is missing expires_in")?
+    let fields = Vec.new<(str, std.json.Value)>()
+    fields.push(("type", .Str("oauth")))
+    fields.push(("access", .Str(access)))
+    fields.push(("refresh", .Str(refresh)))
+    let expiry = pi.now().to_f64() + expires_in * 1000.0 - 60000.0
+    fields.push(("expires", pi.number(if expiry > 0.0 { expiry.to_u64() } else { 0u64 })))
+    if !pi.text(body, "scope").is_empty() { fields.push(("scope", .Str(pi.text(body, "scope")))) }
+    fields.push(("gateway", .Str(radius_origin(gateway))))
+    pi.obj(move fields)
+}
+
+priv fn radius_token(gateway: str, fields: Vec<(str, str)>) -> std.json.Value
+    needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock } fails { pi.core.Error }
+{
+    let response = form_post("$gateway/v1/oauth/token", fields)?
+    if response.status < 200 || response.status >= 300 { fail radius_error(response, "Radius OAuth token request failed") }
+    radius_token_from_body(response.body, gateway)?
+}
+
+priv fn radius_device(gateway: str, info: ProviderInfo) -> std.json.Value
+    needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock } fails { pi.core.Error }
+{
+    let fields = Vec.new<(str, str)>()
+    fields.push(("client_id", RADIUS_CLIENT_ID))
+    fields.push(("scope", RADIUS_SCOPE))
+    let response = form_post("$gateway/v1/oauth/device", fields)?
+    if response.status < 200 || response.status >= 300 { fail radius_error(response, "Radius OAuth device authorization failed") }
+    if !response.body.is_object() { fail oauth_error("Radius OAuth device authorization response is missing required fields") }
+    let device_code = pi.text(response.body, "device_code")
+    let user_code = pi.text(response.body, "user_code")
+    let raw_uri = pi.text(response.body, "verification_uri")
+    let expires = pi.field(response.body, "expires_in").as_f64()
+    if device_code.is_empty() || user_code.is_empty() || raw_uri.is_empty() || expires is .None {
+        fail oauth_error("Radius OAuth device authorization response is missing required fields")
+    }
+    let .Some(uri) = trusted_http_url(raw_uri) else { fail oauth_error("Untrusted verification_uri in Radius OAuth device authorization response") }
+    let complete = trusted_http_url(pi.text(response.body, "verification_uri_complete"))
+    pi.obj([
+        ("device_code", .Str(device_code)), ("user_code", .Str(user_code)), ("verification_uri", .Str(uri)),
+        ("verification_uri_complete", if complete is .Some(v) { .Str(v) } else { .Null }),
+        ("expires_in", pi.field(response.body, "expires_in")), ("interval", pi.field(response.body, "interval")),
+    ])
+}
+
+priv fn radius_login(mut interaction: Interaction, info: ProviderInfo, base: str) -> std.json.Value
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.os.Libc }
+    fails { pi.core.Error }
+{
+    let gateway = radius_gateway(base, info.gateway)
+    let options = Vec.new<SelectOption>()
+    options.push(SelectOption { id: "browser", label: "Sign in with browser (recommended)" })
+    options.push(SelectOption { id: "device-code", label: "Sign in with device code (when signing in from another device)" })
+    let method = interaction.select("Sign in to ${info.name}:", options)?
+    if method == "device-code" {
+        let device = radius_device(gateway, info)?
+        let device_code = pi.text(device, "device_code")
+        let user_code = pi.text(device, "user_code")
+        let interval_seconds: Option<u64> = if pi.field(device, "interval").as_f64() is .Some(v) && v > 0.0 { Option.Some(v.to_u64()) } else { Option.None }
+        let expires_seconds: u64 = if pi.field(device, "expires_in").as_f64() is .Some(v) && v > 0.0 { v.to_u64() } else { 900 }
+        interaction.notify_device_code(user_code, pi.text(device, "verification_uri"), true)
+        let interval_ms = device_interval(interval_seconds, 5)
+        let deadline = pi.now() + expires_seconds * 1000
+        loop {
+            if pi.now() >= deadline { fail oauth_error("Device flow timed out") }
+            if interaction.cancelled { fail oauth_error("Login cancelled") }
+            device_wait(interval_ms)
+            let poll = form_post("$gateway/v1/oauth/token", [
+                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"), ("client_id", RADIUS_CLIENT_ID),
+                ("device_code", device_code.clone()),
+            ])?
+            if poll.status >= 200 && poll.status < 300 { return radius_token_from_body(poll.body, gateway)? }
+            let error = pi.text(poll.body, "error")
+            if error == "authorization_pending" { continue }
+            if error == "slow_down" { interval_ms = slow_down_interval(interval_ms, .None); continue }
+            if error == "expired_token" { fail oauth_error("Device authorization expired.") }
+            if error == "access_denied" { fail oauth_error("Device authorization was denied.") }
+            fail radius_error(poll, "Radius OAuth token request failed")
+        }
+    }
+    let discovery = get_json("$gateway/v1/oauth", Vec.new<(str, str)>())?
+    if discovery.status < 200 || discovery.status >= 300 {
+        fail oauth_error("Could not load Radius OAuth config from $gateway: ${discovery.status} ${discovery.text}")
+    }
+    let .Some(authorization_endpoint) = trusted_http_url(pi.text(discovery.body, "authorizationEndpoint")) else {
+        fail oauth_error("Invalid Radius OAuth config from $gateway")
+    }
+    let pkce = generate_pkce()?
+    let state = pi.uuid()?
+    let host = "127.0.0.1"
+    let server: Option<CallbackServer> = if interaction.scripted { Option.None } else {
+        match try start_callback("Radius", host, 1456, "/oauth/callback", host, .Some(state.clone())) {
+            .Ok(started) => Option.Some(started)
+            .Err(_) => match try start_callback("Radius", host, 0, "/oauth/callback", host, .Some(state.clone())) {
+                .Ok(started) => Option.Some(started)
+                .Err(_) => Option.None
+            }
+        }
+    }
+    let redirect_uri = if server is .Some(started) { started.redirect_uri.clone() } else { "http://127.0.0.1:1456/oauth/callback" }
+    let url = url_with_query(authorization_endpoint, [
+        ("response_type", "code"), ("client_id", RADIUS_CLIENT_ID), ("redirect_uri", redirect_uri.clone()),
+        ("scope", RADIUS_SCOPE), ("code_challenge", pkce.challenge), ("code_challenge_method", "S256"),
+        ("handoff", "url"), ("state", state.clone()),
+    ])
+    if server is .Some(_) { interaction.notify_progress("Listening for OAuth callback on $redirect_uri") }
+    interaction.notify_auth_url(url, "Continue in your browser.")
+    let result = wait_callback_or_manual(move server, mut interaction, "Continue in your browser. If the browser is on another machine, paste the final address from its address bar here:", redirect_uri, 300000)?
+    let code = authorization_code_from_redirect(result.input, "Radius", .Some(state))?
+    interaction.notify_progress("Exchanging authorization code for tokens...")
+    radius_token(gateway, [
+        ("grant_type", "authorization_code"), ("client_id", RADIUS_CLIENT_ID), ("redirect_uri", redirect_uri),
+        ("code", code), ("code_verifier", pkce.verifier),
+    ])?
+}
+
+priv fn radius_refresh(credential: std.json.Value, info: ProviderInfo, base: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock } fails { pi.core.Error }
+{
+    let gateway = radius_gateway(base, info.gateway)
+    let issuer = pi.text(credential, "gateway")
+    if !issuer.is_empty() && issuer != radius_origin(gateway) {
+        fail oauth_error("This Radius sign-in is from $issuer, not ${radius_origin(gateway)}. Sign in to Radius again.")
+    }
+    radius_token(gateway, [
+        ("grant_type", "refresh_token"), ("client_id", RADIUS_CLIENT_ID), ("refresh_token", pi.text(credential, "refresh")),
+    ])?
+}
+
+// --- dispatch ---
+
+pub fn oauth_login_with(provider_id: str, info: ProviderInfo, mut interaction: Interaction, base: str = "") -> std.json.Value
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.os.Libc }
+    fails { pi.core.Error }
+{
+    interaction.provider_id = provider_id.clone()
+    match provider_id {
+        "anthropic" => anthropic_login(mut interaction, base)?
+        "openrouter" => openrouter_login(mut interaction, base)?
+        "openai-codex" => codex_login(mut interaction, base)?
+        "openai" => chatgpt_login(mut interaction, base)?
+        "github-copilot" => copilot_login(mut interaction, base)?
+        "kimi-coding" => kimi_login(mut interaction, base)?
+        "meta" => meta_login(mut interaction, base)?
+        "xai" => xai_login(mut interaction, base)?
+        "radius" => radius_login(mut interaction, info, base)?
+        "google-ai-ultra" => fail oauth_error("Google AI Ultra sign-in requires P-256 DPoP signing, which this build does not support")
+        _ => fail oauth_error("Provider \"$provider_id\" has no OAuth sign-in")
+    }
+}
+
+pub fn oauth_login(provider_id: str, info: ProviderInfo, mut interaction: Interaction) -> std.json.Value
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.os.Libc }
+    fails { pi.core.Error }
+{
+    oauth_login_with(provider_id, info, mut interaction, "")?
+}
+
+pub fn oauth_refresh_with(provider_id: str, credential: std.json.Value, base: str = "") -> std.json.Value
+    needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { pi.core.Error }
+{
+    match provider_id {
+        "anthropic" => anthropic_refresh(credential, base)?
+        "openrouter" => credential.clone()
+        "openai-codex" => codex_refresh(credential, base)?
+        "openai" => chatgpt_refresh(credential, base)?
+        "github-copilot" => copilot_refresh(credential, base)?
+        "kimi-coding" => kimi_refresh(credential, base)?
+        "meta" => meta_mint(pi.text(credential, "refresh"), base)?
+        "xai" => xai_refresh(credential, base)?
+        "radius" => {
+            let info = ProviderInfo { id: "radius", name: "Radius", oauth: true, oauth_name: "Radius", gateway: "https://radius.pi.dev" }
+            radius_refresh(credential, info, base)?
+        }
+        "google-ai-ultra" => fail oauth_error("Google AI Ultra refresh requires P-256 DPoP signing, which this build does not support")
+        _ => fail oauth_error("Provider \"$provider_id\" has no OAuth refresh")
+    }
+}
+
+pub fn oauth_refresh(provider_id: str, credential: std.json.Value) -> std.json.Value
+    needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { pi.core.Error }
+{
+    oauth_refresh_with(provider_id, credential, "")?
+}
+
+pub fn oauth_base_url_for(provider_id: str, base_url: str) -> str {
+    if provider_id == "radius" { return base_url.clone() }
+    ""
+}

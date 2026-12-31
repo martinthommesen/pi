@@ -103,10 +103,18 @@ priv fn run(a: Args) -> u8
     code
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Signals, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Signals, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll } {
     provide { std.os.Libc, pi.env.Pipe, terminal.HostSys, std.os.ExitCleanup } {
         try {
-            let args = parse_args(std.os.args())?
+            let raw = std.os.args()
+            if raw.len() > 0 && raw[0] == "auth" {
+                let cwd = std.sys.Fs.resolve(".")?
+                let dir = auth_agent_dir(raw.clone(), cwd)?
+                let auth_args = Vec.new<str>()
+                for i in 1..raw.len() { auth_args.push(raw[i].clone()) }
+                return auth_main(auth_args, dir, cwd)?
+            }
+            let args = parse_args(raw)?
             run(args)?
         } catch {
             pi.core.Error { message, .. } => { std.sys.Stdio.eprintln("pi: ${pi.visible(message, true)}"); 1u8 }

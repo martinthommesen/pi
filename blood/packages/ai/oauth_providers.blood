@@ -1,0 +1,152 @@
+// Built-in provider names and sign-in capabilities used by the CLI auth commands.
+namespace pi.ai
+
+pub struct ProviderInfo {
+    id: str,
+    name: str,
+    api_key_name: str = "",
+    login_api_key: bool = false,
+    oauth: bool = false,
+    oauth_name: str = "",
+    subscription: bool = false,
+    login_label: str = "",
+    signed_in_label: str = "",
+    // Built-in API-key login shapes that differ from the standard single secret prompt.
+    login_kind: str = "env",
+    env_key: str = "",
+    gateway: str = "",
+}
+
+priv fn env_info(id: str, name: str, key_name: str, env_key: str) -> ProviderInfo {
+    ProviderInfo {
+        id: id.clone(), name: name.clone(), api_key_name: key_name.clone(),
+        login_api_key: true, login_kind: "env", env_key: env_key.clone(),
+    }
+}
+
+pub fn provider_infos() -> Vec<ProviderInfo> {
+    let result = Vec.new<ProviderInfo>()
+    result.push(ProviderInfo {
+        id: "amazon-bedrock", name: "Amazon Bedrock", api_key_name: "AWS credentials or bearer token",
+        login_api_key: true, login_kind: "bedrock",
+    })
+    result.push(env_info("ant-ling", "Ant Ling", "Ant Ling API key", "ANT_LING_API_KEY"))
+    result.push(ProviderInfo {
+        id: "anthropic", name: "Anthropic", api_key_name: "Anthropic API key", login_api_key: true,
+        oauth: true, oauth_name: "Anthropic (Claude Pro/Max)", subscription: true,
+        login_kind: "env", env_key: "ANTHROPIC_API_KEY",
+    })
+    result.push(env_info("azure", "Azure", "Azure OpenAI API key", "AZURE_OPENAI_API_KEY"))
+    result.push(env_info("baseten", "Baseten", "Baseten API key", "BASETEN_API_KEY"))
+    result.push(env_info("cerebras", "Cerebras", "Cerebras API key", "CEREBRAS_API_KEY"))
+    result.push(ProviderInfo {
+        id: "cloudflare-ai-gateway", name: "Cloudflare AI Gateway", api_key_name: "Cloudflare API key",
+        login_api_key: true, login_kind: "cloudflare-gateway", env_key: "CLOUDFLARE_API_KEY",
+    })
+    result.push(ProviderInfo {
+        id: "cloudflare-workers-ai", name: "Cloudflare Workers AI", api_key_name: "Cloudflare API key",
+        login_api_key: true, login_kind: "cloudflare-workers", env_key: "CLOUDFLARE_API_KEY",
+    })
+    result.push(env_info("deepseek", "DeepSeek", "DeepSeek API key", "DEEPSEEK_API_KEY"))
+    result.push(env_info("fireworks", "Fireworks", "Fireworks API key", "FIREWORKS_API_KEY"))
+    result.push(ProviderInfo {
+        id: "github-copilot", name: "GitHub Copilot", api_key_name: "GitHub Copilot token", login_api_key: true,
+        oauth: true, oauth_name: "GitHub Copilot", subscription: true,
+        login_kind: "env", env_key: "COPILOT_GITHUB_TOKEN",
+    })
+    result.push(ProviderInfo {
+        id: "google-ai-ultra", name: "Google AI Ultra plan", oauth: true, oauth_name: "Google AI Ultra plan",
+        subscription: true, login_label: "Sign in with Google (AI Ultra)",
+        signed_in_label: "Google AI Ultra plan connected",
+    })
+    result.push(ProviderInfo {
+        id: "google-vertex", name: "Google Vertex AI", api_key_name: "Google Cloud credentials",
+        login_api_key: true, login_kind: "vertex", env_key: "GOOGLE_CLOUD_API_KEY",
+    })
+    result.push(env_info("google", "Google", "Gemini API key", "GEMINI_API_KEY"))
+    result.push(env_info("groq", "Groq", "Groq API key", "GROQ_API_KEY"))
+    result.push(env_info("huggingface", "Hugging Face", "Hugging Face token", "HF_TOKEN"))
+    result.push(ProviderInfo {
+        id: "kimi-coding", name: "Kimi For Coding", api_key_name: "Kimi API key", login_api_key: true,
+        oauth: true, oauth_name: "Kimi Code (subscription)", subscription: true, login_label: "Sign in with Kimi Code",
+        login_kind: "env", env_key: "KIMI_API_KEY",
+    })
+    result.push(ProviderInfo {
+        id: "meta", name: "Meta", api_key_name: "Meta Model API key", login_api_key: true,
+        oauth: true, oauth_name: "Meta (Muse subscription)", subscription: true, login_label: "Sign in with Meta",
+        login_kind: "env", env_key: "META_API_KEY",
+    })
+    result.push(env_info("minimax-cn", "MiniMax CN", "MiniMax CN API key", "MINIMAX_CN_API_KEY"))
+    result.push(env_info("minimax", "MiniMax", "MiniMax API key", "MINIMAX_API_KEY"))
+    result.push(env_info("mistral", "Mistral", "Mistral API key", "MISTRAL_API_KEY"))
+    result.push(env_info("moonshotai-cn", "Moonshot AI CN", "Moonshot AI API key", "MOONSHOT_API_KEY"))
+    result.push(env_info("moonshotai", "Moonshot AI", "Moonshot AI API key", "MOONSHOT_API_KEY"))
+    result.push(env_info("nvidia", "NVIDIA", "NVIDIA API key", "NVIDIA_API_KEY"))
+    result.push(ProviderInfo {
+        id: "openai-codex", name: "OpenAI Codex", oauth: true, oauth_name: "OpenAI (ChatGPT Plus/Pro)",
+        subscription: true,
+    })
+    result.push(ProviderInfo {
+        id: "openai", name: "OpenAI", api_key_name: "OpenAI API key", login_api_key: true,
+        oauth: true, oauth_name: "OpenAI (ChatGPT subscription)", subscription: true,
+        login_label: "Sign in with ChatGPT", login_kind: "env", env_key: "OPENAI_API_KEY",
+    })
+    result.push(env_info("opencode-go", "OpenCode Go", "OpenCode API key", "OPENCODE_API_KEY"))
+    result.push(env_info("opencode", "OpenCode Zen", "OpenCode API key", "OPENCODE_API_KEY"))
+    result.push(ProviderInfo {
+        id: "openrouter", name: "OpenRouter", api_key_name: "OpenRouter API key", login_api_key: true,
+        oauth: true, oauth_name: "OpenRouter OAuth", login_label: "Sign in with OpenRouter",
+        login_kind: "env", env_key: "OPENROUTER_API_KEY",
+    })
+    result.push(env_info("qwen-token-plan-cn", "Qwen Token Plan Team CN", "Qwen Token Plan Team CN API key", "QWEN_TOKEN_PLAN_TEAM_CN_API_KEY"))
+    result.push(env_info("qwen-token-plan-individual-cn", "Qwen Token Plan Individual CN", "Qwen Token Plan Individual CN API key", "QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY"))
+    result.push(env_info("qwen-token-plan-individual", "Qwen Token Plan Individual", "Qwen Token Plan Individual API key", "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY"))
+    result.push(env_info("qwen-token-plan", "Qwen Token Plan Team", "Qwen Token Plan Team API key", "QWEN_TOKEN_PLAN_TEAM_API_KEY"))
+    result.push(ProviderInfo {
+        id: "radius", name: "Radius", api_key_name: "Radius API key", login_api_key: true,
+        oauth: true, oauth_name: "Radius", login_kind: "env", env_key: "RADIUS_API_KEY",
+        gateway: "https://radius.pi.dev",
+    })
+    result.push(env_info("together", "Together", "Together API key", "TOGETHER_API_KEY"))
+    result.push(env_info("typesafe", "TypeSafe", "TypeSafe API key", "TYPESAFE_API_KEY"))
+    result.push(env_info("vercel-ai-gateway", "Vercel AI Gateway", "Vercel AI Gateway API key", "AI_GATEWAY_API_KEY"))
+    result.push(ProviderInfo {
+        id: "xai", name: "xAI", api_key_name: "xAI API key", login_api_key: true,
+        oauth: true, oauth_name: "xAI (Grok/X subscription)", subscription: true,
+        login_label: "Sign in with SuperGrok or X Premium", login_kind: "env", env_key: "XAI_API_KEY",
+    })
+    result.push(env_info("xiaomi-token-plan-ams", "Xiaomi Token Plan AMS", "Xiaomi Token Plan AMS API key", "XIAOMI_TOKEN_PLAN_AMS_API_KEY"))
+    result.push(env_info("xiaomi-token-plan-cn", "Xiaomi Token Plan CN", "Xiaomi Token Plan CN API key", "XIAOMI_TOKEN_PLAN_CN_API_KEY"))
+    result.push(env_info("xiaomi-token-plan-sgp", "Xiaomi Token Plan SGP", "Xiaomi Token Plan SGP API key", "XIAOMI_TOKEN_PLAN_SGP_API_KEY"))
+    result.push(env_info("xiaomi", "Xiaomi", "Xiaomi API key", "XIAOMI_API_KEY"))
+    result.push(env_info("zai-coding-cn", "Z.AI Coding CN", "Z.AI Coding CN API key", "ZAI_CODING_CN_API_KEY"))
+    result.push(env_info("zai", "Z.AI", "Z.AI API key", "ZAI_API_KEY"))
+    result
+}
+
+pub fn provider_info(id: str) -> Option<ProviderInfo> {
+    for info in provider_infos() {
+        if info.id == id { return Option.Some(info.clone()) }
+    }
+    Option.None
+}
+
+/// Match a provider id or display name, ignoring case and surrounding whitespace.
+pub fn find_provider(reference: str) -> Option<ProviderInfo> {
+    let wanted = std.text.ascii_lower_str(reference.trim())
+    if wanted.is_empty() { return Option.None }
+    for info in provider_infos() {
+        if std.text.ascii_lower_str(info.id) == wanted || std.text.ascii_lower_str(info.name) == wanted {
+            return Option.Some(info.clone())
+        }
+    }
+    Option.None
+}
+
+pub fn login_provider_ids() -> Vec<str> {
+    let ids = Vec.new<str>()
+    for info in provider_infos() {
+        if info.oauth || info.login_api_key { ids.push(info.id.clone()) }
+    }
+    ids
+}

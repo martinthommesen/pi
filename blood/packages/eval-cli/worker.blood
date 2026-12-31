@@ -10,7 +10,7 @@ priv struct Driver {
 }
 
 priv fn request(options: std.json.Value, selection: Selection) -> std.json.Value
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc } fails { pi.core.Error }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Clock, std.sys.Net } fails { pi.core.Error }
 {
     let dir = pi.text(options, "--agent-dir", pi.env.variable("PI_CODING_AGENT_DIR", pi.env.join(pi.env.home(), ".pi/agent")))
     let credentials = pi.ai.credentials(dir)?
