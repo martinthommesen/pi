@@ -75,6 +75,226 @@ priv fn json(v: ps.Value) -> std.json.Value {
     }
 }
 
+priv fn reserved_global(name: str) -> bool {
+    match name {
+        "tools" | "ALL_TOOLS" | "console" | "text" | "image" | "exit" | "globalThis" | "store" | "load" => true
+        _ => false
+    }
+}
+
+priv fn reserved_word(name: str) -> bool {
+    match name {
+        "await" | "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger" | "default" |
+        "delete" | "do" | "else" | "enum" | "export" | "extends" | "false" | "finally" | "for" | "function" |
+        "if" | "implements" | "import" | "in" | "instanceof" | "interface" | "let" | "new" | "null" |
+        "package" | "private" | "protected" | "public" | "return" | "static" | "super" | "switch" | "this" |
+        "throw" | "true" | "try" | "typeof" | "var" | "void" | "while" | "with" | "yield" => true
+        _ => false
+    }
+}
+
+priv fn valid_global_name(name: str) -> bool {
+    let parts = name.split(".")
+    if parts.len() < 1 || parts.len() > 2 { return false }
+    if reserved_global(parts[0]) { return false }
+    for part in parts { if part.is_empty() { return false } }
+    for part in parts {
+        let i: u64 = 0
+        let first = true
+        while i < part.len {
+            let c = std.text.scalar_at(part, i)
+            let size = std.text.scalar_len(part.byte(i))
+            let ok = if c < 128 {
+                let b = c.to_u8()
+                if first { std.text.is_ascii_alpha(b) || b == 95 || b == 36 }
+                else { std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == 95 || b == 36 }
+            } else { false }
+            if !ok { return false }
+            i += size
+            first = false
+        }
+    }
+    true
+}
+
+priv fn global_script(globals: std.json.Value) -> (str, str) {
+    if globals.is_null() { return ("", "") }
+    if !globals.is_array() { return ("", "globals must be an array") }
+    let names = Vec.new<str>()
+    let spaces = Vec.new<str>()
+    let top = Vec.new<std.json.Value>()
+    let groups = Vec.new<Vec<std.json.Value>>()
+    let total = globals.len()
+    for index in 0..total {
+        let .Some(entry_view) = globals.at_view(index) else { continue }
+        let entry = entry_view.to_owned()
+        let name = if entry.get_view("name") is .Some(v) { v.as_str() ?? "" } else { "" }
+        if !valid_global_name(name) {
+            return ("", "Invalid global name \"$name\"")
+        }
+        if names.contains(name) {
+            return ("", "Global \"$name\" is already registered")
+        }
+        names.push(name.clone())
+        if (try std.text.find(name, ".")) is .Ok(dot) {
+            let space = name[0..dot].clone()
+            if names.contains(space) {
+                return ("", "Global \"$space\" conflicts with the namespace \"$space\"")
+            }
+            let at = spaces.len()
+            let found = spaces.len()
+            for i in 0..spaces.len() { if spaces[i] == space { found = i; break } }
+            if found == at {
+                spaces.push(space.clone())
+                groups.push(Vec.new<std.json.Value>())
+            }
+            groups[found].push(entry.clone())
+        } else {
+            top.push(entry.clone())
+        }
+    }
+    for space in spaces {
+        if names.contains(space) {
+            return ("", "Global \"$space\" conflicts with the namespace \"$space\"")
+        }
+    }
+    if top.is_empty() && spaces.is_empty() { return ("", "") }
+    let call_name = "__piConfiguredCall"
+    while names.contains(call_name) || spaces.contains(call_name) { call_name.push("_") }
+    let global_name = "__piConfiguredGlobal"
+    while names.contains(global_name) || spaces.contains(global_name) || global_name == call_name { global_name.push("_") }
+    let script = "const $call_name = request => {\n"
+    script.push("  const reply = JSON.parse(__pi(JSON.stringify(request)))\n")
+    script.push("  if (reply.error) throw new Error(reply.error)\n")
+    script.push("  return reply.value\n")
+    script.push("}\n")
+    script.push("const $global_name = (name, spread) => (...args) => new Promise((resolve, reject) => {\n")
+    script.push("  const value = spread ? args : args[0]\n")
+    script.push("  const request = {op: 'global', name, spread}\n")
+    script.push("  if (value !== undefined) request.args = value\n")
+    script.push("  try { resolve($call_name(request)) } catch (error) { reject(error) }\n")
+    script.push("})\n")
+    for entry in top {
+        let name = if entry.get_view("name") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let spread = if entry.get_view("spread") is .Some(v) { v.as_bool() ?? false } else { false }
+        let key = string(name)
+        let flag = if spread { "true" } else { "false" }
+        if reserved_word(name) {
+            script.push("Object.defineProperty(globalThis, $key, { value: $global_name($key, $flag), enumerable: true })\n")
+        } else {
+            script.push("const $name = $global_name($key, $flag)\n")
+            script.push("Object.defineProperty(globalThis, $key, { value: $name, enumerable: true })\n")
+        }
+    }
+    for gi in 0..spaces.len() {
+        let space = spaces[gi]
+        let local = space.clone()
+        if reserved_word(space) {
+            local = "__piNamespace${gi}"
+            while names.contains(local) || spaces.contains(local) { local.push("_") }
+        }
+        script.push("const $local = Object.create(null)\n")
+        for entry in groups[gi] {
+            let full = if entry.get_view("name") is .Some(v) { v.as_str() ?? "" } else { "" }
+            let .Ok(dot) = try std.text.find(full, ".") else { continue }
+            let member = full[dot + 1..full.len].clone()
+            let spread = if entry.get_view("spread") is .Some(v) { v.as_bool() ?? false } else { false }
+            let key = string(full)
+            let member_key = string(member)
+            let flag = if spread { "true" } else { "false" }
+            script.push("$local[$member_key] = $global_name($key, $flag)\n")
+        }
+        script.push("Object.freeze($local)\n")
+        script.push("Object.defineProperty(globalThis, ${string(space)}, { value: $local, enumerable: true })\n")
+    }
+    (script, "")
+}
+
+priv fn limit_value(value: std.json.Value, snake: str, camel: str) -> Result<Option<u64>, str> {
+    if value.get_view(snake) is .Some(field) {
+        let .Some(n) = field.as_u64() else { return .Err("Limit `$snake` must be a non-negative integer") }
+        return .Ok(.Some(n))
+    }
+    if value.get_view(camel) is .Some(field) {
+        let .Some(n) = field.as_u64() else { return .Err("Limit `$camel` must be a non-negative integer") }
+        return .Ok(.Some(n))
+    }
+    .Ok(.None)
+}
+
+priv fn apply_limits(mut spec: ps.RunSpec, msg: std.json.Value) -> str {
+    if msg.get_view("limits") is .Some(v) {
+        let limits = v.to_owned()
+        if !limits.is_null() {
+            if !limits.is_object() { return "limits must be an object" }
+            match limit_value(limits, "timeout_ms", "timeoutMs") {
+                .Ok(.Some(n)) => spec.limits.timeout_ms = .Some(n)
+                .Ok(.None) => ()
+                .Err(e) => return e.clone()
+            }
+            match limit_value(limits, "slice_ms", "sliceMs") {
+                .Ok(.Some(n)) => spec.limits.slice_ms = .Some(n)
+                .Ok(.None) => ()
+                .Err(e) => return e.clone()
+            }
+            match limit_value(limits, "max_array_length", "maxArrayLength") {
+                .Ok(.Some(n)) => spec.limits.max_array_length = .Some(n)
+                .Ok(.None) => ()
+                .Err(e) => return e.clone()
+            }
+            match limit_value(limits, "max_source_bytes", "maxSourceBytes") {
+                .Ok(.Some(n)) => spec.limits.max_source_bytes = .Some(n)
+                .Ok(.None) => ()
+                .Err(e) => return e.clone()
+            }
+            match limit_value(limits, "max_value_depth", "maxValueDepth") {
+                .Ok(.Some(n)) => spec.limits.max_value_depth = .Some(n)
+                .Ok(.None) => ()
+                .Err(e) => return e.clone()
+            }
+            match limit_value(limits, "max_heap_bytes", "maxHeapBytes") {
+                .Ok(.Some(n)) => spec.limits.max_heap_bytes = .Some(n)
+                .Ok(.None) => ()
+                .Err(e) => return e.clone()
+            }
+            match limit_value(limits, "max_output_bytes", "maxOutputBytes") {
+                .Ok(.Some(n)) => spec.limits.max_output_bytes = .Some(n)
+                .Ok(.None) => ()
+                .Err(e) => return e.clone()
+            }
+            match limit_value(limits, "max_steps", "maxSteps") {
+                .Ok(.Some(n)) => spec.limits.max_steps = .Some(n)
+                .Ok(.None) => ()
+                .Err(e) => return e.clone()
+            }
+            match limit_value(limits, "max_objects", "maxObjects") {
+                .Ok(.Some(n)) => spec.limits.max_objects = .Some(n)
+                .Ok(.None) => ()
+                .Err(e) => return e.clone()
+            }
+            match limit_value(limits, "max_strings", "maxStrings") {
+                .Ok(.Some(n)) => spec.limits.max_strings = .Some(n)
+                .Ok(.None) => ()
+                .Err(e) => return e.clone()
+            }
+            match limit_value(limits, "max_result_bytes", "maxResultBytes") {
+                .Ok(.Some(n)) => spec.limits.max_result_bytes = .Some(n)
+                .Ok(.None) => ()
+                .Err(e) => return e.clone()
+            }
+        }
+    }
+    if msg.get_view("timeout_ms") is .Some(ms) {
+        let .Some(n) = ms.as_u64() else { return "timeout_ms must be a non-negative integer" }
+        if n > 0 { spec.limits.timeout_ms = .Some(n) }
+    }
+    ""
+}
+
+priv fn failure(kind: str, message: str) -> str {
+    "{\"ok\":false,\"error\":{\"kind\":${string(kind)},\"message\":${string(message)}},\"logs\":[]}"
+}
+
 priv fn execute(msg: std.json.Value) -> str needs { std.sys.Stdio, std.sys.Clock } {
     let spec = ps.run_spec_default()
     spec.globals = [.HostFn { name: "__pi" }]
@@ -83,10 +303,18 @@ priv fn execute(msg: std.json.Value) -> str needs { std.sys.Stdio, std.sys.Clock
     spec.limits.max_result_bytes = .Some(16777216)
     spec.limits.max_output_bytes = .Some(16777216)
     spec.limits.max_array_length = .Some(16777216)
-    if msg.get_view("timeout_ms") is .Some(ms) { spec.limits.timeout_ms = ms.as_u64() }
-    let code = if msg.get_view("code") is .Some(c) { c.as_str() ?? "" } else { "" }
+    let limit_problem = apply_limits(mut spec, msg)
+    if !limit_problem.is_empty() { return failure("InvalidLimit", limit_problem) }
+    let globals = if msg.get_view("globals") is .Some(v) { v.to_owned() } else { std.json.Value.Null }
+    let (snippet, global_problem) = global_script(globals)
+    if !global_problem.is_empty() { return failure("InvalidGlobal", global_problem) }
+    let code = if msg.get_view("code") is .Some(c) { (c.as_str() ?? "").clone() } else { "" }
+    let combined = code.clone()
+    if !snippet.is_empty() {
+        combined = "return await (async () => {\n$snippet\nreturn await (async () => {\n$code\n})()\n})()"
+    }
     let result = provide { Bridge, ps.InternalSecrets } {
-        ps.run_pure(spec, ps.Script { name: "codemode.js", code })
+        ps.run_pure(spec, ps.Script { name: "codemode.js", code: combined })
     }
     let logs = Vec.new<str>()
     for line in result.logs { logs.push(string(line)) }

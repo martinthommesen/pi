@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 
 from catalog import install
+import codemode_test
 import compaction_test
 import conpty
 import conversations
@@ -39,6 +40,7 @@ def main():
     page_assets.install()
     search_tools.install()
     psychoscript.build()
+    codemode_test.main()
     build("pi.transport.main", "pi-fetch")
     pi = build("pi.coding.main", "pi")
     daemon = build("pi.envd.main", "pi-env")

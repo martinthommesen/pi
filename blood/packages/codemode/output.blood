@@ -4,6 +4,7 @@ pub struct State {
     settings: pi.tools.Settings,
     tools: Vec<std.json.Value>,
     namespaces: Vec<std.json.Value> = [],
+    globals: Vec<std.json.Value> = [],
     options: Options,
     started: u64,
     id: str,
@@ -83,6 +84,15 @@ priv fn evaluate(mut s: State, op: str, call: std.json.Value) -> std.json.Value 
             if !info.is_null() { return response(move info) }
         }
         "api" => return response(.Str(api(s.tools, pi.field(call, "queries"), s.namespaces)))
+        "global" => {
+            let name = pi.text(call, "name")
+            for global in s.globals {
+                if pi.text(global, "name") != name { continue }
+                if pi.has(global, "value") { return response(pi.field(global, "value")) }
+                fail pi.tools.failure("Global $name has no handler")
+            }
+            fail pi.tools.failure("Unknown global: $name")
+        }
         _ => fail pi.tools.failure("Unknown script operation")
     }
     pi.obj([])
@@ -175,4 +185,19 @@ pub fn State.result(s: State, now: u64) -> std.json.Value
     ])
     if !s.usage.is_empty() { out = pi.extend(move out, [("usage", script_usage(s.usage))]) }
     out
+}
+
+test "configured globals answer from their value or reject missing handlers" {
+    let state = State {
+        settings: pi.tools.Settings { cwd: "." }, tools: [], options: Options {}, started: 0, id: "t", store: .Null,
+        globals: [std.json.Value.parse(r#"{"name":"attach","value":{"ok":true}}"#)?],
+    }
+    let reply = evaluate(mut state, "global", std.json.Value.parse(r#"{"op":"global","name":"attach","args":1}"#)?)?
+    assert pi.flag(pi.field(reply, "value"), "ok")
+    assert (try evaluate(mut state, "global", std.json.Value.parse(r#"{"op":"global","name":"missing"}"#)?)).is_err()
+    let handler = State {
+        settings: pi.tools.Settings { cwd: "." }, tools: [], options: Options {}, started: 0, id: "t", store: .Null,
+        globals: [std.json.Value.parse(r#"{"name":"handler"}"#)?],
+    }
+    assert (try evaluate(mut handler, "global", std.json.Value.parse(r#"{"op":"global","name":"handler"}"#)?)).is_err()
 }

@@ -1,0 +1,705 @@
+// TypeScript declarations for the script-visible API, matching Pi's codemode package.
+namespace pi.codemode
+
+pub const DEFAULT_INPUT_SCHEMA_MAX_CHARS: u64 = 16000
+priv const MAX_REF_EXPANSIONS: u64 = 32
+priv const MAX_TAG_CHARS: u64 = 80
+
+priv fn is_identifier(name: str) -> bool {
+    if name.is_empty() { return false }
+    let i: u64 = 0
+    let first = true
+    while i < name.len {
+        let c = std.text.scalar_at(name, i)
+        let size = std.text.scalar_len(name.byte(i))
+        let ok = if c < 128 {
+            let b = c.to_u8()
+            if first { std.text.is_ascii_alpha(b) || b == 95 || b == 36 }
+            else { std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == 95 || b == 36 }
+        } else { false }
+        if !ok { return false }
+        i += size
+        first = false
+    }
+    true
+}
+
+pub fn comparable_name(name: str) -> str {
+    let out = ""
+    for i in 0..name.len {
+        let c = name.byte(i)
+        if std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) { out.push(name[i..i + 1].clone()) }
+    }
+    std.text.ascii_lower_str(out)
+}
+
+/// Resolve a local JSON Pointer reference (`#` or `#/...`) against a schema root.
+pub fn resolve_schema_ref(reference: str, root: std.json.Value) -> Option<std.json.Value> {
+    if reference != "#" && !reference.starts_with("#/") { return .None }
+    let current = root.clone()
+    if reference != "#" {
+        let path = reference[2..reference.len].clone()
+        for segment in path.split("/") {
+            if segment.is_empty() { continue }
+            let decoded = ""
+            if (try std.url.decode_segment(segment, mut decoded)).is_err() { return .None }
+            let key = decoded.replace("~1", "/").replace("~0", "~")
+            if current.is_array() || !current.is_object() { return .None }
+            let .Some(value) = current.get_view(key) else { return .None }
+            let owned: std.json.Value = value.to_owned()
+            current = owned
+        }
+    }
+    if current.is_object() || current.is_bool() { .Some(move current) } else { .None }
+}
+
+priv fn json_text(value: std.json.Value) -> str { value.encode() }
+
+priv fn number_text(value: std.json.Value) -> str {
+    let .Some(n) = value.as_f64() else { return "0" }
+    if n == n.trunc() && n >= -9007199254740991.0 && n <= 9007199254740991.0 {
+        return "${n.to_i64()}"
+    }
+    let out = ""
+    std.text.push_f64_shortest(mut out, n)
+    out
+}
+
+priv fn property_key(name: str) -> str {
+    if is_identifier(name) { name.clone() } else { json_text(.Str(name.clone())) }
+}
+
+priv fn union(types: Vec<str>) -> str {
+    let unique = Vec.new<str>()
+    for item in types {
+        if !unique.contains(item) { unique.push(item.clone()) }
+    }
+    if unique.contains("unknown") { return "unknown" }
+    if unique.is_empty() { return "never" }
+    std.text.join(unique, " | ")
+}
+
+priv struct SchemaContext {
+    root: std.json.Value,
+    resolving: Set<str>,
+    expansions: u64,
+    tags: bool,
+}
+
+priv fn schema_types(schema: std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    let kind = pi.field(schema, "type")
+    if kind.as_str() is .Some(text) { out.push(text) }
+    else if kind.is_array() {
+        for item in pi.items(kind) { if item.as_str() is .Some(text) { out.push(text) } }
+    }
+    out
+}
+
+priv fn is_integer_schema(schema: std.json.Value) -> bool {
+    for kind in schema_types(schema) { if kind == "integer" { return true } }
+    false
+}
+
+priv fn line_terminator(c: u32) -> bool { c == 13 || c == 10 || c == 0x2028 || c == 0x2029 }
+
+priv fn escape_tag(tag: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < tag.len {
+        let c = std.text.scalar_at(tag, i)
+        let size = std.text.scalar_len(tag.byte(i))
+        if line_terminator(c) {
+            out.push("\\u")
+            let hex = std.text.fmt_hex_u64(c.to_u64(), 4)
+            out.push(hex)
+        } else { out.push(tag[i..i + size].clone()) }
+        i += size
+    }
+    out
+}
+
+priv fn lower_bound(keyword: str) -> bool {
+    keyword == "minimum" || keyword == "exclusiveMinimum" || keyword == "minLength" || keyword == "minItems"
+}
+
+priv fn upper_bound(keyword: str) -> bool {
+    keyword == "maximum" || keyword == "exclusiveMaximum" || keyword == "maxLength" || keyword == "maxItems"
+}
+
+priv fn branch_schema(schema: std.json.Value) -> std.json.Value {
+    let copy = schema.clone()
+    if pi.field(schema, "exclusiveMinimum").as_bool() == .Some(true) && pi.has(schema, "minimum") {
+        let minimum = pi.field(schema, "minimum")
+        copy = pi.extend(pi.without(copy, ["minimum"]), [("exclusiveMinimum", minimum)])
+    }
+    if pi.field(schema, "exclusiveMaximum").as_bool() == .Some(true) && pi.has(schema, "maximum") {
+        let maximum = pi.field(schema, "maximum")
+        copy = pi.extend(pi.without(copy, ["maximum"]), [("exclusiveMaximum", maximum)])
+    }
+    copy
+}
+
+priv fn constraint_tags(property: std.json.Value) -> str {
+    if !property.is_object() { return "" }
+    let variants = pi.field(property, "anyOf")
+    let chosen = if variants.is_array() { variants } else { pi.field(property, "oneOf") }
+    let non_null = Vec.new<std.json.Value>()
+    if chosen.is_array() {
+        for variant in pi.items(chosen) {
+            if pi.text(variant, "type") != "null" { non_null.push(variant.clone()) }
+        }
+    }
+    let branch: std.json.Value = if non_null.len() == 1 { non_null[0].clone() } else { .Null }
+    let branches = Vec.new<std.json.Value>()
+    if branch.is_object() {
+        branches.push(branch_schema(property))
+        branches.push(branch_schema(branch))
+    } else { branches.push(branch_schema(property)) }
+    let tags = Vec.new<str>()
+    let integer = false
+    for schema in branches { if is_integer_schema(schema) { integer = true } }
+    if integer { tags.push("@integer") }
+    for keyword in ["minimum", "exclusiveMinimum", "maximum", "exclusiveMaximum", "multipleOf",
+                    "minLength", "maxLength", "pattern", "format", "minItems", "maxItems"] {
+        if lower_bound(keyword) || upper_bound(keyword) {
+            let found = false
+            let best = 0.0
+            for schema in branches {
+                let value = pi.field(schema, keyword)
+                let .Some(number) = value.as_f64() else { continue }
+                if !found || (if lower_bound(keyword) { number > best } else { number < best }) {
+                    best = number
+                    found = true
+                }
+            }
+            if found {
+                let out = ""
+                if best == best.trunc() && best >= -9007199254740991.0 && best <= 9007199254740991.0 {
+                    out.push("${best.to_i64()}")
+                } else { std.text.push_f64_shortest(mut out, best) }
+                tags.push("@$keyword $out")
+            }
+            continue
+        }
+        let seen = Set.new<str>()
+        for schema in branches {
+            let value = pi.field(schema, keyword)
+            if !value.is_number() && !value.is_str() { continue }
+            let text = if value.is_str() { pi.text(schema, keyword) } else { number_text(value) }
+            let key = "${value.is_str()}:$text"
+            if seen.contains(key) { continue }
+            seen.insert(key.clone())
+            tags.push("@$keyword $text")
+        }
+    }
+    let unique = false
+    for schema in branches { if pi.flag(schema, "uniqueItems") { unique = true } }
+    if unique { tags.push("@uniqueItems") }
+    if pi.has(property, "default") && !pi.field(property, "default").is_null() {
+        tags.push("@default ${json_text(pi.field(property, "default"))}")
+    }
+    if pi.flag(property, "deprecated") { tags.push("@deprecated") }
+    let kept = Vec.new<str>()
+    for tag in tags {
+        if pi.utf16_length(tag) <= MAX_TAG_CHARS { kept.push(escape_tag(tag)) }
+    }
+    std.text.join(kept, " ")
+}
+
+priv fn description_of(property: std.json.Value) -> str {
+    if property.is_object() && pi.field(property, "description").as_str() is .Some(text) { return text.trim() }
+    ""
+}
+
+priv fn description_lines(property: std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    let description = description_of(property)
+    if description.is_empty() { return out }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < description.len {
+        let c = std.text.scalar_at(description, i)
+        if line_terminator(c) {
+            let line = description[start..i].trim()
+            if !line.is_empty() { out.push(line) }
+            i += std.text.scalar_len(description.byte(i))
+            start = i
+            continue
+        }
+        i += std.text.scalar_len(description.byte(i))
+    }
+    if start < description.len {
+        let line = description[start..description.len].trim()
+        if !line.is_empty() { out.push(line) }
+    }
+    out
+}
+
+priv fn property_comments(property: std.json.Value, tags: bool) -> Vec<str> {
+    let out = description_lines(property)
+    if tags {
+        let constraint = constraint_tags(property)
+        if !constraint.is_empty() { out.push(constraint) }
+    }
+    out
+}
+
+priv fn to_type(schema: std.json.Value, mut context: SchemaContext) -> str {
+    if schema.is_bool() { return if schema.as_bool() == .Some(true) { "unknown" } else { "never" } }
+    if !schema.is_object() { return "unknown" }
+    if pi.field(schema, "$$ref").as_str() is .Some(reference) {
+        if context.resolving.contains(reference) || context.expansions >= MAX_REF_EXPANSIONS { return "unknown" }
+        let .Some(target) = resolve_schema_ref(reference, context.root) else { return "unknown" }
+        context.expansions += 1
+        context.resolving.insert(reference.clone())
+        let result = to_type(target, mut context)
+        context.resolving.remove(reference)
+        return result
+    }
+    if pi.has(schema, "const") { return json_text(pi.field(schema, "const")) }
+    let choices = pi.field(schema, "enum")
+    if choices.is_array() {
+        let values = Vec.new<str>()
+        for item in pi.items(choices) { values.push(json_text(item)) }
+        return union(values)
+    }
+    let any_of = pi.field(schema, "anyOf")
+    let one_of = pi.field(schema, "oneOf")
+    if any_of.is_array() || one_of.is_array() {
+        let variants = if any_of.is_array() { any_of } else { one_of }
+        let values = Vec.new<str>()
+        for variant in pi.items(variants) { values.push(to_type(variant, mut context)) }
+        return union(values)
+    }
+    let all_of = pi.field(schema, "allOf")
+    if all_of.is_array() {
+        let parts = Vec.new<str>()
+        for part in pi.items(all_of) {
+            let rendered = to_type(part, mut context)
+            if rendered != "unknown" { parts.push(rendered) }
+        }
+        if parts.is_empty() { return "unknown" }
+        let wrapped = Vec.new<str>()
+        for part in parts {
+            wrapped.push(if part.contains(" | ") { "($part)" } else { part.clone() })
+        }
+        return std.text.join(wrapped, " & ")
+    }
+    let kind = pi.field(schema, "type")
+    if kind.is_array() {
+        let values = Vec.new<str>()
+        for entry in pi.items(kind) {
+            if entry.as_str() is .Some(name) {
+                let copy = pi.extend(schema.clone(), [("type", .Str(name.clone()))])
+                values.push(to_type(copy, mut context))
+            } else { values.push("unknown") }
+        }
+        return union(values)
+    }
+    match kind.as_str() {
+        .Some("string") => "string"
+        .Some("number") | .Some("integer") => "number"
+        .Some("boolean") => "boolean"
+        .Some("null") => "null"
+        .Some("array") => array_type(schema, mut context)
+        .Some("object") => object_type(schema, mut context)
+        .Some(_) => "unknown"
+        .None => {
+            if pi.has(schema, "properties") || pi.has(schema, "additionalProperties") || pi.has(schema, "required") {
+                return object_type(schema, mut context)
+            }
+            if pi.has(schema, "items") || pi.has(schema, "prefixItems") { return array_type(schema, mut context) }
+            "unknown"
+        }
+    }
+}
+
+priv fn array_type(schema: std.json.Value, mut context: SchemaContext) -> str {
+    let items = pi.field(schema, "items")
+    if pi.has(schema, "items") && !items.is_array() {
+        return "Array<${to_type(items, mut context)}>"
+    }
+    let prefix = pi.field(schema, "prefixItems")
+    let tuple = if prefix.is_array() { pi.items(prefix) } else if items.is_array() { pi.items(items) } else { [] }
+    if !tuple.is_empty() {
+        let parts = Vec.new<str>()
+        for item in tuple { parts.push(to_type(item, mut context)) }
+        return "[${std.text.join(parts, ", ")}]"
+    }
+    "unknown[]"
+}
+
+priv fn object_type(schema: std.json.Value, mut context: SchemaContext) -> str {
+    let properties = pi.field(schema, "properties")
+    let names = Vec.new<str>()
+    if properties.is_object() {
+        for name in pi.keys(properties) { names.push(name.clone()) }
+    }
+    names.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b) })
+    let required = pi.string_list(pi.field(schema, "required"))
+    let members = Vec.new<str>()
+    for name in names {
+        let property = pi.field(properties, name)
+        let optional = if required.contains(name) { "" } else { "?" }
+        members.push("${property_key(name)}$optional: ${to_type(property, mut context)};")
+    }
+    let additional = pi.field(schema, "additionalProperties")
+    let has_additional = pi.has(schema, "additionalProperties")
+    if has_additional && !(additional.is_bool() && additional.as_bool() == .Some(false)) {
+        let kind = if additional.is_bool() && additional.as_bool() == .Some(true) { "unknown" } else { to_type(additional, mut context) }
+        members.push("[key: string]: $kind;")
+    } else if !has_additional && names.is_empty() {
+        members.push("[key: string]: unknown;")
+    }
+    if members.is_empty() { return "{}" }
+    let commented = false
+    if properties.is_object() {
+        for name in names {
+            let property = pi.field(properties, name)
+            if !property_comments(property, context.tags).is_empty() { commented = true; break }
+        }
+    }
+    if !commented { return "{ ${std.text.join(members, " ")} }" }
+    let lines = Vec.new<str>()
+    lines.push("{")
+    for i in 0..names.len() {
+        let name = names[i]
+        let property = pi.field(properties, name)
+        for comment in property_comments(property, context.tags) { lines.push("  // $comment") }
+        lines.push("  ${members[i].replace("\n", "\n  ")}")
+    }
+    for i in names.len()..members.len() { lines.push("  ${members[i]}") }
+    lines.push("}")
+    std.text.join(lines, "\n")
+}
+
+/// Convert a JSON Schema to a TypeScript type expression. Zero `max_chars` leaves it unbounded.
+pub fn schema_to_type(schema: std.json.Value, max_chars: u64 = 0) -> str {
+    let context = SchemaContext { root: schema.clone(), resolving: Set.new<str>(), expansions: 0, tags: true }
+    let tagged = to_type(schema, mut context)
+    if max_chars == 0 { return tagged }
+    if pi.utf16_length(tagged) <= max_chars { return tagged }
+    let plain_context = SchemaContext { root: schema.clone(), resolving: Set.new<str>(), expansions: 0, tags: false }
+    let plain = to_type(schema, mut plain_context)
+    if pi.utf16_length(plain) <= max_chars { plain } else { "unknown" }
+}
+
+priv fn input_schema(tool: std.json.Value) -> Option<std.json.Value> {
+    if pi.has(tool, "inputSchema") { return .Some(pi.field(tool, "inputSchema")) }
+    if pi.has(tool, "parameters") { return .Some(pi.field(tool, "parameters")) }
+    .None
+}
+
+priv fn output_schema(tool: std.json.Value) -> Option<std.json.Value> {
+    if pi.has(tool, "outputSchema") { return .Some(pi.field(tool, "outputSchema")) }
+    if pi.has(tool, "structuredOutputSchema") { return .Some(pi.field(tool, "structuredOutputSchema")) }
+    .None
+}
+
+pub fn render_tool_output_type(schema: Option<std.json.Value>) -> str {
+    match schema {
+        .Some(value) => schema_to_type(value),
+        .None => "unknown",
+    }
+}
+
+/// Render one tool as `name(args: T): Promise<R>;`.
+pub fn render_tool_signature(tool: std.json.Value, input_max_chars: u64 = DEFAULT_INPUT_SCHEMA_MAX_CHARS) -> str {
+    let input = match input_schema(tool) {
+        .Some(schema) => schema_to_type(schema, input_max_chars),
+        .None => "unknown",
+    }
+    let output = match output_schema(tool) {
+        .Some(schema) => schema_to_type(schema),
+        .None => "unknown",
+    }
+    let name = identifier(pi.text(tool, "name"))
+    "$name(args: $input): Promise<$output>;"
+}
+
+/// A tool's description followed by its declaration in a TypeScript code block.
+pub fn render_tool_sample(tool: std.json.Value, input_max_chars: u64 = DEFAULT_INPUT_SCHEMA_MAX_CHARS) -> str {
+    let description = pi.text(tool, "description").trim()
+    let signature = render_tool_signature(tool, input_max_chars)
+    "$description\n\ncodemode tool declaration:\n```ts\ndeclare const tools: { $signature };\n```"
+}
+
+priv fn doc_comment(description: str, indent: str) -> str {
+    let text = description.trim()
+    if text.is_empty() { return "" }
+    let escaped = text.replace("*/", "*\\/")
+    let lines = Vec.new<str>()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < escaped.len {
+        if escaped.byte(i) == 10 {
+            let end = if i > start && escaped.byte(i - 1) == 13 { i - 1 } else { i }
+            lines.push(escaped[start..end].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    lines.push(escaped[start..escaped.len].clone())
+    if lines.len() == 1 { return "${indent}/** ${lines[0]} */\n" }
+    let out = "${indent}/**\n"
+    for line in lines {
+        if line.is_empty() { out.push("${indent} *\n") } else { out.push("${indent} * $line\n") }
+    }
+    out.push("${indent} */\n")
+    out
+}
+
+priv fn render_global(head: str, global: std.json.Value, indent: str) -> str {
+    let description = pi.text(global, "description")
+    let comment = doc_comment(description, indent)
+    let signature = pi.field(global, "signature")
+    if signature.as_str() is .Some(text) {
+        return "$comment$indent$head$text;"
+    }
+    let input = match input_schema(global) {
+        .Some(schema) => schema_to_type(schema),
+        .None => "unknown",
+    }
+    let output = match output_schema(global) {
+        .Some(schema) => schema_to_type(schema),
+        .None => "unknown",
+    }
+    "$comment$indent$head(args: $input): Promise<$output>;"
+}
+
+/// Render TypeScript declarations for tools and configured globals.
+pub fn render_declarations(tools: Vec<std.json.Value>, globals: Vec<std.json.Value> = []) -> str {
+    let sections = Vec.new<str>()
+    if !tools.is_empty() {
+        let members = Vec.new<str>()
+        for tool in tools {
+            let comment = doc_comment(pi.text(tool, "description"), "  ")
+            members.push("$comment  ${render_tool_signature(tool)}")
+        }
+        sections.push("declare const tools: {\n${std.text.join(members, "\n")}\n};")
+    }
+    let namespace_names = Vec.new<str>()
+    let namespace_members = Vec.new<Vec<str>>()
+    for global in globals {
+        let name = pi.text(global, "name")
+        if (try std.text.find(name, ".")) is .Ok(dot) {
+            let group = name[0..dot].clone()
+            let member = name[dot + 1..name.len].clone()
+            let at = namespace_names.len()
+            for i in 0..namespace_names.len() {
+                if namespace_names[i] == group { at = i; break }
+            }
+            if at == namespace_names.len() {
+                namespace_names.push(group.clone())
+                namespace_members.push(Vec.new<str>())
+            }
+            namespace_members[at].push(render_global(member, global, "  "))
+        } else {
+            sections.push(render_global("declare function $name", global, ""))
+        }
+    }
+    for i in 0..namespace_names.len() {
+        sections.push("declare const ${namespace_names[i]}: {\n${std.text.join(namespace_members[i], "\n")}\n};")
+    }
+    std.text.join(sections, "\n\n")
+}
+
+priv fn follow_ref(schema: std.json.Value, root: std.json.Value) -> std.json.Value {
+    let current = schema.clone()
+    let seen = Set.new<str>()
+    while current.is_object() {
+        let reference = pi.field(current, "$$ref")
+        let .Some(text) = reference.as_str() else { break }
+        if seen.contains(text) { break }
+        let .Some(target) = resolve_schema_ref(text, root) else { break }
+        seen.insert(text.clone())
+        current = target
+    }
+    current
+}
+
+priv fn describe_fields(schema: std.json.Value, root: std.json.Value, depth: u64) -> Option<str> {
+    let resolved = follow_ref(schema, root)
+    if !resolved.is_object() { return .None }
+    if pi.text(resolved, "type") != "object" { return .None }
+    let properties = pi.field(resolved, "properties")
+    if !properties.is_object() { return .None }
+    let required = pi.string_list(pi.field(resolved, "required"))
+    let fields = Vec.new<str>()
+    for name in pi.keys(properties) {
+        let field = pi.field(properties, name)
+        let target = follow_ref(field, root)
+        let const_value: Option<str> = if target.is_object() && pi.has(target, "const") { .Some(json_text(pi.field(target, "const"))) } else { .None }
+        let nested: Option<str> = if const_value is .Some(value) { .Some(value) }
+                     else if depth > 0 { describe_fields(field, root, depth - 1) }
+                     else { .None }
+        let optional = if required.contains(name) { "" } else { "?" }
+        let suffix = if nested is .Some(value) { ": $value" } else { "" }
+        fields.push("$name$optional$suffix")
+    }
+    .Some("{ ${std.text.join(fields, ", ")} }")
+}
+
+priv fn describe_union_fields(schema: std.json.Value, root: std.json.Value) -> Option<str> {
+    let resolved = follow_ref(schema, root)
+    if !resolved.is_object() { return .None }
+    let variants = pi.field(resolved, "anyOf")
+    if variants.is_null() { variants = pi.field(resolved, "oneOf") }
+    if !variants.is_array() { return .None }
+    let list = pi.items(variants)
+    if list.is_empty() { return .None }
+    let described = Vec.new<str>()
+    for variant in list {
+        let .Some(fields) = describe_fields(variant, root, 0) else { return .None }
+        described.push(fields)
+    }
+    .Some(std.text.join(described, " | "))
+}
+
+/// One-line description of what a tool call resolves to, or none for text output.
+pub fn describe_tool_output(name: str, schema: std.json.Value) -> Option<str> {
+    let kind = if schema.is_null() { "unknown" } else { schema_to_type(schema) }
+    if kind == "string" { return .None }
+    let fields: Option<str> = if schema.is_null() { .None } else {
+        let found = describe_fields(schema, schema, 1)
+        if found is .Some(_) { found } else { describe_union_fields(schema, schema) }
+    }
+    if fields is .Some(value) { return .Some("`$value`") }
+    if !kind.contains("\n") { return .Some("`$kind`") }
+    let quoted = json_text(.Str(name.clone()))
+    .Some("a value; `await api($quoted)` shows its type")
+}
+
+pub fn find_tool_named(tools: Vec<std.json.Value>, name: str) -> Option<std.json.Value> {
+    for tool in tools {
+        if pi.text(tool, "name") == name { return .Some(tool.clone()) }
+    }
+    let wanted = comparable_name(name)
+    let found: Option<std.json.Value> = .None
+    let count: u64 = 0
+    for tool in tools {
+        if comparable_name(pi.text(tool, "name")) == wanted {
+            found = .Some(tool.clone())
+            count += 1
+        }
+    }
+    if count == 1 { found } else { .None }
+}
+
+pub fn pending_namespace_of(name: str, namespaces: Vec<str>) -> Option<str> {
+    let found = ""
+    let length: i64 = -1
+    for group in namespaces {
+        if name.starts_with("${group}__") && group.len.to_i64() > length {
+            length = group.len.to_i64()
+            found = group.clone()
+        }
+    }
+    if length < 0 { .None } else { .Some(found) }
+}
+
+test "declarations render schemas like the reference package" {
+    let schema = std.json.Value.parse(r#"{"type":"object","properties":{"city":{"type":"string"},"max-lines":{"type":"number"}},"required":["city"],"additionalProperties":false}"#)?
+    assert schema_to_type(schema) == "{ city: string; \"max-lines\"?: number; }"
+    assert schema_to_type(std.json.Value.parse(r#"{"type":"integer"}"#)?) == "number"
+    assert schema_to_type(std.json.Value.parse(r#"{"type":["string","null"]}"#)?) == "string | null"
+    assert schema_to_type(std.json.Value.parse(r#"{"const":"a"}"#)?) == "\"a\""
+    assert schema_to_type(std.json.Value.parse(r#"{"anyOf":[{"type":"string"},{"type":"number"}]}"#)?) == "string | number"
+    assert schema_to_type(std.json.Value.parse(r#"{"anyOf":[{"type":"string"},{}]}"#)?) == "unknown"
+    assert schema_to_type(std.json.Value.parse(r#"{"allOf":[{"anyOf":[{"type":"string"},{"type":"number"}]},{"const":1}]}"#)?) == "(string | number) & 1"
+    assert schema_to_type(.Bool(true)) == "unknown"
+    assert schema_to_type(.Bool(false)) == "never"
+}
+
+test "declarations render comments, tags and references" {
+    let constraints = std.json.Value.parse(r#"{"type":"object","properties":{"timeoutMs":{"type":"integer","minimum":0,"maximum":30000,"default":0,"description":"Wait in milliseconds."},"id":{"type":"string","pattern":"^[a-z]+$","maxLength":8},"tags":{"type":"array","items":{"type":"string"},"maxItems":5,"uniqueItems":true,"deprecated":true},"name":{"type":"string"}},"required":["id"]}"#)?
+    let expected = "{\n  // @maxLength 8 @pattern ^[a-z]+$\n  id: string;\n  name?: string;\n  // @maxItems 5 @uniqueItems @deprecated\n  tags?: Array<string>;\n  // Wait in milliseconds.\n  // @integer @minimum 0 @maximum 30000 @default 0\n  timeoutMs?: number;\n}"
+    assert schema_to_type(constraints) == expected
+    let refs = std.json.Value.parse(r##"{"type":"object","properties":{"item":{"$ref":"#/$defs/Item"},"legacy":{"$ref":"#/definitions/Legacy"},"remote":{"$ref":"https://example.com/schema.json"}},"required":["item"],"$defs":{"Item":{"type":"object","properties":{"id":{"type":"string"},"parent":{"$ref":"#/$defs/Item"}},"required":["id"]}},"definitions":{"Legacy":{"enum":["a","b"]}}}"##)?
+    assert schema_to_type(refs) == "{ item: { id: string; parent?: unknown; }; legacy?: \"a\" | \"b\"; remote?: unknown; }"
+    assert resolve_schema_ref(r##"#/$defs/Item"##, refs).is_some()
+    assert resolve_schema_ref(r##"other.json#/$defs/Item"##, refs).is_none()
+}
+
+test "declarations render tool signatures, samples and globals" {
+    let read = std.json.Value.parse(r#"{"name":"hidden-dynamic-tool","description":"Read a file.\nSecond line.","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false},"structuredOutputSchema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}}"#)?
+    assert render_tool_signature(read) == "hidden_dynamic_tool(args: { city: string; }): Promise<{ ok: boolean; }>;"
+    assert render_tool_sample(read) == "Read a file.\nSecond line.\n\ncodemode tool declaration:\n```ts\ndeclare const tools: { hidden_dynamic_tool(args: { city: string; }): Promise<{ ok: boolean; }>; };\n```"
+    let tools: Vec<std.json.Value> = [read]
+    let globals: Vec<std.json.Value> = [
+        std.json.Value.parse(r#"{"name":"attach","description":"Attach it.","inputSchema":{"type":"string"}}"#)?,
+        std.json.Value.parse(r#"{"name":"models.list","description":"List models.","signature":"(type: string): Promise<string[]>"}"#)?,
+    ]
+    let text = render_declarations(tools, globals)
+    assert text.contains("  /**\n   * Read a file.\n   * Second line.\n   */\n  hidden_dynamic_tool(")
+    assert text.contains("/** Attach it. */\ndeclare function attach(args: string): Promise<unknown>;")
+    assert text.contains("declare const models: {\n  /** List models. */\n  list(type: string): Promise<string[]>;\n};")
+    assert describe_tool_output("t", std.json.Value.parse(r#"{"type":"string"}"#)?).is_none()
+    assert describe_tool_output("t", std.json.Value.parse(r#"{"type":"object","properties":{"kind":{"const":"page"},"meta":{"type":"object","properties":{"next":{"type":"string"}},"required":["next"]}},"required":["kind"]}"#)?) is .Some("`{ kind: \"page\", meta?: { next } }`")
+}
+
+
+test "declarations cover optional branches, draft-04 bounds and long tags" {
+    let optional = std.json.Value.parse(r#"{"type":"object","properties":{"limit":{"anyOf":[{"type":"integer","minimum":1,"maximum":100},{"type":"null"}],"default":null,"title":"Limit"},"n":{"anyOf":[{"type":"integer","minimum":10,"maximum":50,"format":"int32"},{"type":"null"}],"minimum":0,"maximum":20,"format":"port"}}}"#)?
+    assert schema_to_type(optional) == "{\n  // @integer @minimum 1 @maximum 100\n  limit?: number | null;\n  // @integer @minimum 10 @maximum 20 @format port @format int32\n  n?: number | null;\n}"
+    let draft04 = std.json.Value.parse(r#"{"type":"object","properties":{"n":{"type":"integer","minimum":0,"exclusiveMinimum":true,"maximum":10,"exclusiveMaximum":false},"m":{"anyOf":[{"type":"number","maximum":5,"exclusiveMaximum":true},{"type":"null"}],"maximum":8}}}"#)?
+    assert schema_to_type(draft04) == "{\n  // @maximum 8 @exclusiveMaximum 5\n  m?: number | null;\n  // @integer @exclusiveMinimum 0 @maximum 10\n  n?: number;\n}"
+    let long = std.json.Value.parse(r#"{"type":"object","properties":{"config":{"type":"object","default":{"text":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}}}"#)?
+    assert schema_to_type(long) == "{ config?: { [key: string]: unknown; }; }"
+    let seps = std.json.Value.parse(r#"{"type":"object","properties":{"sep":{"type":"string","pattern":"^[\r\n\u2028\u2029]$","default":"\u2028","description":"a\u2028b"}}}"#)?
+    assert schema_to_type(seps) == "{\n  // a\n  // b\n  // @pattern ^[\\u000d\\u000a\\u2028\\u2029]$ @default \"\\u2028\"\n  sep?: string;\n}"
+    let tags = std.json.Value.parse(r#"{"type":"object","properties":{"n":{"type":"integer","minimum":1}}}"#)?
+    assert schema_to_type(tags) == "{\n  // @integer @minimum 1\n  n?: number;\n}"
+    assert schema_to_type(tags, 20) == "{ n?: number; }"
+    assert schema_to_type(tags, 10) == "unknown"
+}
+
+test "declarations resolve references, tuples and describe unions" {
+    let root = std.json.Value.parse(r##"{"$defs":{"item":{"type":"string"},"a/b":{"type":"string"},"c~d":{"type":"string"},"e f":{"type":"string"}}}"##)?
+    assert resolve_schema_ref("#", root).is_some()
+    assert resolve_schema_ref(r##"#/$defs/item"##, root).is_some()
+    assert resolve_schema_ref(r##"#/$defs/a~1b"##, root).is_some()
+    assert resolve_schema_ref(r##"#/$defs/c~0d"##, root).is_some()
+    assert resolve_schema_ref(r##"#/$defs/e%20f"##, root).is_some()
+    assert resolve_schema_ref(r##"#/$defs/%E0%A4%A"##, root).is_none()
+    assert schema_to_type(std.json.Value.parse(r#"{"type":"array","items":{"type":"string"}}"#)?) == "Array<string>"
+    assert schema_to_type(std.json.Value.parse(r#"{"type":"array","prefixItems":[{"type":"string"},{"type":"number"}]}"#)?) == "[string, number]"
+    assert schema_to_type(std.json.Value.parse(r#"{"type":"array"}"#)?) == "unknown[]"
+    let union = std.json.Value.parse(r##"{"anyOf":[{"$ref":"#/$defs/Ok"},{"type":"object","properties":{"error":{"type":"string"}}}],"$defs":{"Ok":{"type":"object","properties":{"value":{}},"required":["value"]}}}"##)?
+    assert describe_tool_output("t", union) is .Some("`{ value } | { error? }`")
+    assert describe_tool_output("count", std.json.Value.parse(r#"{"type":"number"}"#)?) is .Some("`number`")
+    let entries = std.json.Value.parse(r#"{"type":"array","items":{"type":"object","properties":{"id":{"type":"string","description":"Id"}}}}"#)?
+    assert describe_tool_output("entries", entries) is .Some("a value; `await api(\"entries\")` shows its type")
+    let mcp = std.json.Value.parse(r#"{"type":"object","properties":{"content":{"type":"array","items":{"type":"object"}},"isError":{"type":"boolean"},"_meta":{"type":"object"}},"required":["content"]}"#)?
+    let tool = pi.obj([("name", .Str("plain")), ("inputSchema", std.json.Value.parse(r#"{"type":"object","properties":{}}"#)?), ("outputSchema", mcp)])
+    assert render_tool_signature(tool) == "plain(args: { [key: string]: unknown; }): Promise<{ _meta?: { [key: string]: unknown; }; content: Array<{ [key: string]: unknown; }>; isError?: boolean; }>;"
+    let escaped = render_declarations([pi.obj([("name", .Str("x")), ("description", .Str("a */ b"))])], [])
+    assert escaped.contains("/** a *\\/ b */")
+}
+
+test "declarations cover reference schema rendering cases" {
+    assert schema_to_type(std.json.Value.parse(r#"{"enum":["a",1,null]}"#)?) == "\"a\" | 1 | null"
+    assert schema_to_type(std.json.Value.parse(r##"{"$ref":"#/defs/x"}"##)?) == "unknown"
+    assert schema_to_type(std.json.Value.parse(r#"{"type":"object","additionalProperties":{"type":"number"}}"#)?) == "{ [key: string]: number; }"
+    assert schema_to_type(std.json.Value.parse(r#"{"type":"object"}"#)?) == "{ [key: string]: unknown; }"
+    assert schema_to_type(std.json.Value.parse(r#"{"type":"object","properties":{},"additionalProperties":false}"#)?) == "{}"
+    let nested = std.json.Value.parse(r#"{"type":"object","properties":{"outer":{"type":"object","description":"Outer","properties":{"inner":{"type":"string","description":"Inner"}}}}}"#)?
+    assert schema_to_type(nested) == "{\n  // Outer\n  outer?: {\n    // Inner\n    inner?: string;\n  };\n}"
+    let weather = std.json.Value.parse(r#"{"type":"object","properties":{"weather":{"type":"array","description":"look up weather for a given list of locations","items":{"type":"object","properties":{"location":{"type":"string"}},"required":["location"]}}},"required":["weather"]}"#)?
+    assert schema_to_type(weather) == "{\n  // look up weather for a given list of locations\n  weather: Array<{ location: string; }>;\n}"
+    assert schema_to_type(std.json.Value.parse(r#"{"type":"object","properties":{"a":{"type":"integer","minimum":1,"maximum":9,"exclusiveMinimum":true,"exclusiveMaximum":true}}}"#)?) == "{\n  // @integer @exclusiveMinimum 1 @exclusiveMaximum 9\n  a?: number;\n}"
+    let many = render_declarations([
+        std.json.Value.parse(r#"{"name":"read","description":"Read a file.\nSecond line.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]},"outputSchema":{"type":"string"}}"#)?,
+        std.json.Value.parse(r#"{"name":"remote-api"}"#)?,
+    ], [
+        std.json.Value.parse(r#"{"name":"attach","description":"Attach it.","inputSchema":{"type":"string"}}"#)?,
+        std.json.Value.parse(r#"{"name":"models.list","description":"List models.","signature":"(type: string): Promise<string[]>"}"#)?,
+        std.json.Value.parse(r#"{"name":"models.get","inputSchema":{"type":"string"}}"#)?,
+        std.json.Value.parse(r#"{"name":"plain","signature":"(): void"}"#)?,
+    ])
+    assert many == "declare const tools: {\n  /**\n   * Read a file.\n   * Second line.\n   */\n  read(args: { path: string; }): Promise<string>;\n  remote_api(args: unknown): Promise<unknown>;\n};\n\n/** Attach it. */\ndeclare function attach(args: string): Promise<unknown>;\n\ndeclare function plain(): void;\n\ndeclare const models: {\n  /** List models. */\n  list(type: string): Promise<string[]>;\n  get(args: string): Promise<unknown>;\n};"
+    assert render_tool_signature(pi.obj([("name", .Str("free"))])) == "free(args: unknown): Promise<unknown>;"
+    let array_ref = std.json.Value.parse(r#"{"$defs":{"list":[{"type":"string"}]}}"#)?
+    assert resolve_schema_ref(r##"#/$defs/list/0"##, array_ref).is_none()
+}
