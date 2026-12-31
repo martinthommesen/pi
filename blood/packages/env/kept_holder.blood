@@ -247,7 +247,8 @@ pub fn run_holder(move h: Holder) -> u8
         }
         let active = h.child is .Some(_) || !h.peers.is_empty()
         let pending = peers_pending(h)
-        let timeout = if pending || h.closing { 1000000u64 } else if active { 10000000u64 } else { 50000000u64 }
+        let fresh = std.os.target() is .Windows && h.last_data_ns == now
+        let timeout = if pending || h.closing || fresh { 1000000u64 } else if active { 10000000u64 } else { 50000000u64 }
         if std.os.target() is .Windows {
             std.sys.Clock.sleep(std.time.Duration { ns: timeout.to_i64() })
             continue
@@ -544,16 +545,40 @@ priv fn pump_program(mut h: Holder, mut poller: std.sys.Poller, now: u64)
                     h.input_at = 0
                 }
             }
-            let data = std.bytes.Bytes.new()
-            match try p.read_within(mut data, std.time.Duration { ns: 0 }) {
-                .Ok(n) => {
-                    if n > 0 && !data.is_empty() {
-                        h.ring.push(data.view_of())
-                        h.last_data_ns = now
+            if std.os.target() is .Windows {
+                // ConPTY reads return at most 4 KiB per call; drain a bounded batch so bursts are not
+                // limited to one chunk per 10 ms poll.
+                let data = std.bytes.Bytes.new()
+                let drained = 0u64
+                loop {
+                    if drained >= KEPT_CHUNK { break }
+                    match try p.read_within(mut data, std.time.Duration { ns: 0 }) {
+                        .Ok(n) => {
+                            if n == 0 { break }
+                            drained += n
+                        }
+                        .Err(e) => {
+                            if e.kind != .TimedOut && e.kind != .WouldBlock { h.eof = true }
+                            break
+                        }
                     }
                 }
-                .Err(e) => {
-                    if e.kind != .TimedOut && e.kind != .WouldBlock { h.eof = true }
+                if !data.is_empty() {
+                    h.ring.push(data.view_of())
+                    h.last_data_ns = now
+                }
+            } else {
+                let data = std.bytes.Bytes.new()
+                match try p.read_within(mut data, std.time.Duration { ns: 0 }) {
+                    .Ok(n) => {
+                        if n > 0 && !data.is_empty() {
+                            h.ring.push(data.view_of())
+                            h.last_data_ns = now
+                        }
+                    }
+                    .Err(e) => {
+                        if e.kind != .TimedOut && e.kind != .WouldBlock { h.eof = true }
+                    }
                 }
             }
             if p.is_eof() { h.eof = true }

@@ -74,6 +74,7 @@ pub shareable extern service KeptSys {
     @target(os: "windows") fn create_process_w(@ptr app_name: Option<[u16]>, @ptr mut cmd_line: [u16], proc_attrs: Option<KeptWinPtr>, thread_attrs: Option<KeptWinPtr>, inherit_handles: i32, creation_flags: u32, @ptr env_block: Option<[u16]>, @ptr cur_dir: Option<[u16]>, @ptr startup_info: [u64], mut proc_info: KeptWinProcessInfo) -> i32 = "CreateProcessW";
     @target(os: "windows") fn terminate_process(process: Option<KeptWinPtr>, code: u32) -> i32 = "TerminateProcess";
     @target(os: "windows") fn get_current_process() -> Option<KeptWinPtr> = "GetCurrentProcess";
+    @target(os: "windows") fn get_file_attributes_w(@ptr path: [u16]) -> u32 = "GetFileAttributesW";
     @target(os: "windows") fn open_process_token(process: Option<KeptWinPtr>, access: u32, mut token: u64) -> i32 = "OpenProcessToken";
     @target(os: "windows") fn get_token_information(token: u64, class: u32, @ptr mut info: Option<[u8]>, len: u32, mut ret_len: u32) -> i32 = "GetTokenInformation";
     @target(os: "windows") fn convert_sid_to_string(sid: Option<KeptWinPtr>, mut text: u64) -> i32 = "ConvertSidToStringSidW";

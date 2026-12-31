@@ -23,6 +23,48 @@ test "the kept ring keeps the last 4 MiB at absolute offsets and reads chunks" {
     assert ring.read(ring.end() - 3) == [9u8, 8u8, 7u8]
 }
 
+test "the kept ring wraps incrementally and keeps replay intact" {
+    let ring = Ring.new()
+    for i in 0..70u64 {
+        let chunk: Vec<u8> = Vec.filled<u8>(65536, (i % 200u64 + 1u64).to_u8())
+        ring.push(chunk.view_of())
+        assert ring.end() == (i + 1u64) * 65536u64
+    }
+    assert ring.start == 70u64 * 65536u64 - KEPT_RING_BYTES
+    let head = ring.read(ring.start)
+    assert head.len() == KEPT_CHUNK
+    assert head[0] == 7u8 && head[65536] == 8u8 && head[3u64 * 65536u64] == 10u8
+    let tail = ring.read(ring.end() - 65536u64)
+    assert tail.len() == 65536u64 && tail[0] == 70u8 && tail[65535] == 70u8
+    ring.push([1u8, 2u8, 3u8])
+    assert ring.start == 70u64 * 65536u64 - KEPT_RING_BYTES + 3u64
+    assert ring.read(ring.end() - 3) == [1u8, 2u8, 3u8]
+    let big: Vec<u8> = Vec.filled<u8>(KEPT_RING_BYTES + 5u64, 9u8)
+    let before = ring.end()
+    ring.push(big.view_of())
+    assert ring.start == before + 5u64
+    assert ring.end() == before + KEPT_RING_BYTES + 5u64
+    let first = ring.read(ring.start)
+    assert first.len() == KEPT_CHUNK && first[0] == 9u8
+    assert ring.read(ring.end() - KEPT_CHUNK).len() == KEPT_CHUNK
+}
+
+test "Windows kept terminals use Node's temp order without TMPDIR" {
+    assert windows_temp_folder(.Some("C:\\Temp\\"), .None, .Some("D:\\Win"), .None) == "C:\\Temp"
+    assert windows_temp_folder(.Some(""), .Some("C:\\Tmp\\"), .Some("D:\\Win"), .None) == "C:\\Tmp"
+    assert windows_temp_folder(.None, .None, .Some("D:\\Win"), .Some("E:\\Other")) == "D:\\Win\\temp"
+    assert windows_temp_folder(.Some(""), .Some(""), .None, .Some("E:\\Win")) == "E:\\Win\\temp"
+    assert windows_temp_folder(.Some(""), .Some(""), .Some(""), .Some("")) == "\\temp"
+    assert windows_temp_folder(.Some("C:\\"), .None, .None, .None) == "C:\\"
+}
+
+test "Windows private folder attributes reject links and require a directory" {
+    assert windows_private_attributes(0x10u32)
+    assert !windows_private_attributes(0x10u32 | 0x400u32)
+    assert !windows_private_attributes(0x20u32)
+    assert !windows_private_attributes(0xFFFF_FFFFu32)
+}
+
 test "kept terminal ids are 12 characters of lowercase base32" {
     provide { std.sys.Host } {
         let id = new_id()?

@@ -20,31 +20,89 @@ priv const LONGEST_BELOW: u64 = 1 + HASH_LENGTH + 1 + ID_LENGTH + 5
 
 /// The last `KEPT_RING_BYTES` of output and the absolute offset of its first byte.
 pub struct Ring {
+    // `data.len()` is the allocated ring capacity; only `used` bytes starting at `head` hold output.
     priv data: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv head: u64 = 0,
+    priv used: u64 = 0,
     start: u64 = 0,
 }
 
 pub fn Ring.new() -> Ring { Ring {} }
 
-pub fn Ring.end(r: Ring) -> u64 { r.start + r.data.len() }
+pub fn Ring.end(r: Ring) -> u64 { r.start + r.used }
+
+priv fn ring_reserve(mut r: Ring, need: u64) {
+    let cap = r.data.len()
+    if cap >= need { return }
+    let target = if need > KEPT_RING_BYTES { KEPT_RING_BYTES } else { need }
+    let next = if cap == 0 { 4096u64 } else { cap * 2u64 }
+    while next < target { next *= 2u64 }
+    if next > KEPT_RING_BYTES { next = KEPT_RING_BYTES }
+    let grown = std.bytes.Bytes.zeroed(next)
+    if r.used > 0 {
+        let first = pi.min(r.used, cap - r.head)
+        grown.copy_from_slice(0, r.data.view_of(), r.head, first)
+        if first < r.used {
+            grown.copy_from_slice(first, r.data.view_of(), 0, r.used - first)
+        }
+    }
+    r.data = grown
+    r.head = 0
+}
+
+priv fn ring_write(mut r: Ring, at: u64, bytes: [u8]) {
+    let cap = r.data.len()
+    let first = pi.min(bytes.len(), cap - at)
+    r.data.copy_from_slice(at, bytes, 0, first)
+    if first < bytes.len() {
+        r.data.copy_from_slice(0, bytes, first, bytes.len() - first)
+    }
+}
 
 pub fn Ring.push(mut r: Ring, bytes: [u8]) {
-    if bytes.is_empty() { return }
-    r.data.push_bytes(bytes)
-    let len = r.data.len()
-    if len > KEPT_RING_BYTES {
-        let drop = len - KEPT_RING_BYTES
-        r.data.consume(drop)
-        r.start += drop
+    let n = bytes.len()
+    if n == 0 { return }
+    if n >= KEPT_RING_BYTES {
+        let old_end = r.start + r.used
+        ring_reserve(mut r, KEPT_RING_BYTES)
+        let tail = n - KEPT_RING_BYTES
+        r.start = old_end + tail
+        r.head = 0
+        r.used = KEPT_RING_BYTES
+        r.data.copy_from_slice(0, bytes, tail, KEPT_RING_BYTES)
+        return
     }
+    let total = r.used + n
+    let overflow = if total > KEPT_RING_BYTES { total - KEPT_RING_BYTES } else { 0 }
+    if overflow > 0 {
+        ring_reserve(mut r, KEPT_RING_BYTES)
+        r.head = (r.head + overflow) % KEPT_RING_BYTES
+        r.used -= overflow
+        r.start += overflow
+    } else {
+        ring_reserve(mut r, total)
+    }
+    let cap = r.data.len()
+    let tail = (r.head + r.used) % cap
+    ring_write(mut r, tail, bytes)
+    r.used += n
 }
 
 /// Up to `KEPT_CHUNK` bytes from `offset`, which must be within the ring.
 pub fn Ring.read(r: Ring, offset: u64) -> Vec<u8> {
+    if r.used == 0 { return Vec.new<u8>() }
     let from = offset - r.start
-    let to = pi.min(from + KEPT_CHUNK, r.data.len())
-    if from >= to { return Vec.new<u8>() }
-    r.data.view_range(from, to).to_vec()
+    if from >= r.used { return Vec.new<u8>() }
+    let count = pi.min(KEPT_CHUNK, r.used - from)
+    let cap = r.data.len()
+    let at = (r.head + from) % cap
+    let first = pi.min(count, cap - at)
+    let out = std.bytes.Bytes.with_capacity(count)
+    out.push_bytes(r.data.view_range(at, at + first))
+    if first < count {
+        out.push_bytes(r.data.view_range(0, count - first))
+    }
+    out.into_vec()
 }
 
 /// The scope's private runtime folder and a holder's files in it.
@@ -53,7 +111,46 @@ pub fn scope_path(scope: str) -> str needs { std.sys.Env, std.os.Libc, KeptSys }
     join(join(kept_temp_folder(1 + name.len() + LONGEST_BELOW), name), scope_hash(scope))
 }
 
+priv fn kept_non_empty(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(text) => if text.is_empty() { .None } else { Option.Some(text.clone()) },
+        .None => .None,
+    }
+}
+
+/// Node's `os.tmpdir()` on Windows: `TEMP`, `TMP`, then `%SystemRoot%\temp`, never `TMPDIR`.
+pub fn windows_temp_folder(temp: Option<str>, tmp: Option<str>, system_root: Option<str>, windir: Option<str>) -> str {
+    let picked = match kept_non_empty(temp) {
+        .Some(value) => Option.Some(value),
+        .None => kept_non_empty(tmp),
+    }
+    let path = match picked {
+        .Some(value) => value.clone(),
+        .None => {
+            let root = match kept_non_empty(system_root) {
+                .Some(value) => value.clone(),
+                .None => match kept_non_empty(windir) {
+                    .Some(value) => value.clone(),
+                    .None => "",
+                },
+            }
+            "${root}\\temp"
+        }
+    }
+    let len = path.len()
+    if len > 1 && path.ends_with("\\") && !path.ends_with(":\\") {
+        path = path[0..len - 1].clone()
+    }
+    path
+}
+
 priv fn kept_temp_folder(longest: u64) -> str needs { std.sys.Env, std.os.Libc, KeptSys } {
+    if std.os.target() is .Windows {
+        return windows_temp_folder(
+            std.sys.Env.var("TEMP"), std.sys.Env.var("TMP"),
+            std.sys.Env.var("SystemRoot"), std.sys.Env.var("windir"),
+        )
+    }
     let usual = std.sys.temp_dir()
     if std.os.target() is .MacOs {
         let limit: u64 = 104
@@ -95,14 +192,22 @@ pub fn valid_id(id: str) -> bool {
     true
 }
 
+priv const KEPT_WIN_INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFFu32
+priv const KEPT_WIN_FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10u32
+priv const KEPT_WIN_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400u32
+
+/// Whether Windows file attributes name a real directory, not a symlink, junction or other reparse point.
+pub fn windows_private_attributes(attrs: u32) -> bool {
+    attrs != KEPT_WIN_INVALID_FILE_ATTRIBUTES
+        && (attrs & KEPT_WIN_FILE_ATTRIBUTE_DIRECTORY) != 0
+        && (attrs & KEPT_WIN_FILE_ATTRIBUTE_REPARSE_POINT) == 0
+}
+
 /// Whether a folder is a private directory of this user.
-pub fn is_private(path: str) -> bool needs { std.os.Libc, std.sys.Fs } {
+pub fn is_private(path: str) -> bool needs { std.os.Libc, KeptSys } {
     if std.os.target() is .Windows {
-        let stat = match try std.sys.Fs.lstat(path) {
-            .Err(_) => return false
-            .Ok(s) => s,
-        }
-        return stat.kind == .Dir
+        let wide = std.sys.utf8_to_utf16_nul(path)
+        return windows_private_attributes(KeptSys.get_file_attributes_w(wide.view_of()))
     }
     let stat = match try std.os.lstat(path) {
         .Err(_) => return false
@@ -128,7 +233,7 @@ priv fn kept_runtime_folder() -> str needs { std.sys.Env, std.os.Libc, KeptSys }
     join(kept_temp_folder(1 + name.len() + LONGEST_BELOW), name)
 }
 
-priv fn private_folder(path: str, create: bool) -> bool needs { std.sys.Fs, std.os.Libc } fails { pi.core.Error } {
+priv fn private_folder(path: str, create: bool) -> bool needs { std.sys.Fs, std.os.Libc, KeptSys } fails { pi.core.Error } {
     if create {
         match try std.sys.Fs.create_dir_mode(path, 0o700) {
             .Ok(_) => ()
@@ -145,8 +250,8 @@ priv fn private_folder(path: str, create: bool) -> bool needs { std.sys.Fs, std.
                 fail pi.core.Error { code: io_code(e.kind), message: "${e.kind.message()}: $path" }
             }
         }
-        if stat.kind != .Dir {
-            fail pi.core.Error { code: "EACCES", message: "Refusing the kept terminals' folder $path: it must be a directory owned by this user with mode 0700" }
+        if stat.kind != .Dir || !is_private(path) {
+            fail pi.core.Error { code: "EACCES", message: "Refusing the kept terminals' folder $path: it must be a directory, not a link" }
         }
         return true
     }

@@ -9,7 +9,7 @@ Package {
             "WaitNamedPipeW", "GetNamedPipeClientProcessId", "GetNamedPipeServerProcessId", "SetStdHandle", "SetHandleInformation",
             "ConvertStringSecurityDescriptorToSecurityDescriptorW", "LocalFree", "CreatePipe",
             "InitializeProcThreadAttributeList", "UpdateProcThreadAttribute", "DeleteProcThreadAttributeList",
-            "GetProcessHeap", "HeapAlloc", "HeapFree", "CreateProcessW", "TerminateProcess", "GetCurrentProcess",
+            "GetProcessHeap", "HeapAlloc", "HeapFree", "CreateProcessW", "TerminateProcess", "GetCurrentProcess", "GetFileAttributesW",
             "OpenProcessToken", "GetTokenInformation", "ConvertSidToStringSidW", "EqualSid", "OpenProcess", "lstrlenW", "WideCharToMultiByte",
         ]
         windows: Link { libs: ["advapi32"] }
