@@ -1,0 +1,49 @@
+// Emacs-style kill ring shared by the editor and single-line input. Consecutive
+// kills accumulate; yank-pop rotates the ring so the next yank starts where it stopped.
+namespace pi.tui
+
+pub struct KillRing { priv entries: Vec<str> = [] }
+
+pub fn KillRing.new() -> KillRing { KillRing {} }
+
+pub fn KillRing.push(mut r: KillRing, text: str, prepend: bool, accumulate: bool = false) {
+    if text.is_empty() { return }
+    if accumulate && !r.entries.is_empty() {
+        let last = r.entries.pop() ?? ""
+        r.entries.push(if prepend { "$text$last" } else { "$last$text" })
+    } else {
+        r.entries.push(text.clone())
+    }
+}
+
+pub fn KillRing.peek(r: KillRing) -> str {
+    if r.entries.is_empty() { return "" }
+    r.entries[r.entries.len() - 1].clone()
+}
+
+pub fn KillRing.rotate(mut r: KillRing) {
+    if r.entries.len() <= 1 { return }
+    let last = r.entries.pop() ?? ""
+    let next = Vec.new<str>()
+    next.push(last)
+    let i = 0u64
+    while i < r.entries.len() { next.push(r.entries[i].clone()); i += 1 }
+    r.entries = next
+}
+
+pub fn KillRing.len(r: KillRing) -> u64 { r.entries.len() }
+
+test "the kill ring accumulates, prepends and rotates" {
+    let ring = KillRing.new()
+    ring.push("one ", true, false)
+    ring.push("two", true, true)
+    assert ring.peek() == "twoone "
+    ring.push(" tail", false, true)
+    assert ring.peek() == "twoone  tail"
+    ring.push("third", false, false)
+    assert ring.peek() == "third" && ring.len() == 2
+    ring.rotate()
+    assert ring.peek() == "twoone  tail"
+    ring.rotate()
+    assert ring.peek() == "third"
+}

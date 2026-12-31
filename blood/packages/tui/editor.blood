@@ -1,4 +1,6 @@
-// Pi editor commands on Blood's grapheme-aware, undoable text document.
+// Pi editor commands on Blood's grapheme-aware, undoable text document. Prompt
+// history, the kill ring, character jump mode, large-paste markers and the
+// backslash+Enter newline workaround match the reference editor.
 namespace pi.tui
 
 pub struct Editor {
@@ -6,55 +8,299 @@ pub struct Editor {
     priv history: Vec<str> = [],
     priv position: u64 = 0,
     priv draft: str = "",
-    priv killed: str = "",
+    priv draft_caret: u64 = 0,
+    priv ring: KillRing = KillRing.new(),
+    priv killing: bool = false,
+    priv yanked: bool = false,
+    priv yank_len: u64 = 0,
+    priv jump: str = "",
+    priv pastes: Vec<(u64, str)> = [],
+    priv rows: u64 = 24,
 }
 
 pub fn Editor.new() -> Editor { Editor {} }
 pub fn Editor.text(e: Editor) -> str { e.input.text() }
 pub fn Editor.caret(e: Editor) -> u64 { e.input.caret() }
 pub fn Editor.empty(e: Editor) -> bool { e.input.is_empty() }
+pub fn Editor.set_rows(mut e: Editor, rows: u64) { e.rows = pi.max(1, rows) }
 
-pub fn Editor.set(mut e: Editor, move text: str) {
-    e.input.set_text(move text)
+priv fn leave_history(mut e: Editor) {
     e.position = e.history.len()
+    e.draft = ""
+    e.draft_caret = 0
 }
 
-pub fn Editor.paste(mut e: Editor, text: str) {
-    let _ = e.input.paste(text)
-    e.position = e.history.len()
+priv fn reset_chains(mut e: Editor) {
+    e.killing = false
+    e.yanked = false
+    e.yank_len = 0
+}
+
+priv fn replace_text(mut e: Editor, text: str) {
+    let current = e.input.text()
+    if current == text { return }
+    let _ = e.input.replace_range(0, current.len, text)
+}
+
+priv fn normalize(text: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < text.len {
+        let c = text.byte(i)
+        if c == 13 {
+            out.push("\n")
+            i += if i + 1 < text.len && text.byte(i + 1) == 10 { 2 } else { 1 }
+        } else if c == 9 {
+            out.push("    ")
+            i += 1
+        } else if c == 10 {
+            out.push("\n")
+            i += 1
+        } else {
+            let next = std.text.next_grapheme(text, i)
+            out.push(text[i..next].clone())
+            i = next
+        }
+    }
+    out
+}
+
+pub fn Editor.set(mut e: Editor, move text: str) {
+    let clean = normalize(text)
+    leave_history(mut e)
+    reset_chains(mut e)
+    e.jump = ""
+    e.pastes.clear()
+    if e.input.text() == clean { move_to(mut e, clean.len) }
+    else { replace_text(mut e, clean) }
 }
 
 pub fn Editor.remember(mut e: Editor, value: str) {
-    if value.trim().is_empty() { return }
-    if e.history.is_empty() || e.history[e.history.len() - 1] != value { e.history.push(value.clone()) }
-    if e.history.len() > 1000 { let _ = e.history.try_remove(0) }
+    let value = value.trim()
+    if value.is_empty() { return }
+    let i = 0u64
+    while i < e.history.len() {
+        if e.history[i] == value { let _ = e.history.try_remove(i); break }
+        i += 1
+    }
+    e.history.push(value.clone())
+    if e.history.len() > 100 { let _ = e.history.try_remove(0) }
     e.position = e.history.len()
+    e.draft = ""
+    e.draft_caret = 0
 }
 
 pub fn Editor.submit(mut e: Editor) -> str {
-    let text = e.input.text()
+    let text = expand_markers(e, e.input.text()).trim()
     e.remember(text)
     e.input.clear()
-    e.draft = ""
+    leave_history(mut e)
+    reset_chains(mut e)
+    e.jump = ""
+    e.pastes.clear()
     text
 }
 
-priv fn history(mut e: Editor, previous: bool) {
-    if e.history.is_empty() { return }
-    if e.position == e.history.len() { e.draft = e.input.text() }
-    if previous {
-        if e.position == 0 { return }
-        e.position -= 1
-    } else {
-        if e.position == e.history.len() { return }
-        e.position += 1
+pub fn Editor.expanded_text(e: Editor) -> str { expand_markers(e, e.input.text()) }
+
+// Move the caret to a byte offset using movement keys so the document's undo
+// history and revision are untouched.
+priv fn move_to(mut e: Editor, target: u64) {
+    let text = e.text()
+    let goal = pi.min(target, text.len)
+    let row = 0u64
+    let line_start = 0u64
+    let i = 0u64
+    while i < goal {
+        if text.byte(i) == 10 { row += 1; line_start = i + 1 }
+        i += 1
     }
-    let next = if e.position == e.history.len() { e.draft.clone() } else { e.history[e.position].clone() }
-    e.input.set_text(move next)
+    key(mut e, terminal.KEY_HOME)
+    while e.input.cursor_coords().1 > 0 { key(mut e, terminal.KEY_UP) }
+    key(mut e, terminal.KEY_HOME)
+    let r = 0u64
+    while r < row { key(mut e, terminal.KEY_DOWN); r += 1 }
+    let p = line_start
+    while p < goal {
+        let next = std.text.next_grapheme(text, p)
+        if next > goal { break }
+        key(mut e, terminal.KEY_RIGHT)
+        p = next
+    }
+}
+
+priv fn history_previous(mut e: Editor) {
+    if e.history.is_empty() { return }
+    if e.position == e.history.len() {
+        e.draft = e.input.text()
+        e.draft_caret = e.caret()
+    }
+    if e.position == 0 { return }
+    e.position -= 1
+    replace_text(mut e, e.history[e.position].clone())
+    move_to(mut e, 0)
+}
+
+priv fn history_next(mut e: Editor) {
+    if e.history.is_empty() || e.position == e.history.len() { return }
+    e.position += 1
+    if e.position == e.history.len() {
+        let draft = e.draft.clone()
+        let caret = e.draft_caret
+        replace_text(mut e, draft)
+        move_to(mut e, caret)
+    } else {
+        replace_text(mut e, e.history[e.position].clone())
+    }
 }
 
 priv fn key(mut e: Editor, code: u32, mods: u8 = 0) {
     let _ = e.input.handle_key(tui.KeyEvent { code, mods })
+}
+
+priv fn insert(mut e: Editor, text: str) {
+    let _ = e.input.insert(text)
+}
+
+priv fn parse_marker(text: str, start: u64) -> Option<(u64, u64)> {
+    if start + 9 > text.len || text.byte(start) != 91 { return .None }
+    if text[start + 1..start + 8] != "paste #" { return .None }
+    let j = start + 8
+    let id = 0u64
+    let digits = 0u64
+    while j < text.len {
+        let c = text.byte(j)
+        if c < 48 || c > 57 { break }
+        id = id * 10 + (c - 48).to_u64()
+        digits += 1
+        j += 1
+    }
+    if digits == 0 { return .None }
+    while j < text.len && text.byte(j) != 93 {
+        let c = text.byte(j)
+        if c == 10 || c == 91 { return .None }
+        j += 1
+    }
+    if j >= text.len { return .None }
+    .Some((j + 1, id))
+}
+
+priv fn marker_ending_at(text: str, caret: u64) -> Option<(u64, u64)> {
+    if caret < 10 { return .None }
+    let i = caret - 1
+    let floor = if caret > 96 { caret - 96 } else { 0 }
+    loop {
+        if text.byte(i) == 91 {
+            if parse_marker(text, i) is .Some((end, id)) && end == caret { return .Some((i, id)) }
+        }
+        if i == floor { break }
+        i -= 1
+    }
+    .None
+}
+
+priv fn marker_starting_at(text: str, caret: u64) -> Option<(u64, u64)> {
+    if parse_marker(text, caret) is .Some((end, id)) { return .Some((end, id)) }
+    .None
+}
+
+priv fn marker_around(text: str, pos: u64) -> Option<(u64, u64, u64)> {
+    let floor = if pos > 96 { pos - 96 } else { 0 }
+    let i = pos
+    loop {
+        if i < text.len && text.byte(i) == 91 {
+            if parse_marker(text, i) is .Some((end, id)) && pos <= end { return .Some((i, end, id)) }
+        }
+        if i == floor || i == 0 { break }
+        i -= 1
+    }
+    .None
+}
+
+priv fn paste_index(e: Editor, id: u64) -> Option<u64> {
+    let i = 0u64
+    while i < e.pastes.len() {
+        if e.pastes[i].0 == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn expand_markers(e: Editor, text: str) -> str {
+    if e.pastes.is_empty() || !text.contains("[paste #") { return text.clone() }
+    let out = ""
+    let i = 0u64
+    while i < text.len {
+        if text.byte(i) == 91 {
+            if parse_marker(text, i) is .Some((end, id)) {
+                if paste_index(e, id) is .Some(index) {
+                    out.push(e.pastes[index].1.clone())
+                    i = end
+                    continue
+                }
+            }
+        }
+        let next = std.text.next_grapheme(text, i)
+        out.push(text[i..next].clone())
+        i = next
+    }
+    out
+}
+
+priv fn delete_paste(mut e: Editor, start: u64, end: u64, id: u64) {
+    let text = e.input.text()
+    let out = ""
+    let i = 0u64
+    while i < text.len {
+        if i == start { i = end; continue }
+        if text.byte(i) == 91 {
+            if parse_marker(text, i) is .Some((marker_end, marker_id)) {
+                if marker_id == id { i = marker_end; continue }
+                if paste_index(e, marker_id) is .Some(_) && marker_id > id {
+                    let marker = text[i..marker_end].clone()
+                    let replacement = marker.replace("#${marker_id}", "#${marker_id - 1}")
+                    out.push(replacement)
+                    i = marker_end
+                    continue
+                }
+            }
+        }
+        let next = std.text.next_grapheme(text, i)
+        out.push(text[i..next].clone())
+        i = next
+    }
+    let next_pastes = Vec.new<(u64, str)>()
+    let pi_index = 0u64
+    while pi_index < e.pastes.len() {
+        let pair = e.pastes[pi_index]
+        pi_index += 1
+        if pair.0 == id { continue }
+        let next_id = if pair.0 > id { pair.0 - 1 } else { pair.0 }
+        next_pastes.push((next_id, pair.1.clone()))
+    }
+    e.pastes = next_pastes
+    let _ = e.input.replace_range(0, text.len, out)
+    move_to(mut e, start)
+}
+
+priv fn delete_marker_backward(mut e: Editor) -> bool {
+    let text = e.input.text()
+    let caret = e.caret()
+    if marker_ending_at(text, caret) is .Some((start, id)) && paste_index(e, id).is_some() {
+        delete_paste(mut e, start, caret, id)
+        return true
+    }
+    false
+}
+
+priv fn delete_marker_forward(mut e: Editor) -> bool {
+    let text = e.input.text()
+    let caret = e.caret()
+    if marker_starting_at(text, caret) is .Some((end, id)) && paste_index(e, id).is_some() {
+        delete_paste(mut e, caret, end, id)
+        return true
+    }
+    false
 }
 
 priv fn erase_to(mut e: Editor, code: u32, mods: u8 = 0) {
@@ -64,44 +310,319 @@ priv fn erase_to(mut e: Editor, code: u32, mods: u8 = 0) {
     if from == to { return }
     let low = pi.min(from, to)
     let high = pi.max(from, to)
-    e.killed = e.text()[low..high].clone()
+    let deleted = e.text()[low..high].clone()
+    e.ring.push(deleted, to < from, e.killing)
+    e.killing = true
+    e.yanked = false
     let _ = e.input.replace_range(low, high, "")
 }
 
+priv fn delete_line_start(mut e: Editor) {
+    let from = e.caret()
+    key(mut e, terminal.KEY_HOME)
+    let to = e.caret()
+    if from == to {
+        if from > 0 && e.text().byte(from - 1) == 10 {
+            e.ring.push("\n", true, e.killing)
+            e.killing = true
+            e.yanked = false
+            let _ = e.input.replace_range(from - 1, from, "")
+        }
+        return
+    }
+    let deleted = e.text()[to..from].clone()
+    e.ring.push(deleted, true, e.killing)
+    e.killing = true
+    e.yanked = false
+    let _ = e.input.replace_range(to, from, "")
+}
+
+priv fn delete_line_end(mut e: Editor) {
+    let from = e.caret()
+    key(mut e, terminal.KEY_END)
+    let to = e.caret()
+    if from == to {
+        if from < e.text().len && e.text().byte(from) == 10 {
+            e.ring.push("\n", false, e.killing)
+            e.killing = true
+            e.yanked = false
+            let _ = e.input.replace_range(from, from + 1, "")
+        }
+        return
+    }
+    let deleted = e.text()[from..to].clone()
+    e.ring.push(deleted, false, e.killing)
+    e.killing = true
+    e.yanked = false
+    let _ = e.input.replace_range(from, to, "")
+}
+
+priv fn yank(mut e: Editor) {
+    let text = e.ring.peek()
+    if text.is_empty() { return }
+    let caret = e.caret()
+    let _ = e.input.replace_range(caret, caret, text)
+    e.yank_len = text.len
+    e.yanked = true
+    e.killing = false
+}
+
+priv fn yank_pop(mut e: Editor) {
+    if !e.yanked || e.ring.len() <= 1 { return }
+    let caret = e.caret()
+    if caret >= e.yank_len { let _ = e.input.replace_range(caret - e.yank_len, caret, "") }
+    e.ring.rotate()
+    let text = e.ring.peek()
+    let at = e.caret()
+    let _ = e.input.replace_range(at, at, text)
+    e.yank_len = text.len
+    e.yanked = true
+    e.killing = false
+}
+
+priv fn jump_to_char(mut e: Editor, ch: str, forward: bool) {
+    let text = e.text()
+    let caret = e.caret()
+    if ch.is_empty() { return }
+    if forward {
+        let start = if caret < text.len { std.text.next_grapheme(text, caret) } else { caret }
+        let found = std.bytes.find(text, start, text.len, ch)
+        if found < text.len { move_to(mut e, found) }
+    } else {
+        if caret == 0 { return }
+        let best: Option<u64> = .None
+        let p = 0u64
+        while p < caret {
+            let next = std.text.next_grapheme(text, p)
+            if next <= caret && text[p..next] == ch { best = .Some(p) }
+            p = next
+        }
+        if best is .Some(at) { move_to(mut e, at) }
+    }
+}
+
+priv fn paste_text(raw: str) -> str {
+    // tmux popups with extended keys re-encode control bytes in pastes as CSI-u Ctrl+<letter>.
+    let decoded = ""
+    let i = 0u64
+    while i < raw.len {
+        if raw.byte(i) == 27 && i + 2 < raw.len && raw.byte(i + 1) == 91 {
+            let j = i + 2
+            let n = 0u64
+            let digits = 0u64
+            while j < raw.len {
+                let c = raw.byte(j)
+                if c < 48 || c > 57 { break }
+                n = n * 10 + (c - 48).to_u64()
+                digits += 1
+                j += 1
+            }
+            if digits > 0 && j + 2 < raw.len && raw.byte(j) == 59 && raw.byte(j + 1) == 53 && raw.byte(j + 2) == 117 {
+                if n >= 97 && n <= 122 {
+                    decoded.push(std.text.from_scalar((n - 96).to_u32()))
+                    i = j + 3
+                    continue
+                }
+                if n >= 65 && n <= 90 {
+                    decoded.push(std.text.from_scalar((n - 64).to_u32()))
+                    i = j + 3
+                    continue
+                }
+            }
+        }
+        let next = std.text.next_grapheme(raw, i)
+        decoded.push(raw[i..next].clone())
+        i = next
+    }
+    // Normalize line endings, expand tabs and drop other control characters.
+    let out = ""
+    let k = 0u64
+    while k < decoded.len {
+        let c = decoded.byte(k)
+        if c == 13 {
+            out.push("\n")
+            k += if k + 1 < decoded.len && decoded.byte(k + 1) == 10 { 2 } else { 1 }
+            continue
+        }
+        if c == 10 { out.push("\n"); k += 1; continue }
+        if c == 9 { out.push("    "); k += 1; continue }
+        let next = std.text.next_grapheme(decoded, k)
+        let cp = std.text.scalar_at(decoded, k)
+        if cp >= 32 && !(cp >= 127 && cp <= 159) { out.push(decoded[k..next].clone()) }
+        k = next
+    }
+    out
+}
+
+pub fn Editor.paste(mut e: Editor, raw: str) {
+    leave_history(mut e)
+    reset_chains(mut e)
+    e.jump = ""
+    let text = paste_text(raw)
+    if text.is_empty() { return }
+    let caret = e.caret()
+    let clean = text
+    // Pasting a path directly after a word gets a separating space.
+    if clean.starts_with("/") || clean.starts_with("~") || clean.starts_with(".") {
+        if caret > 0 {
+            let before = e.text()
+            let prev = std.text.prev_grapheme(before, caret)
+            if caret > prev {
+                let cp = std.text.scalar_at(before, prev)
+                let word = (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') || (cp >= '0' && cp <= '9') || cp == '_'
+                if word { clean = " $clean" }
+            }
+        }
+    }
+    let lines = 1u64
+    let i = 0u64
+    while i < clean.len { if clean.byte(i) == 10 { lines += 1 }; i += 1 }
+    let chars = std.text.char_count(clean)
+    if lines > 10 || chars > 1000 {
+        let id = e.pastes.len() + 1
+        e.pastes.push((id, clean.clone()))
+        let marker = if lines > 10 { "[paste #$id +$lines lines]" } else { "[paste #$id $chars chars]" }
+        let _ = e.input.replace_range(caret, caret, marker)
+    } else {
+        let _ = e.input.replace_range(caret, caret, clean)
+    }
+}
+
+pub fn Editor.backslash_continue(mut e: Editor) -> bool {
+    let caret = e.caret()
+    if caret == 0 { return false }
+    let text = e.text()
+    if text.byte(caret - 1) != 92 { return false }
+    leave_history(mut e)
+    reset_chains(mut e)
+    let _ = e.input.replace_range(caret - 1, caret, "\n")
+    true
+}
+
 pub fn Editor.edit(mut e: Editor, action: str, ev: terminal.Event) -> bool {
+    if !e.jump.is_empty() {
+        if action == "tui.editor.jumpForward" || action == "tui.editor.jumpBackward" {
+            e.jump = ""
+            return true
+        }
+        if ev is .Key { code, mods, kind, .. } {
+            let plain = (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) == 0
+            if kind != terminal.KEY_RELEASE && plain && code >= 32 && code != 127 {
+                let forward = e.jump == "forward"
+                e.jump = ""
+                jump_to_char(mut e, std.text.from_scalar(code), forward)
+                return true
+            }
+        }
+        e.jump = ""
+    }
     match action {
-        "tui.editor.historyPrevious" => history(mut e, true)
-        "tui.editor.historyNext" => history(mut e, false)
+        "tui.editor.historyPrevious" => { leave_history_flags(mut e); history_previous(mut e) }
+        "tui.editor.historyNext" => { leave_history_flags(mut e); history_next(mut e) }
         "tui.editor.cursorUp" => {
-            let (_, row) = e.input.cursor_coords()
-            if row == 0 { history(mut e, true) } else { key(mut e, terminal.KEY_UP) }
+            let (col, row) = e.input.cursor_coords()
+            if row == 0 {
+                if e.input.is_empty() || e.position < e.history.len() || col == 0 { history_previous(mut e) }
+                else { key(mut e, terminal.KEY_HOME) }
+            } else { key(mut e, terminal.KEY_UP) }
+            reset_chains(mut e)
         }
         "tui.editor.cursorDown" => {
             let (_, row) = e.input.cursor_coords()
-            if row + 1 == e.input.line_count() { history(mut e, false) } else { key(mut e, terminal.KEY_DOWN) }
+            if e.position < e.history.len() && row + 1 == e.input.line_count() { history_next(mut e) }
+            else if row + 1 == e.input.line_count() { key(mut e, terminal.KEY_END) }
+            else { key(mut e, terminal.KEY_DOWN) }
+            reset_chains(mut e)
         }
-        "tui.editor.cursorLeft" => key(mut e, terminal.KEY_LEFT)
-        "tui.editor.cursorRight" => key(mut e, terminal.KEY_RIGHT)
-        "tui.editor.cursorWordLeft" => key(mut e, terminal.KEY_LEFT, terminal.MOD_CTRL)
-        "tui.editor.cursorWordRight" => key(mut e, terminal.KEY_RIGHT, terminal.MOD_CTRL)
-        "tui.editor.cursorLineStart" => key(mut e, terminal.KEY_HOME)
-        "tui.editor.cursorLineEnd" => key(mut e, terminal.KEY_END)
-        "tui.editor.deleteCharBackward" => key(mut e, terminal.KEY_BACKSPACE)
-        "tui.editor.deleteCharForward" => key(mut e, terminal.KEY_DELETE)
-        "tui.editor.deleteWordBackward" => erase_to(mut e, terminal.KEY_LEFT, terminal.MOD_CTRL)
-        "tui.editor.deleteWordForward" => erase_to(mut e, terminal.KEY_RIGHT, terminal.MOD_CTRL)
-        "tui.editor.deleteToLineStart" => erase_to(mut e, terminal.KEY_HOME)
-        "tui.editor.deleteToLineEnd" => erase_to(mut e, terminal.KEY_END)
-        "tui.editor.yank" => { let _ = e.input.insert(e.killed) }
-        "tui.editor.undo" => key(mut e, 'z', terminal.MOD_CTRL)
-        "tui.editor.redo" => key(mut e, 'z', terminal.MOD_CTRL | terminal.MOD_SHIFT)
-        "tui.input.newLine" => { let _ = e.input.insert("\n") }
+        "tui.editor.cursorLeft" => {
+            let text = e.text()
+            let caret = e.caret()
+            if marker_around(text, caret) is .Some((start, _, _)) && caret > start {
+                move_to(mut e, start)
+            } else { key(mut e, terminal.KEY_LEFT) }
+            reset_chains(mut e)
+        }
+        "tui.editor.cursorRight" => {
+            let text = e.text()
+            let caret = e.caret()
+            if marker_around(text, caret) is .Some((_, end, _)) && caret < end {
+                move_to(mut e, end)
+            } else { key(mut e, terminal.KEY_RIGHT) }
+            reset_chains(mut e)
+        }
+        "tui.editor.cursorWordLeft" => { key(mut e, terminal.KEY_LEFT, terminal.MOD_CTRL); reset_chains(mut e) }
+        "tui.editor.cursorWordRight" => { key(mut e, terminal.KEY_RIGHT, terminal.MOD_CTRL); reset_chains(mut e) }
+        "tui.editor.cursorLineStart" => { key(mut e, terminal.KEY_HOME); reset_chains(mut e) }
+        "tui.editor.cursorLineEnd" => { key(mut e, terminal.KEY_END); reset_chains(mut e) }
+        "tui.editor.pageUp" | "tui.editor.pageDown" => {
+            let page = pi.max(5, e.rows * 3 / 10)
+            let up = action == "tui.editor.pageUp"
+            for _ in 0..page { key(mut e, if up { terminal.KEY_UP } else { terminal.KEY_DOWN }) }
+            reset_chains(mut e)
+        }
+        "tui.editor.jumpForward" => { e.jump = "forward"; reset_chains(mut e) }
+        "tui.editor.jumpBackward" => { e.jump = "backward"; reset_chains(mut e) }
+        "tui.editor.deleteCharBackward" => {
+            leave_history(mut e)
+            reset_chains(mut e)
+            if !delete_marker_backward(mut e) { key(mut e, terminal.KEY_BACKSPACE) }
+        }
+        "tui.editor.deleteCharForward" => {
+            leave_history(mut e)
+            reset_chains(mut e)
+            if !delete_marker_forward(mut e) { key(mut e, terminal.KEY_DELETE) }
+        }
+        "tui.editor.deleteWordBackward" => {
+            leave_history(mut e)
+            let text = e.text()
+            let caret = e.caret()
+            if marker_around(text, caret) is .Some((start, _, _)) && caret > start {
+                let deleted = text[start..caret].clone()
+                e.ring.push(deleted, true, e.killing)
+                e.killing = true
+                e.yanked = false
+                let _ = e.input.replace_range(start, caret, "")
+            } else { erase_to(mut e, terminal.KEY_LEFT, terminal.MOD_CTRL) }
+        }
+        "tui.editor.deleteWordForward" => {
+            leave_history(mut e)
+            let text = e.text()
+            let caret = e.caret()
+            if marker_around(text, caret) is .Some((start, end, _)) && start == caret && end > caret {
+                let deleted = text[start..end].clone()
+                e.ring.push(deleted, false, e.killing)
+                e.killing = true
+                e.yanked = false
+                let _ = e.input.replace_range(start, end, "")
+            } else { erase_to(mut e, terminal.KEY_RIGHT, terminal.MOD_CTRL) }
+        }
+        "tui.editor.deleteToLineStart" => { leave_history(mut e); delete_line_start(mut e) }
+        "tui.editor.deleteToLineEnd" => { leave_history(mut e); delete_line_end(mut e) }
+        "tui.editor.yank" => { leave_history(mut e); yank(mut e) }
+        "tui.editor.yankPop" => { leave_history(mut e); yank_pop(mut e) }
+        "tui.editor.undo" => {
+            leave_history(mut e)
+            reset_chains(mut e)
+            key(mut e, 'z', terminal.MOD_CTRL)
+        }
+        "tui.editor.redo" => {
+            leave_history(mut e)
+            reset_chains(mut e)
+            key(mut e, 'z', terminal.MOD_CTRL | terminal.MOD_SHIFT)
+        }
+        "tui.input.newLine" => {
+            leave_history(mut e)
+            reset_chains(mut e)
+            insert(mut e, "\n")
+        }
         "" => {
             let .Key { code, mods, kind, .. } = ev else { return false }
             if kind == terminal.KEY_RELEASE || (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) != 0 { return false }
             // Never pass unbound control chords to the widget's default keymap.
             if code < 32 || code == 127 || (code >= terminal.KEY_INSERT && code < 57450) || code >= 0x110000 || code == terminal.KEY_ENTER ||
                 code == terminal.KEY_ESCAPE || code == terminal.KEY_TAB || code == terminal.KEY_BACKSPACE { return false }
+            leave_history(mut e)
+            reset_chains(mut e)
             let _ = e.input.handle_key(tui.KeyEvent { code, mods, kind })
         }
         _ => return false
@@ -109,8 +630,14 @@ pub fn Editor.edit(mut e: Editor, action: str, ev: terminal.Event) -> bool {
     true
 }
 
+priv fn leave_history_flags(mut e: Editor) { reset_chains(mut e) }
+
 pub fn Editor.complete(mut e: Editor, from: u64, text: str) {
-    if from <= e.caret() { let _ = e.input.replace_range(from, e.input.caret(), text) }
+    if from <= e.caret() {
+        leave_history(mut e)
+        reset_chains(mut e)
+        let _ = e.input.replace_range(from, e.input.caret(), text)
+    }
 }
 
 test "the editor restores the current draft after history and undoes a grapheme deletion" {
@@ -118,8 +645,11 @@ test "the editor restores the current draft after history and undoes a grapheme 
     e.paste("first")
     assert e.submit() == "first"
     e.paste("draft")
+    assert e.edit("tui.editor.cursorUp", .None)
+    assert e.text() == "draft" && e.caret() == 0
     assert e.edit("tui.editor.cursorUp", .None) && e.text() == "first"
     assert e.edit("tui.editor.cursorDown", .None) && e.text() == "draft"
+    e.set("draft")
     e.paste(" a\u{301}")
     assert e.edit("tui.editor.deleteCharBackward", .None)
     assert e.text() == "draft "
@@ -128,4 +658,140 @@ test "the editor restores the current draft after history and undoes a grapheme 
     e.set("old")
     e.complete(0, "next")
     assert e.text() == "next"
+}
+
+test "history trims, moves duplicates to the newest position, restores cursor and limits to 100 entries" {
+    let e = Editor.new()
+    for i in 0..105 { e.remember("prompt $i") }
+    assert e.edit("tui.editor.historyPrevious", .None) && e.text() == "prompt 104"
+    for _ in 1..100 { let _ = e.edit("tui.editor.historyPrevious", .None) }
+    assert e.text() == "prompt 5"
+    let _ = e.edit("tui.editor.historyPrevious", .None)
+    assert e.text() == "prompt 5"
+
+    let e2 = Editor.new()
+    e2.remember("first")
+    e2.remember("second")
+    e2.remember("first")
+    assert e2.edit("tui.editor.historyPrevious", .None) && e2.text() == "first"
+    assert e2.edit("tui.editor.historyPrevious", .None) && e2.text() == "second"
+    assert e2.edit("tui.editor.historyPrevious", .None) && e2.text() == "second"
+
+    let e3 = Editor.new()
+    e3.remember("line1\nline2\nline3")
+    e3.paste("draft")
+    let _ = e3.edit("tui.editor.cursorLeft", .None)
+    assert e3.edit("tui.editor.cursorUp", .None) && e3.caret() == 0
+    assert e3.edit("tui.editor.cursorUp", .None) && e3.text() == "line1\nline2\nline3" && e3.caret() == 0
+    assert e3.edit("tui.editor.cursorDown", .None) && e3.text() == "line1\nline2\nline3"
+    assert e3.edit("tui.editor.cursorDown", .None) && e3.text() == "line1\nline2\nline3"
+    assert e3.edit("tui.editor.cursorDown", .None) && e3.text() == "draft" && e3.caret() == 0
+}
+
+test "kill ring accumulates deletes and yank-pop rotates; typing breaks both chains" {
+    let e = Editor.new()
+    e.set("foo bar baz")
+    assert e.edit("tui.editor.deleteWordBackward", .None) && e.text() == "foo bar "
+    assert e.edit("tui.editor.deleteWordBackward", .None) && e.text() == "foo "
+    assert e.edit("tui.editor.yank", .None) && e.text() == "foo bar baz"
+    e.set("x")
+    e.edit("tui.editor.deleteWordBackward", .None)
+    assert e.text() == ""
+    e.set("hello")
+    e.edit("tui.editor.deleteWordBackward", .None)
+    assert e.text() == ""
+    e.edit("tui.editor.yank", .None)
+    assert e.text() == "hello"
+    e.edit("tui.editor.yankPop", .None)
+    assert e.text() == "x"
+    e.edit("tui.editor.yankPop", .None)
+    assert e.text() == "bar baz"
+    e.edit("tui.editor.yankPop", .None)
+    assert e.text() == "hello"
+    let _ = e.edit("", .Key { code: 'q', mods: 0, kind: terminal.KEY_PRESS })
+    e.edit("tui.editor.yankPop", .None)
+    assert e.text() == "helloq"
+}
+
+test "line deletion merges newlines into the kill ring and undo restores edits" {
+    let e = Editor.new()
+    e.set("ab\ncd")
+    assert e.edit("tui.editor.cursorUp", .None)
+    assert e.edit("tui.editor.deleteToLineEnd", .None)
+    assert e.text() == "abcd"
+    assert e.edit("tui.editor.yank", .None)
+    assert e.text() == "ab\ncd"
+    let _ = e.edit("tui.editor.undo", .None)
+    assert e.text() == "abcd"
+    e.set("one two three")
+    e.edit("tui.editor.deleteWordBackward", .None)
+    e.edit("tui.editor.deleteWordBackward", .None)
+    assert e.text() == "one "
+    e.edit("tui.editor.yank", .None)
+    assert e.text() == "one two three"
+}
+
+test "character jump searches forward and backward and cancels on Escape" {
+    let e = Editor.new()
+    e.set("abab")
+    e.edit("tui.editor.jumpBackward", .None)
+    let _ = e.edit("", .Key { code: 'a', mods: 0, kind: terminal.KEY_PRESS })
+    assert e.caret() == 2
+    e.edit("tui.editor.jumpBackward", .None)
+    let _ = e.edit("", .Key { code: 'a', mods: 0, kind: terminal.KEY_PRESS })
+    assert e.caret() == 0
+    e.edit("tui.editor.jumpForward", .None)
+    let _ = e.edit("", .Key { code: 'b', mods: 0, kind: terminal.KEY_PRESS })
+    assert e.caret() == 1
+    e.edit("tui.editor.jumpForward", .None)
+    e.edit("tui.editor.jumpForward", .None)
+    let _ = e.edit("", .Key { code: 'z', mods: 0, kind: terminal.KEY_PRESS })
+    assert e.caret() == 2 && e.text() == "azbab"
+    e.set("ab\ncdab")
+    e.edit("tui.editor.jumpForward", .None)
+    let _ = e.edit("", .Key { code: 'b', mods: 0, kind: terminal.KEY_PRESS })
+    assert e.text() == "ab\ncdab"
+}
+
+test "large pastes become markers, expand on submit, normalize text and delete atomically" {
+    let e = Editor.new()
+    let big = "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\nline11"
+    e.paste(big)
+    assert e.text() == "[paste #1 +11 lines]"
+    assert e.expanded_text() == big
+    e.paste("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk")
+    assert e.text() == "[paste #1 +11 lines][paste #2 +11 lines]"
+    e.edit("tui.editor.cursorLeft", .None)
+    assert e.caret() == 20
+    e.edit("tui.editor.deleteCharBackward", .None)
+    assert e.text() == "[paste #1 +11 lines]" && e.caret() == 0
+    assert e.expanded_text() == "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk"
+    e.set("[paste #1 +11 lines]")
+    assert e.expanded_text() == "[paste #1 +11 lines]"
+    let e5 = Editor.new()
+    e5.paste(big)
+    assert e5.submit() == big
+
+    let e2 = Editor.new()
+    e2.paste("a\r\nb\tc\x1b[106;5ud\x01e")
+    assert e2.text() == "a\nb    c\nde"
+    let e3 = Editor.new()
+    e3.paste("word/tmp/file")
+    e3.set("word")
+    e3.paste("/tmp/file")
+    assert e3.text() == "word /tmp/file"
+    let e4 = Editor.new()
+    e4.paste("a\nb")
+    assert e4.edit("tui.editor.deleteCharBackward", .None)
+    assert e4.text() == "a\n"
+}
+
+test "backslash Enter continues a line instead of submitting" {
+    let e = Editor.new()
+    e.paste("hello\\")
+    assert e.backslash_continue()
+    assert e.text() == "hello\n"
+    e.paste("world")
+    assert !e.backslash_continue()
+    assert e.text() == "hello\nworld"
 }

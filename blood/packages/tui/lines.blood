@@ -5,7 +5,7 @@ namespace pi.tui
 @derive(Eq, Copy)
 pub enum Tone { Text, Muted, Accent, Header, Warning, Error, Good, User, Tool, Thinking, Selected }
 
-pub struct Span { text: str, attr: terminal.Attr = terminal.ATTR_NONE, color: terminal.Color = .Default }
+pub struct Span { text: str, attr: terminal.Attr = terminal.ATTR_NONE, color: terminal.Color = .Default, bg: terminal.Color = .Default }
 
 pub struct Line {
     text: str,
@@ -35,23 +35,46 @@ pub fn Lines.text(mut lines: Lines, text: str, tone: Tone = .Text, anchor: str =
 }
 
 priv fn apply_sgr(mut style: terminal.Style, params: str) {
-    for field in params.split(";") {
-        let n = std.num.parse_u64(field) ?? 0
-        let attr = match n {
-            1 | 22 => terminal.ATTR_BOLD
-            2 => terminal.ATTR_DIM
-            3 | 23 => terminal.ATTR_ITALIC
-            4 | 24 => terminal.ATTR_UNDERLINE
-            9 | 29 => terminal.ATTR_STRIKE
-            _ => terminal.ATTR_NONE
-        }
-        if n == 0 { style = terminal.style_fg(.Default) }
+    let values = Vec.new<u64>()
+    for field in params.split(";") { values.push(std.num.parse_u64(field) ?? 0) }
+    let i = 0u64
+    while i < values.len() {
+        let n = values[i]
+        i += 1
+        if n == 0 {
+            style = terminal.default_style()
+        } else if n == 1 { style.attr.bits |= terminal.ATTR_BOLD.bits }
+        else if n == 2 { style.attr.bits |= terminal.ATTR_DIM.bits }
+        else if n == 3 { style.attr.bits |= terminal.ATTR_ITALIC.bits }
+        else if n == 4 { style.attr.bits |= terminal.ATTR_UNDERLINE.bits }
+        else if n == 7 { style.attr.bits |= terminal.ATTR_REVERSE.bits }
+        else if n == 9 { style.attr.bits |= terminal.ATTR_STRIKE.bits }
         else if n == 22 { style.attr.bits &= ~(terminal.ATTR_DIM.bits | terminal.ATTR_BOLD.bits) }
-        else if n < 10 { style.attr.bits |= attr.bits }
-        else if n < 30 { style.attr.bits &= ~attr.bits }
+        else if n == 23 { style.attr.bits &= ~terminal.ATTR_ITALIC.bits }
+        else if n == 24 { style.attr.bits &= ~terminal.ATTR_UNDERLINE.bits }
+        else if n == 27 { style.attr.bits &= ~terminal.ATTR_REVERSE.bits }
+        else if n == 29 { style.attr.bits &= ~terminal.ATTR_STRIKE.bits }
         else if n >= 30 && n <= 37 { style.fg = terminal.ansi((n - 30).to_u8()) }
         else if n == 39 { style.fg = .Default }
+        else if n >= 40 && n <= 47 { style.bg = terminal.ansi((n - 40).to_u8()) }
+        else if n == 49 { style.bg = .Default }
         else if n >= 90 && n <= 97 { style.fg = terminal.ansi((n - 82).to_u8()) }
+        else if n >= 100 && n <= 107 { style.bg = terminal.ansi((n - 92).to_u8()) }
+        else if n == 38 || n == 48 {
+            if i < values.len() {
+                let mode = values[i]
+                i += 1
+                if mode == 5 && i < values.len() {
+                    let color = terminal.palette((values[i] & 0xff).to_u8())
+                    i += 1
+                    if n == 38 { style.fg = color } else { style.bg = color }
+                } else if mode == 2 && i + 2 < values.len() {
+                    let color = terminal.rgb((values[i] & 0xff).to_u8(), (values[i + 1] & 0xff).to_u8(), (values[i + 2] & 0xff).to_u8())
+                    i += 3
+                    if n == 38 { style.fg = color } else { style.bg = color }
+                }
+            }
+        }
     }
 }
 
@@ -63,7 +86,7 @@ priv fn styled_line(text: str, mut style: terminal.Style) -> Line {
         if esc > at {
             let chunk = terminal.sanitize(text[at..esc].clone())
             line.text.push(chunk)
-            line.spans.push(Span { text: chunk, attr: style.attr, color: style.fg })
+            line.spans.push(Span { text: chunk, attr: style.attr, color: style.fg, bg: style.bg })
         }
         if esc == text.len { break }
         let end = ansi.sequence_end(text, esc)
@@ -75,6 +98,38 @@ priv fn styled_line(text: str, mut style: terminal.Style) -> Line {
     line
 }
 
+priv fn wrap_styled(mut lines: Lines, move line: Line) {
+    if width(line.text) <= lines.width || line.text.is_empty() {
+        lines.rows.push(line)
+        return
+    }
+    let text = line.text.clone()
+    let at = 0u64
+    while at <= text.len {
+        let pos = at
+        let row = ui.tokens.next_wrapped_line(text, lines.width, mut at)
+        let chunk = Line {
+            text: text[row.start..row.end].clone(),
+            tone: line.tone,
+            anchor: if pos == 0 { line.anchor.clone() } else { "" },
+        }
+        let span_at = 0u64
+        for span in line.spans {
+            let span_end = span_at + span.text.len
+            let lo = pi.max(span_at, row.start)
+            let hi = pi.min(span_end, row.end)
+            if lo < hi {
+                chunk.spans.push(Span {
+                    text: text[lo..hi].clone(), attr: span.attr, color: span.color, bg: span.bg,
+                })
+            }
+            span_at = span_end
+        }
+        lines.rows.push(chunk)
+        if at <= pos { break }
+    }
+}
+
 pub fn Lines.markdown(mut lines: Lines, source: str) {
     let safe = terminal.sanitize(source.replace("\t", "    "))
     let formatted = md.to_ansi(safe, lines.width)
@@ -83,8 +138,7 @@ pub fn Lines.markdown(mut lines: Lines, source: str) {
     for raw in content.split("\n") {
         let line = styled_line(raw, mut style)
         // Code blocks and table cells can be wider than the requested wrap width.
-        if width(line.text) > lines.width { lines.text(line.text) }
-        else { lines.rows.push(line) }
+        wrap_styled(mut lines, line)
     }
 }
 
@@ -103,6 +157,32 @@ pub fn Lines.find(lines: Lines, needle: str, from: u64, previous: bool) -> Optio
         if std.text.ascii_lower_str(lines.rows[idx].text).contains(query) { return .Some(idx) }
     }
     .None
+}
+
+test "ANSI attributes, backgrounds, 256-color and truecolor survive parsing and wrapping" {
+    let source = "\x1b[1;31;44mabcdef\x1b[0m \x1b[38;5;196mR\x1b[48;2;1;2;3mB\x1b[39;49mZ"
+    let lines = Lines.new(40)
+    let style = terminal.style_fg(.Default)
+    wrap_styled(mut lines, styled_line(source, mut style))
+    assert lines.rows[0].spans.len() > 0
+    let first = lines.rows[0].spans[0]
+    assert (first.attr.bits & terminal.ATTR_BOLD.bits) != 0
+    assert first.color == terminal.ansi(1) && first.bg == terminal.ansi(4)
+    let joined = lines.plain_text()
+    assert joined.contains("abcdef") && joined.contains("RB")
+    let last = lines.rows[lines.rows.len() - 1].spans
+    let reset = last[last.len() - 1]
+    assert reset.color == .Default && reset.bg == .Default && (reset.attr.bits & terminal.ATTR_BOLD.bits) == 0
+    let wrapped = Lines.new(4)
+    let style3 = terminal.style_fg(.Default)
+    wrap_styled(mut wrapped, styled_line(source, mut style3))
+    assert wrapped.rows.len() > 1 && wrapped.rows[0].spans[0].bg == terminal.ansi(4)
+    let color = Lines.new(20)
+    let style2 = terminal.style_fg(.Default)
+    wrap_styled(mut color, styled_line("\x1b[38;5;196mR\x1b[48;2;1;2;3mB", mut style2))
+    let spans = color.rows[0].spans
+    assert spans[0].color == terminal.palette(196)
+    assert spans[spans.len() - 1].bg == terminal.rgb(1, 2, 3)
 }
 
 test "wrapping and Markdown preserve graphemes, printable text and line anchors" {

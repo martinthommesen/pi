@@ -37,6 +37,18 @@ priv fn parse_key(name: str) -> Option<tui.KeyChord> {
         "pageup" => terminal.KEY_PAGE_UP
         "pagedown" => terminal.KEY_PAGE_DOWN
         "insert" => terminal.KEY_INSERT
+        "f1" => terminal.KEY_F1
+        "f2" => terminal.KEY_F1 + 1
+        "f3" => terminal.KEY_F1 + 2
+        "f4" => terminal.KEY_F1 + 3
+        "f5" => terminal.KEY_F1 + 4
+        "f6" => terminal.KEY_F1 + 5
+        "f7" => terminal.KEY_F1 + 6
+        "f8" => terminal.KEY_F1 + 7
+        "f9" => terminal.KEY_F1 + 8
+        "f10" => terminal.KEY_F1 + 9
+        "f11" => terminal.KEY_F1 + 10
+        "f12" => terminal.KEY_F1 + 11
         _ => {
             if key.is_empty() || std.text.scalar_len(key.byte(0)) != key.len { return .None }
             std.text.scalar_at(key, 0)
@@ -51,12 +63,61 @@ priv fn register(mut b: Bindings, overrides: std.json.Value, defaults: Vec<(str,
         let keys = pair.1.split(",")
         if pi.has(overrides, action) {
             let v = pi.field(overrides, action)
-            if v.as_str() is .Some(s) { keys = [s] } else { keys = pi.string_list(v) }
+            if v.as_str() is .Some(s) { keys = [s] } else if v.is_array() { keys = pi.string_list(v) } else { keys = [] }
         }
+        let seen = Vec.new<str>()
         for name in keys {
-            if parse_key(name) is .Some(chord) { b.table.push(Binding { action: action.clone(), name: name.clone(), chord }) }
+            if name.is_empty() || seen.contains(name) { continue }
+            if parse_key(name) is .Some(chord) {
+                seen.push(name.clone())
+                b.table.push(Binding { action: action.clone(), name: name.clone(), chord })
+            }
         }
     }
+}
+
+/// Legacy keybinding names accepted by Pi's migration. Returns the ordered
+/// config object, dropping an old name when its replacement is already set.
+pub fn migrate(raw: std.json.Value) -> std.json.Value {
+    if !raw.is_object() { return .Null }
+    let fields = Vec.new<(str, std.json.Value)>()
+    for item in pi.keys(raw) {
+        let key = item.clone()
+        if key == "$$schema" { continue }
+        let next = match key.clone() {
+            "cursorUp" => "tui.editor.cursorUp", "cursorDown" => "tui.editor.cursorDown",
+            "cursorLeft" => "tui.editor.cursorLeft", "cursorRight" => "tui.editor.cursorRight",
+            "cursorWordLeft" => "tui.editor.cursorWordLeft", "cursorWordRight" => "tui.editor.cursorWordRight",
+            "cursorLineStart" => "tui.editor.cursorLineStart", "cursorLineEnd" => "tui.editor.cursorLineEnd",
+            "jumpForward" => "tui.editor.jumpForward", "jumpBackward" => "tui.editor.jumpBackward",
+            "pageUp" => "tui.editor.pageUp", "pageDown" => "tui.editor.pageDown",
+            "deleteCharBackward" => "tui.editor.deleteCharBackward", "deleteCharForward" => "tui.editor.deleteCharForward",
+            "deleteWordBackward" => "tui.editor.deleteWordBackward", "deleteWordForward" => "tui.editor.deleteWordForward",
+            "deleteToLineStart" => "tui.editor.deleteToLineStart", "deleteToLineEnd" => "tui.editor.deleteToLineEnd",
+            "yank" => "tui.editor.yank", "yankPop" => "tui.editor.yankPop", "undo" => "tui.editor.undo",
+            "newLine" => "tui.input.newLine", "submit" => "tui.input.submit", "tab" => "tui.input.tab", "copy" => "tui.input.copy",
+            "selectUp" => "tui.select.up", "selectDown" => "tui.select.down",
+            "selectPageUp" => "tui.select.pageUp", "selectPageDown" => "tui.select.pageDown",
+            "selectConfirm" => "tui.select.confirm", "selectCancel" => "tui.select.cancel",
+            "interrupt" => "app.interrupt", "clear" => "app.clear", "exit" => "app.exit", "suspend" => "app.suspend",
+            "cycleThinkingLevel" => "app.thinking.cycle", "cycleModelForward" => "app.model.cycleForward",
+            "cycleModelBackward" => "app.model.cycleBackward", "selectModel" => "app.model.select",
+            "expandTools" => "app.tools.expand", "toggleThinking" => "app.thinking.toggle",
+            "toggleSessionNamedFilter" => "app.session.toggleNamedFilter", "externalEditor" => "app.editor.external",
+            "followUp" => "app.message.followUp", "dequeue" => "app.message.dequeue",
+            "pasteImage" => "app.clipboard.pasteImage", "newSession" => "app.session.new",
+            "tree" => "app.session.tree", "fork" => "app.session.fork", "resume" => "app.session.resume",
+            "treeFoldOrUp" => "app.tree.foldOrUp", "treeUnfoldOrDown" => "app.tree.unfoldOrDown",
+            "treeEditLabel" => "app.tree.editLabel", "treeToggleLabelTimestamp" => "app.tree.toggleLabelTimestamp",
+            "toggleSessionPath" => "app.session.togglePath", "toggleSessionSort" => "app.session.toggleSort",
+            "renameSession" => "app.session.rename", "deleteSession" => "app.session.delete",
+            "deleteSessionNoninvasive" => "app.session.deleteNoninvasive",
+            _ => key.clone()
+        }
+        if next != key && pi.has(raw, next) { continue }
+        fields.push((next, pi.field(raw, key)))
+    }
+    pi.obj(move fields)
 }
 
 pub fn bindings(overrides: std.json.Value = .Null) -> Bindings {
@@ -64,42 +125,82 @@ pub fn bindings(overrides: std.json.Value = .Null) -> Bindings {
     let windows = std.os.target() is .Windows
     let app_keybindings: Vec<(str, str)> = [
         ("app.interrupt", "escape"), ("app.clear", "ctrl+c"), ("app.exit", "ctrl+d"),
+        ("app.suspend", if windows { "" } else { "ctrl+z" }),
         ("app.thinking.cycle", "shift+tab"), ("app.thinking.save", "ctrl+s"),
         ("app.model.cycleForward", "ctrl+p"), ("app.model.cycleBackward", if windows { "alt+p" } else { "shift+ctrl+p" }),
         ("app.model.select", "ctrl+l"), ("app.tools.expand", "ctrl+o"), ("app.thinking.toggle", "ctrl+t"),
-        ("app.editor.external", "ctrl+g"), ("app.message.copy", "ctrl+x"),
+        ("app.session.toggleNamedFilter", "ctrl+n"), ("app.editor.external", "ctrl+g"), ("app.message.copy", "ctrl+x"),
         ("app.message.followUp", if windows { "ctrl+q" } else { "alt+enter" }),
         ("app.message.dequeue", if windows { "alt+q" } else { "alt+up" }),
         ("app.clipboard.pasteImage", if windows { "alt+v,ctrl+v" } else { "ctrl+v" }),
         ("app.session.new", ""), ("app.session.tree", ""), ("app.session.fork", ""), ("app.session.resume", ""),
+        ("app.tree.foldOrUp", if windows { "ctrl+left,alt+left" } else { "alt+left,ctrl+left" }),
+        ("app.tree.unfoldOrDown", if windows { "ctrl+right,alt+right" } else { "alt+right,ctrl+right" }),
+        ("app.tree.editLabel", "shift+l"), ("app.tree.toggleLabelTimestamp", "shift+t"),
+        ("app.session.togglePath", "ctrl+p"), ("app.session.toggleSort", "ctrl+s"),
+        ("app.session.rename", "ctrl+r"), ("app.session.delete", "ctrl+d"), ("app.session.deleteNoninvasive", "ctrl+backspace"),
+        ("app.models.save", "ctrl+s"), ("app.models.enableAll", "ctrl+a"), ("app.models.clearAll", "ctrl+x"),
+        ("app.models.toggleProvider", "ctrl+p"), ("app.models.reorderUp", "alt+up"), ("app.models.reorderDown", "alt+down"),
+        ("app.tree.filter.default", "ctrl+d"), ("app.tree.filter.noTools", "ctrl+t"), ("app.tree.filter.userOnly", "ctrl+u"),
+        ("app.tree.filter.labeledOnly", "ctrl+l"), ("app.tree.filter.all", "ctrl+a"),
+        ("app.tree.filter.cycleForward", "ctrl+o"), ("app.tree.filter.cycleBackward", "shift+ctrl+o"),
     ]
     let tui_keybindings: Vec<(str, str)> = [
-        ("tui.altScreen.pageUp", "pageUp"), ("tui.altScreen.pageDown", "pageDown"),
-        ("tui.altScreen.top", "ctrl+home"), ("tui.altScreen.bottom", "ctrl+end"),
-        ("tui.altScreen.previousPrompt", "ctrl+shift+up,ctrl+up"), ("tui.altScreen.nextPrompt", "ctrl+shift+down,ctrl+down"),
-        ("tui.altScreen.search", "ctrl+shift+f"), ("tui.altScreen.lineUp", ""), ("tui.altScreen.lineDown", ""),
-        ("tui.editor.historyPrevious", ""), ("tui.editor.historyNext", ""),
         ("tui.editor.cursorUp", "up"), ("tui.editor.cursorDown", "down"),
+        ("tui.editor.historyPrevious", ""), ("tui.editor.historyNext", ""),
         ("tui.editor.cursorLeft", "left,ctrl+b"), ("tui.editor.cursorRight", "right,ctrl+f"),
         ("tui.editor.cursorWordLeft", "alt+left,ctrl+left,alt+b"), ("tui.editor.cursorWordRight", "alt+right,ctrl+right,alt+f"),
         ("tui.editor.cursorLineStart", "home,ctrl+a"), ("tui.editor.cursorLineEnd", "end,ctrl+e"),
+        ("tui.editor.jumpForward", "ctrl+]"), ("tui.editor.jumpBackward", "ctrl+alt+]"),
+        ("tui.editor.pageUp", "pageUp,ctrl+pageUp"), ("tui.editor.pageDown", "pageDown,ctrl+pageDown"),
         ("tui.editor.deleteCharBackward", "backspace,shift+backspace"), ("tui.editor.deleteCharForward", "delete,shift+delete,ctrl+d"),
         ("tui.editor.deleteWordBackward", "ctrl+w,alt+backspace"), ("tui.editor.deleteWordForward", "alt+d,alt+delete"),
         ("tui.editor.deleteToLineStart", "ctrl+u"), ("tui.editor.deleteToLineEnd", "ctrl+k"),
-        ("tui.editor.yank", "ctrl+y"), ("tui.editor.undo", "ctrl+-,ctrl+z"), ("tui.editor.redo", "ctrl+shift+z"),
+        ("tui.editor.yank", "ctrl+y"), ("tui.editor.yankPop", "alt+y"),
+        ("tui.editor.undo", if windows { "ctrl+z" } else { "ctrl+-" }),
         ("tui.input.newLine", "shift+enter,ctrl+j"), ("tui.input.submit", "enter"), ("tui.input.tab", "tab"),
+        ("tui.input.copy", "ctrl+c"),
+        ("tui.select.up", "up"), ("tui.select.down", "down"), ("tui.select.pageUp", "pageUp"), ("tui.select.pageDown", "pageDown"),
+        ("tui.select.confirm", "enter"), ("tui.select.cancel", "escape,ctrl+c"),
+        ("tui.altScreen.pageUp", "pageUp"), ("tui.altScreen.pageDown", "pageDown"),
+        ("tui.altScreen.halfPageUp", ""), ("tui.altScreen.halfPageDown", ""),
+        ("tui.altScreen.lineUp", ""), ("tui.altScreen.lineDown", ""),
+        ("tui.altScreen.previousPrompt", if windows { "ctrl+up" } else { "ctrl+shift+up,ctrl+up" }),
+        ("tui.altScreen.nextPrompt", if windows { "ctrl+down" } else { "ctrl+shift+down,ctrl+down" }),
+        ("tui.altScreen.search", if windows { "ctrl+f" } else { "ctrl+shift+f" }),
+        ("tui.altScreen.searchNext", "enter,ctrl+g"), ("tui.altScreen.searchPrevious", "shift+enter,ctrl+shift+g"),
+        ("tui.altScreen.searchClose", "escape"),
+        ("tui.altScreen.top", "ctrl+home"), ("tui.altScreen.bottom", "ctrl+end"),
     ]
     register(mut b, overrides, app_keybindings)
     register(mut b, overrides, tui_keybindings)
     b
 }
 
+priv fn selector_only(action: str) -> bool {
+    action.starts_with("app.session.toggle") || action == "app.session.rename" || action == "app.session.delete" ||
+    action == "app.session.deleteNoninvasive" || action.starts_with("app.models.") || action.starts_with("app.tree.")
+}
+
 pub fn Bindings.action(b: Bindings, ev: terminal.Event, editing: bool = false) -> str {
     for binding in b.table {
-        if editing && binding.action == "app.exit" { continue }
+        if editing && (binding.action == "app.exit" || binding.action == "app.suspend" || selector_only(binding.action)) { continue }
         if tui.matches_chord(binding.chord, ev) { return binding.action.clone() }
     }
     ""
+}
+
+pub fn Bindings.matches(b: Bindings, ev: terminal.Event, action: str) -> bool {
+    for binding in b.table {
+        if binding.action == action && tui.matches_chord(binding.chord, ev) { return true }
+    }
+    false
+}
+
+pub fn Bindings.keys(b: Bindings, action: str) -> Vec<str> {
+    let names = Vec.new<str>()
+    for binding in b.table { if binding.action == action { names.push(binding.name.clone()) } }
+    names
 }
 
 pub fn Bindings.label(b: Bindings, action: str) -> str {
@@ -119,10 +220,31 @@ pub fn Bindings.help(b: Bindings) -> str {
 test "Pi bindings distinguish exit from editing, honor remaps and ignore key releases" {
     let b = bindings(std.json.Value.parse(r#"{"app.clear":[],"app.interrupt":["alt+q"],"tui.input.submit":"ctrl+enter"}"#)?)
     assert b.action(.Key { code: 'q', mods: terminal.MOD_ALT, kind: terminal.KEY_PRESS }) == "app.interrupt"
-    assert b.action(.Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }).is_empty()
+    assert b.action(.Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }) == "tui.input.copy"
     let event = terminal.Event.Key { code: 'd', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
     assert b.action(event) == "app.exit"
     assert b.action(event, true) == "tui.editor.deleteCharForward"
     assert b.action(.Key { code: terminal.KEY_ENTER, mods: terminal.MOD_CTRL, kind: terminal.KEY_RELEASE }).is_empty()
     assert b.label("tui.input.submit") == "ctrl+enter"
+}
+
+test "full binding table, selector keys, migration and explicit action matching stay available" {
+    let b = bindings()
+    assert b.matches(.Key { code: 'd', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, "tui.editor.deleteCharForward")
+    assert b.matches(.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, "tui.select.confirm")
+    assert b.matches(.Key { code: 'y', mods: terminal.MOD_ALT, kind: terminal.KEY_PRESS }, "tui.editor.yankPop")
+    assert b.matches(.Key { code: ']', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, "tui.editor.jumpForward")
+    assert b.matches(.Key { code: ']', mods: terminal.MOD_CTRL | terminal.MOD_ALT, kind: terminal.KEY_PRESS }, "tui.editor.jumpBackward")
+    assert b.matches(.Key { code: terminal.KEY_PAGE_UP, mods: 0, kind: terminal.KEY_PRESS }, "tui.altScreen.pageUp")
+    assert b.matches(.Key { code: 'p', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, "app.session.togglePath")
+    assert b.matches(.Key { code: 's', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, "app.session.toggleSort")
+    assert b.matches(.Key { code: 'n', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, "app.session.toggleNamedFilter")
+    assert b.matches(.Key { code: 'r', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, "app.session.rename")
+    assert b.keys("tui.select.cancel") == ["escape", "ctrl+c"]
+    let migrated = migrate(std.json.Value.parse(r#"{"cursorUp":"alt+k","submit":"ctrl+enter","interrupt":[],"$$schema":"x"}"#)?)
+    assert pi.text(migrated, "tui.editor.cursorUp") == "alt+k"
+    assert pi.text(migrated, "tui.input.submit") == "ctrl+enter"
+    assert pi.has(migrated, "app.interrupt") && !pi.has(migrated, "$$schema")
+    let legacy = std.json.Value.parse(r#"{"cursorUp":"ctrl+p","tui.editor.cursorUp":"ctrl+n"}"#)?
+    assert pi.text(migrate(legacy), "tui.editor.cursorUp") == "ctrl+n"
 }
