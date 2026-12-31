@@ -11,11 +11,11 @@ test "workspace children parse session and project rows with presence" {
              "presence": {"kind": "inert"}}
         ], "moreAfter": false}
     }"#)?
-    let rows = parse_children(state)
+    let rows = parse_children(pi.field(state, "children"))
     assert rows.len() == 2u64
     assert rows[0].id == "s1" && rows[0].name == "Chat" && rows[0].attention == "working" && rows[0].present
     assert rows[1].id == "p1" && rows[1].kind == "pi.coding.project" && !rows[1].present
-    let (name, parent) = parse_workspace_info(state)
+    let (name, parent) = parse_workspace_info(pi.field(state, "info"))
     assert name == "Root" && parent.is_empty()
 }
 
@@ -92,4 +92,321 @@ test "follow sets index state members and default to none" {
     assert set.n == 1u64 && set.members.len() == 1u64
     let empty = follow_set(workspace, [])
     assert empty.n == 0u64 && empty.members.is_empty()
+}
+
+priv fn drain_frames(mut b: Bridge) -> Vec<Vec<u8>> {
+    let frames = Vec.new<Vec<u8>>()
+    let bytes = std.mem.replace(mut b.outbox, Vec.new<u8>())
+    let at = 0u64
+    while at + 5u64 <= bytes.len() {
+        let kind = bytes[at]
+        let len = std.bytes.load_u32_be(bytes.view_of(), at + 1u64).to_u64()
+        let end = at + 5u64 + len
+        if end > bytes.len() { break }
+        if kind == CMD_WS_SEND {
+            let frame = Vec.new<u8>()
+            for i in at + 5u64..end { frame.push(bytes[i]) }
+            frames.push(move frame)
+        }
+        at = end
+    }
+    move frames
+}
+
+priv fn feed(mut b: Bridge, move body: pi.link.Body, now: u64) fails { pi.core.Error } {
+    let frame = pi.link.binary(pi.link.message(move body))?
+    on_message(mut b, frame)
+    b.now = now
+}
+
+priv fn member_of(binding: pi.contract.Binding, name: str, value: std.json.Value) -> Option<pi.link.Member> {
+    for i in 0..binding.state.len() {
+        if binding.state[i] == name {
+            return .Some(pi.link.Member { member: i, value: pi.link.part(value, false) })
+        }
+    }
+    .None
+}
+
+priv fn member_index(binding: pi.contract.Binding, name: str) -> u64 {
+    for i in 0..binding.state.len() {
+        if binding.state[i] == name { return i }
+    }
+    0u64
+}
+
+priv fn method_index(binding: pi.contract.Binding, name: str) -> u64 {
+    for i in 0..binding.methods.len() {
+        if binding.methods[i] == name { return i }
+    }
+    0u64
+}
+
+priv fn workspace_values() -> Vec<(str, std.json.Value)> {
+    let rows = Vec.new<std.json.Value>()
+    rows.push(pi.obj([
+        ("workspace", .Str("s1")), ("name", .Str("Chat")), ("kind", .Str(SESSION_KIND)),
+        ("leaf", .Bool(true)), ("presence", pi.obj([("kind", .Str("present")), ("attention", .Str("working"))])),
+    ]))
+    [
+        ("info", pi.obj([
+            ("workspace", .Str("")), ("name", .Str("Root")), ("kind", .Str("pi.things.pi")),
+            ("parent", .Null), ("present", .Bool(true)), ("private", .Bool(false)), ("showsThings", .Bool(false)),
+            ("opensWith", .Null),
+        ])),
+        ("children", pi.obj([("rows", pi.array(move rows)), ("moreAfter", .Bool(false))])),
+        ("activity", pi.obj([("attention", .Str("none")), ("summary", .Null), ("touchedAt", pi.number(1u64))])),
+        ("makes", pi.array([])),
+        ("roles", pi.obj([("agents", pi.array([])), ("people", pi.array([]))])),
+    ]
+}
+
+priv fn bound_for(hold: u64, binding: pi.contract.Binding, values: Vec<(str, std.json.Value)>) -> pi.link.Bound {
+    let members = Vec.new<pi.link.Member>()
+    for (name, value) in values {
+        if member_of(binding, name, value) is .Some(member) { members.push(move member) }
+    }
+    pi.link.Bound { hold, granted: binding.indexes.clone(), members, follows: .Some(1u64) }
+}
+
+priv fn me_row(b: Bridge, binding: pi.contract.Binding) -> pi.link.Bound {
+    pi.link.Bound {
+        hold: b.me_ref, granted: binding.indexes.clone(),
+        members: [pi.link.Member { member: 0u64, value: pi.link.part(pi.obj([
+            ("kind", .Str("person")), ("name", .Str("Owner")), ("owner", .Bool(true)), ("person", .Str("local")),
+        ]), false) }],
+    }
+}
+
+priv fn online_bridge() -> Bridge fails { pi.core.Error } {
+    let b = create("01234567-89ab-7cde-8012-3456789abcde", true)
+    on_open(mut b)
+    let hello = drain_frames(mut b)
+    assert hello.len() == 1u64
+    let peer = pi.link.start("01234567-89ab-7cde-8012-3456789abcdf", 1000, pi.link.Options { trusted: true })?
+    on_message(mut b, peer.take()[0].clone())
+    b.now = 1000u64
+    let holds = drain_frames(mut b)
+    assert holds.len() == 2u64
+    let me_binding = contract("pi.things.me")?.bind([])?
+    let ws_binding = contract("pi.things.workspace")?.bind(["present", "make", "share"])?
+    let rows: Vec<pi.link.Bound> = [me_row(b, me_binding), bound_for(b.workspace_ref, ws_binding, workspace_values())]
+    feed(mut b, .Bound(rows), 1001u64)?
+    let acks = drain_frames(mut b)
+    assert acks.len() == 1u64 && pi.link.read_binary(acks[0].clone())?.body is .Ack(0u64)
+    b
+}
+
+test "bridge handshake sends holds, acknowledges bindings and reports the snapshot" {
+    let b = create("01234567-89ab-7cde-8012-3456789abcde", true)
+    assert b.me_ref != 0u64 && b.workspace_ref != 0u64
+    on_open(mut b)
+    let hello_frames = drain_frames(mut b)
+    assert hello_frames.len() == 1u64
+    let hello = pi.link.read_binary(hello_frames[0].clone())?
+    assert hello.body is .Hello(own) && own.incarnation == "01234567-89ab-7cde-8012-3456789abcde"
+
+    let peer = pi.link.start("01234567-89ab-7cde-8012-3456789abcdf", 1000, pi.link.Options { trusted: true })?
+    on_message(mut b, peer.take()[0].clone())
+    b.now = 1000u64
+    assert b.link.online
+    let holds = drain_frames(mut b)
+    assert holds.len() == 2u64
+    let me_hold = pi.link.read_binary(holds[0].clone())?
+    assert me_hold.body is .Hold(me) && me.name == "pi.things.me"
+    let ws_hold = pi.link.read_binary(holds[1].clone())?
+    assert ws_hold.body is .Hold(ws) && ws.name == "pi.things.workspace" && ws.follows is .Some(set) && set.n == 1u64 && set.members.len() == 1u64
+
+    let me_binding = contract("pi.things.me")?.bind([])?
+    let ws_binding = contract("pi.things.workspace")?.bind(["present", "make", "share"])?
+    let rows: Vec<pi.link.Bound> = [me_row(b, me_binding), bound_for(b.workspace_ref, ws_binding, workspace_values())]
+    feed(mut b, .Bound(rows), 1001u64)?
+    let acks = drain_frames(mut b)
+    assert acks.len() == 1u64
+    assert pi.link.read_binary(acks[0].clone())?.body is .Ack(0u64)
+
+    let h = std.hot.box_new<Bridge>(b)
+    let snap = read_snapshot(h)
+    assert snap.phase == "online" && snap.me == "Owner" && snap.owner && snap.workspace_name == "Root"
+    assert snap.children.len() == 1u64 && snap.children[0].id == "s1" && snap.children[0].attention == "working"
+    assert !snap.workspace_loading && !snap.can_send
+    let _ = std.hot.try_box_take<Bridge>(h)
+}
+
+test "bridge applies followed state deltas and tracks workspace and conversation calls" {
+    let b = online_bridge()?
+    let ws_binding = contract("pi.things.workspace")?.bind(["present", "make", "share"])?
+    let children_index = member_index(ws_binding, "children")
+    let rows = Vec.new<std.json.Value>()
+    rows.push(pi.obj([
+        ("workspace", .Str("s2")), ("name", .Str("Later")), ("kind", .Str(SESSION_KIND)),
+        ("leaf", .Bool(true)), ("presence", pi.obj([("kind", .Str("present")), ("attention", .Str("none"))])),
+    ]))
+    let next_children = pi.obj([("rows", pi.array(move rows)), ("moreAfter", .Bool(false))])
+    let delta = pi.link.part(pi.delta.tuples([pi.delta.replace(next_children)]), false)
+    let state = pi.link.State {
+        hold: b.workspace_ref,
+        members: [pi.link.Member { member: children_index, value: delta }],
+        fresh: [pi.link.Fresh { member: children_index, n: 1u64 }],
+    }
+    feed(mut b, .State([state]), 1002u64)?
+    let acks = drain_frames(mut b)
+    assert acks.len() == 1u64 && pi.link.read_binary(acks[0].clone())?.body is .Ack(0u64)
+    assert b.children.len() == 1u64 && b.children[0].id == "s2"
+
+    let args = pi.obj([("kind", .Str(SESSION_KIND)), ("name", .Str("New")), ("input", pi.obj([]))])
+    let call_id = match call_remote(mut b, b.workspace_ref, "makeWorkspace", args) {
+        .Ok(id) => id,
+        .Err(e) => { assert false; let _ = e; return }
+    }
+    let sent = drain_frames(mut b)
+    assert sent.len() == 1u64
+    let call = pi.link.read_binary(sent[0].clone())?
+    assert call.body is .Call(req) && req.call == call_id && req.hold == b.workspace_ref &&
+        req.method == method_index(ws_binding, "makeWorkspace")
+    b.making = call_id
+    b.creating_name = "New"
+    feed(mut b, .Result { call: call_id, value: pi.link.payload(pi.obj([("workspace", .Str("s1"))]), false) }, 1003u64)?
+    assert b.session_id == "s1" && b.session_name == "New" && b.conversation_ref != 0u64
+    let opened = drain_frames(mut b)
+    assert opened.len() == 1u64
+    let conv_hold = pi.link.read_binary(opened[0].clone())?
+    assert conv_hold.body is .Hold(ch) && ch.name == "pi.sessions.agent-conversation" &&
+        ch.address.kind == "session" && pi.text(ch.address.params, "session") == "s1" &&
+        ch.params.open(pi.link.Limits {})?.get_view("session") is .Some(.Str("s1"))
+
+    let conv_binding = contract("pi.sessions.agent-conversation")?.bind(["read", "send", "stop"])?
+    let view = pi.obj([
+        ("entries", pi.array([])),
+        ("docs", pi.obj([("pi.live", pi.obj([]))])),
+    ])
+    let conv_row = bound_for(b.conversation_ref, conv_binding, [
+        ("returned", pi.array([])),
+        ("view", view),
+    ])
+    feed(mut b, .Bound([conv_row]), 1004u64)?
+    let _ = drain_frames(mut b)
+    refresh_ui(mut b)
+    assert b.can_send && !b.can_stop && b.status == "idle"
+
+    let working = pi.obj([
+        ("entries", pi.array([])),
+        ("docs", pi.obj([("pi.live", pi.obj([
+            ("run", pi.obj([("id", pi.number(1u64))])),
+            ("tools", pi.array([])),
+            ("compactions", pi.array([])),
+            ("generation", pi.obj([])),
+        ]))])),
+    ])
+    let view_index = member_index(conv_binding, "view")
+    let state = pi.link.State {
+        hold: b.conversation_ref,
+        members: [pi.link.Member { member: view_index, value: pi.link.part(pi.delta.tuples([pi.delta.replace(working)]), false) }],
+        fresh: [],
+    }
+    feed(mut b, .State([state]), 1005u64)?
+    let _ = drain_frames(mut b)
+    refresh_ui(mut b)
+    assert b.status == "working" && b.detail == "Thinking" && b.can_stop
+
+    let submit_args = pi.obj([
+        ("parts", pi.strings(["hello"])), ("requestId", .Str("incarnation-1")), ("whenBusy", .Str("steer")),
+    ])
+    let submit_id = match call_remote(mut b, b.conversation_ref, "submit", submit_args) {
+        .Ok(id) => id,
+        .Err(e) => { assert false; let _ = e; return }
+    }
+    let submit_frame = drain_frames(mut b)
+    assert submit_frame.len() == 1u64
+    let submit_call = pi.link.read_binary(submit_frame[0].clone())?
+    assert submit_call.body is .Call(req) && req.call == submit_id && req.method == method_index(conv_binding, "submit")
+    feed(mut b, .Result { call: submit_id, value: pi.link.payload(.Null, false) }, 1006u64)?
+    let _ = drain_frames(mut b)
+}
+
+test "a signed-out bridge opens no holds and reports the signed-out phase" {
+    let b = create("01234567-89ab-7cde-8012-3456789abcde", false)
+    assert b.me_ref == 0u64 && b.workspace_ref == 0u64 && b.link.holders.is_empty()
+    let h = std.hot.box_new<Bridge>(b)
+    let snap = read_snapshot(h)
+    assert snap.phase == "signed_out" && snap.children.is_empty()
+    let _ = std.hot.try_box_take<Bridge>(h)
+}
+
+test "reconnecting replays holds and marks the bridge offline then online" {
+    let b = online_bridge()?
+    on_close(mut b)
+    assert !b.link.online && b.link.ever_online
+    on_open(mut b)
+    let hello = drain_frames(mut b)
+    assert hello.len() == 1u64 && pi.link.read_binary(hello[0].clone())?.body is .Hello(_)
+    let peer = pi.link.start("01234567-89ab-7cde-8012-3456789abcdf", 2000, pi.link.Options { trusted: true })?
+    on_message(mut b, peer.take()[0].clone())
+    b.now = 2000u64
+    assert b.link.online
+    let holds = drain_frames(mut b)
+    assert holds.len() == 2u64
+    let me_hold = pi.link.read_binary(holds[0].clone())?
+    let ws_hold = pi.link.read_binary(holds[1].clone())?
+    assert me_hold.body is .Hold(me) && me.name == "pi.things.me"
+    assert ws_hold.body is .Hold(ws) && ws.name == "pi.things.workspace"
+}
+
+test "create_at opens the workspace an invite path names" {
+    let b = create_at("01234567-89ab-7cde-8012-3456789abcde", true, "place-1")
+    assert b.workspace_id == "place-1" && b.workspace_ref != 0u64
+    on_open(mut b)
+    let _ = drain_frames(mut b)
+    let peer = pi.link.start("01234567-89ab-7cde-8012-3456789abcdf", 1000, pi.link.Options { trusted: true })?
+    on_message(mut b, peer.take()[0].clone())
+    b.now = 1000u64
+    let holds = drain_frames(mut b)
+    assert holds.len() == 2u64
+    let ws_hold = pi.link.read_binary(holds[1].clone())?
+    assert ws_hold.body is .Hold(ws) && ws.params.open(pi.link.Limits {})?.get_view("workspace") is .Some(.Str("place-1"))
+}
+
+test "sign_out queues the browser sign-out command" {
+    let b = create("01234567-89ab-7cde-8012-3456789abcde", true)
+    let h = std.hot.box_new<Bridge>(b)
+    sign_out(h)
+    let .Some(b) = std.hot.try_box_take<Bridge>(h) else { assert false; return }
+    let bytes = std.mem.replace(mut b.outbox, Vec.new<u8>())
+    assert bytes.len() == 5u64 && bytes[0] == CMD_SIGN_OUT && std.bytes.load_u32_be(bytes.view_of(), 1u64) == 0u32
+}
+
+test "a deep link to a session workspace opens its main conversation" {
+    let b = create_at("01234567-89ab-7cde-8012-3456789abcde", true, "sess-1")
+    on_open(mut b)
+    let _ = drain_frames(mut b)
+    let peer = pi.link.start("01234567-89ab-7cde-8012-3456789abcdf", 1000, pi.link.Options { trusted: true })?
+    on_message(mut b, peer.take()[0].clone())
+    b.now = 1000u64
+    let _ = drain_frames(mut b)
+    let me_binding = contract("pi.things.me")?.bind([])?
+    let ws_binding = contract("pi.things.workspace")?.bind(["present", "make", "share"])?
+    let me = me_row(b, me_binding)
+    let ws_row = pi.link.Bound {
+        hold: b.workspace_ref, granted: ws_binding.indexes.clone(),
+        members: [
+            pi.link.Member { member: member_index(ws_binding, "info"), value: pi.link.part(pi.obj([
+                ("workspace", .Str("sess-1")), ("name", .Str("Deep")), ("kind", .Str(SESSION_KIND)),
+                ("parent", .Str("")), ("present", .Bool(true)), ("private", .Bool(false)),
+                ("showsThings", .Bool(false)), ("opensWith", .Null),
+            ]), false) },
+            pi.link.Member { member: member_index(ws_binding, "children"), value: pi.link.part(pi.obj([("rows", pi.array([])), ("moreAfter", .Bool(false))]), false) },
+            pi.link.Member { member: member_index(ws_binding, "activity"), value: pi.link.part(pi.obj([]), false) },
+            pi.link.Member { member: member_index(ws_binding, "makes"), value: pi.link.part(pi.array([]), false) },
+            pi.link.Member { member: member_index(ws_binding, "roles"), value: pi.link.part(pi.obj([("agents", pi.array([])), ("people", pi.array([]))]), false) },
+        ],
+        follows: .Some(1u64),
+    }
+    feed(mut b, .Bound([me, ws_row]), 1001u64)?
+    let opened = drain_frames(mut b)
+    assert b.session_id == "sess-1" && b.conversation_ref != 0u64
+    assert opened.len() == 2u64
+    let ack = pi.link.read_binary(opened[0].clone())?
+    let hold = pi.link.read_binary(opened[1].clone())?
+    assert ack.body is .Ack(0u64)
+    assert hold.body is .Hold(ch) && ch.name == "pi.sessions.agent-conversation"
 }

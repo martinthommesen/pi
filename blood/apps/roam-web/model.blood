@@ -61,10 +61,10 @@ pub struct Snapshot {
 
 pub fn Snapshot.blank() -> Snapshot { Snapshot {} }
 
-/// Parses a `pi.things.workspace` state document into the sidebar's rows.
-pub fn parse_children(state: std.json.Value) -> Vec<Child> {
+/// Parses the `children` state value of `pi.things.workspace` into the sidebar's rows.
+pub fn parse_children(children: std.json.Value) -> Vec<Child> {
     let rows = Vec.new<Child>()
-    for row in pi.items(pi.field(pi.field(state, "children"), "rows")) {
+    for row in pi.items(pi.field(children, "rows")) {
         let presence = pi.field(row, "presence")
         let present = pi.text(presence, "kind") == "present"
         rows.push(Child {
@@ -78,9 +78,8 @@ pub fn parse_children(state: std.json.Value) -> Vec<Child> {
     move rows
 }
 
-/// The workspace's display name and parent id from its `info` state.
-pub fn parse_workspace_info(state: std.json.Value) -> (str, str) {
-    let info = pi.field(state, "info")
+/// The workspace's display name and parent id from its `info` state value.
+pub fn parse_workspace_info(info: std.json.Value) -> (str, str) {
     let name = pi.text(info, "name", "Untitled")
     let parent = match pi.field(info, "parent").as_str() {
         .Some(text) => text.clone(),

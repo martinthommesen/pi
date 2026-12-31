@@ -12,7 +12,8 @@ pub fn rw_init(input: [u8]) -> u64 {
     let lines = text.split("\n")
     let incarnation = if lines.len() > 0u64 { lines[0].trim().clone() } else { "" }
     let has_token = lines.len() > 1u64 && lines[1].trim() == "1"
-    let b = create(incarnation, has_token)
+    let workspace = if lines.len() > 2u64 { lines[2].trim().clone() } else { "" }
+    let b = if workspace.is_empty() { create(incarnation, has_token) } else { create_at(incarnation, has_token, workspace) }
     std.hot.box_new<Bridge>(b)
 }
 

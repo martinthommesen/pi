@@ -26,6 +26,7 @@ struct Holder {
     fingerprint: str = "",
     params: std.json.Value = .Null,
     follow_names: Vec<str> = [],
+    contract_follows: Vec<str> = [],
     follows: pi.link.FollowSet = pi.link.FollowSet {},
     binding: pi.contract.Binding = pi.contract.Binding {},
     replicas: Map<str, Replica> = Map.new<str, Replica>(),
@@ -63,6 +64,7 @@ pub struct Bridge {
     workspace_ref: u64 = 0u64,
     conversation_ref: u64 = 0u64,
     workspace_id: str = "",
+    deep_session: bool = false,
     session_id: str = "",
     making: u64 = 0u64,
     submitting: u64 = 0u64,
@@ -95,8 +97,11 @@ priv fn describe(e: pi.core.Error) -> str {
     if e.message.is_empty() { e.code.clone() } else { e.message.clone() }
 }
 
-priv fn server_address() -> pi.contract.Address {
-    pi.contract.Address { kind: "server", params: pi.obj([]), key: "" }
+priv fn hold_address(name: str, params: std.json.Value) -> pi.link.Address {
+    if name == "pi.sessions.agent-conversation" {
+        return pi.link.Address { kind: "session", params: pi.obj([("session", .Str(pi.text(params, "session")))]) }
+    }
+    pi.link.Address { kind: "server", params: pi.obj([]) }
 }
 
 priv fn say(mut b: Bridge, text: str) {
@@ -187,13 +192,14 @@ priv fn fail_all_calls(mut b: Bridge, text: str) {
 
 priv fn send_hold(mut b: Bridge, h: Holder) -> bool {
     let follows: Option<pi.link.FollowSet> = if h.follow_names.is_empty() { .None } else { .Some(h.follows.clone()) }
+    let address = hold_address(h.name, h.params)
     let request = pi.link.Hold {
         hold: h.wire,
         name: h.name.clone(),
         version: h.version,
         fingerprint: h.fingerprint.clone(),
-        params: pi.link.part(h.params.clone(), false),
-        address: pi.link.Address { kind: "server", params: pi.obj([]) },
+        params: pi.link.part(h.params, false),
+        address,
         follows,
     }
     send_body(mut b, .Hold(request))
@@ -227,17 +233,22 @@ priv fn disconnect(mut b: Bridge) {
 
 /// Creates the bridge state and queues the root holds; the socket opens later.
 pub fn create(incarnation: str, has_token: bool) -> Bridge {
-    let b = Bridge { incarnation: incarnation.clone(), has_token }
-    if has_token { open_root(mut b) }
+    create_at(incarnation, has_token, "")
+}
+
+/// Creates the bridge state opened at workspace `workspace` (`""` is the root), for an invite or deep link.
+pub fn create_at(incarnation: str, has_token: bool, workspace: str) -> Bridge {
+    let b = Bridge { incarnation: incarnation.clone(), has_token, deep_session: !workspace.is_empty() }
+    if has_token { open_root(mut b, workspace) }
     b
 }
 
-priv fn open_root(mut b: Bridge) {
+priv fn open_root(mut b: Bridge, workspace: str) {
     match hold_contract(mut b, "pi.things.me", pi.obj([]), []) {
         .Ok(wire) => b.me_ref = wire,
         .Err(e) => say(mut b, e),
     }
-    open_workspace(mut b, "")
+    open_workspace(mut b, workspace)
 }
 
 priv fn clear_conversation(mut b: Bridge) {
@@ -262,7 +273,7 @@ priv fn open_workspace(mut b: Bridge, id: str) {
         b.workspace_ref = 0u64
     }
     b.workspace_id = id.clone()
-    b.workspace_name = if id.is_empty() { ROOT_NAME.clone() } else { "Workspace".clone() }
+    b.workspace_name = if id.is_empty() { ROOT_NAME.clone() } else { "Workspace" }
     b.workspace_parent = ""
     b.workspace_loading = true
     b.children = []
@@ -282,7 +293,7 @@ priv fn open_conversation(mut b: Bridge, session: str, fallback_name: str) {
             if row.id == session { name = row.name.clone(); break }
         }
     }
-    b.session_name = if name.is_empty() { "Session".clone() } else { name }
+    b.session_name = if name.is_empty() { "Session" } else { name }
     let params = pi.obj([("session", .Str(session.clone())), ("conversation", .Str(CONVERSATION.clone()))])
     match hold_contract(mut b, "pi.sessions.agent-conversation", move params, ["returned"]) {
         .Ok(wire) => b.conversation_ref = wire,
@@ -297,6 +308,10 @@ priv fn hold_contract(mut b: Bridge, name: str, move params: std.json.Value, fol
     }
     let wire = b.link.next_id
     b.link.next_id += 1u64
+    let declared = Vec.new<str>()
+    for field in c.members {
+        if field.kind == .State && field.followed { declared.push(field.name.clone()) }
+    }
     let holder = Holder {
         wire,
         name: name.clone(),
@@ -304,6 +319,7 @@ priv fn hold_contract(mut b: Bridge, name: str, move params: std.json.Value, fol
         fingerprint: c.fingerprint.clone(),
         params,
         follow_names: follow_names.clone(),
+        contract_follows: move declared,
         follows: follow_set(c, follow_names),
     }
     b.link.holders.push(move holder)
@@ -387,9 +403,11 @@ priv fn handle_message(mut b: Bridge, message: pi.link.Message) -> Result<(), pi
     match message.body {
         .Bound(rows) => {
             for row in rows { adopt_bound(mut b, row) }
+            let _ = send_body(mut b, .Ack(0))
         },
         .State(rows) => {
             for row in rows { adopt_state(mut b, row) }
+            let _ = send_body(mut b, .Ack(0))
         },
         .Result { call, value } => {
             if call_index(b, call) is .Some(idx) {
@@ -411,7 +429,7 @@ priv fn handle_message(mut b: Bridge, message: pi.link.Message) -> Result<(), pi
             if call_index(b, call) is .Some(idx) {
                 let text = match try { pi.remote.read_error(error)? } {
                     .Ok(e) => describe(e),
-                    .Err(_) => "Remote error".clone(),
+                    .Err(_) => "Remote error",
                 }
                 b.link.calls[idx].done = true
                 b.link.calls[idx].ok = false
@@ -421,7 +439,7 @@ priv fn handle_message(mut b: Bridge, message: pi.link.Message) -> Result<(), pi
         .Gone { hold, error } => {
             let text = match try { pi.remote.read_error(error)? } {
                 .Ok(e) => describe(e),
-                .Err(_) => "Object ended".clone(),
+                .Err(_) => "Object ended",
             }
             mark_holder(mut b, hold, "ended", text)
         },
@@ -429,7 +447,7 @@ priv fn handle_message(mut b: Bridge, message: pi.link.Message) -> Result<(), pi
         .Failed(f) => {
             let text = match try { pi.remote.read_error(f.error)? } {
                 .Ok(e) => describe(e),
-                .Err(_) => "Object failed".clone(),
+                .Err(_) => "Object failed",
             }
             let cause = match f.cause {
                 .Broken => "failed",
@@ -457,7 +475,7 @@ priv fn mark_holder(mut b: Bridge, wire: u64, status: str, text: str) {
 }
 
 priv fn followed(h: Holder, name: str) -> bool {
-    h.follow_names.contains(name)
+    h.contract_follows.contains(name)
 }
 
 priv fn adopt_bound(mut b: Bridge, row: pi.link.Bound) {
@@ -494,7 +512,7 @@ priv fn adopt_bound(mut b: Bridge, row: pi.link.Bound) {
     for entry in row.members {
         if entry.member >= binding.state.len() {
             h.status = "failed"
-            h.failure = "Invalid binding member".clone()
+            h.failure = "Invalid binding member"
             b.link.holders[idx] = move h
             return
         }
@@ -509,7 +527,7 @@ priv fn adopt_bound(mut b: Bridge, row: pi.link.Bound) {
             let name = binding.state[entry.member].clone()
             let text = match try { pi.remote.read_error(entry.error)? } {
                 .Ok(e) => describe(e),
-                .Err(_) => "State unavailable".clone(),
+                .Err(_) => "State unavailable",
             }
             replicas.insert(name, Replica { failure: text, fresh: false })
         }
@@ -600,7 +618,7 @@ priv fn adopt_state(mut b: Bridge, row: pi.link.State) {
             let rep = h.replicas.remove(name.clone()) ?? Replica {}
             rep.failure = match try { pi.remote.read_error(entry.error)? } {
                 .Ok(e) => describe(e),
-                .Err(_) => "State unavailable".clone(),
+                .Err(_) => "State unavailable",
             }
             rep.fresh = false
             h.replicas.insert(name.clone(), rep)
@@ -615,30 +633,29 @@ priv fn adopt_state(mut b: Bridge, row: pi.link.State) {
 }
 
 priv fn call_remote(mut b: Bridge, wire: u64, method: str, args: std.json.Value) -> Result<u64, str> {
-    let .Some(idx) = holder_index(b, wire) else { return .Err("The object is not open".clone()) }
-    if b.link.holders[idx].status != "live" { return .Err("The object is still loading".clone()) }
-    if !b.link.online { return .Err("Not connected to Pi".clone()) }
+    let .Some(idx) = holder_index(b, wire) else { return .Err("The object is not open") }
+    if b.link.holders[idx].status != "live" { return .Err("The object is still loading") }
+    if !b.link.online { return .Err("Not connected to Pi") }
     let hname = b.link.holders[idx].name.clone()
     let c = match try { contract(hname)? } {
         .Ok(c) => c,
         .Err(e) => return .Err(describe(e)),
     }
     if !b.link.holders[idx].binding.methods.contains(method) {
-        return .Err("This action is not allowed".clone())
+        return .Err("This action is not allowed")
     }
     let index = 0u64
-    let found = false
-    for i in 0..b.link.holders[idx].binding.methods.len() {
-        if b.link.holders[idx].binding.methods[i] == method { index = i; found = true; break }
-    }
-    if !found { return .Err("This action is not allowed".clone()) }
+    let found = for i in 0..b.link.holders[idx].binding.methods.len() {
+        if b.link.holders[idx].binding.methods[i] == method { index = i; break true }
+    } else { false }
+    if !found { return .Err("This action is not allowed") }
     let _ = c;
     let id = b.link.next_id
     b.link.next_id += 1u64
     b.link.calls.push(PendingCall { id, wire })
     let payload = pi.link.Payload { part: .Some(pi.link.part(args, false)) }
     if !send_body(mut b, .Call(pi.link.Call { call: id, hold: wire, method: index, args: payload })) {
-        return .Err("Not connected to Pi".clone())
+        return .Err("Not connected to Pi")
     }
     flush(mut b)
     .Ok(id)
@@ -714,12 +731,12 @@ priv fn collect(mut b: Bridge) {
 }
 
 priv fn holder_state(b: Bridge, wire: u64) -> str {
-    let .Some(idx) = holder_index(b, wire) else { return "missing".clone() }
+    let .Some(idx) = holder_index(b, wire) else { return "missing" }
     b.link.holders[idx].status.clone()
 }
 
 priv fn holder_failure(b: Bridge, wire: u64) -> str {
-    let .Some(idx) = holder_index(b, wire) else { return "".clone() }
+    let .Some(idx) = holder_index(b, wire) else { return "" }
     b.link.holders[idx].failure.clone()
 }
 
@@ -747,9 +764,8 @@ priv fn method_allowed(b: Bridge, wire: u64, method: str) -> bool {
 priv fn refresh_ui(mut b: Bridge) {
     if b.me_ref != 0u64 {
         if read_state(b, b.me_ref, "me") is .Some(value) {
-            let info = pi.field(value, "me")
-            b.me = pi.text(info, "name", "Owner")
-            b.owner = pi.flag(info, "owner")
+            b.me = pi.text(value, "name", "Owner")
+            b.owner = pi.flag(value, "owner")
         }
     }
     if b.workspace_ref != 0u64 {
@@ -759,6 +775,12 @@ priv fn refresh_ui(mut b: Bridge) {
                 let (name, parent) = parse_workspace_info(value)
                 b.workspace_name = name
                 b.workspace_parent = parent
+                if b.deep_session {
+                    b.deep_session = false
+                    if pi.text(value, "kind") == SESSION_KIND {
+                        open_conversation(mut b, b.workspace_id.clone(), b.workspace_name.clone())
+                    }
+                }
             }
             if read_state(b, b.workspace_ref, "children") is .Some(value) {
                 b.children = parse_children(value)
@@ -874,7 +896,7 @@ pub fn create_session(h: u64, name: str) {
     } else if b.making != 0u64 {
         say(mut b, "A session is already being created")
     } else {
-        let chosen = if name.trim().is_empty() { "New session".clone() } else { name.trim().clone() }
+        let chosen = if name.trim().is_empty() { "New session" } else { name.trim().clone() }
         let args = pi.obj([
             ("kind", .Str(SESSION_KIND.clone())),
             ("name", .Str(chosen.clone())),

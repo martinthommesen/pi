@@ -209,10 +209,10 @@ priv fn draw_bridge(mut v: web.View<Msg>, handle: u64) {
 priv fn draw_signed_out(mut v: web.View<Msg>) {
     v.main(class: "signed-out") { v =>
         v.div(class: "card") { v =>
-            v.h1 { v => v.text("Pi Roam") }
-            v.p(class: "lede") { v => v.text("You are signed out.") }
+            v.h1 { v => v.text("Signed out") }
+            v.p(class: "lede") { v => v.text("Open a sign-in link to use Pi here.") }
             v.p { v =>
-                v.text("Open an owner link or device link from this Pi to sign in to this browser. An invite link creates your account first.")
+                v.text("On the computer Pi runs on, the command pi-roam login makes a new sign-in link.")
             }
         }
     }
@@ -229,7 +229,7 @@ priv fn draw_shell(s: State, mut v: web.View<Msg>) {
                 v.aria(.Live(.Polite))
                 v.text(phase_label)
             }
-            v.span(class: "spacer") { v => () }
+            v.span(class: "spacer") { _v => () }
             if !s.ui.me.is_empty() {
                 v.span(class: "who") { v =>
                     v.text(s.ui.me)
@@ -314,15 +314,15 @@ priv fn draw_chat(s: State, mut v: web.View<Msg>) {
 
 priv fn status_text(s: State) -> str {
     if s.ui.status == "working" {
-        if s.ui.detail.is_empty() { "Working".clone() } else { s.ui.detail.clone() }
+        if s.ui.detail.is_empty() { "Working" } else { s.ui.detail.clone() }
     } else if s.ui.status == "failed" {
-        if s.ui.detail.is_empty() { "The last run failed".clone() } else { s.ui.detail.clone() }
+        if s.ui.detail.is_empty() { "The last run failed" } else { s.ui.detail.clone() }
     } else if s.ui.status == "stopped" {
-        "Stopped".clone()
+        "Stopped"
     } else if s.ui.status == "idle" {
-        "Ready".clone()
+        "Ready"
     } else {
-        "".clone()
+        ""
     }
 }
 
