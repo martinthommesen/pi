@@ -1,0 +1,116 @@
+namespace pi.providers
+
+priv fn cleanup_store(path: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.remove_tree(path)).is_err() { assert false }
+}
+
+priv fn workspace_store() -> str needs { std.sys.Fs, std.sys.Random, std.sys.Env } fails { std.sys.IoError, std.os.Errno } {
+    let raw = std.sys.Random.bytes(8)?
+    let dir = std.path.join_in(std.path.host_flavor(), std.sys.temp_dir(), "pi-providers-store-${std.enc.hex_str(raw.view_of())}")
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    dir
+}
+
+test "provider metadata and configurations persist nonsecret settings and keep row views value-free" {
+    provide { std.sys.Host } {
+        let dir = workspace_store()?
+        defer cleanup_store(dir)
+        let path = std.path.join_in(std.path.host_flavor(), dir, "store.db")
+        let db = pi.store.open(path)?
+        defer pi.store.Store.close(move db)
+        prepare(mut db)?
+        let record = ProviderRecord {
+            provider: "p1", provider_type: "anthropic", method: "api_key", token: "opaque-token-1",
+            failed_at: 0, models: .Some(["m1"]), long_cache: true, warm_cache: false,
+            key_from: .ConfigValue, key_value: "$$OWNER_KEY",
+            signed_for: .Some(Route { base_url: .Some("https://proxy.example"), api: .None, models: [] }),
+        }
+        save_provider(mut db, record)?
+        let loaded = load_provider(mut db, "p1")?
+        assert loaded is .Some(found) && found.token == "opaque-token-1" && found.key_value == "$$OWNER_KEY"
+        let row = provider_row_json(record)
+        assert pi.text(row, "provider") == "p1" && pi.text(row, "status") == "signedIn"
+        assert pi.text(pi.field(row, "promptCache"), "retention") == "long" && !pi.flag(pi.field(row, "promptCache"), "warm")
+        assert pi.string_list(pi.field(row, "keyVariables")) == ["OWNER_KEY"]
+        assert pi.text(row, "keyDigest") == key_digest("$$OWNER_KEY")
+        assert !row.encode().contains("opaque-token-1") && !row.encode().contains("OWNER_KEY=")
+        assert pi.text(pi.field(row, "signedFor"), "baseUrl") == "https://proxy.example"
+
+        let config = ProviderKeyConfig.new()
+        let r1 = config.set_connection(std.json.Value.parse(r#"{"baseUrl":"https://proxy.example","api":"anthropic-messages","authHeader":true}"#)?)?
+        let r2 = config.set_plain_header("X-Plain", .Some("plain"), r1)?
+        let _ = config.set_header_value("X-Token", .Some("Bearer $$TOKEN"), r2)?
+        let _ = config.set_model("m1", .Some(std.json.Value.parse(r#"{"id":"m1","api":"anthropic-messages","baseUrl":"https://m.example"}"#)?))?
+        let _ = config.set_override("m1", std.json.Value.parse(r#"{"contextWindow":500000}"#)?)?
+        save_config(mut db, "p1", config)?
+        let loaded_config = load_config(mut db, "p1")?
+        let .Some(again) = loaded_config else { assert false; return }
+        assert again.revision == config.revision && again.auth_header && again.headers.len() == 2
+        let .Some(override) = again.overrides.lookup("m1") else { assert false; return }
+        assert again.models.len() == 1 && pi.count(override, "contextWindow") == 500000
+        assert again.connection.is_object() && pi.text(again.connection, "baseUrl") == "https://proxy.example"
+        let values = owner_values(mut db, "p1")?
+        assert pi.text(values, "key") == "$$OWNER_KEY"
+        assert pi.text(pi.field(values, "headers"), "X-Token") == "Bearer $$TOKEN"
+        assert !pi.has(pi.field(values, "headers"), "X-Plain")
+        let with_values = configs_with_values(mut db)?
+        assert with_values.len() == 1 && with_values[0].provider == "p1"
+        let key_rows = providers_with_key_values(mut db)?
+        assert key_rows.len() == 1 && key_rows[0].provider == "p1"
+
+        let cache = set_prompt_cache(mut db, "p1", .Some("short"), .None)?
+        assert pi.text(cache, "retention") == "short" && !pi.flag(cache, "warm")
+        assert (try set_prompt_cache(mut db, "missing", .Some("short"), .None)).is_err()
+        assert (try set_prompt_cache(mut db, "p1", .Some("forever"), .None)).is_err()
+
+        let source = key_source_of(
+            .ConfigValue, "opaque-token-1", key_digest("$$OWNER_KEY"),
+            KeyRoute { base_url: .Some("https://proxy.example"), api: .Some("anthropic-messages") },
+        )
+        assert !save_catalog(mut db, CatalogRecord {
+            provider: "p1", token: "stale-token",
+            catalog: std.json.Value.parse(r#"{"models":[{"id":"m1"}],"checkedAt":9}"#)?,
+        })?
+        assert save_catalog(mut db, CatalogRecord {
+            provider: "p1", token: source.clone(),
+            catalog: std.json.Value.parse(r#"{"models":[{"id":"m1"}],"checkedAt":10}"#)?,
+        })?
+        let saved = load_catalog(mut db, "p1")?
+        assert saved is .Some(cat) && cat.token == source && pi.count(cat.catalog, "checkedAt") == 10
+        remove_provider(mut db, "p1")?
+        assert load_provider(mut db, "p1")?.is_none() && load_config(mut db, "p1")?.is_none() && load_catalog(mut db, "p1")?.is_none()
+
+        let db_bytes = std.sys.Fs.read(path)?
+        let text = std.text.from_utf8_lossy(db_bytes.view_of())
+        assert !text.contains("sk-SENTINEL-resolved")
+    }
+}
+
+test "configuration persistence refuses credentials and clears a stored credential on a route change" {
+    provide { std.sys.Host } {
+        let dir = workspace_store()?
+        defer cleanup_store(dir)
+        let path = std.path.join_in(std.path.host_flavor(), dir, "store.db")
+        let db = pi.store.open(path)?
+        defer pi.store.Store.close(move db)
+        prepare(mut db)?
+        let c = ProviderKeyConfig.new()
+        let _ = c.set_connection(std.json.Value.parse(r#"{"baseUrl":"https://a.example"}"#)?)?
+        save_config(mut db, "p1", c)?
+        let record = ProviderRecord {
+            provider: "p1", provider_type: "anthropic", method: "api_key", token: "secret-token",
+            signed_for: .Some(Route { base_url: .Some("https://a.example"), api: .None, models: [] }),
+        }
+        save_provider(mut db, record)?
+        save_config(mut db, "p1", c)?
+        let .Some(before) = load_provider(mut db, "p1")? else { assert false; return }
+        assert before.token == "secret-token"
+        let _ = c.set_connection(std.json.Value.parse(r#"{"baseUrl":"https://b.example"}"#)?)?
+        save_config(mut db, "p1", c)?
+        let .Some(cleared) = load_provider(mut db, "p1")? else { assert false; return }
+        assert cleared.token.is_empty() && cleared.key_from is .None && cleared.signed_for is .None
+        let mut_bad = c.clone()
+        mut_bad.connection = std.json.Value.parse(r#"{"baseUrl":"https://b.example","apiKey":"sk-plain"}"#)?
+        assert (try save_config(mut db, "p1", mut_bad)).is_err()
+    }
+}

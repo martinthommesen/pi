@@ -1,0 +1,191 @@
+// The providers plugin's follower of the login shell's variables: one follower whose live names are the
+// union of every configured key and header value, with per-name pending/present/missing/stopped states.
+namespace pi.providers
+
+pub const VARIABLES_FOLLOWER: str = "pi.providers.variables"
+
+@derive(Show, Eq)
+pub enum VariableState {
+    Pending,
+    Present { value: str },
+    Missing,
+    Stopped,
+}
+
+@derive(Show, Eq)
+pub struct ProviderSources {
+    pub key_values: Vec<str> = [],
+    pub header_values: Vec<str> = [],
+    pub file_values: Vec<str> = [],
+}
+
+pub struct ReadAnswer {
+    pub values: Map<str, str>,
+    pub missing: Vec<str>,
+    pub stopped: Vec<str>,
+}
+
+pub struct ReadWait {
+    pub names: Vec<str>,
+    priv seen: Set<str> = Set.new<str>(),
+}
+
+pub struct ProviderVariables {
+    priv states: Map<str, VariableState> = Map.new<str, VariableState>(),
+    priv names: Vec<str> = [],
+}
+
+/// A new follower with no names and no states.
+pub fn ProviderVariables.new() -> ProviderVariables { ProviderVariables {} }
+
+/// The status name of a followed variable.
+pub fn variable_status(state: VariableState) -> str {
+    match state {
+        .Pending => "pending"
+        .Present { .. } => "present"
+        .Missing => "missing"
+        .Stopped => "stopped"
+    }
+}
+
+/// The variables named by config-value texts, each once, sorted.
+pub fn variables_from_texts(texts: [str]) -> Vec<str> {
+    let names = Set.new<str>()
+    for text in texts {
+        for name in variables_of(parse_config_value(text)) { let _ = names.insert(name.clone()) }
+    }
+    let sorted = names.items()
+    sorted.sort()
+    sorted
+}
+
+/// The union of variables from owners' key values, header values and models.json entries in force.
+pub fn source_names(sources: ProviderSources) -> Vec<str> {
+    let all = Vec.new<str>()
+    for text in sources.key_values { all.push(text.clone()) }
+    for text in sources.header_values { all.push(text.clone()) }
+    for text in sources.file_values { all.push(text.clone()) }
+    variables_from_texts(all.view_of())
+}
+
+/// Updates the followed names: new names are pending, removed names forget their states.
+pub fn ProviderVariables.sync_names(mut pv: ProviderVariables, names: Vec<str>) {
+    let wanted = Set.new<str>()
+    for name in names { let _ = wanted.insert(name.clone()) }
+    for name in pv.states.keys_view().to_vec() {
+        if !wanted.contains(name.clone()) { let _ = pv.states.remove(name) }
+    }
+    for name in names {
+        if !pv.states.contains(name.clone()) { pv.states.insert(name.clone(), .Pending) }
+    }
+    pv.names = names.clone()
+}
+
+/// Updates the followed names from the configured value sources.
+pub fn ProviderVariables.sync_sources(mut pv: ProviderVariables, sources: ProviderSources) {
+    let names = source_names(sources)
+    pv.sync_names(names)
+}
+
+/// The follower registration for `pi.shell_env.ShellEnv.follow`; a new revision marks a plugin reload.
+pub fn ProviderVariables.follower_spec(pv: ProviderVariables, revision: u64 = 1) -> pi.shell_env.FollowerSpec {
+    pi.shell_env.FollowerSpec { follower: VARIABLES_FOLLOWER, revision, names: pv.names.clone() }
+}
+
+/// Applies one shell-env follower call: values become present/missing, listed names stopped, and
+/// stopped names no longer listed pending again until a fresh read.
+pub fn ProviderVariables.apply_call(mut pv: ProviderVariables, call: pi.shell_env.FollowerCall) {
+    match call {
+        .Changed { follower, name, value } => {
+            if follower != VARIABLES_FOLLOWER { return }
+            let state: VariableState = if value is .Some(found) && !found.is_empty() {
+                VariableState.Present { value: found.clone() }
+            } else { VariableState.Missing }
+            pv.states.insert(name.clone(), state)
+        }
+        .NotFollowed { follower, names } => {
+            if follower != VARIABLES_FOLLOWER { return }
+            let listed = Set.new<str>()
+            for name in names { let _ = listed.insert(name.clone()) }
+            for name in pv.states.keys_view().to_vec() {
+                if pv.states.lookup(name.clone()) is .Some(.Stopped) && !listed.contains(name.clone()) {
+                    pv.states.insert(name.clone(), .Pending)
+                }
+            }
+            for name in names { pv.states.insert(name.clone(), .Stopped) }
+        }
+    }
+}
+
+/// Applies every follower call in a shell-env tick.
+pub fn ProviderVariables.apply_calls(mut pv: ProviderVariables, calls: Vec<pi.shell_env.FollowerCall>) {
+    for call in calls { pv.apply_call(call) }
+}
+
+/// Applies a shell-env tick's follower calls; its log lines stay the caller's to log.
+pub fn ProviderVariables.apply_tick(mut pv: ProviderVariables, tick: pi.shell_env.ShellEnvTick) {
+    pv.apply_calls(tick.calls)
+}
+
+/// Registers this follower with `shell` at `revision`, applies its immediate calls, and returns them.
+pub fn ProviderVariables.sync_shell(
+    mut pv: ProviderVariables, mut shell: pi.shell_env.ShellEnv, revision: u64 = 1,
+) -> Vec<pi.shell_env.FollowerCall> needs { std.sys.Fs, std.sys.Process } {
+    let calls = shell.follow([pv.follower_spec(revision)])
+    pv.apply_calls(calls)
+    calls
+}
+
+/// The wire shape of `ReadAnswer` for the ProviderVariables contract: values, missing, stopped.
+pub fn read_answer_json(answer: ReadAnswer) -> std.json.Value {
+    let fields = Vec.new<(str, std.json.Value)>()
+    for pair in answer.values.entries() { fields.push((pair.0.clone(), .Str(pair.1.clone()))) }
+    pi.obj([
+        ("values", pi.obj(move fields)),
+        ("missing", pi.strings(answer.missing)),
+        ("stopped", pi.strings(answer.stopped)),
+    ])
+}
+
+/// A pollable read of `names`: a name pending or never named yet waits; one named and withdrawn is missing.
+pub fn ProviderVariables.read_wait(pv: ProviderVariables, names: Vec<str>) -> ReadWait {
+    ReadWait { names: names.clone() }
+}
+
+/// Answers `wait` now, or none while any wanted name is pending or not named yet.
+pub fn ProviderVariables.poll_read(pv: ProviderVariables, mut wait: ReadWait) -> Option<ReadAnswer> {
+    let found = ReadAnswer { values: Map.new<str, str>(), missing: Vec.new<str>(), stopped: Vec.new<str>() }
+    let waiting = false
+    for name in wait.names {
+        if pv.states.lookup(name.clone()) is .Some(state) {
+            let _ = wait.seen.insert(name.clone())
+            match state {
+                .Pending => waiting = true
+                .Present { value } => found.values.insert(name.clone(), value)
+                .Missing => found.missing.push(name.clone())
+                .Stopped => found.stopped.push(name.clone())
+            }
+        } else if wait.seen.contains(name.clone()) {
+            found.missing.push(name.clone())
+        } else {
+            waiting = true
+        }
+    }
+    if waiting { .None } else { .Some(found) }
+}
+
+/// A single immediate read: some for a ready answer, none while a name is pending or unnamed.
+pub fn ProviderVariables.read_now(pv: ProviderVariables, names: Vec<str>) -> Option<ReadAnswer> {
+    let wait = pv.read_wait(names)
+    pv.poll_read(mut wait)
+}
+
+/// The current state of `name`, if it has one.
+pub fn ProviderVariables.state(pv: ProviderVariables, name: str) -> Option<VariableState> {
+    pv.states.lookup(name)
+}
+
+/// The current followed names, sorted as derived.
+pub fn ProviderVariables.names(pv: ProviderVariables) -> Vec<str> {
+    pv.names.clone()
+}

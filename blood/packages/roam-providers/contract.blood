@@ -1,0 +1,157 @@
+// Concrete wire contracts for the providers plugin: owner key values, one provider's model list, shell variables and
+// provider setup. The declarations mirror Pi Roam's v1 shapes and are validated by the Blood contract reader.
+namespace pi.providers
+
+pub const KEYS: str = "pi.providers.keys"
+pub const MODEL_PROVIDER_MODELS: str = "pi.providers.model-provider-models"
+pub const PROVIDER_VARIABLES: str = "pi.providers.provider-variables"
+pub const PROVIDER_SETUP: str = "pi.providers.provider-setup"
+
+pub fn contract(name: str) -> pi.contract.Contract fails { pi.core.Error } {
+    let text = match name {
+        "pi.providers.keys" => r#"{
+            "version":1,
+            "params":{},
+            "admission":{"additionalProperties":false,"properties":{},"type":"object"},
+            "state":{},
+            "methods":{
+                "setKey":{
+                    "args":{"additionalProperties":false,"properties":{
+                        "provider":{"type":"string"},
+                        "value":{"maxLength":4000,"minLength":1,"type":"string"},
+                        "revision":{"maxLength":64,"type":"string"}
+                    },"required":["provider","value","revision"],"type":"object"},
+                    "result":{"additionalProperties":false,"properties":{
+                        "revision":{"maxLength":64,"type":"string"}
+                    },"required":["revision"],"type":"object"}
+                },
+                "setHeader":{
+                    "args":{"additionalProperties":false,"properties":{
+                        "provider":{"type":"string"},
+                        "name":{"maxLength":200,"minLength":1,"type":"string"},
+                        "value":{"anyOf":[{"maxLength":4000,"minLength":1,"type":"string"},{"type":"null"}]},
+                        "revision":{"maxLength":64,"type":"string"}
+                    },"required":["provider","name","value","revision"],"type":"object"},
+                    "result":{"additionalProperties":false,"properties":{
+                        "revision":{"maxLength":64,"type":"string"}
+                    },"required":["revision"],"type":"object"}
+                },
+                "values":{
+                    "args":{"additionalProperties":false,"properties":{
+                        "provider":{"type":"string"}
+                    },"required":["provider"],"type":"object"},
+                    "result":{"additionalProperties":false,"properties":{
+                        "key":{"type":"string"},
+                        "headers":{"additionalProperties":{"type":"string"},"type":"object"}
+                    },"required":["headers"],"type":"object"}
+                }
+            }
+        }"#
+        "pi.providers.model-provider-models" => r#"{
+            "version":2,
+            "params":{"provider":{"type":"string"}},
+            "admission":{"additionalProperties":false,"properties":{},"type":"object"},
+            "state":{
+                "providerName":{"type":"string"},
+                "refreshedAt":{"anyOf":[
+                    {"additionalProperties":false,"properties":{"kind":{"const":"none","type":"string"}},"required":["kind"],"type":"object"},
+                    {"additionalProperties":false,"properties":{"kind":{"const":"never","type":"string"}},"required":["kind"],"type":"object"},
+                    {"additionalProperties":false,"properties":{"at":{"type":"integer"},"kind":{"const":"refreshed","type":"string"}},"required":["at","kind"],"type":"object"}
+                ]},
+                "defined":{"type":"string"},
+                "models":{"additionalProperties":false,"properties":{
+                    "moreAfter":{"type":"boolean"},
+                    "rows":{"items":{"additionalProperties":false,"properties":{
+                        "contextWindow":{"type":"number"},
+                        "cost":{"additionalProperties":false,"properties":{
+                            "cacheRead":{"type":"number"},"cacheWrite":{"type":"number"},
+                            "input":{"type":"number"},"output":{"type":"number"}
+                        },"required":["cacheRead","cacheWrite","input","output"],"type":"object"},
+                        "model":{"type":"string"},
+                        "name":{"type":"string"},
+                        "reasoning":{"type":"boolean"},
+                        "thinkingLevels":{"items":{"anyOf":[
+                            {"const":"off","type":"string"},{"const":"minimal","type":"string"},
+                            {"const":"low","type":"string"},{"const":"medium","type":"string"},
+                            {"const":"high","type":"string"},{"const":"xhigh","type":"string"},
+                            {"const":"max","type":"string"}
+                        ]},"type":"array"}
+                    },"required":["contextWindow","cost","model","name","reasoning","thinkingLevels"],"type":"object"},"type":"array"}
+                },"required":["moreAfter","rows"],"type":"object"}
+            },
+            "followed":["models"]
+        }"#
+        "pi.providers.provider-variables" => r#"{
+            "version":1,
+            "params":{},
+            "methods":{
+                "read":{
+                    "args":{"additionalProperties":false,"properties":{
+                        "names":{"items":{"type":"string"},"type":"array"}
+                    },"required":["names"],"type":"object"},
+                    "result":{"additionalProperties":false,"properties":{
+                        "values":{"additionalProperties":{"type":"string"},"type":"object"},
+                        "missing":{"items":{"type":"string"},"type":"array"},
+                        "stopped":{"items":{"type":"string"},"type":"array"}
+                    },"required":["missing","stopped","values"],"type":"object"}
+                }
+            }
+        }"#
+        "pi.providers.provider-setup" => r#"{
+            "version":1,
+            "params":{"provider":{"type":"string"}},
+            "state":{
+                "setup":{"anyOf":[
+                    {"additionalProperties":false,"properties":{
+                        "config":{"additionalProperties":false,"properties":{
+                            "connection":{"patternProperties":{"^.*$":{}},"type":"object"},
+                            "headers":{"items":{"additionalProperties":false,"properties":{
+                                "kind":{"anyOf":[{"const":"plain","type":"string"},{"const":"config-value","type":"string"}]},
+                                "name":{"type":"string"},"value":{"type":"string"}
+                            },"required":["kind","name","value"],"type":"object"},"type":"array"},
+                            "models":{"items":{"patternProperties":{"^.*$":{}},"type":"object"},"type":"array"},
+                            "overrides":{"patternProperties":{"^.*$":{"patternProperties":{"^.*$":{}},"type":"object"}},"type":"object"},
+                            "provider":{"type":"string"},
+                            "revision":{"maxLength":64,"type":"string"}
+                        },"required":["connection","headers","models","overrides","provider","revision"],"type":"object"},
+                        "kind":{"const":"app","type":"string"},
+                        "revision":{"maxLength":64,"type":"string"},
+                        "route":{"additionalProperties":false,"properties":{
+                            "api":{"type":"string"},"baseUrl":{"type":"string"},
+                            "models":{"items":{"additionalProperties":false,"properties":{
+                                "api":{"type":"string"},"baseUrl":{"type":"string"},"model":{"type":"string"}
+                            },"required":["model"],"type":"object"},"type":"array"}
+                        },"required":["models"],"type":"object"}
+                    },"required":["config","kind","revision","route"],"type":"object"},
+                    {"additionalProperties":false,"properties":{"kind":{"const":"none","type":"string"}},"required":["kind"],"type":"object"},
+                    {"additionalProperties":false,"properties":{
+                        "entry":{"patternProperties":{"^.*$":{}},"type":"object"},
+                        "generation":{"minimum":1,"type":"integer"},
+                        "kind":{"const":"file","type":"string"},
+                        "layer":{"anyOf":[{"const":"admin","type":"string"},{"const":"organization","type":"string"},{"const":"pi","type":"string"}]},
+                        "revision":{"maxLength":64,"type":"string"},
+                        "route":{"additionalProperties":false,"properties":{
+                            "api":{"type":"string"},"baseUrl":{"type":"string"},
+                            "models":{"items":{"additionalProperties":false,"properties":{
+                                "api":{"type":"string"},"baseUrl":{"type":"string"},"model":{"type":"string"}
+                            },"required":["model"],"type":"object"},"type":"array"}
+                        },"required":["models"],"type":"object"}
+                    },"required":["entry","generation","kind","layer","revision","route"],"type":"object"},
+                    {"additionalProperties":false,"properties":{
+                        "kind":{"const":"pending","type":"string"},
+                        "reason":{"additionalProperties":false,"properties":{
+                            "key":{"type":"string"},"namespace":{"type":"string"},
+                            "params":{"items":{"anyOf":[{"type":"string"},{"type":"number"},{"type":"boolean"},{"type":"null"}]},"type":"array"}
+                        },"required":["key","namespace","params"],"type":"object"}
+                    },"required":["kind","reason"],"type":"object"}
+                ]}
+            }
+        }"#
+        _ => fail pi.core.Error { code: "unavailable", message: "No contract for $name" }
+    }
+    let .Ok(shape) = try std.json.Value.parse(text) else {
+        fail pi.core.Error { message: "Invalid contract $name" }
+    }
+    let remote = name == KEYS || name == MODEL_PROVIDER_MODELS
+    pi.contract.declare(name, shape, remote)?
+}

@@ -1,0 +1,329 @@
+// models.json (pi's provider file, with comments): checked entries become kept provider configurations whose revision
+// changes only when the entry or its layer changes, and a small file watch reports edits after they settle.
+namespace pi.providers
+
+pub const MODELS_FILE_NAME: str = "models.json"
+pub const MODELS_SETTLE_MS: u64 = 300
+
+pub struct FileProvider {
+    pub key: str,
+    pub provider_type: str,
+    pub kind: ProviderKind,
+    pub name: str,
+    pub entry: std.json.Value,
+    pub layer: str,
+    pub revision: str,
+    pub note: str = "",
+}
+
+pub struct FileProblem {
+    pub key: str,
+    pub message: str,
+}
+
+pub struct ParsedModels {
+    pub entries: Vec<FileProvider>,
+    pub problems: Vec<FileProblem>,
+}
+
+pub enum ModelsFileEvent {
+    Changed { entries: Vec<FileProvider>, problems: Vec<FileProblem>, generation: u64 },
+    Failed { message: str, generation: u64 },
+}
+
+/// Removes `//` and `/* */` comments outside strings from JSONC text, preserving line breaks.
+pub fn strip_jsonc(text: str) -> str {
+    let out = ""
+    let i = 0u64
+    let chunk_start = 0u64
+    let in_string = false
+    let escaped = false
+    while i < text.len {
+        let c = text.byte(i)
+        if in_string {
+            if escaped { escaped = false }
+            else if c == 92 { escaped = true }
+            else if c == 34 { in_string = false }
+            i += 1
+            continue
+        }
+        if c == 34 { in_string = true; i += 1; continue }
+        if c == 47 && i + 1 < text.len {
+            let next = text.byte(i + 1)
+            if next == 47 {
+                out.push(text[chunk_start..i])
+                i += 2
+                while i < text.len && text.byte(i) != 10 { i += 1 }
+                chunk_start = i
+                continue
+            }
+            if next == 42 {
+                out.push(text[chunk_start..i])
+                i += 2
+                while i + 1 < text.len && !(text.byte(i) == 42 && text.byte(i + 1) == 47) { i += 1 }
+                if i + 1 < text.len { i += 2 } else { i = text.len }
+                chunk_start = i
+                continue
+            }
+        }
+        i += 1
+    }
+    out.push(text[chunk_start..text.len])
+    out
+}
+
+/// The stable revision of one models.json entry at `layer`.
+pub fn file_entry_revision(layer: str, key: str, entry: std.json.Value) -> str {
+    std.enc.hex_32(std.crypto.sha256("${layer}\x00${key}\x00${entry.encode()}"))
+}
+
+/// Checks and parses models.json `text` at `layer` (`pi` or `admin`), keeping a refusal per entry.
+pub fn parse_models_file(text: str, layer: str) -> Result<ParsedModels, str> {
+    let .Ok(root) = try std.json.Value.parse(strip_jsonc(text)) else {
+        return .Err("models.json is not valid JSON")
+    }
+    if !root.is_object() || !pi.field(root, "providers").is_object() {
+        return .Err("models.json must contain a providers object")
+    }
+    let entries = Vec.new<FileProvider>()
+    let problems = Vec.new<FileProblem>()
+    let providers = pi.field(root, "providers")
+    for key in pi.keys(providers) {
+        if !valid_provider_name(key) {
+            problems.push(FileProblem { key: key.clone(), message: "The entry's name is not valid." })
+            continue
+        }
+        let raw = pi.field(providers, key)
+        let builtin = is_builtin_provider(key)
+        let kind = if builtin { ProviderKind.BuiltIn { provider_type: key.clone() } } else { ProviderKind.Compatible }
+        let checked = check_config(kind, raw, .File { admin: layer == "admin" })
+        match checked {
+            .Refused { reason } => problems.push(FileProblem { key: key.clone(), message: reason })
+            .Ok { config, ignored_oauth } => {
+                let name = if builtin { builtin_provider_name(key) } else { key.clone() }
+                let provider_type = if builtin { key.clone() } else { "compatible" }
+                let revision = file_entry_revision(layer, key, config)
+                let note = if ignored_oauth { "OAuth sign-ins are made in the app: oauth isn't applied." } else { "" }
+                entries.push(FileProvider {
+                    key: key.clone(), provider_type, kind: kind.clone(), name, entry: config, layer: layer.clone(),
+                    revision, note: note.clone(),
+                })
+            }
+        }
+    }
+    .Ok(ParsedModels { entries, problems })
+}
+
+/// Reads models.json at `path` once for `layer` as generation 1; a missing file is an empty entry list.
+pub fn read_models_file(path: str, layer: str) -> ModelsFileEvent needs { std.sys.Fs } {
+    match try std.sys.Fs.read(path) {
+        .Ok(bytes) => {
+            let text = std.text.from_utf8_lossy(bytes.view_of())
+            match parse_models_file(text, layer) {
+                .Ok(parsed) => .Changed { entries: parsed.entries, problems: parsed.problems, generation: 1 }
+                .Err(message) => .Failed { message, generation: 1 }
+            }
+        }
+        .Err(e) => if e.kind == .NotFound {
+            .Changed { entries: Vec.new<FileProvider>(), problems: Vec.new<FileProblem>(), generation: 1 }
+        } else {
+            .Failed { message: "models.json could not be read", generation: 1 }
+        }
+    }
+}
+
+/// The texts of models.json entries in force that may read login-shell variables.
+pub fn file_values(entries: [FileProvider]) -> Vec<str> {
+    let values = Vec.new<str>()
+    for provider in entries {
+        let key = pi.text(provider.entry, "apiKey")
+        if !key.is_empty() { values.push(key.clone()) }
+        let headers = pi.field(provider.entry, "headers")
+        if headers.is_object() {
+            for name in pi.keys(headers) {
+                let value = pi.text(headers, name)
+                if !value.is_empty() { values.push(value.clone()) }
+            }
+        }
+    }
+    values
+}
+
+/// A kept file entry as the configuration a request reads: its file key, headers and pieces at its revision.
+pub fn FileProvider.config(provider: FileProvider) -> ProviderKeyConfig {
+    let entry = provider.entry.clone()
+    let connection = pi.without(entry, ["apiKey", "oauth", "headers", "models", "modelOverrides"])
+    let headers = Vec.new<StoredHeader>()
+    let file_headers = pi.field(entry, "headers")
+    if file_headers.is_object() {
+        for name in pi.keys(file_headers) {
+            headers.push(StoredHeader {
+                name: name.clone(), kind: .ConfigValue, value: pi.text(file_headers, name),
+            })
+        }
+    }
+    let models = Vec.new<std.json.Value>()
+    for model in pi.items(pi.field(entry, "models")) { models.push(model.clone()) }
+    let key_text = pi.text(entry, "apiKey")
+    let key_from: KeyFrom = if key_text.is_empty() { .None } else { .ConfigValue }
+    ProviderKeyConfig {
+        revision: provider.revision.clone(),
+        key_from,
+        key_value: key_text,
+        headers,
+        auth_header: pi.flag(connection, "authHeader", false),
+        failed_at: 0,
+        problem: .None,
+        connection,
+        models,
+        overrides: object_map(pi.field(entry, "modelOverrides")),
+    }
+}
+
+priv fn folder_root(folder: str) -> Option<str> needs { std.sys.Fs } {
+    let path = folder.clone()
+    for _ in 0..256 {
+        match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+            .Ok(info) => if info.kind == .Dir { return .Some(path) } else { return .None }
+            .Err(e) => if e.kind == .NotFound || e.kind == .NotDir {
+                let next = std.path.parent_in(std.path.host_flavor(), path) ?? "."
+                if next == path { return .None }
+                path = next
+            } else { return .None }
+        }
+    }
+    .None
+}
+
+pub linear struct ModelsFileWatch {
+    path: str,
+    priv watcher: Option<watch.Watch> = .None,
+    priv root: str = "",
+    priv stamp: Option<pi.shell_env.Stamp> = .None,
+    priv pending: bool = false,
+    priv force: bool = false,
+    priv settle_until: Option<u64> = .None,
+    priv generation: u64 = 0,
+    priv closed: bool = false,
+}
+
+/// Opens a watch over models.json `path`'s folder, remembering its current stamp before arming the watch.
+pub fn ModelsFileWatch.start(path: str) -> Result<ModelsFileWatch, str>
+    needs { std.sys.Fs }
+{
+    let stamp = pi.shell_env.stamp_of(path)
+    let parent = std.path.parent_in(std.path.host_flavor(), path) ?? "."
+    let root = match folder_root(parent) { .Some(found) => found, .None => return .Err("models.json's folder is unavailable") }
+    let config = watch.Config.new()
+    let watcher = match try watch.Watch.open(move config) {
+        .Ok(value) => value
+        .Err(_) => return .Err("models.json cannot be watched")
+    }
+    let mut_watcher = watcher
+    match mut_watcher.attach(root.clone()) {
+        .Some(_) => ()
+        .None => {
+            watch.Watch.close(move mut_watcher)
+            return .Err("models.json cannot be watched")
+        }
+    }
+    .Ok(ModelsFileWatch {
+        path: path.clone(), watcher: .Some(move mut_watcher), root, stamp: .Some(stamp), pending: true,
+        settle_until: .Some(0), generation: 0,
+    })
+}
+
+/// Drains events, waits for a quiet settle, and reports a changed, valid or failed file.
+pub fn ModelsFileWatch.pump(mut w: ModelsFileWatch, now: u64) -> Option<ModelsFileEvent>
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc }
+{
+    if w.closed { return .None }
+    let saved = std.mem.replace<Option<watch.Watch>>(mut w.watcher, .None)
+    match move saved {
+        .Some(watcher_value) => {
+            let mut_watcher = watcher_value
+            let batch = Vec.new<watch.Event>()
+            let overflow = Vec.new<watch.Overflow>()
+            let mut_failed = false
+            match try mut_watcher.next_batch(mut batch, 0) {
+                .Ok(_) => {
+                    if !batch.is_empty() {
+                        w.pending = true
+                        w.settle_until = .Some(now + MODELS_SETTLE_MS * 1_000_000)
+                    }
+                    if mut_watcher.take_overflow(mut overflow) > 0 {
+                        w.pending = true
+                        w.settle_until = .Some(now + MODELS_SETTLE_MS * 1_000_000)
+                    }
+                }
+                .Err(_) => { mut_failed = true }
+            }
+            if mut_failed {
+                watch.Watch.close(move mut_watcher)
+                w.pending = false
+                w.settle_until = .None
+                w.generation += 1
+                let generation = w.generation
+                return .Some(.Failed { message: "models.json cannot be watched", generation })
+            }
+            let old = std.mem.replace<Option<watch.Watch>>(mut w.watcher, .Some(move mut_watcher))
+            match move old {
+                .Some(previous) => watch.Watch.close(move previous)
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+    if w.force {
+        w.force = false
+        w.pending = true
+        w.settle_until = .Some(now)
+    }
+    if !w.pending { return .None }
+    let due = match w.settle_until { .Some(at) => now >= at, .None => true }
+    if !due { return .None }
+    w.pending = false
+    w.settle_until = .None
+    let fresh = pi.shell_env.stamp_of(w.path)
+    let same = match w.stamp {
+        .Some(previous) => pi.shell_env.same_stamp(previous, fresh)
+        .None => false
+    }
+    if same { return .None }
+    w.stamp = .Some(fresh)
+    w.generation += 1
+    let generation = w.generation
+    match try std.sys.Fs.read(w.path) {
+        .Ok(bytes) => {
+            let text = std.text.from_utf8_lossy(bytes.view_of())
+            match parse_models_file(text, "pi") {
+                .Ok(parsed) => .Some(.Changed { entries: parsed.entries, problems: parsed.problems, generation })
+                .Err(message) => .Some(.Failed { message, generation })
+            }
+        }
+        .Err(e) => if e.kind == .NotFound {
+            .Some(.Changed { entries: Vec.new<FileProvider>(), problems: Vec.new<FileProblem>(), generation })
+        } else {
+            .Some(.Failed { message: "models.json could not be read", generation })
+        }
+    }
+}
+
+/// Forces a comparison now, useful before the first watch event arrives.
+pub fn ModelsFileWatch.refresh(mut w: ModelsFileWatch, now: u64) -> Option<ModelsFileEvent>
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc }
+{
+    w.force = true
+    w.pending = true
+    w.settle_until = .Some(now)
+    w.pump(now)
+}
+
+/// Ends the watch and closes its OS handles.
+pub fn ModelsFileWatch.close(move w: ModelsFileWatch) needs { std.sys.Fs } {
+    let ModelsFileWatch { watcher, .. } = move w
+    match move watcher {
+        .Some(value) => watch.Watch.close(move value)
+        .None => ()
+    }
+}

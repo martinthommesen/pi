@@ -1,0 +1,151 @@
+namespace pi.providers
+
+priv fn req_list(values: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    for value in values { out.push(value.clone()) }
+    out
+}
+
+priv fn req_vars(present: Vec<(str, str)>, missing: Vec<str>, stopped: Vec<str>) -> ProviderVariables {
+    let all = Vec.new<str>()
+    for pair in present { all.push(pair.0.clone()) }
+    for name in missing { all.push(name.clone()) }
+    for name in stopped { all.push(name.clone()) }
+    let pv = ProviderVariables.new()
+    pv.sync_names(all)
+    for pair in present {
+        pv.apply_call(.Changed { follower: VARIABLES_FOLLOWER, name: pair.0.clone(), value: .Some(pair.1.clone()) })
+    }
+    for name in missing {
+        pv.apply_call(.Changed { follower: VARIABLES_FOLLOWER, name: name.clone(), value: .None })
+    }
+    if !stopped.is_empty() {
+        pv.apply_call(.NotFollowed { follower: VARIABLES_FOLLOWER, names: stopped.clone() })
+    }
+    pv
+}
+
+test "request and command timeouts keep the reference budgets" {
+    assert REQUEST_BUDGET_MS == 15_000
+    assert COMMAND_TIMEOUT_MS == 10_000
+    assert COMMAND_MAX_BYTES == 64 * 1024
+}
+
+test "templates resolve present variables and report missing, stopped and pending values" {
+    provide { std.sys.Host } {
+    let vars = req_vars([("KEY", "sk-fake")], req_list(["NOPE"]), req_list(["STOPPED"]))
+    assert resolve_value("$$KEY", vars, .None) is .Value { value: "sk-fake" }
+    assert resolve_value("plain", vars, .None) is .Value { value: "plain" }
+    let missing = resolve_value("$$NOPE-$$KEY", vars, .None)
+    let .Problem { problem: missing_problem } = missing else { assert false; return }
+    assert missing_problem.place is .Key && missing_problem.kind is .Missing
+    assert missing_problem.variables == req_list(["NOPE"])
+    let stopped = resolve_value("$$STOPPED", vars, .None)
+    assert stopped is .Problem { problem: KeyProblem { kind: .Stopped, .. } }
+    let pending = req_vars(Vec.new<(str, str)>(), Vec.new<str>(), Vec.new<str>())
+    pending.sync_names(req_list(["LATE"]))
+    let waiting = resolve_value("$$LATE", pending, .None)
+    assert waiting is .Waiting { names } && names == req_list(["LATE"])
+    pending.apply_call(.Changed { follower: VARIABLES_FOLLOWER, name: "LATE", value: .Some("sk-late") })
+    assert resolve_value("$$LATE", pending, .None) is .Value { value: "sk-late" }
+    }
+}
+
+test "commands resolve once, fail as value-free problems, and stop when cancelled" {
+    provide { std.sys.Host } {
+    let vars = req_vars(Vec.new<(str, str)>(), Vec.new<str>(), Vec.new<str>())
+    let ok = resolve_value("!printf '  sk-command\\n'", vars, .None)
+    assert ok is .Value { value: "sk-command" }
+    let failed = resolve_value("!echo sk-secret; exit 3", vars, .None)
+    let .Problem { problem } = failed else { assert false; return }
+    assert problem.place is .Key && problem.kind is .Failed && problem.variables.is_empty()
+    assert problem_code(problem) == "pi.providers.key-failed"
+    assert !problem_message(problem).contains("sk-secret")
+    let source = std.tasks.CancelSource.new()
+    source.cancel()
+    let stopped = resolve_value("!printf sk-never", vars, .Some(source.share()))
+    source.close()
+    assert stopped is .Cancelled
+    }
+}
+
+test "headers resolve plain and configured values, reporting the first failing header" {
+    provide { std.sys.Host } {
+    let vars = req_vars([("TOKEN", "h")], req_list(["NOPE"]), req_list(["STOPPED"]))
+    let headers = [
+        StoredHeader { name: "X-Plain", kind: .Plain, value: "plain" },
+        StoredHeader { name: "X-Token", kind: .ConfigValue, value: "Bearer $$TOKEN" },
+    ]
+    let resolved = resolve_headers(headers, vars, .None)
+    let .Headers { headers: got } = resolved else { assert false; return }
+    assert got.len() == 2 && got[0].0 == "X-Plain" && got[0].1 == "plain"
+    assert got[1].0 == "X-Token" && got[1].1 == "Bearer h"
+    let missing = resolve_headers(
+        [StoredHeader { name: "X-Missing", kind: .ConfigValue, value: "$$NOPE" }], vars, .None,
+    )
+    let .Problem { problem } = missing else { assert false; return }
+    assert problem.place is .Header && problem.header == .Some("X-Missing")
+    assert problem.kind is .Missing && problem.variables == req_list(["NOPE"])
+    assert problem_code(problem) == "pi.providers.key-missing"
+    assert problem_message(problem).contains("X-Missing")
+    let stopped = resolve_headers(
+        [StoredHeader { name: "X-Stopped", kind: .ConfigValue, value: "$$STOPPED" }], vars, .None,
+    )
+    assert stopped is .Problem { problem: KeyProblem { kind: .Stopped, .. } }
+    let pending = req_vars(Vec.new<(str, str)>(), Vec.new<str>(), Vec.new<str>())
+    pending.sync_names(req_list(["LATE"]))
+    let waiting = resolve_headers(
+        [StoredHeader { name: "X-Late", kind: .ConfigValue, value: "$$LATE" }], pending, .None,
+    )
+    assert waiting is .Waiting { names } && names == req_list(["LATE"])
+    }
+}
+
+test "configured access merges headers case-insensitively and authHeader adds the bearer key" {
+    let plain = configured_access("sk-key", ConfiguredAuth {}, [("X-A", "1")])?
+    assert plain.key == "sk-key" && plain.source == "configured key" && !plain.bearer
+    assert pi.text(plain.headers, "X-A") == "1"
+    let bearer = configured_access("sk-key", ConfiguredAuth { auth_header: true }, [("authorization", "old"), ("X-B", "2")])?
+    assert !bearer.bearer && pi.text(bearer.headers, "Authorization") == "Bearer sk-key"
+    assert pi.text(bearer.headers, "X-B") == "2"
+    assert !pi.has(bearer.headers, "authorization")
+    let merged = merge_headers([("X-A", "1"), ("x-b", "2")], [("X-B", "3")])
+    assert merged.len() == 2 && merged[0].0 == "X-A" && merged[1].0 == "X-B" && merged[1].1 == "3"
+    let refused = try configured_access("", ConfiguredAuth { auth_header: true }, Vec.new<(str, str)>())
+    let .Err(error) = refused else { assert false; return }
+    assert error.code == "pi.providers.auth-header"
+}
+
+test "provider-resolved auth parts carry baseUrl and env on the RequestAuth wire" {
+    provide { std.sys.Host } {
+        let access = configured_access("sk-key", ConfiguredAuth {}, [("X-A", "1")])?
+        let env = Map.new<str, str>()
+        env.insert("CLOUDFLARE_ACCOUNT_ID", "account-1")
+        let json = request_auth_parts_json(RequestAuthParts {
+            access, base_url: "https://resolved.example/v1", env,
+        })
+        assert pi.text(pi.field(json, "auth"), "baseUrl") == "https://resolved.example/v1"
+        assert pi.text(pi.field(json, "env"), "CLOUDFLARE_ACCOUNT_ID") == "account-1"
+        assert pi.text(pi.field(json, "auth"), "apiKey") == "sk-key"
+        let plain = configured_access_for("compatible", "sk-key", ConfiguredAuth { auth_header: true }, Vec.new<(str, str)>())?
+        assert !plain.access.bearer && pi.text(plain.access.headers, "Authorization") == "Bearer sk-key"
+        let account = request_auth_json(pi.ai.Access { account: "acct-1" })
+        assert pi.text(pi.field(pi.field(account, "auth"), "headers"), "chatgpt-account-id") == "acct-1"
+    }
+}
+
+test "key problems serialize to the provider contract's value-free shape" {
+    let key = KeyProblem { place: .Key, header: .None, kind: .Missing, variables: req_list(["A", "B"]) }
+    let json = key_problem_json(key)
+    assert pi.text(json, "in") == "key" && pi.text(json, "kind") == "missing"
+    assert pi.string_list(pi.field(json, "variables")) == req_list(["A", "B"])
+    assert !pi.has(json, "header")
+    let header = KeyProblem {
+        place: .Header, header: .Some("X-Token"), kind: .Failed, variables: Vec.new<str>(),
+    }
+    let header_json = key_problem_json(header)
+    assert pi.text(header_json, "in") == "header" && pi.text(header_json, "header") == "X-Token"
+    assert problem_refusal(header).code == "pi.providers.key-failed"
+    assert problem_message(key).contains("$$A")
+    assert problem_message(KeyProblem { place: .Key, header: .None, kind: .Stopped, variables: Vec.new<str>() }).contains("cannot be read")
+}

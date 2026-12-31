@@ -1,0 +1,763 @@
+// Follows login-shell variables, waking only on startup-file or registry changes and settling 500 ms.
+// Values and file contents stay in memory; a failed watch stops after one retry with a fixed log line.
+namespace pi.shell_env
+
+pub const SETTLE_MS: u64 = 500
+pub const REGISTRY_READY_TIMEOUT_MS: u64 = 60_000
+
+@derive(Show)
+pub enum Stamp {
+    None,
+    File { size: u64, mtime_ns: i64, hash: str },
+    Folder { entries: Vec<str> },
+}
+
+@derive(Show)
+pub enum StopReason {
+    Folder { folder: str, code: str },
+    Registry { code: str },
+    Unread,
+    Skipped { shell: str },
+}
+
+@derive(Show)
+pub enum WatchEvent {
+    Changed { name: str, value: Option<str> },
+    Unread { line: str },
+    Resumed,
+    Stopped { reason: StopReason, line: str },
+}
+
+pub struct Traced {
+    pub files: Vec<str>,
+    pub folders: Vec<str>,
+}
+
+@derive(Show, Eq, Copy)
+priv struct RootIdentity {
+    dev: u64,
+    inode: u64,
+}
+
+pub linear struct EnvWatch {
+    priv setup: ShellSetup,
+    priv names: Set<str> = Set.new<str>(),
+    priv last: Map<str, Option<str>> = Map.new<str, Option<str>>(),
+    priv traced: Option<Traced> = .None,
+    priv stamps: Map<str, Stamp> = Map.new<str, Stamp>(),
+    priv watcher: Option<watch.Watch> = .None,
+    priv roots: Map<str, u32> = Map.new<str, u32>(),
+    priv root_ids: Map<str, RootIdentity> = Map.new<str, RootIdentity>(),
+    priv targets: Set<str> = Set.new<str>(),
+    priv registry: Option<std.sys.IoChild> = .None,
+    priv registry_pending: str = "",
+    priv registry_ready: bool = false,
+    priv registry_deadline: u64 = 0,
+    priv want_read: bool = false,
+    priv want_compare: bool = false,
+    priv retrace: bool = false,
+    priv changed_last: Set<str> = Set.new<str>(),
+    priv ended: bool = false,
+    priv retried: bool = false,
+    priv settle_until: Option<u64> = .None,
+    priv unread: bool = false,
+}
+
+/// A new watch with no followed variables and no OS handles open.
+pub fn EnvWatch.new(setup: ShellSetup) -> EnvWatch { EnvWatch { setup: setup.clone() } }
+
+/// Follows exactly `names`: newly added names read at once, removed names are forgotten,
+/// and the watch closes when the last name is removed.
+pub fn EnvWatch.follow(mut w: EnvWatch, names: Set<str>) needs { std.sys.Fs, std.sys.Process } {
+    let added = false
+    for name in names.items_view() {
+        if !w.names.contains(name) { added = true }
+    }
+    w.names = names.clone()
+    let old = w.last.keys_view().to_vec()
+    for name in old {
+        if !w.names.contains(name) { let _ = w.last.remove(name) }
+    }
+    if w.names.is_empty() {
+        let old_watch = std.mem.replace<Option<watch.Watch>>(mut w.watcher, .None)
+        match move old_watch {
+            .Some(value) => watch.Watch.close(move value)
+            .None => ()
+        }
+        let old_registry = std.mem.replace<Option<std.sys.IoChild>>(mut w.registry, .None)
+        match move old_registry {
+            .Some(child) => child.abort()
+            .None => ()
+        }
+        w.roots.clear()
+        w.root_ids.clear()
+        w.targets.clear()
+        w.traced = .None
+        w.stamps.clear()
+        w.settle_until = .None
+        w.registry_pending = ""
+        w.registry_ready = false
+        w.registry_deadline = 0
+        w.want_read = false
+        w.want_compare = false
+        w.retrace = false
+        w.changed_last.clear()
+        w.unread = false
+        w.ended = false
+        w.retried = false
+    }
+    if added { w.want_read = true }
+}
+
+/// Ends the watch and closes every file and registry handle. No event is produced after this.
+pub fn EnvWatch.close(move w: EnvWatch) needs { std.sys.Fs, std.sys.Process } {
+    let EnvWatch { watcher, registry, .. } = move w
+    match move watcher {
+        .Some(value) => watch.Watch.close(move value)
+        .None => ()
+    }
+    match move registry {
+        .Some(child) => child.abort()
+        .None => ()
+    }
+}
+
+/// The fixed log line for a stop reason, containing no variable values.
+pub fn stop_line(reason: StopReason) -> str {
+    let why = match reason {
+        .Folder { folder, code } => "the watch of ${folder} failed (${code})"
+        .Registry { code } => "the registry's watch failed (${code})"
+        .Unread => "the login shell could not be read"
+        .Skipped { shell } => "the login shell ${shell} is not read"
+    }
+    "shell-env: ${why}; changes of the followed variables are not picked up until the shell environment plugin starts again (a reload or the server's start)"
+}
+
+/// Whether two stamps are the same field by field.
+pub fn same_stamp(a: Stamp, b: Stamp) -> bool {
+    match a {
+        .None => b is .None
+        .File { size, mtime_ns, hash } => match b {
+            .File { size: size2, mtime_ns: mtime2, hash: hash2 } => size == size2 && mtime_ns == mtime2 && hash == hash2
+            _ => false
+        }
+        .Folder { entries } => match b {
+            .Folder { entries: entries2 } => same_entries(entries, entries2)
+            _ => false
+        }
+    }
+}
+
+priv fn same_entries(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// Whether `a` and `b` (either absent) say the same thing.
+pub fn same_optional_stamp(a: Option<Stamp>, b: Option<Stamp>) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(left), .Some(right)) => same_stamp(left, right)
+        _ => false
+    }
+}
+
+/// The stamp of a path: a regular file's size, modification time and content hash, a folder's entries, or none.
+pub fn stamp_of(path: str) -> Stamp needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(info) => if info.kind == .Dir {
+            match try std.sys.Fs.list(path) {
+                .Ok(entries) => {
+                    let names = Vec.new<str>()
+                    for entry in entries { names.push(entry.name.clone()) }
+                    names.sort()
+                    return .Folder { entries: names }
+                }
+                .Err(_) => return .None
+            }
+        }
+        .Err(_) => return .None
+    }
+    let how: std.sys.OpenHow = if std.os.target() is .Windows { .Read } else { .ReadNonBlock }
+    let fd = match try std.sys.Fs.open(path, how) {
+        .Ok(value) => move value
+        .Err(_) => return .None
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let facts = match try std.sys.Fs.stat_fd(fd) {
+        .Ok(value) => value
+        .Err(_) => return .None
+    }
+    if facts.kind != .File { return .None }
+    let hash = std.hash.Blake3.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let reading = true
+    while reading {
+        chunk.clear()
+        match try std.sys.Fs.read_some(fd, mut chunk) {
+            .Ok(n) => {
+                if n == 0 { reading = false }
+                else { hash.update(chunk.view_of()) }
+            }
+            .Err(_) => return .None
+        }
+    }
+    .File { size: facts.len, mtime_ns: facts.modified.ns, hash: std.enc.hex_32(hash.finish()) }
+}
+
+/// Drains pending watch work and returns what followers should be told.
+pub fn EnvWatch.pump(mut w: EnvWatch, now: u64) -> Vec<WatchEvent>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env, std.os.Libc }
+{
+    let events = Vec.new<WatchEvent>()
+    if w.ended { return events }
+    drain_folder_events(mut w, now, mut events)
+    if !w.ended { pump_registry(mut w, now, mut events) }
+    if !w.ended && w.settle_until is .Some(until) && now >= until {
+        w.settle_until = .None
+        w.want_compare = true
+    }
+    while !w.ended && (w.want_read || w.want_compare) {
+        if w.want_read {
+            w.want_read = false
+            w.want_compare = false
+            read_once(mut w, mut events)
+        } else {
+            w.want_compare = false
+            compare_once(mut w, mut events)
+        }
+    }
+    events
+}
+
+priv fn has_watch(w: EnvWatch) -> bool {
+    w.watcher is .Some(_) || w.registry is .Some(_)
+}
+
+priv fn read_once(mut w: EnvWatch, mut events: Vec<WatchEvent>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env, std.os.Libc }
+{
+    if w.names.is_empty() { return }
+    let names = w.names.clone()
+    let before = stamp_all(mut w, w.stamps.keys_view().to_vec())
+    let read = try read_login_shell(names, w.setup)
+    match read {
+        .Err(_) => {
+            if w.ended { return }
+            if !has_watch(w) { fail_watch(mut w, .Unread, mut events) }
+            else if !w.unread {
+                w.unread = true
+                w.last.clear()
+                events.push(.Unread { line: "shell-env: the login shell could not be read" })
+            }
+            return
+        }
+        .Ok(value) => match value {
+            .Skipped { shell } => stop_watch(mut w, .Skipped { shell }, mut events),
+            .Registry { values } => {
+                if w.registry is .None {
+                    match start_registry(mut w, w.setup.clone()) {
+                        .Err(reason) => { fail_watch(mut w, reason, mut events); return }
+                        .Ok(_) => ()
+                    }
+                }
+                notify_values(mut w, names, values, mut events)
+            }
+            .Shell { values, files, folders } => {
+                w.traced = .Some(Traced { files: files.clone(), folders: folders.clone() })
+                match watch_paths(mut w, files, folders) {
+                    .Err(reason) => { fail_watch(mut w, reason, mut events); return }
+                    .Ok(stamps) => {
+                        w.retrace = false
+                        let changed = Set.new<str>()
+                        for path in w.stamps.keys_view() {
+                            let old = before.lookup(path.clone())
+                            let fresh = stamps.lookup(path.clone())
+                            if fresh is .Some(now) && old is .Some(then) && !same_stamp(then, now) {
+                                changed.insert(path.clone())
+                            }
+                        }
+                        let discovered = {
+                            let found = false
+                            for path in w.stamps.keys_view() { if !before.contains(path.clone()) { found = true } }
+                            found
+                        }
+                        let dirty = {
+                            let found = false
+                            for path in changed.items_view() { if !w.changed_last.contains(path.clone()) { found = true } }
+                            found
+                        }
+                        w.changed_last = changed
+                        w.stamps = stamps
+                        if discovered || dirty { w.want_read = true }
+                    }
+                }
+                notify_values(mut w, names, values, mut events)
+            }
+        }
+    }
+}
+
+priv fn compare_once(mut w: EnvWatch, mut events: Vec<WatchEvent>)
+    needs { std.sys.Fs, std.sys.Process }
+{
+    let .Some(traced) = w.traced else { return }
+    match watch_paths(mut w, traced.files.clone(), traced.folders.clone()) {
+        .Err(reason) => fail_watch(mut w, reason, mut events)
+        .Ok(stamps) => {
+            let retrace = w.retrace
+            w.retrace = false
+            let paths = Set.new<str>()
+            for path in stamps.keys_view() { paths.insert(path.clone()) }
+            for path in w.stamps.keys_view() { paths.insert(path.clone()) }
+            let differs = {
+                let found = false
+                for path in paths.items_view() {
+                    if !same_optional_stamp(stamps.lookup(path.clone()), w.stamps.lookup(path.clone())) { found = true }
+                }
+                found
+            }
+            w.stamps = stamps
+            if retrace || differs { w.want_read = true }
+        }
+    }
+}
+
+priv fn notify_values(
+    mut w: EnvWatch, names: Set<str>, values: Map<str, str>, mut events: Vec<WatchEvent>,
+) {
+    for name in names.items_view() {
+        let value = values.lookup(name.clone())
+        let same = if w.last.contains(name.clone()) {
+            match w.last.lookup(name.clone()) {
+                .Some(previous) => previous == value
+                .None => false
+            }
+        } else { false }
+        if !same {
+            w.last.insert(name.clone(), value.clone())
+            events.push(.Changed { name: name.clone(), value })
+        }
+    }
+    if w.unread {
+        w.unread = false
+        events.push(.Resumed)
+    }
+}
+
+priv fn stamp_all(mut w: EnvWatch, paths: Vec<str>) -> Map<str, Stamp> needs { std.sys.Fs } {
+    let stamps = Map.new<str, Stamp>()
+    for path in paths { stamps.insert(path.clone(), stamp_of(path)) }
+    stamps
+}
+
+priv fn target_of(path: str) -> str needs { std.sys.Fs } {
+    match try std.sys.Fs.resolve(path) {
+        .Ok(value) => value
+        .Err(_) => path.clone()
+    }
+}
+
+priv fn parent_of(path: str) -> str {
+    std.path.parent_in(std.path.host_flavor(), path) ?? "."
+}
+
+priv fn is_under(path: str, parent: str) -> bool {
+    path.starts_with("${parent}/") || path.starts_with("${parent}\\")
+}
+
+priv fn relevant(w: EnvWatch, path: str) -> bool {
+    for target in w.targets.items_view() {
+        if path == target || is_under(path, target) || is_under(target, path) { return true }
+    }
+    false
+}
+
+priv fn drain_folder_events(mut w: EnvWatch, now: u64, mut events: Vec<WatchEvent>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc }
+{
+    let saved = std.mem.replace<Option<watch.Watch>>(mut w.watcher, .None)
+    let .Some(watcher) = saved else { return }
+    let batch = Vec.new<watch.Event>()
+    let overflow = Vec.new<watch.Overflow>()
+    let failed = false
+    let code = ""
+    let root = ""
+    if w.roots.keys_view().len() > 0 { root = w.roots.keys_view()[0].clone() }
+    match try watcher.next_batch(mut batch, 0) {
+        .Ok(_) => ()
+        .Err(e) => { failed = true; code = io_code(e.kind) }
+    }
+    if !failed {
+        if watcher.take_overflow(mut overflow) > 0 {
+            w.retrace = true
+            w.want_compare = true
+        }
+        for event in batch {
+            if relevant(w, event.path) {
+                w.settle_until = .Some(now + SETTLE_MS * 1_000_000)
+            }
+        }
+    }
+    if failed {
+        watch.Watch.close(move watcher)
+        fail_watch(mut w, .Folder { folder: root, code }, mut events)
+    } else {
+        let old = std.mem.replace<Option<watch.Watch>>(mut w.watcher, .Some(move watcher))
+        match move old {
+            .Some(previous) => watch.Watch.close(move previous)
+            .None => ()
+        }
+    }
+}
+
+priv fn folder_root(folder: str) -> Result<str, StopReason> needs { std.sys.Fs } {
+    let path = folder.clone()
+    for _ in 0..256 {
+        match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+            .Ok(info) => if info.kind == .Dir { return .Ok(path.clone()) } else { return .Err(.Folder { folder: folder.clone(), code: "ENOTDIR" }) }
+            .Err(e) => if e.kind == .NotFound || e.kind == .NotDir {
+                let next = parent_of(path)
+                if next == path { return .Err(.Folder { folder: folder.clone(), code: "ENOENT" }) }
+                path = next
+            } else {
+                return .Err(.Folder { folder: folder.clone(), code: io_code(e.kind) })
+            }
+        }
+    }
+    .Err(.Folder { folder: folder.clone(), code: "ELOOP" })
+}
+
+priv fn root_identity(path: str) -> Option<RootIdentity> needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(info) => if info.kind == .Dir {
+            Option.Some(RootIdentity { dev: info.dev, inode: info.inode })
+        } else { Option.None }
+        .Err(_) => Option.None
+    }
+}
+
+priv fn same_root_identity(path: str, w: EnvWatch) -> bool needs { std.sys.Fs } {
+    let .Some(previous) = w.root_ids.lookup(path) else { return false }
+    match root_identity(path) {
+        .Some(current) => current == previous
+        .None => false
+    }
+}
+
+priv fn close_watcher(mut w: EnvWatch) needs { std.sys.Fs } {
+    let old = std.mem.replace<Option<watch.Watch>>(mut w.watcher, .None)
+    match move old {
+        .Some(previous) => watch.Watch.close(move previous)
+        .None => ()
+    }
+}
+
+priv fn watch_paths(mut w: EnvWatch, files: Vec<str>, folders: Vec<str>) -> Result<Map<str, Stamp>, StopReason>
+    needs { std.sys.Fs }
+{
+    let targets = Set.new<str>()
+    let roots = Set.new<str>()
+    let paths = Set.new<str>()
+    for file in files {
+        let target = target_of(file)
+        targets.insert(file.clone())
+        targets.insert(target.clone())
+        paths.insert(file.clone())
+        paths.insert(target.clone())
+        let parent = parent_of(file)
+        let target_parent = parent_of(target)
+        match folder_root(parent) {
+            .Ok(root) => { let _ = roots.insert(root) }
+            .Err(reason) => return .Err(reason)
+        }
+        match folder_root(target_parent) {
+            .Ok(root) => { let _ = roots.insert(root) }
+            .Err(reason) => return .Err(reason)
+        }
+    }
+    for folder in folders {
+        targets.insert(folder.clone())
+        paths.insert(folder.clone())
+        let parent = parent_of(folder)
+        match folder_root(folder) {
+            .Ok(root) => { let _ = roots.insert(root) }
+            .Err(reason) => return .Err(reason)
+        }
+        match folder_root(parent) {
+            .Ok(root) => { let _ = roots.insert(root) }
+            .Err(reason) => return .Err(reason)
+        }
+    }
+    w.targets = targets
+    if roots.is_empty() {
+        close_watcher(mut w)
+        w.roots.clear()
+        w.root_ids.clear()
+        return .Ok(stamp_all(mut w, paths.items()))
+    }
+    let identity_changed = w.retrace
+    if !identity_changed {
+        for existing in w.roots.keys_view() {
+            if roots.contains(existing.clone()) && !same_root_identity(existing, w) {
+                identity_changed = true
+            }
+        }
+    }
+    if identity_changed {
+        close_watcher(mut w)
+        w.roots.clear()
+        w.root_ids.clear()
+    }
+    if w.watcher is .None {
+        let config = watch.Config.new()
+        match try watch.Watch.open(move config) {
+            .Ok(value) => {
+                let old = std.mem.replace<Option<watch.Watch>>(mut w.watcher, .Some(move value))
+                match move old {
+                    .Some(previous) => watch.Watch.close(move previous)
+                    .None => ()
+                }
+            }
+            .Err(e) => {
+                let folder = roots.items_view()[0].clone()
+                return .Err(.Folder { folder, code: io_code(e.kind) })
+            }
+        }
+    }
+    let saved = std.mem.replace<Option<watch.Watch>>(mut w.watcher, .None)
+    let .Some(watcher) = saved else { return .Err(.Folder { folder: ".", code: "EBADF" }) }
+    let mut_watcher = watcher
+    for root in roots.items_view() {
+        if !w.roots.contains(root.clone()) {
+            match mut_watcher.attach(root) {
+                .Some(id) => {
+                    w.roots.insert(root.clone(), id)
+                    if root_identity(root) is .Some(identity) { w.root_ids.insert(root.clone(), identity) }
+                }
+                .None => {
+                    watch.Watch.close(move mut_watcher)
+                    w.roots.clear()
+                    w.root_ids.clear()
+                    return .Err(.Folder { folder: root.clone(), code: "unavailable" })
+                }
+            }
+        } else if !w.root_ids.contains(root.clone()) {
+            if root_identity(root) is .Some(identity) { w.root_ids.insert(root.clone(), identity) }
+        }
+    }
+    let old = std.mem.replace<Option<watch.Watch>>(mut w.watcher, .Some(move mut_watcher))
+    match move old {
+        .Some(previous) => watch.Watch.close(move previous)
+        .None => ()
+    }
+    .Ok(stamp_all(mut w, paths.items()))
+}
+
+priv fn fail_watch(mut w: EnvWatch, reason: StopReason, mut events: Vec<WatchEvent>)
+    needs { std.sys.Fs, std.sys.Process }
+{
+    if w.ended { return }
+    unwatch(mut w)
+    if w.retried {
+        stop_watch(mut w, reason, mut events)
+        return
+    }
+    w.retried = true
+    w.traced = .None
+    w.stamps.clear()
+    w.changed_last.clear()
+    w.want_compare = false
+    w.want_read = true
+}
+
+priv fn stop_watch(mut w: EnvWatch, reason: StopReason, mut events: Vec<WatchEvent>)
+    needs { std.sys.Fs, std.sys.Process }
+{
+    w.ended = true
+    unwatch(mut w)
+    let line = stop_line(reason)
+    events.push(.Stopped { reason: reason.clone(), line })
+}
+
+priv fn unwatch(mut w: EnvWatch) needs { std.sys.Fs, std.sys.Process } {
+    let old_watch = std.mem.replace<Option<watch.Watch>>(mut w.watcher, .None)
+    match move old_watch {
+        .Some(old) => watch.Watch.close(move old)
+        .None => ()
+    }
+    w.roots.clear()
+    let old_registry = std.mem.replace<Option<std.sys.IoChild>>(mut w.registry, .None)
+    match move old_registry {
+        .Some(child) => child.abort()
+        .None => ()
+    }
+}
+
+priv fn start_registry(mut w: EnvWatch, setup: ShellSetup) -> Result<(), StopReason>
+    needs { std.sys.Process, std.sys.Clock }
+{
+    let command = std.sys.argv_command(registry_watch_args())
+    let env = Vec.new<str>()
+    for pair in setup.env { env.push("${pair.0}=${pair.1}") }
+    env.push("PI_SHELL_ENV_PARENT=${std.sys.Process.pid()}")
+    command.env = .Some(move env)
+    command.cwd = setup.home.clone()
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+    }
+    match try std.sys.spawn_io(command, options) {
+        .Ok(child) => {
+            let old = std.mem.replace<Option<std.sys.IoChild>>(mut w.registry, .Some(move child))
+            match move old {
+                .Some(previous) => previous.abort()
+                .None => ()
+            }
+            w.registry_ready = false
+            w.registry_pending = ""
+            w.registry_deadline = std.sys.Clock.now() + REGISTRY_READY_TIMEOUT_MS * 1_000_000
+            .Ok(())
+        }
+        .Err(e) => .Err(.Registry { code: io_code(e.kind) })
+    }
+}
+
+priv fn pump_registry(mut w: EnvWatch, now: u64, mut events: Vec<WatchEvent>)
+    needs { std.sys.Fs, std.sys.Process }
+{
+    let saved = std.mem.replace<Option<std.sys.IoChild>>(mut w.registry, .None)
+    let .Some(child) = saved else { return }
+    let buf = std.bytes.Bytes.new()
+    let failed = false
+    let code = ""
+    let n = match try child.read_stdout_within(mut buf, 0) {
+        .Ok(count) => count
+        .Err(e) => {
+            if e.kind != .TimedOut && e.kind != .WouldBlock && e.kind != .BrokenPipe {
+                failed = true
+                code = io_code(e.kind)
+            }
+            0u64
+        }
+    }
+    if n > 0 {
+        let chunk = std.text.from_utf8_lossy(buf.view_of())
+        let combined = "${w.registry_pending}${chunk}"
+        let lines = combined.split("\n")
+        let count = lines.len()
+        if count > 0 {
+            w.registry_pending = lines[count - 1].clone()
+            for i in 0..count - 1 {
+                if !lines[i].trim().is_empty() {
+                    if !w.registry_ready {
+                        w.registry_ready = true
+                        w.registry_deadline = 0
+                    }
+                    w.want_read = true
+                }
+            }
+        }
+    }
+    if !w.registry_ready && w.registry_deadline > 0 && now >= w.registry_deadline {
+        failed = true
+        code = "not ready"
+    }
+    if !failed {
+        match try child.try_wait() {
+            .Ok(state) => if state is .Some(status) {
+                failed = true
+                code = exit_text(status)
+            }
+            .Err(_) => { failed = true; code = "error" }
+        }
+    }
+    if failed {
+        child.abort()
+        fail_watch(mut w, .Registry { code }, mut events)
+    } else {
+        let old = std.mem.replace<Option<std.sys.IoChild>>(mut w.registry, .Some(move child))
+        match move old {
+            .Some(previous) => previous.abort()
+            .None => ()
+        }
+    }
+}
+
+pub fn registry_watch_script() -> str {
+    r#"$ErrorActionPreference = 'Stop'
+Add-Type -Namespace PiShellEnv -Name Native -MemberDefinition '[DllImport("advapi32.dll")] public static extern int RegNotifyChangeKeyValue(Microsoft.Win32.SafeHandles.SafeRegistryHandle key, bool watchSubtree, int notifyFilter, Microsoft.Win32.SafeHandles.SafeWaitHandle notifyEvent, bool asynchronous);'
+$user = [Microsoft.Win32.Registry]::CurrentUser
+$keys = @(
+  $user.OpenSubKey('Environment'),
+  [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment')
+)
+$awaitingUser = $null -eq $keys[0]
+if ($awaitingUser) { $keys[0] = $user }
+$changed = @($keys | ForEach-Object { New-Object System.Threading.AutoResetEvent -ArgumentList $false })
+$server = [System.Diagnostics.Process]::GetProcessById([int]$env:PI_SHELL_ENV_PARENT)
+$serverEnded = New-Object System.Threading.ManualResetEvent -ArgumentList $false
+$serverEnded.SafeWaitHandle = New-Object Microsoft.Win32.SafeHandles.SafeWaitHandle -ArgumentList $server.Handle, $false
+function Arm([int]$at) {
+  $filter = 4
+  if ($at -eq 0 -and $awaitingUser) { $filter = 1 }
+  if ([PiShellEnv.Native]::RegNotifyChangeKeyValue($keys[$at].Handle, $false, $filter, $changed[$at].SafeWaitHandle, $true) -ne 0) { exit 3 }
+}
+Arm 0
+Arm 1
+[Console]::Out.WriteLine('ready')
+while ($true) {
+  $at = [System.Threading.WaitHandle]::WaitAny([System.Threading.WaitHandle[]]@($changed[0], $changed[1], $serverEnded))
+  if ($at -eq 2) { exit 0 }
+  if ($at -eq 0 -and $awaitingUser) {
+    $opened = $user.OpenSubKey('Environment')
+    if ($null -eq $opened) { Arm 0; continue }
+    $keys[0] = $opened
+    $awaitingUser = $false
+  }
+  Arm $at
+  [Console]::Out.WriteLine('changed')
+}
+"#
+}
+
+pub fn registry_watch_args() -> Vec<str> {
+    let utf16 = Vec.new<u8>()
+    for b in std.bytes.of_str(registry_watch_script()) {
+        utf16.push(b)
+        utf16.push(0u8)
+    }
+    let args = Vec.new<str>()
+    args.push("powershell.exe")
+    args.push("-NoProfile")
+    args.push("-NonInteractive")
+    args.push("-EncodedCommand")
+    args.push(std.enc.base64_str(utf16.view_of(), .Standard))
+    args
+}
+
+pub fn io_code(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "ENOENT"
+        .Denied => "EACCES"
+        .Exists => "EEXIST"
+        .NotDir => "ENOTDIR"
+        .IsDir => "EISDIR"
+        .Invalid => "EINVAL"
+        .NotEmpty => "ENOTEMPTY"
+        .TimedOut => "ETIMEDOUT"
+        .BrokenPipe => "EPIPE"
+        .UnexpectedEof => "EIO"
+        .WouldBlock => "EAGAIN"
+        .NotPermitted => "EPERM"
+        .Other { code } => "E${code}"
+    }
+}
+
+priv fn exit_text(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code { code } => "exit ${code}"
+        .Signal { number } => "signal ${number}"
+        .Unknown => "unknown"
+    }
+}

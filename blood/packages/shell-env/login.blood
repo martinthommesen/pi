@@ -1,0 +1,554 @@
+// Reads the login shell's environment as a terminal on this machine would see it.
+// Values are written to a fresh private folder, never to the shell's output, and only asked names are returned.
+namespace pi.shell_env
+
+pub struct RunOptions {
+    pub env: Vec<(str, str)>,
+    pub cwd: str,
+}
+
+pub struct ShellSetup {
+    pub platform: str,
+    pub shell: str,
+    pub home: str,
+    pub env: Vec<(str, str)>,
+}
+
+pub enum ShellRead {
+    Shell { values: Map<str, str>, files: Vec<str>, folders: Vec<str> },
+    Registry { values: Map<str, str> },
+    Skipped { shell: str },
+}
+
+pub struct KnownFiles {
+    pub files: Vec<str>,
+    pub folders: Vec<str>,
+}
+
+pub struct RegistryValue {
+    pub name: str,
+    pub kind: str,
+    pub value: str,
+}
+
+priv const LOGIN_SHELL_VARIABLES: [str; 10] = [
+    "HOME", "USER", "LOGNAME", "SHELL", "PATH", "TERM", "LANG", "TMPDIR", "ZDOTDIR", "XDG_CONFIG_HOME",
+]
+
+priv const TRACE_SUFFIX: str = "> <sourcetrace>"
+priv const READ_TIMEOUT_MS: u64 = 5_000
+priv const MAX_OUTPUT_BYTES: u64 = 16 * 1024 * 1024
+priv const REGISTRY_KEYS: [str; 2] = [
+    "HKCU\\Environment",
+    "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment",
+]
+
+priv fn login_error() -> pi.core.Error { pi.core.Error { message: "shell-env: the login shell could not be read" } }
+priv fn registry_error() -> pi.core.Error { pi.core.Error { message: "shell-env: the registry could not be read" } }
+
+pub fn shell_texts() -> ProgramTexts {
+    ProgramTexts {
+        start: "shell-env: the login shell could not start",
+        long: "shell-env: the login shell took too long",
+        much: "shell-env: the login shell printed too much",
+        stopped: "shell-env: the login shell's read was stopped",
+    }
+}
+
+/// Runs a shell program through the one runner with the login shell read's limits and texts.
+pub fn run_shell(file: str, args: Vec<str>, options: RunOptions) -> Result<ProgramOutput, ProgramFailed>
+    needs { std.sys.Process, std.sys.Clock }
+{
+    let program = ProgramOptions {
+        env: options.env.clone(), cwd: options.cwd.clone(), timeout_ms: READ_TIMEOUT_MS, max_bytes: MAX_OUTPUT_BYTES,
+        cancel: .None, texts: shell_texts(),
+    }
+    try run_program(file, args.view_of(), move program)
+}
+
+/// The machine the server runs on: the person's shell, home and minimal environment for a login shell.
+pub fn system_shell_setup() -> ShellSetup needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let platform = if std.os.target() is .Windows { "win32" }
+        else if std.os.target() is .MacOs { "darwin" } else { "linux" }
+    let env = std.sys.Env.vars()
+    let shell = if platform == "win32" {
+        env_nonempty(env, "SHELL") ?? "cmd.exe"
+    } else {
+        env_nonempty(env, "SHELL") ?? resolve_unix_account_shell(platform, env)
+    }
+    let home = std.sys.home_dir() ?? if platform == "win32" { "." } else { "/" }
+    let selected = if platform == "win32" { env.clone() } else { login_shell_env(env) }
+    ShellSetup { platform, shell, home, env: selected }
+}
+
+/// The environment a login shell starts with: only the terminal variables present in `env`.
+pub fn login_shell_env(env: Vec<(str, str)>) -> Vec<(str, str)> {
+    let picked = Vec.new<(str, str)>()
+    for name in LOGIN_SHELL_VARIABLES {
+        if env_lookup(env, name) is .Some(value) {
+            if (name == "SHELL" || name == "ZDOTDIR" || name == "XDG_CONFIG_HOME") && value.is_empty() {
+                continue
+            }
+            picked.push((name.clone(), value))
+        }
+    }
+    picked
+}
+
+priv fn env_lookup(env: Vec<(str, str)>, name: str) -> Option<str> {
+    for pair in env { if pair.0 == name { return .Some(pair.1.clone()) } }
+    .None
+}
+
+priv fn env_nonempty(env: Vec<(str, str)>, name: str) -> Option<str> {
+    match env_lookup(env, name) {
+        .Some(value) => if value.is_empty() { .None } else { .Some(value) }
+        .None => .None
+    }
+}
+
+priv fn decimal_u32(text: str) -> Option<u32> {
+    if text.is_empty() { return .None }
+    let value = 0u64
+    for i in 0..text.len {
+        let b = text.byte(i)
+        if b < 48 || b > 57 { return .None }
+        value = value * 10u64 + (b - 48).to_u64()
+        if value > 4_294_967_295u64 { return .None }
+    }
+    .Some(value.to_u32())
+}
+
+/// The login shell in a Unix passwd file for `user` (or `uid` when the name is absent), if present and non-empty.
+pub fn parse_passwd_shell(passwd: str, user: str, uid: Option<u32>) -> Option<str> {
+    for line in passwd.split("\n") {
+        let clean = if line.ends_with("\r") { line[0..line.len - 1].clone() } else { line.clone() }
+        if clean.is_empty() || clean.starts_with("#") { continue }
+        let parts = clean.split(":")
+        if parts.len() < 7 { continue }
+        let shell = parts[6].clone()
+        if shell.is_empty() { continue }
+        let match_user = !user.is_empty() && parts[0] == user
+        let match_uid = match uid {
+            .Some(want) => decimal_u32(parts[2].clone()) == .Some(want)
+            .None => false
+        }
+        if match_user || match_uid { return .Some(shell) }
+    }
+    .None
+}
+
+/// The `UserShell` value from `dscl . -read /Users/<name> UserShell` output.
+pub fn parse_dscl_shell(output: str) -> Option<str> {
+    for line in output.split("\n") {
+        let clean = line.trim()
+        if clean.starts_with("UserShell:") && clean.len > 10 {
+            let shell = clean[10..clean.len].trim().clone()
+            if !shell.is_empty() { return .Some(shell) }
+        }
+    }
+    .None
+}
+
+/// The Unix login shell: `SHELL` when non-empty, else the account shell (Darwin directory service or passwd).
+pub fn unix_account_shell(
+    platform: str, env: Vec<(str, str)>, passwd: str, dscl_output: str, uid: Option<u32>,
+) -> str {
+    if env_nonempty(env, "SHELL") is .Some(shell) { return shell }
+    let user = env_nonempty(env, "USER") ?? env_nonempty(env, "LOGNAME") ?? ""
+    if platform == "darwin" {
+        if parse_dscl_shell(dscl_output) is .Some(shell) { return shell }
+    }
+    if parse_passwd_shell(passwd, user, uid) is .Some(shell) { return shell }
+    "/bin/sh"
+}
+
+priv fn resolve_unix_account_shell(platform: str, env: Vec<(str, str)>) -> str
+    needs { std.sys.Fs, std.sys.Process } {
+    let passwd = match try std.sys.Fs.read("/etc/passwd") {
+        .Ok(bytes) => std.text.from_utf8_lossy(bytes.view_of())
+        .Err(_) => ""
+    }
+    let dscl_output = ""
+    if platform == "darwin" {
+        let user = env_nonempty(env, "USER") ?? env_nonempty(env, "LOGNAME") ?? ""
+        if !user.is_empty() {
+            let cmd = std.sys.command("/usr/bin/dscl")
+            std.sys.arg(mut cmd, ".")
+            std.sys.arg(mut cmd, "-read")
+            std.sys.arg(mut cmd, "/Users/${user}")
+            std.sys.arg(mut cmd, "UserShell")
+            cmd.stdout = .Capture
+            cmd.stderr = .Null
+            match try std.sys.Process.run_status(cmd) {
+                .Ok(output) => dscl_output = output.stdout.clone()
+                .Err(_) => ()
+            }
+        }
+    }
+    unix_account_shell(platform, env, passwd, dscl_output, std.os.current_euid())
+}
+
+priv fn env_with(env: Vec<(str, str)>, name: str, value: str) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    let replaced = false
+    for pair in env {
+        if pair.0 == name {
+            out.push((pair.0.clone(), value.clone()))
+            replaced = true
+        } else { out.push(pair.clone()) }
+    }
+    if !replaced { out.push((name.clone(), value.clone())) }
+    out
+}
+
+priv fn join_path(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+priv fn base_name(path: str) -> str {
+    std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone()
+}
+
+/// Reads `names` from the login shell `setup` describes, with the startup files and folders to watch.
+pub fn read_login_shell(names: Set<str>, setup: ShellSetup) -> ShellRead
+    needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Clock } fails { pi.core.Error }
+{
+    if setup.platform == "win32" {
+        return .Registry { values: read_registry(names, setup)? }
+    }
+    let kind = shell_kind(setup.shell)
+    if kind == "nu" { return .Skipped { shell: base_name(setup.shell) } }
+    let (output, values) = run_login_shell(setup, kind == "zsh", names)?
+    let traced = if kind == "zsh" { zsh_sourced(std.text.from_utf8_lossy(output.stderr.view_of())) } else { Vec.new<str>() }
+    let known = known_files(kind, setup)
+    let files = Vec.new<str>()
+    let seen = Set.new<str>()
+    for path in traced {
+        if seen.insert(path.clone()) { files.push(path.clone()) }
+    }
+    for path in known.files {
+        if seen.insert(path.clone()) { files.push(path.clone()) }
+    }
+    for folder in known.folders {
+        for path in fish_snippets(folder) {
+            if seen.insert(path.clone()) { files.push(path.clone()) }
+        }
+    }
+    .Shell { values, files, folders: known.folders.clone() }
+}
+
+priv fn shell_kind(shell: str) -> str {
+    let name = base_name(shell)
+    if name == "nushell" { "nu" } else { name }
+}
+
+priv fn make_private_folder() -> str needs { std.sys.Fs, std.sys.Random, std.sys.Env } fails { pi.core.Error } {
+    for _ in 0..16 {
+        let raw = match try std.sys.Random.bytes(8) {
+            .Ok(bytes) => bytes
+            .Err(_) => fail login_error()
+        }
+        let path = join_path(std.sys.temp_dir(), "pi-shell-env-${std.enc.hex_str(raw.view_of())}")
+        match try std.sys.Fs.create_dir_mode(path, 0o700) {
+            .Ok(_) => return path
+            .Err(e) => if e.kind != .Exists { fail login_error() }
+        }
+    }
+    fail login_error()
+}
+
+priv fn cleanup_folder(path: str) needs { std.sys.Fs } {
+    match try std.sys.Fs.remove_tree(path) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+}
+
+priv fn make_dir(path: str) needs { std.sys.Fs } fails { pi.core.Error } {
+    match try std.sys.Fs.create_dir_mode(path, 0o700) {
+        .Ok(_) => ()
+        .Err(_) => fail login_error()
+    }
+}
+
+/// A folder's path as the shell's command may hold it, single-quoted.
+fn plain_path(path: str) -> bool {
+    if path.is_empty() { return false }
+    for i in 0..path.len {
+        let b = path.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+            b == 95 || b == 46 || b == 47 || b == 45
+        if !ok { return false }
+    }
+    true
+}
+
+/// A variable's name as the shell's command may hold it: nothing it would read as syntax.
+fn variable_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len {
+        let b = name.byte(i)
+        let alpha = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+        let digit = b >= 48 && b <= 57
+        if i == 0 { if !alpha { return false } }
+        else if !alpha && !digit { return false }
+    }
+    true
+}
+
+/// The command that writes each asked name to `<out>/<index>` when set, then `<out>/done`.
+pub fn return_command(names: Vec<str>, out: str) -> str {
+    let command = ""
+    let at = 0u64
+    for name in names {
+        if !variable_name(name) { continue }
+        let piece = "command printenv ${name} > '${out}/${at}' || rm -f '${out}/${at}'"
+        if command.is_empty() { command = piece } else { command = "${command}; ${piece}" }
+        at += 1
+    }
+    let done = "printf '' > '${out}/done'"
+    if command.is_empty() { done } else { "${command}; ${done}" }
+}
+
+priv fn ran(out: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.exists(join_path(out, "done")) {
+        .Ok(value) => value
+        .Err(_) => false
+    }
+}
+
+priv fn returned(names: Vec<str>, out: str) -> Map<str, str> needs { std.sys.Fs } {
+    let values = Map.new<str, str>()
+    let at = 0u64
+    for name in names {
+        let path = join_path(out, "${at}")
+        match try std.sys.Fs.read(path) {
+            .Ok(bytes) => {
+                let text = std.text.from_utf8_lossy(bytes.view_of())
+                let value = if text.ends_with("\n") { text[0..text.len - 1].clone() } else { text.clone() }
+                values.insert(name.clone(), value)
+            }
+            .Err(_) => ()
+        }
+        at += 1
+    }
+    values
+}
+
+priv fn shell_output(setup: ShellSetup, trace: bool, args: Vec<str>) -> Option<ProgramOutput>
+    needs { std.sys.Process, std.sys.Clock } {
+    let full = Vec.new<str>()
+    if trace {
+        full.push("-o")
+        full.push("SOURCE_TRACE")
+        full.push("-o")
+        full.push("PROMPT_SUBST")
+    }
+    for arg in args { full.push(arg.clone()) }
+    let env = if trace {
+        env_with(setup.env, "PS4", r#"+${${(%):-%x}:a}:%i> "#)
+    } else { setup.env.clone() }
+    match run_shell(setup.shell, full, RunOptions { env, cwd: setup.home.clone() }) {
+        .Ok(output) => .Some(output)
+        .Err(_) => .None
+    }
+}
+
+priv fn run_login_shell(
+    setup: ShellSetup, trace: bool, names: Set<str>,
+) -> (ProgramOutput, Map<str, str>) needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Clock } fails { pi.core.Error } {
+    let asked = Vec.new<str>()
+    for name in names.items_view() {
+        if variable_name(name) { asked.push(name.clone()) }
+    }
+    let folder = make_private_folder()?
+    defer cleanup_folder(folder)
+    if !plain_path(folder) { fail login_error() }
+    for at in 0..2 {
+        let label = if at == 0 { "interactive" } else { "login" }
+        let out = join_path(folder, label)
+        make_dir(out)?
+        let command = return_command(asked, out)
+        let args = Vec.new<str>()
+        args.push("-l")
+        if at == 0 { args.push("-i") }
+        args.push("-c")
+        args.push(command)
+        let output = shell_output(setup, trace, args)
+        if output is .Some(value) {
+            if ran(out) { return (value, returned(asked, out)) }
+        }
+    }
+    fail login_error()
+}
+
+/// The files zsh's SOURCE_TRACE named in stderr, absolute and not a process pipe, once each in order.
+pub fn zsh_sourced(stderr: str) -> Vec<str> {
+    let files = Vec.new<str>()
+    let seen = Set.new<str>()
+    for line in stderr.split("\n") {
+        if !line.starts_with("+") || !line.ends_with(TRACE_SUFFIX) { continue }
+        let end = line.len - TRACE_SUFFIX.len
+        if end <= 2 { continue }
+        let colon = end
+        while colon > 1 && line.byte(colon - 1) >= 48 && line.byte(colon - 1) <= 57 { colon -= 1 }
+        if colon == end || colon <= 1 || line.byte(colon - 1) != 58 { continue }
+        let path = line[1..colon - 1].clone()
+        if !path.starts_with("/") { continue }
+        if path == "/proc" || path.starts_with("/proc/") || path == "/dev" || path.starts_with("/dev/") { continue }
+        if seen.insert(path.clone()) { files.push(path) }
+    }
+    files
+}
+
+/// The startup files and folders of shell `kind` that are watched whether or not this read sourced them.
+pub fn known_files(kind: str, setup: ShellSetup) -> KnownFiles {
+    let config = env_nonempty(setup.env, "XDG_CONFIG_HOME") ?? join_path(setup.home, ".config")
+    let files = Vec.new<str>()
+    let folders = Vec.new<str>()
+    if kind == "zsh" {
+        let zdot = env_nonempty(setup.env, "ZDOTDIR") ?? setup.home.clone()
+        for name in [".zshenv", ".zprofile", ".zshrc", ".zlogin"] { files.push(join_path(zdot, name)) }
+        for name in ["zshenv", "zprofile", "zshrc", "zlogin"] { files.push(join_path("/etc", name)) }
+    } else if kind == "bash" {
+        for name in [".bash_profile", ".bash_login", ".profile", ".bashrc"] { files.push(join_path(setup.home, name)) }
+        files.push("/etc/profile")
+        files.push("/etc/bashrc")
+    } else if kind == "fish" {
+        let fish = join_path(config, "fish")
+        files.push(join_path(fish, "config.fish"))
+        files.push(join_path(fish, "fish_variables"))
+        files.push("/etc/fish/config.fish")
+        folders.push(join_path(fish, "conf.d"))
+        folders.push("/etc/fish/conf.d")
+    } else {
+        files.push(join_path(setup.home, ".profile"))
+        files.push("/etc/profile")
+    }
+    KnownFiles { files, folders }
+}
+
+priv fn fish_snippets(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let snippets = Vec.new<str>()
+    match try std.sys.Fs.list(folder) {
+        .Ok(entries) => {
+            for entry in entries {
+                if entry.name.ends_with(".fish") { snippets.push(join_path(folder, entry.name)) }
+            }
+        }
+        .Err(_) => ()
+    }
+    snippets
+}
+
+priv fn read_registry(names: Set<str>, setup: ShellSetup) -> Map<str, str>
+    needs { std.sys.Process, std.sys.Clock } fails { pi.core.Error } {
+    let user = query_registry(REGISTRY_KEYS[0], setup)?
+    let system = query_registry(REGISTRY_KEYS[1], setup)?
+    registry_values(names, user, system, setup.env)
+}
+
+priv fn query_registry(key: str, setup: ShellSetup) -> Map<str, RegistryValue>
+    needs { std.sys.Process, std.sys.Clock } fails { pi.core.Error } {
+    let args = Vec.new<str>()
+    args.push("query")
+    args.push(key.clone())
+    let output = match run_shell("reg", args, RunOptions { env: setup.env.clone(), cwd: setup.home.clone() }) {
+        .Ok(value) => value
+        .Err(_) => fail registry_error()
+    }
+    if exit_code(output.exit) == .Some(0u64) {
+        return parse_registry(std.text.from_utf8_lossy(output.stdout.view_of()))
+    }
+    let err = std.text.ascii_lower_str(std.text.from_utf8_lossy(output.stderr.view_of()))
+    if err.contains("unable to find") { return Map.new<str, RegistryValue>() }
+    fail registry_error()
+}
+
+priv fn find_sub(text: str, needle: str, from: u64) -> Option<u64> {
+    if needle.is_empty() || from + needle.len > text.len { return .None }
+    let last = text.len - needle.len
+    for at in from..=last {
+        if text[at..at + needle.len] == needle { return .Some(at) }
+    }
+    .None
+}
+
+/// Parses `reg query`'s values (`    <name>    <type>    <value>`) by upper-cased name.
+pub fn parse_registry(stdout: str) -> Map<str, RegistryValue> {
+    let values = Map.new<str, RegistryValue>()
+    for line in stdout.split("\n") {
+        let clean = if line.ends_with("\r") { line[0..line.len - 1].clone() } else { line.clone() }
+        if !clean.starts_with("    ") { continue }
+        let .Some(at) = find_sub(clean, "    REG_", 4) else { continue }
+        let name = clean[4..at].clone()
+        if name.is_empty() { continue }
+        let rest = clean[at + 4..clean.len].clone()
+        let kind = if find_sub(rest, "    ", 0) is .Some(sep) { rest[0..sep].clone() } else { rest.clone() }
+        let value = if find_sub(rest, "    ", 0) is .Some(sep) { rest[sep + 4..rest.len].clone() } else { "" }
+        if kind.is_empty() { continue }
+        let valid = true
+        for i in 0..kind.len {
+            let b = kind.byte(i)
+            if !((b >= 65 && b <= 90) || b == 95) { valid = false }
+        }
+        if !valid { continue }
+        values.insert(std.text.ascii_upper_str(name), RegistryValue { name, kind, value })
+    }
+    values
+}
+
+priv fn registry_lookup(
+    name: str, user: Map<str, RegistryValue>, system: Map<str, RegistryValue>, env: Vec<(str, str)>,
+) -> Option<str> {
+    let upper = std.text.ascii_upper_str(name)
+    if user.lookup(upper.clone()) is .Some(found) { return .Some(found.value.clone()) }
+    if system.lookup(upper.clone()) is .Some(found) { return .Some(found.value.clone()) }
+    for pair in env { if std.text.ascii_upper_str(pair.0) == upper { return .Some(pair.1.clone()) } }
+    .None
+}
+
+priv fn expand_registry(
+    value: str, user: Map<str, RegistryValue>, system: Map<str, RegistryValue>, env: Vec<(str, str)>,
+) -> str {
+    let out = ""
+    let i = 0u64
+    while i < value.len {
+        if value.byte(i) != 37 { out.push(value[i..i + 1]); i += 1; continue }
+        let close = find_sub(value, "%", i + 1)
+        if close is .Some(end) {
+            let inner = value[i + 1..end].clone()
+            if registry_lookup(inner, user, system, env) is .Some(found) {
+                out.push(found)
+            } else {
+                out.push(value[i..end + 1])
+            }
+            i = end + 1
+        } else {
+            out.push(value[i..value.len])
+            i = value.len
+        }
+    }
+    out
+}
+
+/// The asked values from Windows' registry, the user's over the system's, expanding REG_EXPAND_SZ.
+pub fn registry_values(
+    names: Set<str>, user: Map<str, RegistryValue>, system: Map<str, RegistryValue>, env: Vec<(str, str)>,
+) -> Map<str, str> {
+    let values = Map.new<str, str>()
+    for name in names.items_view() {
+        let upper = std.text.ascii_upper_str(name)
+        let found: Option<RegistryValue> = if user.lookup(upper.clone()) is .Some(value) { Option.Some(value) }
+            else if system.lookup(upper) is .Some(value) { Option.Some(value) }
+            else { Option.None }
+        if found is .Some(entry) {
+            let value = if entry.kind == "REG_EXPAND_SZ" {
+                expand_registry(entry.value, user, system, env)
+            } else { entry.value.clone() }
+            values.insert(name.clone(), value)
+        }
+    }
+    values
+}

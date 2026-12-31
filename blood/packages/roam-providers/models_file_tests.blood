@@ -1,0 +1,104 @@
+namespace pi.providers
+
+priv fn cleanup_models(path: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.remove_tree(path)).is_err() { assert false }
+}
+
+priv fn workspace_models() -> str needs { std.sys.Fs, std.sys.Random, std.sys.Env } fails { std.sys.IoError, std.os.Errno } {
+    let raw = std.sys.Random.bytes(8)?
+    let dir = std.path.join_in(std.path.host_flavor(), std.sys.temp_dir(), "pi-providers-models-${std.enc.hex_str(raw.view_of())}")
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    dir
+}
+
+priv fn parse_ok(text: str, layer: str) -> ParsedModels {
+    match parse_models_file(text, layer) {
+        .Ok(parsed) => parsed
+        .Err(message) => { assert false && message.is_empty(); ParsedModels { entries: Vec.new<FileProvider>(), problems: Vec.new<FileProblem>() } }
+    }
+}
+
+test "models.json parsing keeps built-in and compatible entries, refuses bad ones value-free, and ignores oauth" {
+    let text = r#"// Ana's models
+    {
+      "providers": {
+        "anthropic": {
+          "baseUrl": "https://proxy.example/anthropic",
+          "apiKey": "!cat /run/fake-key",
+          "headers": { "X-Token": "$TOKEN" },
+          "modelOverrides": { "m": { "contextWindow": 500000 } }
+        },
+        "ollama": {
+          "baseUrl": "http://localhost:11434/v1",
+          "api": "openai-completions",
+          "apiKey": "ollama",
+          "models": [{ "id": "qwen2.5-coder:7b" }]
+        },
+        "bad": { "baseUrl": 5, "apiKey": "sk-SENTINEL" },
+        "a/b~c": { "baseUrl": "https://x.example", "api": "openai-completions", "models": [{ "id": "m" }] }
+      }
+    }"#
+    let parsed = parse_ok(text, "pi")
+    assert parsed.entries.len() == 3 && parsed.problems.len() == 1
+    assert parsed.problems[0].key == "bad" && !parsed.problems[0].message.contains("SENTINEL")
+    let anthropic = parsed.entries[0]
+    assert anthropic.key == "anthropic" && anthropic.name == "Anthropic" && anthropic.provider_type == "anthropic"
+    assert anthropic.kind is .BuiltIn { provider_type: "anthropic" }
+    assert pi.text(anthropic.entry, "apiKey") == "!cat /run/fake-key"
+    let ollama = parsed.entries[1]
+    assert ollama.name == "ollama" && ollama.provider_type == "compatible" && ollama.kind is .Compatible
+    let compatible = parsed.entries[2]
+    assert compatible.key == "a/b~c" && compatible.name == "a/b~c"
+    let values = file_values(parsed.entries.view_of())
+    assert values.contains("!cat /run/fake-key") && values.contains("$$TOKEN") && values.contains("ollama")
+    let config = anthropic.config()
+    assert config.key_value == "!cat /run/fake-key" && config.key_from is .ConfigValue
+    assert config.headers.len() == 1 && config.headers[0].kind is .ConfigValue && config.headers[0].value == "$$TOKEN"
+    assert config.revision == anthropic.revision && pi.text(config.connection, "baseUrl") == "https://proxy.example/anthropic"
+    let oauth = parse_ok(r#"{"providers":{"anthropic":{"oauth":"radius","baseUrl":"https://p.example"}}}"#, "pi")
+    assert oauth.entries.len() == 1 && !oauth.entries[0].note.is_empty() && !pi.has(oauth.entries[0].entry, "oauth")
+    assert parse_models_file(r#"{"providers":[]}"#, "pi").is_err()
+    let admin_refused = parse_ok(r#"{"providers":{"anthropic":{"apiKey":"sk-x"}}}"#, "admin")
+    assert admin_refused.entries.is_empty() && admin_refused.problems.len() == 1
+    assert parse_models_file(r#"not json"#, "pi").is_err()
+}
+
+test "entry revisions stay stable across comment edits and change with entry or layer" {
+    let entry = r#"{"providers":{"anthropic":{"baseUrl":"https://p.example","apiKey":"sk-y"}}}"#
+    let first = parse_ok(entry, "pi").entries[0]
+    let same = parse_ok("// comment\n${entry}", "pi").entries[0]
+    assert same.revision == first.revision
+    let other = parse_ok(r#"{"providers":{"anthropic":{"baseUrl":"https://q.example","apiKey":"sk-y"}}}"#, "pi").entries[0]
+    assert other.revision != first.revision
+    let admin = parse_ok(r#"{"providers":{"anthropic":{"baseUrl":"https://p.example","apiKey":"$KEY"}}}"#, "admin").entries[0]
+    assert admin.revision != first.revision
+    assert strip_jsonc("{\"a\":\"// not a comment\" // yes\n}").contains("// not a comment")
+    assert !strip_jsonc("{\"a\":\"// not a comment\" // yes\n}").contains("// yes")
+}
+
+test "the models file watch reports changed, failed and removed files after settling" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = workspace_models()?
+        defer cleanup_models(dir)
+        let path = std.path.join_in(std.path.host_flavor(), dir, MODELS_FILE_NAME)
+        std.sys.write_text(path, r#"{"providers":{"anthropic":{"baseUrl":"https://p.example","apiKey":"sk-a"}}}"#)?
+        let .Ok(watch) = ModelsFileWatch.start(path) else { assert false; return }
+        defer watch.close()
+        assert watch.pump(std.sys.Clock.now()).is_none()
+        assert watch.refresh(std.sys.Clock.now()).is_none()
+        std.sys.write_text(path, r#"{"providers":{"anthropic":{"baseUrl":"https://q.example","apiKey":"sk-b"},"ollama":{"baseUrl":"http://localhost:11434/v1","api":"openai-completions","models":[{"id":"m"}]}}}"#)?
+        let changed = watch.refresh(std.sys.Clock.now())
+        let .Some(.Changed { entries, problems, generation }) = changed else { assert false; return }
+        assert generation == 1 && entries.len() == 2 && problems.is_empty()
+        assert pi.text(entries[0].entry, "baseUrl") == "https://q.example"
+        std.sys.write_text(path, "not json")?
+        let failed = watch.refresh(std.sys.Clock.now())
+        let .Some(.Failed { message, generation: failed_at }) = failed else { assert false; return }
+        assert failed_at == 2 && !message.contains("sk-")
+        std.sys.Fs.remove(path)?
+        let removed = watch.refresh(std.sys.Clock.now())
+        let .Some(.Changed { entries, problems, generation: removed_at }) = removed else { assert false; return }
+        assert removed_at == 3 && entries.is_empty() && problems.is_empty()
+    }
+}

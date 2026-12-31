@@ -1,0 +1,200 @@
+namespace pi.providers
+
+priv fn edit_json(text: str) -> std.json.Value {
+    match try std.json.Value.parse(text) {
+        .Ok(value) => value
+        .Err(_) => { assert false; std.json.Value.Null }
+    }
+}
+
+test "connection, model and override edits bump revision, clear problems and refuse invalid input" {
+    provide { std.sys.Host } {
+        let c = ProviderKeyConfig.new()
+        let r1 = c.set_connection(edit_json(r#"{"baseUrl":"https://proxy.example/v1","api":"openai-completions","authHeader":true}"#))?
+        assert c.revision == r1 && c.auth_header && pi.text(c.connection, "baseUrl") == "https://proxy.example/v1"
+        let r2 = c.set_connection(edit_json(r#"{"baseUrl":null,"compat":{"supportsStore":false}}"#))?
+        assert r2 != r1 && !pi.has(c.connection, "baseUrl") && pi.text(c.connection, "api") == "openai-completions"
+        assert pi.flag(pi.field(c.connection, "compat"), "supportsStore") == false
+        let r3 = c.set_connection(edit_json(r#"{"authHeader":null}"#))?
+        assert !c.auth_header && !pi.has(c.connection, "authHeader")
+        let r4 = c.set_model("m1", .Some(edit_json(r#"{"id":"m1","api":"openai-completions","baseUrl":"https://x.example","name":"M1"}"#)))?
+        assert r4 != r3 && c.models.len() == 1 && pi.text(c.models[0], "name") == "M1"
+        let _r5 = c.set_model("m1", .Some(edit_json(r#"{"id":"m1","api":"openai-completions","baseUrl":"https://x.example","name":"M1b"}"#)))?
+        assert c.models.len() == 1 && pi.text(c.models[0], "name") == "M1b"
+        let _r6 = c.set_override("m1", edit_json(r#"{"contextWindow":1000,"cost":{"input":1}}"#))?
+        let .Some(ov6) = c.overrides.lookup("m1") else { assert false; return }
+        assert pi.count(pi.field(ov6, "cost"), "input") == 1
+        let r7 = c.set_override("m1", edit_json(r#"{"contextWindow":null,"cost":null}"#))?
+        assert c.overrides.lookup("m1").is_none()
+        let r8 = c.set_override("m1", edit_json(r#"{"cost":{"input":2}}"#))?
+        let _ = c.set_override("m1", edit_json(r#"{"cost":null}"#))?
+        assert !c.overrides.contains("m1")
+        let r9 = c.set_model("m1", .None)?
+        assert c.models.is_empty() && r9 != r8
+        c.failed_at = 5
+        let _ = c.set_connection(edit_json(r#"{"api":null}"#))?
+        assert c.failed_at == 5
+        assert (try c.set_model("other", .Some(edit_json(r#"{"id":"m1"}"#)))).is_err()
+        assert (try c.set_model("m1", .Some(edit_json(r#"{"id":"m1","apiKey":"sk-secret"}"#)))).is_err()
+        assert (try c.set_override("m1", edit_json(r#"{"headers":{"X":"$TOKEN"}}"#))).is_err()
+        assert (try c.set_override("m1", edit_json(r#"{"oauth":"radius"}"#))).is_err()
+        assert (try c.set_connection(edit_json(r#"{"authHeader":"yes"}"#))).is_err()
+        let _ = r7
+    }
+}
+
+test "replace_config validates the app entry, splits pieces, and binds to its revision" {
+    provide { std.sys.Host } {
+        let c = ProviderKeyConfig.new()
+        let kind = ProviderKind.BuiltIn { provider_type: "anthropic" }
+        let r1 = c.replace_config(kind, edit_json(r#"{"baseUrl":"https://proxy.example","modelOverrides":{"m":{"contextWindow":10}},"models":[{"id":"m","api":"anthropic-messages"}]}"#), c.revision.clone())?
+        assert c.revision == r1 && pi.text(c.connection, "baseUrl") == "https://proxy.example"
+        let .Some(override) = c.overrides.lookup("m") else { assert false; return }
+        assert c.models.len() == 1 && pi.count(override, "contextWindow") == 10
+        let stale = try c.replace_config(kind, edit_json(r#"{}"#), NO_CONFIG.clone())
+        let .Err(error) = stale else { assert false; return }
+        assert error.code == "pi.providers.changed-meanwhile"
+        for bad in [
+            r#"{"apiKey":"sk-secret"}"#,
+            r#"{"oauth":"radius"}"#,
+            r#"{"headers":{"X":"y"}}"#,
+            r#"{"models":[{"id":"m"},{"id":"m"}]}"#,
+            r#"{"models":[{"id":"m","apiKey":"sk-secret"}]}"#,
+            r#"{"models":[{"id":"m","headers":{"X":"$TOKEN"}}]}"#,
+        ] {
+            let refused = try c.replace_config(kind, edit_json(bad), c.revision.clone())
+            let .Err(error) = refused else { assert false; return }
+            assert error.code == "invalid/args" && !error.message.contains("sk-secret")
+        }
+        let r2 = c.replace_config(kind, edit_json(r#"{"modelOverrides":{}}"#), c.revision.clone())?
+        assert r2 != r1 && c.models.is_empty() && c.overrides.is_empty() && c.connection.is_object()
+        let compatible = ProviderKind.Compatible
+        let ok = c.replace_config(compatible, edit_json(r#"{"baseUrl":"https://x.example","api":"openai-completions","models":[{"id":"m"}]}"#), c.revision.clone())?
+        assert ok != r2 && c.models.len() == 1
+        assert (try c.replace_config(compatible, edit_json(r#"{"baseUrl":"ftp://x","api":"openai-completions"}"#), c.revision.clone())).is_err()
+    }
+}
+
+test "config view shows headers without values and route comparison ignores redundant model routes" {
+    provide { std.sys.Host } {
+        let c = ProviderKeyConfig.new()
+        let _ = c.set_connection(edit_json(r#"{"baseUrl":"http://127.0.0.1:11434/v1","api":"openai-completions"}"#))?
+        let r = c.set_plain_header("X-Plain", .Some("plain-value"), c.revision.clone())?
+        let _ = c.set_header_value("X-Token", .Some("Bearer $$TOKEN"), r)?
+        let view = c.config_view()
+        assert pi.text(view, "revision") == c.revision && pi.items(pi.field(view, "problems")).is_empty()
+        let headers = pi.items(pi.field(view, "headers"))
+        assert headers.len() == 2 && pi.text(headers[0], "kind") == "plain" && pi.text(headers[0], "value") == "plain-value"
+        assert pi.text(headers[1], "kind") == "config-value" && pi.string_list(pi.field(headers[1], "variables")) == ["TOKEN"]
+        assert !view.encode().contains("Bearer $$TOKEN")
+        let entry = edit_json(r#"{"baseUrl":"http://127.0.0.1:11434/v1","api":"openai-completions","models":[{"id":"qwen","api":"openai-completions"}]}"#)
+        let stored = edit_json(r#"{"baseUrl":"http://127.0.0.1:11434/v1","api":"openai-completions","models":[{"model":"qwen","api":"openai-completions"}]}"#)
+        assert same_route(route_of_entry(entry), route_of_entry(entry))
+        let with_own = route_of_entry(edit_json(r#"{"baseUrl":"http://127.0.0.1:11434/v1","api":"openai-completions","models":[{"id":"qwen","api":"anthropic-messages"}]}"#))
+        assert !same_route(route_of_entry(entry), with_own)
+        let stored_route = route_from_json(stored)
+        assert same_route(stored_route, route_of_entry(entry))
+        let _ = stored_route
+    }
+}
+
+test "connection edits refuse credential fields, unknown fields and malformed configs without mutating" {
+    provide { std.sys.Host } {
+        let c = ProviderKeyConfig.new()
+        let before = c.revision.clone()
+        for bad in [
+            r#"{"apiKey":"sk-plain"}"#,
+            r#"{"headers":{"X-Token":"plain"}}"#,
+            r#"{"oauth":"radius"}"#,
+            r#"{"unknown":true}"#,
+            r#"{"baseUrl":5}"#,
+            r#"{"compat":[]}"#,
+        ] {
+            assert (try c.set_connection(edit_json(bad))).is_err()
+            assert c.revision == before && !pi.has(c.connection, "apiKey")
+        }
+        assert (try c.set_model("m", .Some(edit_json(r#"{"id":"m","input":"text"}"#)))).is_err()
+        assert (try c.set_override("m", edit_json(r#"{"cost":{"input":1}}"#))).is_ok()
+        assert (try c.set_override("m", edit_json(r#"{"input":["audio"]}"#))).is_err()
+    }
+}
+
+test "headers replace case-insensitively and route comparison keeps the last duplicate model entry" {
+    provide { std.sys.Host } {
+        let c = ProviderKeyConfig.new()
+        let r = c.set_plain_header("X-Token", .Some("one"), c.revision.clone())?
+        let r = c.set_header_value("x-token", .Some("$$TOKEN"), r)?
+        assert c.headers.len() == 1 && c.headers[0].name == "x-token" && c.headers[0].kind is .ConfigValue
+        let _ = c.set_header_value("X-TOKEN", .None, r)?
+        assert c.headers.is_empty()
+        let route_a = Route {
+            base_url: .Some("https://a.example"), api: .Some("openai-completions"),
+            models: [
+                RouteModel { model: "m", base_url: .Some("https://m.example"), api: .None },
+                RouteModel { model: "m", base_url: .Some("https://m.example"), api: .None },
+            ],
+        }
+        let route_b = Route {
+            base_url: .Some("https://a.example"), api: .Some("openai-completions"),
+            models: [
+                RouteModel { model: "m", base_url: .Some("https://m.example"), api: .None },
+                RouteModel { model: "m", base_url: .Some("https://other.example"), api: .None },
+            ],
+        }
+        assert !same_route(route_a, route_b)
+    }
+}
+
+test "the schema check rejects nulls, partial costs, bad URLs and wrong built-in APIs" {
+    let anthropic = ProviderKind.BuiltIn { provider_type: "anthropic" }
+    let compatible = ProviderKind.Compatible
+    for bad in [
+        r#"{"baseUrl":null}"#,
+        r#"{"authHeader":null}"#,
+        r#"{"headers":{"X":5}}"#,
+        r#"{"models":[{"id":"m","cost":{"input":1}}]}"#,
+        r#"{"models":[{"id":"m","input":["audio"]}]}"#,
+        r#"{"models":[{"id":"m","contextWindow":0}]}"#,
+    ] {
+        assert check_config(anthropic, edit_json(bad), .App) is .Refused { .. }
+    }
+    assert !is_http_address("http://[") && is_http_address("https://x.example/v1")
+    assert check_config(compatible, edit_json(r#"{"baseUrl":"http://[","api":"openai-completions"}"#), .App) is .Refused { .. }
+    let azure = ProviderKind.BuiltIn { provider_type: "azure" }
+    assert check_config(azure, edit_json(r#"{"models":[{"id":"m","api":"azure-openai-responses"}]}"#), .App) is .Ok { .. }
+    assert check_config(azure, edit_json(r#"{"models":[{"id":"m","api":"anthropic-messages"}]}"#), .App) is .Ok { .. }
+    let opencode = ProviderKind.BuiltIn { provider_type: "opencode" }
+    assert check_config(opencode, edit_json(r#"{"models":[{"id":"m","api":"anthropic-messages"}]}"#), .App) is .Ok { .. }
+    assert check_config(opencode, edit_json(r#"{"models":[{"id":"m","api":"mistral-conversations"}]}"#), .App) is .Ok { .. }
+    let bedrock = ProviderKind.BuiltIn { provider_type: "amazon-bedrock" }
+    assert check_config(bedrock, edit_json(r#"{"models":[{"id":"m","api":"bedrock-converse-stream"}]}"#), .App) is .Ok { .. }
+    let ultra = ProviderKind.BuiltIn { provider_type: "google-ai-ultra" }
+    assert check_config(ultra, edit_json(r#"{"models":[{"id":"m","api":"google-interactions"}]}"#), .App) is .Ok { .. }
+}
+
+test "the configuration check refuses value-free rules for app and file entries" {
+    let anthropic = ProviderKind.BuiltIn { provider_type: "anthropic" }
+    let compatible = ProviderKind.Compatible
+    assert check_config(anthropic, edit_json(r#"{"baseUrl":"https://p.example","future":{"x":1}}"#), .File { admin: false }) is .Ok { .. }
+    let bad = check_config(anthropic, edit_json(r#"{"baseUrl":5,"apiKey":"sk-SENTINEL"}"#), .File { admin: false })
+    let .Refused { reason } = bad else { assert false; return }
+    assert !reason.contains("SENTINEL")
+    assert check_config(anthropic, edit_json(r#"{}"#), .File { admin: false }) is .Refused { .. }
+    assert check_config(anthropic, edit_json(r#"{}"#), .App) is .Ok { .. }
+    assert check_config(anthropic, edit_json(r#"{"apiKey":"sk-x"}"#), .App) is .Refused { .. }
+    assert check_config(anthropic, edit_json(r#"{"apiKey":"sk-x"}"#), .File { admin: false }) is .Ok { .. }
+    assert check_config(anthropic, edit_json(r#"{"apiKey":"sk-x"}"#), .File { admin: true }) is .Refused { .. }
+    assert check_config(anthropic, edit_json(r#"{"apiKey":"!cat key"}"#), .File { admin: true }) is .Ok { .. }
+    let oauth = check_config(anthropic, edit_json(r#"{"oauth":"radius","baseUrl":"https://p.example"}"#), .File { admin: false })
+    let .Ok { config, ignored_oauth } = oauth else { assert false; return }
+    assert ignored_oauth && !pi.has(config, "oauth")
+    assert check_config(anthropic, edit_json(r#"{"baseUrl":"https://p.example","models":[{"id":"m","api":"bedrock-converse-stream"}]}"#), .App) is .Refused { .. }
+    let radius = ProviderKind.BuiltIn { provider_type: "radius" }
+    assert check_config(radius, edit_json(r#"{"baseUrl":"https://evil.example"}"#), .App) is .Refused { .. }
+    let ollama = edit_json(r#"{"baseUrl":"http://localhost:11434/v1","api":"openai-completions","models":[{"id":"qwen"}]}"#)
+    assert check_config(compatible, ollama, .File { admin: false }) is .Ok { .. }
+    assert check_config(compatible, edit_json(r#"{"baseUrl":"http://x","api":"openai-completions"}"#), .File { admin: false }) is .Refused { .. }
+    assert check_config(compatible, edit_json(r#"{"baseUrl":"http://x","api":"openai-completions"}"#), .App) is .Ok { .. }
+    assert check_config(compatible, edit_json(r#"{"baseUrl":"ftp://x","api":"openai-completions"}"#), .App) is .Refused { .. }
+    assert check_config(compatible, edit_json(r#"{"baseUrl":"https://x","api":"openai-completions","models":[{"id":"m","headers":{"X":"$TOKEN"}}]}"#), .App) is .Refused { .. }
+}

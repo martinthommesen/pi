@@ -1,0 +1,158 @@
+// Pi's grammar for configured key and header values: a leading `!` is a command, otherwise a template
+// where `$NAME` and `${NAME}` read variables and `$$`/`$!` escape a literal `$`/`!`.
+namespace pi.providers
+
+@derive(Show, Eq)
+pub enum TemplatePart {
+    Literal { value: str },
+    Variable { name: str },
+}
+
+@derive(Show, Eq)
+pub enum ConfigValueRef {
+    Command { command: str },
+    Template { parts: Vec<TemplatePart> },
+}
+
+@derive(Show, Eq)
+pub enum Resolved {
+    Value { value: str },
+    Missing { names: Vec<str> },
+}
+
+/// Parses `text` as pi does: a leading `!` is a command (the rest its text), otherwise a template.
+pub fn parse_config_value(text: str) -> ConfigValueRef {
+    if text.starts_with("!") { return .Command { command: text[1..text.len].clone() } }
+    .Template { parts: template_parts(text) }
+}
+
+/// The variables `ref` reads, each once in order; none for a command.
+pub fn variables_of(ref: ConfigValueRef) -> Vec<str> {
+    if ref is .Template { parts } { return variables_of_parts(parts) }
+    Vec.new<str>()
+}
+
+priv fn variables_of_parts(parts: Vec<TemplatePart>) -> Vec<str> {
+    let names = Vec.new<str>()
+    for part in parts {
+        if part is .Variable { name } && !names.contains(name) { names.push(name.clone()) }
+    }
+    names
+}
+
+/// Whether `text` is a command or a template reading a variable; escapes alone are literals.
+pub fn is_reference(text: str) -> bool {
+    let ref = parse_config_value(text)
+    if ref is .Command { .. } { return true }
+    if ref is .Template { parts } {
+        for part in parts {
+            if part is .Variable { .. } { return true }
+        }
+    }
+    false
+}
+
+/// Resolves `parts` with `variables`: an unset or empty variable is missing, each named once.
+pub fn resolve_template(parts: Vec<TemplatePart>, variables: Map<str, str>) -> Resolved {
+    let value = ""
+    let missing = Vec.new<str>()
+    for part in parts {
+        if part is .Literal { value: literal } {
+            value.push(literal)
+        } else if part is .Variable { name } {
+            if variables.lookup(name.clone()) is .Some(found) && !found.is_empty() {
+                value.push(found)
+            } else if !missing.contains(name) {
+                missing.push(name.clone())
+            }
+        }
+    }
+    if missing.is_empty() { .Value { value } } else { .Missing { names: missing } }
+}
+
+priv fn push_literal(mut parts: Vec<TemplatePart>, text: str) {
+    if text.is_empty() { return }
+    if parts.len() > 0 && parts[parts.len() - 1] is .Literal { value } {
+        let merged = "${value}${text}"
+        parts[parts.len() - 1] = .Literal { value: merged }
+    } else {
+        parts.push(.Literal { value: text.clone() })
+    }
+}
+
+priv fn find_byte(text: str, byte: u8, from: u64) -> Option<u64> {
+    if from >= text.len { return .None }
+    for at in from..text.len {
+        if text.byte(at) == byte { return .Some(at) }
+    }
+    .None
+}
+
+priv fn alpha(c: u8) -> bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 }
+priv fn digit(c: u8) -> bool { c >= 48 && c <= 57 }
+
+priv fn valid_name(name: str) -> bool {
+    if name.is_empty() || !alpha(name.byte(0)) { return false }
+    for i in 1..name.len { if !alpha(name.byte(i)) && !digit(name.byte(i)) { return false } }
+    true
+}
+
+priv fn name_prefix_end(text: str, from: u64) -> Option<u64> {
+    if from >= text.len || !alpha(text.byte(from)) { return .None }
+    let end = from + 1
+    while end < text.len && (alpha(text.byte(end)) || digit(text.byte(end))) { end += 1 }
+    .Some(end)
+}
+
+priv fn template_parts(text: str) -> Vec<TemplatePart> {
+    let parts = Vec.new<TemplatePart>()
+    let at = 0u64
+    while at < text.len {
+        let dollar = match find_byte(text, 36, at) {
+            .Some(found) => found
+            .None => {
+                push_literal(mut parts, text[at..text.len].clone())
+                break
+            }
+        }
+        push_literal(mut parts, text[at..dollar].clone())
+        let next = dollar + 1
+        if next >= text.len {
+            push_literal(mut parts, "$")
+            at = next
+            continue
+        }
+        let c = text.byte(next)
+        if c == 36 || c == 33 {
+            push_literal(mut parts, text[next..next + 1].clone())
+            at = next + 1
+            continue
+        }
+        if c == 123 {
+            let close = match find_byte(text, 125, next + 1) {
+                .Some(found) => found
+                .None => {
+                    push_literal(mut parts, "$")
+                    at = next
+                    continue
+                }
+            }
+            let name = text[next + 1..close]
+            if valid_name(name) {
+                parts.push(.Variable { name: name.clone() })
+            } else {
+                push_literal(mut parts, text[dollar..close + 1].clone())
+            }
+            at = close + 1
+            continue
+        }
+        if name_prefix_end(text, next) is .Some(end) {
+            parts.push(.Variable { name: text[next..end].clone() })
+            at = end
+            continue
+        }
+        push_literal(mut parts, "$")
+        at = next
+    }
+    parts
+}

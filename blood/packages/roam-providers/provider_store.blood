@@ -1,0 +1,507 @@
+// Nonsecret provider metadata and configuration persistence in the server's store: rows keep an opaque Secrets token,
+// never a credential; key/header values are stored as their reference text; request problems stay in memory.
+namespace pi.providers
+
+pub const PROVIDERS_TABLE: str = "pi.providers.store:pi.providers.model-providers"
+pub const CONFIGS_TABLE: str = "pi.providers.store:pi.providers.configs"
+pub const CATALOGS_TABLE: str = "pi.providers.store:pi.providers.account-catalogs"
+
+pub struct ProviderRecord {
+    pub provider: str,
+    pub provider_type: str,
+    pub method: str,
+    pub token: str = "",
+    pub failed_at: u64 = 0,
+    pub models: Option<Vec<str>> = .None,
+    pub long_cache: bool = false,
+    pub warm_cache: bool = true,
+    pub key_from: KeyFrom = .Secret,
+    pub key_value: str = "",
+    pub signed_for: Option<Route> = .None,
+}
+
+pub struct NamedConfig {
+    pub provider: str,
+    pub config: ProviderKeyConfig,
+}
+
+pub struct CatalogRecord {
+    pub provider: str,
+    pub token: str,
+    pub catalog: std.json.Value,
+}
+
+priv fn invalid(message: str) -> pi.core.Error {
+    pi.core.Error { code: "invalid/args", message: "providers: $message" }
+}
+
+priv fn key(provider: str) -> std.json.Value {
+    pi.obj([("provider", .Str(provider.clone()))])
+}
+
+/// Registers the provider metadata, configuration and account-catalog tables.
+pub fn prepare(mut db: pi.store.Store) needs { std.sys.Fs } fails { pi.core.Error } {
+    let .Ok(providers) = try std.json.Value.parse(r#"{
+        "version":1,"key":["provider"],
+        "columns":{
+            "provider":{"type":"str"},"providerType":{"type":"str"},"method":{"type":"str"},
+            "token":{"type":"str","default":""},"failedAt":{"type":"int","default":0},
+            "models":{"type":"json","optional":true,"version":1,"schema":{}},
+            "longCache":{"type":"bool","default":false},"warmCache":{"type":"bool","default":true},
+            "keyFrom":{"type":"str","default":"secret"},"keyValue":{"type":"str","default":""},
+            "signedFor":{"type":"json","optional":true,"version":1,"schema":{}}
+        },"indexes":{"by_key_from":["keyFrom","provider"]}
+    }"#) else { fail invalid("Invalid provider table") }
+    let .Ok(configs) = try std.json.Value.parse(r#"{
+        "version":1,"key":["provider"],
+        "columns":{
+            "provider":{"type":"str"},
+            "connection":{"type":"json","version":1,"schema":{}},
+            "headers":{"type":"json","version":1,"schema":{}},
+            "models":{"type":"json","version":1,"schema":{}},
+            "overrides":{"type":"json","version":1,"schema":{}},
+            "revision":{"type":"str"},
+            "keyFrom":{"type":"str","default":"secret"},"keyValue":{"type":"str","default":""},
+            "authHeader":{"type":"bool","default":false},"failedAt":{"type":"int","default":0},
+            "hasValues":{"type":"bool","default":false}
+        },"indexes":{"by_values":["hasValues","provider"]}
+    }"#) else { fail invalid("Invalid config table") }
+    let .Ok(catalogs) = try std.json.Value.parse(r#"{
+        "version":1,"key":["provider"],
+        "columns":{
+            "provider":{"type":"str"},"token":{"type":"str"},
+            "catalog":{"type":"json","version":1,"schema":{}}
+        }
+    }"#) else { fail invalid("Invalid catalog table") }
+    let _ = db.prepare(pi.store.define("pi.providers.store", "pi.providers.model-providers", providers)?)?
+    let _ = db.prepare(pi.store.define("pi.providers.store", "pi.providers.configs", configs)?)?
+    let _ = db.prepare(pi.store.define("pi.providers.store", "pi.providers.account-catalogs", catalogs)?)?
+}
+
+/// The prompt cache settings object for `long_cache`/`warm_cache`.
+priv fn prompt_cache_json(long_cache: bool, warm_cache: bool) -> std.json.Value {
+    pi.obj([
+        ("retention", .Str(if long_cache { "long" } else { "short" })),
+        ("warm", .Bool(warm_cache)),
+    ])
+}
+
+/// The wire `ProviderRow` of `record`: never its token or key value text.
+pub fn provider_row_json(record: ProviderRecord) -> std.json.Value {
+    let status = if record.failed_at > 0 || record.key_from is .None { "signInAgain" } else { "signedIn" }
+    let info = key_row_info(record.key_from, record.key_value)
+    let fields = Vec.new<(str, std.json.Value)>()
+    fields.push(("provider", .Str(record.provider.clone())))
+    fields.push(("providerType", .Str(record.provider_type.clone())))
+    fields.push(("method", .Str(record.method.clone())))
+    fields.push(("status", .Str(status.clone())))
+    match record.models {
+        .Some(models) => fields.push(("models", pi.strings(models))),
+        .None => fields.push(("models", std.json.Value.Null)),
+    }
+    fields.push(("promptCache", prompt_cache_json(record.long_cache, record.warm_cache)))
+    fields.push(("keyFrom", .Str(key_from_text(record.key_from))))
+    fields.push(("keyVariables", pi.strings(info.key_variables)))
+    fields.push(("keyCommand", .Bool(info.key_command)))
+    fields.push(("keyDigest", .Str(info.key_digest.clone())))
+    if record.signed_for is .Some(route) { fields.push(("signedFor", route_json(route))) }
+    pi.obj(move fields)
+}
+
+priv fn provider_row(record: ProviderRecord) -> std.json.Value {
+    let fields = Vec.new<(str, std.json.Value)>()
+    fields.push(("provider", .Str(record.provider.clone())))
+    fields.push(("providerType", .Str(record.provider_type.clone())))
+    fields.push(("method", .Str(record.method.clone())))
+    fields.push(("token", .Str(record.token.clone())))
+    fields.push(("failedAt", pi.number(record.failed_at)))
+    if record.models is .Some(models) { fields.push(("models", pi.strings(models))) }
+    fields.push(("longCache", .Bool(record.long_cache)))
+    fields.push(("warmCache", .Bool(record.warm_cache)))
+    fields.push(("keyFrom", .Str(key_from_text(record.key_from))))
+    fields.push(("keyValue", .Str(record.key_value.clone())))
+    if record.signed_for is .Some(route) { fields.push(("signedFor", route_json(route))) }
+    pi.obj(move fields)
+}
+
+/// Saves or replaces a provider metadata row.
+pub fn save_provider(mut db: pi.store.Store, record: ProviderRecord) needs { std.sys.Fs } fails { pi.core.Error } {
+    if record.provider.is_empty() { fail invalid("a provider id is required") }
+    let row = provider_row(record)
+    let _ = db.commit([pi.store.put(PROVIDERS_TABLE, row)])?
+}
+
+priv fn record_from_row(row: std.json.Value) -> ProviderRecord {
+    let models: Option<Vec<str>> = if pi.has(row, "models") && !pi.field(row, "models").is_null() {
+        .Some(pi.string_list(pi.field(row, "models")))
+    } else { .None }
+    let signed: Option<Route> = if pi.has(row, "signedFor") && !pi.field(row, "signedFor").is_null() {
+        .Some(route_from_json(pi.field(row, "signedFor")))
+    } else { .None }
+    ProviderRecord {
+        provider: pi.text(row, "provider"),
+        provider_type: pi.text(row, "providerType"),
+        method: pi.text(row, "method"),
+        token: pi.text(row, "token"),
+        failed_at: pi.count(row, "failedAt"),
+        models,
+        long_cache: pi.flag(row, "longCache", false),
+        warm_cache: pi.flag(row, "warmCache", true),
+        key_from: parse_key_from(pi.text(row, "keyFrom", "secret")),
+        key_value: pi.text(row, "keyValue"),
+        signed_for: signed,
+    }
+}
+
+/// Model provider `provider`'s metadata row, if it has one.
+pub fn load_provider(mut db: pi.store.Store, provider: str) -> Option<ProviderRecord>
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    match db.get(PROVIDERS_TABLE, key(provider))? {
+        .Some(row) => .Some(record_from_row(row))
+        .None => .None
+    }
+}
+
+/// All provider metadata rows, by provider.
+pub fn list_providers(mut db: pi.store.Store) -> Vec<ProviderRecord> needs { std.sys.Fs } fails { pi.core.Error } {
+    let result = Vec.new<ProviderRecord>()
+    let q = pi.store.Query { table: PROVIDERS_TABLE.clone(), filter: .Null, order: ["provider"], desc: false }
+    for row in pi.items(pi.field(db.page(q, 100000)?, "items")) {
+        result.push(record_from_row(row))
+    }
+    result
+}
+
+/// Provider rows whose key is a configured value, by provider.
+pub fn providers_with_key_values(mut db: pi.store.Store) -> Vec<ProviderRecord>
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let result = Vec.new<ProviderRecord>()
+    for record in list_providers(mut db)? {
+        if record.key_from is .ConfigValue { result.push(record.clone()) }
+    }
+    result
+}
+
+/// Saves or replaces provider `provider`'s nonsecret configuration.
+pub fn save_config(mut db: pi.store.Store, provider: str, config: ProviderKeyConfig)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    commit_config(mut db, provider, config, .None)?
+}
+
+priv fn commit_config(mut db: pi.store.Store, provider: str, config: ProviderKeyConfig, record_change: Option<ProviderRecord>)
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    if provider.is_empty() { fail invalid("a provider id is required") }
+    match app_config_problem(entry_of(config)) {
+        .Some(reason) => fail invalid(reason)
+        .None => ()
+    }
+    let previous = load_config(mut db, provider)?
+    let old_route = match previous {
+        .Some(old) => old.route()
+        .None => Route {}
+    }
+    let headers = Vec.new<std.json.Value>()
+    let mut_has_values = false
+    for header in config.headers {
+        headers.push(stored_header_json(header))
+        if header.kind is .ConfigValue { mut_has_values = true }
+    }
+    let row = pi.obj([
+        ("provider", .Str(provider.clone())),
+        ("connection", connection_of(config)),
+        ("headers", pi.array(move headers)),
+        ("models", pi.array(config.models.clone())),
+        ("overrides", map_json(config.overrides)),
+        ("revision", .Str(config.revision.clone())),
+        ("keyFrom", .Str(key_from_text(config.key_from))),
+        ("keyValue", .Str(config.key_value.clone())),
+        ("authHeader", .Bool(config.auth_header)),
+        ("failedAt", pi.number(config.failed_at)),
+        ("hasValues", .Bool(mut_has_values)),
+    ])
+    let commits = Vec.new<std.json.Value>()
+    commits.push(pi.store.put(CONFIGS_TABLE, row))
+    let mut_next_record: Option<ProviderRecord> = record_change.clone()
+    if mut_next_record.is_none() && !same_route(old_route, config.route()) {
+        if load_provider(mut db, provider)? is .Some(record) && record.key_from is .Secret {
+            mut_next_record = .Some(ProviderRecord {
+                provider: record.provider.clone(), provider_type: record.provider_type.clone(), method: "api_key",
+                token: "", failed_at: 0, models: .None, long_cache: record.long_cache, warm_cache: record.warm_cache,
+                key_from: .None, key_value: "", signed_for: .None,
+            })
+        }
+    }
+    match move mut_next_record {
+        .Some(record) => commits.push(pi.store.put(PROVIDERS_TABLE, provider_row(record))),
+        .None => ()
+    }
+    let _ = db.commit(commits)?
+}
+
+priv fn require_provider(mut db: pi.store.Store, provider: str) -> ProviderRecord
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    match load_provider(mut db, provider)? {
+        .Some(record) => record,
+        .None => fail invalid("no model provider ${provider}")
+    }
+}
+
+priv fn require_expected(config: ProviderKeyConfig, expected: Option<str>) fails { pi.core.Error } {
+    if expected is .Some(revision) && config.revision != revision {
+        fail pi.core.Error { code: "pi.providers.changed-meanwhile", message: "Changed meanwhile: reload." }
+    }
+}
+
+priv fn require_owner(record: ProviderRecord, config: ProviderKeyConfig, owner: bool) fails { pi.core.Error } {
+    if owner { return }
+    let mut_owners = record.key_from is .ConfigValue
+    for header in config.headers { if header.kind is .ConfigValue { mut_owners = true } }
+    if mut_owners {
+        fail pi.core.Error {
+            code: "pi.providers.owners-only",
+            message: "Only an owner changes this provider: its key or a header reads a variable or runs a command.",
+        }
+    }
+}
+
+/// Changes a connection field (`null` clears it) under a new revision; a route change clears a stored credential.
+pub fn set_connection(mut db: pi.store.Store, provider: str, owner: bool, patch: std.json.Value, expected: Option<str> = .None)
+    -> ProviderKeyConfig needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let record = require_provider(mut db, provider)?
+    let config = load_config(mut db, provider)? ?? ProviderKeyConfig.new()
+    let _ = require_expected(config, expected)?
+    let _ = require_owner(record, config, owner)?
+    let _ = config.set_connection(patch)?
+    save_config(mut db, provider, config)?
+    config
+}
+
+/// Sets or removes a plain header (a literal value, never a reference) under a new revision.
+pub fn set_plain_header(mut db: pi.store.Store, provider: str, owner: bool, name: str, value: Option<str>,
+    expected: Option<str> = .None) -> ProviderKeyConfig needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let record = require_provider(mut db, provider)?
+    let config = load_config(mut db, provider)? ?? ProviderKeyConfig.new()
+    let _ = require_expected(config, expected)?
+    let _ = require_owner(record, config, owner)?
+    if value is .Some(text) && is_reference(text) {
+        fail pi.core.Error {
+            code: "pi.providers.owners-only", message: "Only an owner sets a variable or a command, under Key.",
+        }
+    }
+    let _ = config.set_plain_header(name, value, config.revision.clone())?
+    save_config(mut db, provider, config)?
+    config
+}
+
+/// Sets or removes custom model `model` under a new revision.
+pub fn set_model(mut db: pi.store.Store, provider: str, owner: bool, model: str, definition: Option<std.json.Value>,
+    expected: Option<str> = .None) -> ProviderKeyConfig needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let record = require_provider(mut db, provider)?
+    let config = load_config(mut db, provider)? ?? ProviderKeyConfig.new()
+    let _ = require_expected(config, expected)?
+    let _ = require_owner(record, config, owner)?
+    let _ = config.set_model(model, definition)?
+    save_config(mut db, provider, config)?
+    config
+}
+
+/// Changes model `model`'s override under a new revision.
+pub fn set_override(mut db: pi.store.Store, provider: str, owner: bool, model: str, patch: std.json.Value,
+    expected: Option<str> = .None) -> ProviderKeyConfig needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let record = require_provider(mut db, provider)?
+    let config = load_config(mut db, provider)? ?? ProviderKeyConfig.new()
+    let _ = require_expected(config, expected)?
+    let _ = require_owner(record, config, owner)?
+    let _ = config.set_override(model, patch)?
+    save_config(mut db, provider, config)?
+    config
+}
+
+/// Replaces the configuration with pi's provider entry at `revision`.
+pub fn replace_config_for(mut db: pi.store.Store, provider: str, owner: bool, entry: std.json.Value, revision: str)
+    -> ProviderKeyConfig needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let record = require_provider(mut db, provider)?
+    let config = load_config(mut db, provider)? ?? ProviderKeyConfig.new()
+    let _ = require_expected(config, .Some(revision.clone()))?
+    let _ = require_owner(record, config, owner)?
+    let kind = provider_kind(record.provider_type.clone())
+    let _ = config.replace_config(kind, entry, revision)?
+    save_config(mut db, provider, config)?
+    config
+}
+
+/// Sets an owner's key value under a new revision, clearing the stored credential.
+pub fn set_key_value_for(mut db: pi.store.Store, provider: str, key_value: str, revision: str)
+    -> ProviderKeyConfig needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let record = require_provider(mut db, provider)?
+    let config = load_config(mut db, provider)? ?? ProviderKeyConfig.new()
+    let _ = config.set_key_value(key_value.clone(), revision)?
+    let updated = ProviderRecord {
+        provider: record.provider.clone(), provider_type: record.provider_type.clone(), method: "api_key",
+        token: "", failed_at: 0, models: .None, long_cache: record.long_cache, warm_cache: record.warm_cache,
+        key_from: .ConfigValue, key_value: key_value.clone(), signed_for: .None,
+    }
+    commit_config(mut db, provider, config, .Some(updated))?
+    config
+}
+
+/// Sets or removes an owner's header value under a new revision.
+pub fn set_header_value_for(mut db: pi.store.Store, provider: str, name: str, value: Option<str>, revision: str)
+    -> ProviderKeyConfig needs { std.sys.Fs, std.sys.Random } fails { pi.core.Error }
+{
+    let _ = require_provider(mut db, provider)?
+    let config = load_config(mut db, provider)? ?? ProviderKeyConfig.new()
+    let _ = config.set_header_value(name, value, revision)?
+    save_config(mut db, provider, config)?
+    config
+}
+
+/// Provider `provider`'s stored configuration, if it has one.
+pub fn load_config(mut db: pi.store.Store, provider: str) -> Option<ProviderKeyConfig>
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let .Some(row) = db.get(CONFIGS_TABLE, key(provider))? else { return Option.None }
+    let headers = Vec.new<StoredHeader>()
+    for item in pi.items(pi.field(row, "headers")) {
+        headers.push(stored_header_from_json(item))
+    }
+    let models = Vec.new<std.json.Value>()
+    for item in pi.items(pi.field(row, "models")) { models.push(item.clone()) }
+    let connection = pi.field(row, "connection")
+    Option.Some(ProviderKeyConfig {
+        revision: pi.text(row, "revision"),
+        key_from: parse_key_from(pi.text(row, "keyFrom", "secret")),
+        key_value: pi.text(row, "keyValue"),
+        headers,
+        auth_header: pi.flag(row, "authHeader", false),
+        failed_at: pi.count(row, "failedAt"),
+        problem: .None,
+        connection: if connection.is_object() { connection } else { pi.obj([]) },
+        models,
+        overrides: object_map(pi.field(row, "overrides")),
+    })
+}
+
+/// All app configurations, by provider.
+pub fn list_configs(mut db: pi.store.Store) -> Vec<NamedConfig> needs { std.sys.Fs } fails { pi.core.Error } {
+    let result = Vec.new<NamedConfig>()
+    let all = pi.store.Query { table: CONFIGS_TABLE.clone(), filter: .Null, order: ["provider"], desc: false }
+    for row in pi.items(pi.field(db.page(all, 100000)?, "items")) {
+        let provider = pi.text(row, "provider")
+        match load_config(mut db, provider)? {
+            .Some(config) => result.push(NamedConfig { provider, config })
+            .None => ()
+        }
+    }
+    result
+}
+
+/// Configurations that have an owner's header value, by provider.
+pub fn configs_with_values(mut db: pi.store.Store) -> Vec<NamedConfig>
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let result = Vec.new<NamedConfig>()
+    let all = pi.store.Query { table: CONFIGS_TABLE.clone(), filter: .Null, order: ["provider"], desc: false }
+    for row in pi.items(pi.field(db.page(all, 100000)?, "items")) {
+        if !pi.flag(row, "hasValues", false) { continue }
+        let provider = pi.text(row, "provider")
+        match load_config(mut db, provider)? {
+            .Some(config) => result.push(NamedConfig { provider, config })
+            .None => ()
+        }
+    }
+    result
+}
+
+/// Removes provider `provider`'s row, configuration and saved account catalog.
+pub fn remove_provider(mut db: pi.store.Store, provider: str) needs { std.sys.Fs } fails { pi.core.Error } {
+    let at = key(provider)
+    let _ = db.commit([
+        pi.store.remove(PROVIDERS_TABLE, at.clone()),
+        pi.store.remove(CONFIGS_TABLE, at.clone()),
+        pi.store.remove(CATALOGS_TABLE, at),
+    ])?
+}
+
+/// The owner's own configured values of `provider`, for the owner form: its key value text and header value texts.
+pub fn owner_values(mut db: pi.store.Store, provider: str) -> std.json.Value
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let .Some(record) = load_provider(mut db, provider)? else { fail invalid("no model provider ${provider}") }
+    let config = load_config(mut db, provider)? ?? ProviderKeyConfig.new()
+    let fields = Vec.new<(str, std.json.Value)>()
+    if record.key_from is .ConfigValue { fields.push(("key", .Str(record.key_value.clone()))) }
+    let headers = Vec.new<(str, std.json.Value)>()
+    for header in config.headers {
+        if header.kind is .ConfigValue {
+            headers.push((header.name.clone(), .Str(header.value.clone())))
+        }
+    }
+    fields.push(("headers", pi.obj(move headers)))
+    pi.obj(move fields)
+}
+
+/// Changes provider `provider`'s prompt cache settings (given fields only), answering them as committed.
+pub fn set_prompt_cache(
+    mut db: pi.store.Store, provider: str, retention: Option<str>, warm: Option<bool>,
+) -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error } {
+    let .Some(record) = load_provider(mut db, provider)? else { fail invalid("no model provider ${provider}") }
+    let mut_record = record
+    if retention is .Some(value) {
+        if value != "short" && value != "long" { fail invalid("prompt cache retention must be short or long") }
+        mut_record.long_cache = value == "long"
+    }
+    if warm is .Some(value) { mut_record.warm_cache = value }
+    save_provider(mut db, mut_record)?
+    prompt_cache_json(mut_record.long_cache, mut_record.warm_cache)
+}
+
+/// Saves `provider`'s own catalog while its key source is still `token`; answers whether it did.
+pub fn save_catalog(mut db: pi.store.Store, record: CatalogRecord) -> bool
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    let .Some(provider) = load_provider(mut db, record.provider)? else { return false }
+    let config = load_config(mut db, record.provider)? ?? ProviderKeyConfig.new()
+    let route = config.route()
+    let source = match provider.key_from {
+        .Secret => if provider.token.is_empty() { "" } else { provider.token.clone() }
+        .ConfigValue => key_source_of(
+            .ConfigValue, provider.token, key_digest(provider.key_value),
+            KeyRoute { base_url: route.base_url.clone(), api: route.api.clone() },
+        )
+        .None => ""
+    }
+    if source.is_empty() || source != record.token { return false }
+    let row = pi.obj([
+        ("provider", .Str(record.provider.clone())),
+        ("token", .Str(record.token.clone())),
+        ("catalog", record.catalog.clone()),
+    ])
+    let _ = db.commit([pi.store.put(CATALOGS_TABLE, row)])?
+    true
+}
+
+/// `provider`'s saved own catalog and the key source it was fetched with.
+pub fn load_catalog(mut db: pi.store.Store, provider: str) -> Option<CatalogRecord>
+    needs { std.sys.Fs } fails { pi.core.Error }
+{
+    match db.get(CATALOGS_TABLE, key(provider))? {
+        .Some(row) => .Some(CatalogRecord {
+            provider: pi.text(row, "provider"),
+            token: pi.text(row, "token"),
+            catalog: pi.field(row, "catalog"),
+        })
+        .None => .None
+    }
+}

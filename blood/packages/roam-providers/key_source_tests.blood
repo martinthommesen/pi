@@ -1,0 +1,22 @@
+namespace pi.providers
+
+test "key digests identify a text without holding it" {
+    let digest = key_digest("fake-config-value")
+    assert digest.len == 64
+    assert digest == "7bf34c91d4de0e5488d6dd11f43472bff76c2305ef6a38399a98e5d9a410ba45"
+    assert digest == key_digest("fake-config-value")
+    assert digest != key_digest("fake-config-value-2")
+}
+
+test "key sources use tokens for secrets, digests at the route for values, and empty for none" {
+    let route = KeyRoute { base_url: .Some("https://proxy.example/v1"), api: .Some("openai-completions") }
+    assert key_source_of(.Secret, "token-1", "digest-1", route) == "token-1"
+    assert key_source_of(.None, "token-1", "digest-1", route) == ""
+    assert key_source_of(.ConfigValue, "token-1", "digest-1", route) == "config-value:digest-1@https://proxy.example/v1 openai-completions"
+    assert key_source_of(.File, "token-1", "digest-1", route) == "file:digest-1@https://proxy.example/v1 openai-completions"
+    assert key_source_of(.ConfigValue, "token-1", "digest-1", KeyRoute {}) == "config-value:digest-1@ "
+    assert is_key_value_source("file:digest@url api")
+    assert is_key_value_source("config-value:digest@url api")
+    assert !is_key_value_source("token-1")
+    assert !is_key_value_source("")
+}

@@ -1,0 +1,62 @@
+namespace pi.providers
+
+priv fn cleanup_key_command(path: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.remove_tree(path)).is_err() { assert false }
+}
+
+priv fn workspace_key_command() -> str needs { std.sys.Fs, std.sys.Random, std.sys.Env } fails { std.sys.IoError, std.os.Errno } {
+    let raw = std.sys.Random.bytes(8)?
+    let dir = std.path.join_in(std.path.host_flavor(), std.sys.temp_dir(), "pi-providers-key-command-${std.enc.hex_str(raw.view_of())}")
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    dir
+}
+
+test "a key command returns trimmed output, runs once per call, and uses the home folder" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let dir = workspace_key_command()?
+        defer cleanup_key_command(dir)
+        let counter = std.path.join_in(std.path.host_flavor(), dir, "runs")
+        let command = "echo x >> '$counter'; printf '  sk-key\\n'; pwd >&2"
+        let first = run_key_command(command, .None)
+        let second = run_key_command(command, .None)
+        assert first is .Value { value: "sk-key" }
+        assert second is .Value { value: "sk-key" }
+        let runs = std.text.from_utf8_lossy(std.sys.Fs.read(counter)?.view_of())
+        let count = 0u64
+        for line in runs.split("\n") { if !line.is_empty() { count += 1 } }
+        assert count == 2
+        let home = std.sys.home_dir() ?? "."
+        let pwd = run_key_command("pwd", .None)
+        assert pwd is .Value { value } && value == home
+    }
+}
+
+test "a key command refuses failing exit, empty output, missing program, too much output and timeout" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let dir = workspace_key_command()?
+        defer cleanup_key_command(dir)
+        let failed = run_key_command("echo sk-secret; exit 3", .None)
+        assert failed is .Failed { why: .Exit { code: .Some(3u64) } }
+        let empty = run_key_command("printf '  '", .None)
+        assert empty is .Failed { why: .Empty }
+        let missing = run_key_command("/nonexistent/program", .None)
+        assert missing is .Failed { .. }
+        let much = run_key_command_with("head -c 70000 /dev/zero", .None, 5_000, COMMAND_MAX_BYTES)
+        assert much is .Failed { why: .Much }
+        let long = run_key_command_with("sleep 30", .None, 200, COMMAND_MAX_BYTES)
+        assert long is .Failed { why: .Long }
+    }
+}
+
+test "a key command stops when its request is already cancelled" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let source = std.tasks.CancelSource.new()
+        source.cancel()
+        let result = run_key_command("printf sk-never", .Some(source.share()))
+        source.close()
+        assert result is .Stopped
+    }
+}

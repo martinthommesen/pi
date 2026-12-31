@@ -1,0 +1,187 @@
+// One bounded program runner for server code that reads what a program prints.
+// A run's input is closed, both outputs are bounded, and POSIX runs get their own process group.
+namespace pi.shell_env
+
+@derive(Show, Eq, Copy)
+pub enum ProgramFailure { Start, Long, Much, Stopped }
+
+@derive(Show, Eq)
+pub struct ProgramFailed { pub reason: ProgramFailure, pub message: str }
+
+@derive(Show, Eq)
+pub struct ProgramTexts {
+    pub start: str,
+    pub long: str,
+    pub much: str,
+    pub stopped: str,
+}
+
+pub struct ProgramOutput {
+    pub exit: std.sys.Exit,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+pub struct ProgramOptions {
+    pub env: Vec<(str, str)>,
+    pub cwd: str,
+    pub timeout_ms: u64,
+    pub max_bytes: u64,
+    pub cancel: Option<std.tasks.CancelSource> = .None,
+    pub texts: ProgramTexts,
+}
+
+/// The exit code of a finished program, or none when it ended by a signal or unknown status.
+pub fn exit_code(exit: std.sys.Exit) -> Option<u64> {
+    match exit {
+        .Code { code } => .Some(code.to_u64())
+        .Signal { .. } | .Unknown => .None
+    }
+}
+
+/// Runs `file` with `args` in `cwd` with exactly `env`, its input closed, its outputs bounded to
+/// `max_bytes` each and killed at `timeout_ms` or when `cancel` is cancelled. Rejects with fixed
+/// caller texts and never puts the command or its output in a failure.
+pub fn run_program(file: str, args: [str], move options: ProgramOptions) -> ProgramOutput
+    needs { std.sys.Process, std.sys.Clock } fails { ProgramFailed }
+{
+    let ProgramOptions { env, cwd, timeout_ms, max_bytes, cancel, texts } = move options
+    let result = try run_program_inner(file, args, env, cwd, timeout_ms, max_bytes, cancel, texts)
+    close_cancel(move cancel)
+    match result {
+        .Ok(output) => output
+        .Err(failed) => fail failed
+    }
+}
+
+priv fn close_cancel(move cancel: Option<std.tasks.CancelSource>) {
+    match move cancel {
+        .Some(source) => std.tasks.CancelSource.close(move source)
+        .None => ()
+    }
+}
+
+priv fn cancelled(cancel: Option<std.tasks.CancelSource>) -> bool {
+    if cancel is .Some(source) { std.tasks.CancelSource.is_cancelled(source) } else { false }
+}
+
+priv fn failed(reason: ProgramFailure, texts: ProgramTexts) -> ProgramFailed {
+    let message = match reason {
+        .Start => texts.start.clone()
+        .Long => texts.long.clone()
+        .Much => texts.much.clone()
+        .Stopped => texts.stopped.clone()
+    }
+    ProgramFailed { reason, message }
+}
+
+priv fn run_program_inner(
+    file: str, args: [str], env: Vec<(str, str)>, cwd: str, timeout_ms: u64, max_bytes: u64,
+    cancel: Option<std.tasks.CancelSource>, texts: ProgramTexts,
+) -> ProgramOutput needs { std.sys.Process, std.sys.Clock } fails { ProgramFailed } {
+    if cancelled(cancel) { fail failed(.Stopped, texts) }
+    let argv = Vec.new<str>()
+    argv.push(file.clone())
+    for arg in args { argv.push(arg.clone()) }
+    let command = std.sys.argv_command(argv)
+    command.cwd = cwd.clone()
+    let envp = Vec.new<str>()
+    for pair in env { envp.push("${pair.0}=${pair.1}") }
+    command.env = .Some(move envp)
+    let spawn = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+    }
+    let child = match try std.sys.spawn_io(command, spawn) {
+        .Ok(child) => move child
+        .Err(_) => fail failed(.Start, texts)
+    }
+    let started = std.sys.Clock.now()
+    let deadline = started.saturating_add(timeout_ms.saturating_mul(1_000_000u64))
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let done = false
+    let exit: Option<std.sys.Exit> = .None
+    while !done {
+        if cancelled(cancel) {
+            child.abort()
+            fail failed(.Stopped, texts)
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            child.abort()
+            fail failed(.Long, texts)
+        }
+        let remaining = deadline - now
+        let wait = std.num.min<u64>(remaining, 5_000_000u64)
+        match try child.read_stdout_within(mut out, wait) {
+            .Ok(_) => ()
+            .Err(e) => if e.kind != .TimedOut && e.kind != .WouldBlock && e.kind != .BrokenPipe {
+                child.abort()
+                fail failed(.Start, texts)
+            }
+        }
+        if out.len() > max_bytes {
+            child.abort()
+            fail failed(.Much, texts)
+        }
+        match try child.read_stderr_within(mut err, 0) {
+            .Ok(_) => ()
+            .Err(e) => if e.kind != .TimedOut && e.kind != .WouldBlock && e.kind != .BrokenPipe {
+                child.abort()
+                fail failed(.Start, texts)
+            }
+        }
+        if err.len() > max_bytes {
+            child.abort()
+            fail failed(.Much, texts)
+        }
+        if cancelled(cancel) {
+            child.abort()
+            fail failed(.Stopped, texts)
+        }
+        match try child.try_wait() {
+            .Ok(state) => if state is .Some(status) {
+                exit = .Some(status)
+                done = true
+            }
+            .Err(_) => {
+                child.abort()
+                fail failed(.Start, texts)
+            }
+        }
+    }
+    // Drain what the finished program left in its pipes, still bounded.
+    let draining = true
+    while draining {
+        let before = out.len() + err.len()
+        match try child.read_stdout_within(mut out, 0) {
+            .Ok(_) => ()
+            .Err(e) => if e.kind != .TimedOut && e.kind != .WouldBlock && e.kind != .BrokenPipe { () }
+        }
+        if out.len() > max_bytes {
+            child.abort()
+            fail failed(.Much, texts)
+        }
+        match try child.read_stderr_within(mut err, 0) {
+            .Ok(_) => ()
+            .Err(e) => if e.kind != .TimedOut && e.kind != .WouldBlock && e.kind != .BrokenPipe { () }
+        }
+        if err.len() > max_bytes {
+            child.abort()
+            fail failed(.Much, texts)
+        }
+        if out.len() + err.len() == before { draining = false }
+    }
+    let status = match exit {
+        .Some(status) => status
+        .None => {
+            child.abort()
+            fail failed(.Start, texts)
+        }
+    }
+    match try child.close_exit() {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+    ProgramOutput { exit: status, stdout: out.view_of().to_vec(), stderr: err.view_of().to_vec() }
+}

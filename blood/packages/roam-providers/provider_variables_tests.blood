@@ -1,0 +1,122 @@
+namespace pi.providers
+
+priv fn cleanup_pv(path: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.remove_tree(path)).is_err() { assert false }
+}
+
+priv fn workspace_pv() -> str needs { std.sys.Fs, std.sys.Random, std.sys.Env } fails { std.sys.IoError, std.os.Errno } {
+    let raw = std.sys.Random.bytes(8)?
+    let dir = std.path.join_in(std.path.host_flavor(), std.sys.temp_dir(), "pi-providers-variables-${std.enc.hex_str(raw.view_of())}")
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    dir
+}
+
+priv fn pv_setup(dir: str) -> pi.shell_env.ShellSetup {
+    pi.shell_env.ShellSetup {
+        platform: "linux", shell: "/bin/sh", home: dir.clone(),
+        env: [("PATH", "/usr/bin:/bin"), ("HOME", dir.clone())],
+    }
+}
+
+priv fn pv_list(values: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    for value in values { out.push(value.clone()) }
+    out
+}
+
+priv fn pv_status(pv: ProviderVariables, name: str) -> str {
+    let .Some(state) = pv.state(name) else { return "absent" }
+    variable_status(state)
+}
+
+test "provider variables derive the sorted union of config-value texts, ignoring commands and escapes" {
+    let texts = ["$$OWNER_KEY", "Bearer $$TOKEN-$${TEAM}", "!echo $$IGNORED", "$$$$LITERAL", "$$FILE_KEY-$${TEAM}"]
+    assert variables_from_texts(texts) == pv_list(["FILE_KEY", "OWNER_KEY", "TEAM", "TOKEN"])
+    let sources = ProviderSources {
+        key_values: pv_list(["$$OWNER_KEY"]), header_values: pv_list(["Bearer $$TEAM"]), file_values: pv_list(["!echo $$IGNORED", "$$FILE_KEY"]),
+    }
+    assert source_names(sources) == pv_list(["FILE_KEY", "OWNER_KEY", "TEAM"])
+    let pv = ProviderVariables.new()
+    pv.sync_sources(ProviderSources { key_values: pv_list(["$$OWNER_KEY"]), header_values: pv_list(["$$TEAM"]) })
+    assert pv.names() == pv_list(["OWNER_KEY", "TEAM"])
+    let spec = pv.follower_spec(7)
+    assert spec.follower == VARIABLES_FOLLOWER && spec.revision == 7 && spec.names == pv_list(["OWNER_KEY", "TEAM"])
+}
+
+test "variable states wait while pending, answer present/missing/stopped, and withdraw as missing" {
+    let pv = ProviderVariables.new()
+    pv.sync_names(pv_list(["ONE", "TWO"]))
+    assert pv_status(pv, "ONE") == "pending"
+    let wait = pv.read_wait(pv_list(["ONE", "TWO"]))
+    assert pv.poll_read(mut wait).is_none()
+    pv.apply_call(.Changed { follower: VARIABLES_FOLLOWER, name: "ONE", value: .Some("a") })
+    assert pv.poll_read(mut wait).is_none()
+    pv.apply_call(.Changed { follower: VARIABLES_FOLLOWER, name: "TWO", value: .None })
+    let .Some(answer) = pv.poll_read(mut wait) else { assert false; return }
+    assert answer.values.lookup("ONE") == .Some("a")
+    assert answer.missing == pv_list(["TWO"])
+    let wire = read_answer_json(answer)
+    assert pi.text(pi.field(wire, "values"), "ONE") == "a"
+    assert pi.string_list(pi.field(wire, "missing")) == pv_list(["TWO"])
+    assert pi.string_list(pi.field(wire, "stopped")).is_empty()
+    assert pv_status(pv, "ONE") == "present" && pv_status(pv, "TWO") == "missing"
+    pv.apply_call(.Changed { follower: VARIABLES_FOLLOWER, name: "ONE", value: .Some("") })
+    assert pv_status(pv, "ONE") == "missing"
+    pv.apply_call(.Changed { follower: VARIABLES_FOLLOWER, name: "ONE", value: .Some("b") })
+    pv.apply_call(.NotFollowed { follower: VARIABLES_FOLLOWER, names: pv_list(["ONE"]) })
+    assert pv_status(pv, "ONE") == "stopped"
+    pv.apply_call(.NotFollowed { follower: VARIABLES_FOLLOWER, names: Vec.new<str>() })
+    assert pv_status(pv, "ONE") == "pending"
+
+    let withdrawn = ProviderVariables.new()
+    withdrawn.sync_names(pv_list(["LATE"]))
+    let late = withdrawn.read_wait(pv_list(["LATE"]))
+    assert withdrawn.poll_read(mut late).is_none()
+    withdrawn.sync_names(Vec.new<str>())
+    let .Some(gone) = withdrawn.poll_read(mut late) else { assert false; return }
+    assert gone.missing == pv_list(["LATE"])
+
+    let two = ProviderVariables.new()
+    two.sync_names(pv_list(["ONE", "TWO"]))
+    let both = two.read_wait(pv_list(["ONE", "TWO"]))
+    assert two.poll_read(mut both).is_none()
+    two.sync_names(Vec.new<str>())
+    let .Some(answer2) = two.poll_read(mut both) else { assert false; return }
+    assert answer2.missing == pv_list(["ONE", "TWO"])
+}
+
+priv fn pv_wait_change(mut shell: pi.shell_env.ShellEnv, mut pv: ProviderVariables) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env, std.os.Libc } {
+    for _ in 0..100 {
+        let next = shell.pump(std.sys.Clock.now())
+        pv.apply_tick(next)
+        if pv.read_now(pv_list(["OWNER_KEY"])) is .Some(now) && now.values.lookup("OWNER_KEY") == .Some("sk-owner-2") {
+            return true
+        }
+        std.time.sleep(std.time.millis(20))
+    }
+    false
+}
+
+test "provider variables follow the real shell environment through ShellEnv dispatch" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = workspace_pv()?
+        defer cleanup_pv(dir)
+        let profile = std.path.join_in(std.path.host_flavor(), dir, ".profile")
+        std.sys.write_text(profile, "export OWNER_KEY=sk-owner\nexport TEAM=core\n")?
+        let shell = pi.shell_env.ShellEnv.new(pv_setup(dir))
+        defer shell.close()
+        let pv = ProviderVariables.new()
+        pv.sync_sources(ProviderSources { key_values: pv_list(["$$OWNER_KEY"]), header_values: pv_list(["Bearer $$TEAM"]) })
+        let calls = pv.sync_shell(mut shell, 1)
+        let _ = calls
+        let tick = shell.pump(std.sys.Clock.now())
+        pv.apply_tick(tick)
+        let .Some(answer) = pv.read_now(pv_list(["OWNER_KEY", "TEAM"])) else { assert false; return }
+        assert answer.values.lookup("OWNER_KEY") == .Some("sk-owner")
+        assert answer.values.lookup("TEAM") == .Some("core")
+        std.sys.write_text(profile, "export OWNER_KEY=sk-owner-2\nexport TEAM=core\n")?
+        assert pv_wait_change(mut shell, mut pv)
+    }
+}

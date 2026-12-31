@@ -1,0 +1,139 @@
+namespace pi.providers
+
+priv fn cleanup_runtime(path: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.remove_tree(path)).is_err() { assert false }
+}
+
+priv fn workspace_runtime() -> str needs { std.sys.Fs, std.sys.Random, std.sys.Env } fails { std.sys.IoError, std.os.Errno } {
+    let raw = std.sys.Random.bytes(8)?
+    let dir = std.path.join_in(std.path.host_flavor(), std.sys.temp_dir(), "pi-providers-runtime-${std.enc.hex_str(raw.view_of())}")
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    dir
+}
+
+priv fn runtime_setup(dir: str) -> pi.shell_env.ShellSetup {
+    pi.shell_env.ShellSetup {
+        platform: "linux", shell: "/bin/sh", home: dir.clone(),
+        env: [("PATH", "/usr/bin:/bin"), ("HOME", dir.clone())],
+    }
+}
+
+priv fn runtime_list(values: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    for value in values { out.push(value.clone()) }
+    out
+}
+
+priv fn runtime_access(outcome: RequestOutcome) -> Option<pi.ai.Access> {
+    match outcome {
+        .Access { access, .. } => .Some(access.clone())
+        .Problem { .. } | .Waiting { .. } | .Cancelled | .Stale | .Refused { .. } => .None
+    }
+}
+
+priv fn wait_access(
+    mut r: ProviderRuntime, mut shell: pi.shell_env.ShellEnv, provider: str, want_key: str,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env, std.os.Libc } {
+    for _ in 0..100 {
+        let tick = shell.pump(std.sys.Clock.now())
+        r.apply_tick(tick)
+        match runtime_access(r.resolve(provider, .None)) {
+            .Some(access) => if access.key == want_key { return true }
+            .None => ()
+        }
+        std.time.sleep(std.time.millis(20))
+    }
+    false
+}
+
+test "runtime follows shell variables for keys and headers, edits update names, and watcher values reach requests" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = workspace_runtime()?
+        defer cleanup_runtime(dir)
+        let profile = std.path.join_in(std.path.host_flavor(), dir, ".profile")
+        std.sys.write_text(profile, "export OWNER_KEY=sk-owner-1\nexport TOKEN=token-1\n")?
+        let shell = pi.shell_env.ShellEnv.new(runtime_setup(dir))
+        defer shell.close()
+        let runtime = ProviderRuntime.new()
+        let config = ProviderKeyConfig.new()
+        let _ = config.set_connection(std.json.Value.parse(r#"{"baseUrl":"https://proxy.example/v1"}"#)?)?
+        let _ = config.set_key_value("$$OWNER_KEY", config.revision.clone())?
+        let _ = config.set_header_value("X-Token", .Some("Bearer $$TOKEN"), config.revision.clone())?
+        runtime.put_config("p1", config)
+        assert runtime.variable_names() == runtime_list(["OWNER_KEY", "TOKEN"])
+        let _ = runtime.sync_shell(mut shell, 1)
+        assert wait_access(mut runtime, mut shell, "p1", "sk-owner-1")
+        let access = runtime_access(runtime.resolve("p1", .None)) ?? pi.ai.Access {}
+        assert pi.text(access.headers, "X-Token") == "Bearer token-1"
+        assert runtime.key_source("p1", "tok", .None).starts_with("config-value:") &&
+            runtime.key_source("p1", "tok", .None).contains("@https://proxy.example/v1 ")
+        std.sys.write_text(profile, "export OWNER_KEY=sk-owner-2\nexport TOKEN=token-2\n")?
+        assert wait_access(mut runtime, mut shell, "p1", "sk-owner-2")
+        let access2 = runtime_access(runtime.resolve("p1", .None)) ?? pi.ai.Access {}
+        assert pi.text(access2.headers, "X-Token") == "Bearer token-2"
+
+        std.sys.write_text(profile, "export OWNER_KEY=sk-owner-2\nexport OWNER_KEY_2=sk-owner-3\nexport TOKEN=token-2\nexport FILE_KEY=sk-file\nexport FILE_TOKEN=file-token\n")?
+        let edited = runtime.config("p1") ?? ProviderKeyConfig.new()
+        let _ = edited.set_key_value("$$OWNER_KEY_2", edited.revision.clone())?
+        runtime.put_config("p1", edited)
+        assert runtime.variable_names() == runtime_list(["OWNER_KEY_2", "TOKEN"])
+        let _ = runtime.sync_shell(mut shell, 2)
+        assert wait_access(mut runtime, mut shell, "p1", "sk-owner-3")
+
+        let parsed = match parse_models_file(r#"{"providers":{"ollama":{"baseUrl":"http://localhost:11434/v1","api":"openai-completions","apiKey":"$FILE_KEY","headers":{"X-File":"$FILE_TOKEN"},"models":[{"id":"qwen"}]}}}"#, "pi") {
+            .Ok(value) => value
+            .Err(_) => { assert false; return }
+        }
+        runtime.apply_file(parsed)
+        assert runtime.variable_names() == runtime_list(["FILE_KEY", "FILE_TOKEN", "OWNER_KEY_2", "TOKEN"])
+        let _ = runtime.sync_shell(mut shell, 3)
+        assert wait_access(mut runtime, mut shell, "ollama", "sk-file")
+        let file_access = runtime_access(runtime.resolve("ollama", .None)) ?? pi.ai.Access {}
+        assert pi.text(file_access.headers, "X-File") == "file-token"
+        assert runtime.effective("ollama") is .Some(effective) && effective.revision != NO_CONFIG
+        assert runtime.key_source("ollama", "tok", .Some("$$FILE_KEY")).starts_with("file:")
+
+        let missing = ProviderKeyConfig.new()
+        let _ = missing.set_key_value("$$NEVER_SET", missing.revision.clone())?
+        runtime.put_config("missing", missing)
+        assert runtime.variable_names().contains("NEVER_SET")
+        let _ = runtime.sync_shell(mut shell, 4)
+        let tick = shell.pump(std.sys.Clock.now())
+        runtime.apply_tick(tick)
+        let problem = runtime.resolve("missing", .None)
+        assert problem is .Problem { problem: found } && found.kind is .Missing
+        let stored = runtime.config("missing") ?? ProviderKeyConfig.new()
+        assert stored.problem().is_some()
+    }
+}
+
+test "invalid or unreadable models files hide kept models until a valid change returns" {
+    provide { std.sys.Host } {
+        let runtime = ProviderRuntime.new()
+        let base = Vec.new<std.json.Value>()
+        base.push(std.json.Value.parse(r#"{"id":"m","name":"M","api":"openai-completions","baseUrl":"https://m.example","reasoning":false,"input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":1000,"maxTokens":100}"#)?)
+        let valid = match parse_models_file(r#"{"providers":{"ollama":{"baseUrl":"http://localhost:11434/v1","api":"openai-completions","models":[{"id":"m"}]}}}"#, "pi") {
+            .Ok(parsed) => parsed
+            .Err(_) => { assert false; return }
+        }
+        runtime.apply_file(valid)
+        assert runtime.compose("ollama", "compatible", base) is .Models { .. }
+        let invalid = match parse_models_file(r#"{"providers":{"ollama":{"baseUrl":5}}}"#, "pi") {
+            .Ok(parsed) => parsed
+            .Err(_) => { assert false; return }
+        }
+        let _ = runtime.apply_event(.Changed { entries: invalid.entries, problems: invalid.problems, generation: 2 })
+        assert runtime.pending("ollama") && runtime.effective("ollama").is_none()
+        assert runtime.compose("ollama", "compatible", base) is .Failed { .. }
+        assert runtime.resolve("ollama", .None) is .Refused { error } && error.code == "pi.providers.kept-pending"
+        let _ = runtime.apply_event(.Failed { message: "not json", generation: 3 })
+        assert runtime.pending("ollama") && runtime.compose("ollama", "compatible", base) is .Failed { .. }
+        let recovered = match parse_models_file(r#"{"providers":{"ollama":{"baseUrl":"http://localhost:11434/v1","api":"openai-completions","models":[{"id":"m"}]}}}"#, "pi") {
+            .Ok(parsed) => parsed
+            .Err(_) => { assert false; return }
+        }
+        let _ = runtime.apply_event(.Changed { entries: recovered.entries, problems: recovered.problems, generation: 4 })
+        assert !runtime.pending("ollama") && runtime.compose("ollama", "compatible", base) is .Models { .. }
+    }
+}
