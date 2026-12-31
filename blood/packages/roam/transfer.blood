@@ -19,6 +19,7 @@ priv struct HttpBody {
     decoder: http.ChunkedDecoder = http.ChunkedDecoder.new(),
 }
 
+@derive(Copy)
 priv enum PostKind { SignIn, Invite }
 
 priv struct LinkPost {
@@ -43,10 +44,25 @@ priv linear struct Exchange {
     body_done: bool = false,
 }
 
+priv fn discard_uploads(move uploads: Vec<pi.files.Upload>) needs { std.sys.Fs, std.sys.Stdio } {
+    Vec.drain_with<pi.files.Upload>(move uploads) { move file => file.cancel() }
+}
+
+priv fn close_downloads(move downloads: Vec<pi.files.Download>) needs { std.sys.Fs } {
+    Vec.drain_with<pi.files.Download>(move downloads) { move file => file.close() }
+}
+
+// Drop open files before an error answer is queued; draining the request body must not keep
+// a temporary upload or a download descriptor alive.
+priv fn abandon_exchange(mut e: Exchange) needs { std.sys.Fs, std.sys.Stdio } {
+    discard_uploads(std.mem.replace(mut e.uploads, Vec.new<pi.files.Upload>()))
+    close_downloads(std.mem.replace(mut e.downloads, Vec.new<pi.files.Download>()))
+}
+
 priv fn close_exchange(move e: Exchange) needs { std.sys.Fs, std.sys.Stdio } {
     let Exchange { uploads, downloads, .. } = move e
-    Vec.drain_with<pi.files.Upload>(move uploads) { move file => file.cancel() }
-    Vec.drain_with<pi.files.Download>(move downloads) { move file => file.close() }
+    discard_uploads(move uploads)
+    close_downloads(move downloads)
 }
 
 priv fn transfer_allowed(mut e: Exchange, mut s: Server) -> bool needs { std.sys.Fs, std.sys.Clock } {
@@ -144,10 +160,14 @@ priv fn receive_upload(mut e: Exchange, mut s: Server, bytes: [u8]) -> Vec<u8> n
     let decoded = std.bytes.Bytes.new()
     let done = match consume_body(mut e.body, bytes, mut decoded) {
         .Ok(end) => end
-        .Err(status) => return body_error(status)
+        .Err(status) => {
+            abandon_exchange(mut e)
+            return body_error(status)
+        }
     }
     if done { e.body_done = true }
     if !decoded.is_empty() && (try e.uploads[0].append(decoded.view_of())) is .Err(err) {
+        abandon_exchange(mut e)
         return file_error_response(err)
     }
     if !done { return [] }
@@ -222,7 +242,12 @@ priv fn Pending.request(mut p: Pending, mut s: Server, port: u16, now: u64) -> H
 {
     let start = p.input.len()
     match try std.sys.Net.recv_upto(p.fd, mut p.input, HTTP_CHUNK) {
-        .Ok(0) => { p.exchange.body_done = true; p.answer(body_error(400)); return .Progress }
+        .Ok(0) => {
+            abandon_exchange(mut p.exchange)
+            p.exchange.body_done = true
+            p.answer(body_error(400))
+            return .Progress
+        }
         .Ok(_) => p.deadline = now + 30000
         .Err(e) => return if e.kind == .WouldBlock || e.kind == .TimedOut { .Wait } else { .Close }
     }
@@ -269,11 +294,15 @@ priv fn Pending.request(mut p: Pending, mut s: Server, port: u16, now: u64) -> H
 // response before the client reads it. Memory stays bounded by reading into the cleared input
 // buffer and the wait stays nonblocking under the deadline.
 priv fn drain_pending(mut p: Pending) -> HttpStep needs { std.sys.Net } {
-    for _ in 0..8 {
+    for i in 0..8 {
         match try std.sys.Net.recv_upto(p.fd, mut p.input, HTTP_CHUNK) {
             .Ok(0) => return .Close
             .Ok(_) => p.input.clear()
-            .Err(e) => return if e.kind == .WouldBlock || e.kind == .TimedOut { .Progress } else { .Close }
+            .Err(e) => {
+                if e.kind != .WouldBlock && e.kind != .TimedOut { return .Close }
+                // A peer may wait for our FIN before sending anything else. Let the event loop sleep.
+                return if i == 0 { .Wait } else { .Progress }
+            }
         }
     }
     p.input.clear()
@@ -301,6 +330,7 @@ priv fn advance_http(mut p: Pending, mut s: Server, port: u16, now: u64) -> Http
     if p.draining { return drain_pending(mut p) }
     if !transfer_allowed(mut p.exchange, mut s) {
         if p.answering { return .Close }
+        abandon_exchange(mut p.exchange)
         p.answer(error_response(403, "Forbidden"))
         p.exchange.watch = .None
     }

@@ -1,5 +1,9 @@
 namespace pi.files
 
+priv fn upload_cleanup(path: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.remove_tree(path)).is_err() { assert false }
+}
+
 test "transfer paths distinguish URL encoding from Roam's escaped filenames on both systems" {
     for path in ["/", "/home/anna", "/home/anna/my\\file:1", "/home/文書 100%23%2f+ #.html",
         "C:\\", "C:\\Users\\anna\\文書\\議事録　12月.md", "\\\\server\\share\\データ\\文書 100%23%2f+ #.html"] {
@@ -19,4 +23,29 @@ test "transfer paths distinguish URL encoding from Roam's escaped filenames on b
     assert segments_path(["C:", "a%5Cb"]).is_none()
     assert segments_path(["a%5Cb"]) == .Some("/a\\b")
     assert segments_path(["a%255Cb"]) == .Some("/a%5Cb")
+}
+
+test "a failed landing removes the temporary upload and keeps the target" {
+    provide { std.sys.Host } {
+        let base = pi.env.join(std.sys.temp_dir(), "pi-files-upload-${pi.uuid()?}")
+        std.sys.Fs.create_dir(base)?
+        defer upload_cleanup(base)
+        let dir = std.sys.Fs.resolve(base)?
+        let blocked = pi.env.join(dir, "blocked")
+        std.sys.Fs.create_dir(blocked)?
+        let ctx = pi.host.Context {
+            name: FILES, identity: "", params: pi.obj([]), principal: pi.things.person("local"),
+        }
+        let slots = AttachSlots.new()
+        let upload = start_upload(mut slots, Reach { full: true }, ctx, blocked, "", 0)?
+        if (try upload.append("new")) is .Err(err) {
+            upload.cancel()
+            fail err
+        }
+        match try upload.finish() {
+            .Err(_) => ()
+            .Ok(_) => assert false
+        }
+        assert std.sys.Fs.list(dir)?.len() == 1 && std.sys.Fs.list(blocked)?.len() == 0
+    }
 }

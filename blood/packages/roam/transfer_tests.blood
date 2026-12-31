@@ -1,6 +1,37 @@
 // Exercise the same incremental parser and access checks as the nonblocking listener.
 namespace pi.roam
 
+priv fn transfer_send(mut host: HttpHost, mut s: Server, client: std.os.Fd, raw: str, now: u64) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, pty.PtySys, HttpWinNet }
+{
+    let request = std.bytes.Bytes.new()
+    request.push_str(raw)
+    let sent = 0u64
+    let deadline = std.sys.Clock.now() + 5000000000
+    while sent < request.len() && std.sys.Clock.now() < deadline {
+        let _ = HttpHost.poll(mut host, mut s, now)
+        match try std.sys.Net.send_from(client, request, sent) {
+            .Ok(n) => sent += n
+            .Err(e) => if e.kind != .WouldBlock && e.kind != .TimedOut { return false }
+        }
+        if sent < request.len() { pause() }
+    }
+    sent == request.len()
+}
+
+priv fn transfer_wait_head(mut host: HttpHost, mut s: Server, client: std.os.Fd,
+    mut response: std.bytes.Bytes, now: u64) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, pty.PtySys, HttpWinNet }
+{
+    let deadline = std.sys.Clock.now() + 5000000000
+    while std.sys.Clock.now() < deadline {
+        let _ = HttpHost.poll(mut host, mut s, now)
+        if read_head(client, mut response) { return true }
+        pause()
+    }
+    false
+}
+
 test "a split head and split chunks including extensions and trailers count only the payload" {
     let request = "PUT / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
     assert head_end(request, request.len - 1) == .Some(request.len)
@@ -76,4 +107,82 @@ test "an in-flight PUT and GET lose access on revocation, cancelling removes onl
         }
         assert std.sys.Fs.list(base)?.len() == 1 && pi.env.read_text(path)? == "original"
     }
+}
+
+@derive(Copy)
+priv enum InterruptedUpload { Revoked, Malformed, HalfClosed }
+
+priv fn interrupted_upload(reason: InterruptedUpload)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Env,
+            std.os.Libc, pty.PtySys, HttpWinNet }
+    fails { pi.core.Error, std.sys.IoError }
+{
+    let base = pi.env.join(std.sys.temp_dir(), "pi-roam-interrupt-${pi.uuid()?}")
+    std.sys.Fs.create_dir(base)?
+    defer cleanup(base)
+    let dir = std.sys.Fs.resolve(base)?
+    let path = pi.env.join(dir, "data.txt")
+    pi.env.write_file(path, "original")?
+    let s = open()?
+    defer Server.close(move s)
+    let now = pi.now()
+    let made = pi.signin.issue(mut s.db, pi.signin.NewSignIn {
+        person: "local", name: "Owner", provider: "owner", subject: "local", label: "Local", kind: "device",
+    }, now)?
+    let token = pi.text(made, "token")
+    let machine = s.world.fixed(s.db, s.world.root, pi.things.DEVICE)?
+    let target = pi.files.upload_path(s.world.root, machine, path)
+    let host = HttpHost.open(0)?
+    defer HttpHost.close(move host)
+    let port = HttpHost.port(host)
+    let client = connect_client(port)?
+    defer std.sys.Net.close_quiet(move client)
+    std.sys.Net.set_nonblocking(client, true)?
+    let body = if reason is .Malformed { "Transfer-Encoding: chunked\r\n\r\n3\r\ncut\r\n" } else { "Content-Length: 12\r\n\r\ncut" }
+    let raw = "PUT $target HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nAuthorization: Bearer $token\r\n$body"
+    assert transfer_send(mut host, mut s, client, raw, now)
+    let temp = false
+    let deadline = std.sys.Clock.now() + 5000000000
+    while !temp && std.sys.Clock.now() < deadline {
+        let _ = HttpHost.poll(mut host, mut s, now)
+        temp = std.sys.Fs.list(dir)?.len() == 2
+        if !temp { pause() }
+    }
+    assert temp
+    let expected = match reason {
+        .Revoked => {
+            assert pi.signin.revoke(mut s.db, "local", pi.text(made, "signIn"))?
+            "HTTP/1.1 403 "
+        }
+        .Malformed => {
+            assert transfer_send(mut host, mut s, client, "invalid\r\n", now)
+            "HTTP/1.1 400 "
+        }
+        .HalfClosed => {
+            std.sys.Net.shutdown_write(client)?
+            "HTTP/1.1 400 "
+        }
+    }
+    let response = std.bytes.Bytes.new()
+    assert transfer_wait_head(mut host, mut s, client, mut response, now)
+    assert std.text.from_utf8_lossy(response.view_of()).starts_with(expected)
+    assert std.sys.Fs.list(dir)?.len() == 1 && pi.env.read_text(path)? == "original"
+    if reason is .HalfClosed {
+        assert host.pending.is_empty()
+    } else {
+        assert host.pending.len_linear() == 1
+        assert !HttpHost.poll(mut host, mut s, now)
+    }
+}
+
+test "revoking access cancels a streaming upload and removes its temp before the connection closes" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HttpWinNet } { interrupted_upload(.Revoked)? }
+}
+
+test "a malformed upload body removes its temp before the response drains" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HttpWinNet } { interrupted_upload(.Malformed)? }
+}
+
+test "a half-closed upload removes its temp and keeps the target" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HttpWinNet } { interrupted_upload(.HalfClosed)? }
 }
