@@ -1,0 +1,402 @@
+// The browser view: signed-out notice, workspace sidebar and session chat, driven by bridge snapshots.
+namespace roam.web
+
+@derive(std.Default)
+pub struct DraftRow {
+    pub session: str = "",
+    pub text: str = "",
+}
+
+@derive(std.Default)
+pub struct State {
+    handle: u64 = 0u64,
+    loaded: bool = false,
+    ui: Snapshot = Snapshot {},
+    draft: str = "",
+    drafts: Vec<DraftRow> = [],
+    new_name: str = "",
+    show_new: bool = false,
+    last_restore: u64 = 0u64,
+    shown_session: str = "",
+}
+
+pub enum Msg {
+    Bridge(str),
+    Draft(str),
+    Send,
+    Queue,
+    Stop,
+    Take(u64),
+    SignOut,
+    ToggleNew,
+    NewName(str),
+    Create,
+    OpenWorkspace(str),
+    OpenSession(str),
+    Back,
+    Dismiss,
+}
+
+priv fn saved_draft(s: State, session: str) -> str {
+    for row in s.drafts {
+        if row.session == session { return row.text.clone() }
+    }
+    ""
+}
+
+priv fn save_draft(mut s: State, session: str, text: str) {
+    if session.is_empty() { return }
+    for i in 0..s.drafts.len() {
+        if s.drafts[i].session == session {
+            s.drafts[i].text = text.clone()
+            return
+        }
+    }
+    s.drafts.push(DraftRow { session: session.clone(), text: text.clone() })
+}
+
+priv fn apply_snapshot(mut s: State, move next: Snapshot) {
+    if s.loaded && s.ui.session_id != next.session_id {
+        let old_session = s.ui.session_id.clone()
+        let old_draft = s.draft.clone()
+        save_draft(mut s, old_session, old_draft)
+        s.draft = saved_draft(s, next.session_id)
+    }
+    s.ui = move next
+    s.loaded = true
+    if s.ui.restore_seq != s.last_restore {
+        s.last_restore = s.ui.restore_seq
+        let text = s.ui.restore_text.clone()
+        if !text.is_empty() {
+            if s.draft.is_empty() {
+                s.draft = text.clone()
+            } else {
+                s.draft = "${text}\n${s.draft}"
+            }
+            let session = s.ui.session_id.clone()
+            let draft = s.draft.clone()
+            save_draft(mut s, session, draft)
+        }
+    }
+    if s.ui.session_id != s.shown_session {
+        s.shown_session = s.ui.session_id.clone()
+    }
+}
+
+priv fn refresh(mut s: State) {
+    if s.handle == 0u64 { return }
+    let snap = read_snapshot(s.handle)
+    apply_snapshot(mut s, move snap)
+}
+
+pub fn on(mut s: State, move msg: Msg, mut _c: web.Cmds<Msg>) {
+    match msg {
+        .Bridge(text) => {
+            let h = std.num.parse_u64(text.trim()) ?? 0u64
+            if h != 0u64 {
+                s.handle = h
+                refresh(mut s)
+            }
+        },
+        .Draft(text) => {
+            s.draft = text.clone()
+            let session = s.ui.session_id.clone()
+            save_draft(mut s, session, text)
+        },
+        .Send => {
+            if s.handle == 0u64 { return }
+            let text = s.draft.trim().clone()
+            if text.is_empty() { return }
+            let before = s.ui.notice_seq
+            submit(s.handle, text, "steer")
+            refresh(mut s)
+            if s.ui.notice_seq == before && s.ui.sending {
+                s.draft = ""
+                let session = s.ui.session_id.clone()
+                save_draft(mut s, session, "")
+            }
+        },
+        .Queue => {
+            if s.handle == 0u64 { return }
+            let text = s.draft.trim().clone()
+            if text.is_empty() { return }
+            let before = s.ui.notice_seq
+            submit(s.handle, text, "followUp")
+            refresh(mut s)
+            if s.ui.notice_seq == before && s.ui.sending {
+                s.draft = ""
+                let session = s.ui.session_id.clone()
+                save_draft(mut s, session, "")
+            }
+        },
+        .Stop => {
+            if s.handle == 0u64 { return }
+            stop(s.handle)
+            refresh(mut s)
+        },
+        .Take(item) => {
+            if s.handle == 0u64 { return }
+            take_back(s.handle, item)
+            refresh(mut s)
+        },
+        .SignOut => {
+            if s.handle != 0u64 { sign_out(s.handle) }
+        },
+        .ToggleNew => {
+            s.show_new = !s.show_new
+            if !s.show_new { s.new_name = "" }
+        },
+        .NewName(text) => { s.new_name = text.clone() },
+        .Create => {
+            if s.handle == 0u64 { return }
+            let before = s.ui.notice_seq
+            let name = s.new_name.clone()
+            create_session(s.handle, name)
+            refresh(mut s)
+            if s.ui.notice_seq == before {
+                s.show_new = false
+                s.new_name = ""
+            }
+        },
+        .OpenWorkspace(id) => {
+            if s.handle == 0u64 { return }
+            select_workspace(s.handle, id)
+            refresh(mut s)
+        },
+        .OpenSession(id) => {
+            if s.handle == 0u64 { return }
+            select_session(s.handle, id)
+            refresh(mut s)
+        },
+        .Back => {
+            if s.handle == 0u64 { return }
+            let parent = s.ui.workspace_parent.clone()
+            select_workspace(s.handle, parent)
+            refresh(mut s)
+        },
+        .Dismiss => {
+            if s.handle != 0u64 {
+                dismiss(s.handle)
+                refresh(mut s)
+            }
+        },
+    }
+}
+
+pub fn init() -> State { State {} }
+
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    draw_bridge(mut v, s.handle)
+    if s.ui.phase == "signed_out" {
+        draw_signed_out(mut v)
+        return
+    }
+    draw_shell(s, mut v)
+}
+
+priv fn draw_bridge(mut v: web.View<Msg>, handle: u64) {
+    v.el("input", key: "rw-bridge", class: "rw-bridge") { v =>
+        v.attr("type", "text")
+        v.attr("name", "rw-bridge")
+        v.attr("autocomplete", "off")
+        v.attr("tabindex", "-1")
+        v.attr("aria-hidden", "true")
+        v.value("${handle}")
+        v.on(web.INPUT) { ev => .Some(.Bridge(ev.value.clone())) }
+    }
+}
+
+priv fn draw_signed_out(mut v: web.View<Msg>) {
+    v.main(class: "signed-out") { v =>
+        v.div(class: "card") { v =>
+            v.h1 { v => v.text("Pi Roam") }
+            v.p(class: "lede") { v => v.text("You are signed out.") }
+            v.p { v =>
+                v.text("Open an owner link or device link from this Pi to sign in to this browser. An invite link creates your account first.")
+            }
+        }
+    }
+}
+
+priv fn draw_shell(s: State, mut v: web.View<Msg>) {
+    let phase = s.ui.phase.clone()
+    let phase_label = if phase == "online" { "Connected" } else if phase == "offline" { "Reconnecting" } else { "Connecting" }
+    let pill_class = "pill pill-${phase}".clone()
+    v.div(class: "shell") { v =>
+        v.header(class: "topbar") { v =>
+            v.span(class: "brand") { v => v.text("Pi Roam") }
+            v.span(class: pill_class) { v =>
+                v.aria(.Live(.Polite))
+                v.text(phase_label)
+            }
+            v.span(class: "spacer") { v => () }
+            if !s.ui.me.is_empty() {
+                v.span(class: "who") { v =>
+                    v.text(s.ui.me)
+                    if s.ui.owner { v.span(class: "badge") { v => v.text("owner") } }
+                }
+            }
+            v.button("sign-out", "Sign out", .SignOut, class: "ghost")
+        }
+        if !s.ui.notice.is_empty() {
+            v.div(class: "notice", role: "status") { v =>
+                v.span { v => v.text(s.ui.notice) }
+                v.button("dismiss", "Dismiss", .Dismiss, class: "link")
+            }
+        }
+        v.div(class: "body") { v =>
+            draw_sidebar(s, mut v)
+            draw_chat(s, mut v)
+        }
+    }
+}
+
+priv fn draw_sidebar(s: State, mut v: web.View<Msg>) {
+    v.aside(class: "sidebar") { v =>
+        v.div(class: "workspace-head") { v =>
+            if !s.ui.workspace_id.is_empty() {
+                v.button("back", "Back", .Back, class: "ghost small", label: "Back to the parent workspace")
+            }
+            v.h2(class: "workspace-name") { v => v.text(s.ui.workspace_name) }
+        }
+        if s.ui.workspace_loading {
+            v.p(class: "muted") { v => v.text("Loading workspace...") }
+        }
+        if s.ui.children.is_empty() && !s.ui.workspace_loading {
+            v.p(class: "muted") { v => v.text("No sessions or projects here yet.") }
+        }
+        v.ul(class: "children") { v =>
+            for i in 0..s.ui.children.len() {
+                let c = s.ui.children[i]
+                let is_session = c.kind == SESSION_KIND
+                let active = is_session && c.id == s.ui.session_id
+                let classes = if active { "child active" } else { "child" }
+                let mark = if is_session { "session" } else if c.kind == "pi.coding.project" { "project" } else { "place" }
+                let item_key = "item-${c.id}".clone()
+                let child_key = "child-${c.id}".clone()
+                v.li(key: item_key) { v =>
+                    let msg = if is_session { Msg.OpenSession(c.id.clone()) } else { Msg.OpenWorkspace(c.id.clone()) }
+                    v.button(child_key, c.name.clone(), move msg, class: classes, title: mark)
+                }
+            }
+        }
+        v.div(class: "new-session") { v =>
+            if !s.show_new {
+                v.button("new-session", "New session", .ToggleNew, class: "secondary", disabled: s.ui.creating)
+            } else {
+                v.el("input", key: "new-name", class: "new-name", label: "Session name") { v =>
+                    v.attr("type", "text")
+                    v.attr("placeholder", "Session name")
+                    v.value(s.new_name.clone())
+                    v.on(web.INPUT) { ev => if ev.composing { .None } else { .Some(.NewName(ev.value.clone())) } }
+                }
+                v.div(class: "new-actions") { v =>
+                    v.button("create", if s.ui.creating { "Creating..." } else { "Create" }, .Create, class: "primary small", disabled: s.ui.creating)
+                    v.button("cancel-new", "Cancel", .ToggleNew, class: "ghost small")
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_chat(s: State, mut v: web.View<Msg>) {
+    v.main(class: "chat") { v =>
+        if s.ui.session_id.is_empty() {
+            v.div(class: "empty") { v =>
+                v.h2 { v => v.text("Choose a session") }
+                v.p { v => v.text("Pick a session from the sidebar, or create a new one to start talking to Pi.") }
+            }
+        } else {
+            draw_session(s, mut v)
+        }
+    }
+}
+
+priv fn status_text(s: State) -> str {
+    if s.ui.status == "working" {
+        if s.ui.detail.is_empty() { "Working".clone() } else { s.ui.detail.clone() }
+    } else if s.ui.status == "failed" {
+        if s.ui.detail.is_empty() { "The last run failed".clone() } else { s.ui.detail.clone() }
+    } else if s.ui.status == "stopped" {
+        "Stopped".clone()
+    } else if s.ui.status == "idle" {
+        "Ready".clone()
+    } else {
+        "".clone()
+    }
+}
+
+priv fn draw_session(s: State, mut v: web.View<Msg>) {
+    v.div(class: "session-head") { v =>
+        v.h2 { v => v.text(s.ui.session_name) }
+        let text = status_text(s)
+        if !text.is_empty() {
+            let status_class = "status status-${s.ui.status}".clone()
+            v.span(class: status_class) { v => v.text(text.clone()) }
+        }
+    }
+    v.div(class: "transcript") { v =>
+        v.aria(.Live(.Polite))
+        if s.ui.lines.is_empty() {
+            v.p(class: "muted") { v => v.text("No messages yet. Say hello to Pi.") }
+        }
+        for i in 0..s.ui.lines.len() {
+            let l = s.ui.lines[i]
+            let line_key = "line-${l.key}".clone()
+            let line_class = "line line-${l.role}".clone()
+            v.el("article", key: line_key, class: line_class) { v =>
+                if l.role == "notice" {
+                    v.p(class: "line-notice") { v => v.text(l.text.clone()) }
+                } else {
+                    v.span(class: "line-author") { v => v.text(l.author.clone()) }
+                    v.p(class: "line-text") { v => v.text(l.text.clone()) }
+                }
+            }
+        }
+        if !s.ui.returned.is_empty() {
+            v.div(class: "returned") { v =>
+                v.p(class: "muted") { v => v.text("Queued messages returned after Stop:") }
+                for i in 0..s.ui.returned.len() {
+                    let r = s.ui.returned[i]
+                    let row_key = "returned-row-${r.item}".clone()
+                    let take_key = "take-${r.item}".clone()
+                    v.div(key: row_key, class: "returned-row") { v =>
+                        v.p(class: "line-text") { v => v.text(r.text.clone()) }
+                        v.button(take_key, "Take back", .Take(r.item), class: "secondary small")
+                    }
+                }
+            }
+        }
+    }
+    draw_composer(s, mut v)
+}
+
+priv fn draw_composer(s: State, mut v: web.View<Msg>) {
+    v.form("composer-form", "/", { move _form => .Send }) { v =>
+        v.class("composer")
+        v.el("textarea", key: "composer", class: "composer-input", label: "Message") { v =>
+            v.attr("name", "message")
+            v.attr("placeholder", "Message Pi...")
+            v.attr("rows", "3")
+            v.value(s.draft.clone())
+            v.on(web.INPUT) { ev => if ev.composing { .None } else { .Some(.Draft(ev.value.clone())) } }
+        }
+        v.div(class: "composer-actions") { v =>
+            if s.ui.can_stop {
+                v.button("stop", "Stop", .Stop, class: "danger small")
+            }
+            v.button("queue", "Queue", .Queue, class: "secondary small", disabled: !s.ui.can_send || s.ui.sending || s.draft.trim().is_empty())
+            v.el("button", key: "send", class: "primary", label: "Send message") { v =>
+                v.attr("type", "submit")
+                if !s.ui.can_send || s.ui.sending || s.draft.trim().is_empty() {
+                    v.attr("disabled", "")
+                }
+                v.text(if s.ui.sending { "Sending..." } else { "Send" })
+            }
+        }
+    }
+}
+
+pub fn app() -> web.App<State, Msg, ()> {
+    web.App.new<State, Msg>("roam", draw, on)
+}

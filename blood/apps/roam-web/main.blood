@@ -1,0 +1,44 @@
+// The browser module's wasm exports: Blood Web host dispatch plus the JS transport bridge.
+namespace roam.web
+
+@export("bw_call")
+pub fn bw_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
+    web.host.dispatch_bare(app(), op, h, arg, input, mut out)
+}
+
+@export("rw_init")
+pub fn rw_init(input: [u8]) -> u64 {
+    let text = std.text.from_utf8_lossy(input)
+    let lines = text.split("\n")
+    let incarnation = if lines.len() > 0u64 { lines[0].trim().clone() } else { "" }
+    let has_token = lines.len() > 1u64 && lines[1].trim() == "1"
+    let b = create(incarnation, has_token)
+    std.hot.box_new<Bridge>(b)
+}
+
+@export("rw_push")
+pub fn rw_push(h: u64, kind: u32, now: u64, input: [u8]) -> u64 {
+    push(h, kind, now, input)
+}
+
+@export("rw_take")
+pub fn rw_take(h: u64, mut out: [u8]) -> u64 {
+    let .Some(b) = std.hot.try_box_take<Bridge>(h) else { return 0u64 }
+    let view = b.outbox.view_of()
+    let n = if view.len < out.len { view.len } else { out.len }
+    for i in 0..n { out[i] = view[i] }
+    if n > 0u64 {
+        b.outbox = std.slice.to_vec<u8>(view[n..view.len])
+    }
+    let _ = std.hot.try_box_put<Bridge>(h, move b)
+    n
+}
+
+@export("rw_view")
+pub fn rw_view(h: u64, mut out: [u8]) -> u64 {
+    let bytes = std.bytes.of_str(snapshot_json(h))
+    let view = bytes.view_of()
+    let n = if view.len < out.len { view.len } else { out.len }
+    for i in 0..n { out[i] = view[i] }
+    view.len
+}

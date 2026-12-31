@@ -1,0 +1,216 @@
+// Pure browser-app data: workspace rows, transcript rows and the snapshot handed to the view.
+namespace roam.web
+
+pub const ROOT_NAME: str = "Pi Roam"
+pub const SESSION_KIND: str = "pi.sessions.session"
+pub const CONVERSATION: str = "1"
+
+/// One row in a workspace's child list: a project, a session or another workspace.
+@derive(std.Default)
+pub struct Child {
+    pub id: str,
+    pub name: str,
+    pub kind: str,
+    pub attention: str,
+    pub present: bool,
+}
+
+/// One rendered transcript row.
+@derive(std.Default)
+pub struct Line {
+    pub key: str,
+    pub role: str,
+    pub author: str,
+    pub text: str,
+}
+
+/// One queued message returned after Stop, waiting to be taken back into its draft.
+@derive(std.Default)
+pub struct Returned {
+    pub item: u64,
+    pub text: str,
+}
+
+/// Everything the view needs, read from the bridge without touching the network.
+@derive(std.Default)
+pub struct Snapshot {
+    pub phase: str = "connecting",
+    pub notice: str = "",
+    pub notice_seq: u64 = 0u64,
+    pub me: str = "",
+    pub owner: bool = false,
+    pub workspace_id: str = "",
+    pub workspace_name: str = ROOT_NAME,
+    pub workspace_parent: str = "",
+    pub workspace_loading: bool = false,
+    pub children: Vec<Child> = [],
+    pub session_id: str = "",
+    pub session_name: str = "",
+    pub lines: Vec<Line> = [],
+    pub status: str = "",
+    pub detail: str = "",
+    pub can_send: bool = false,
+    pub can_stop: bool = false,
+    pub returned: Vec<Returned> = [],
+    pub creating: bool = false,
+    pub sending: bool = false,
+    pub stopping: bool = false,
+    pub restore_text: str = "",
+    pub restore_seq: u64 = 0u64,
+}
+
+pub fn Snapshot.blank() -> Snapshot { Snapshot {} }
+
+/// Parses a `pi.things.workspace` state document into the sidebar's rows.
+pub fn parse_children(state: std.json.Value) -> Vec<Child> {
+    let rows = Vec.new<Child>()
+    for row in pi.items(pi.field(pi.field(state, "children"), "rows")) {
+        let presence = pi.field(row, "presence")
+        let present = pi.text(presence, "kind") == "present"
+        rows.push(Child {
+            id: pi.text(row, "workspace"),
+            name: pi.text(row, "name", "Untitled"),
+            kind: pi.text(row, "kind"),
+            attention: if present { pi.text(presence, "attention", "none") } else { "" },
+            present,
+        })
+    }
+    move rows
+}
+
+/// The workspace's display name and parent id from its `info` state.
+pub fn parse_workspace_info(state: std.json.Value) -> (str, str) {
+    let info = pi.field(state, "info")
+    let name = pi.text(info, "name", "Untitled")
+    let parent = match pi.field(info, "parent").as_str() {
+        .Some(text) => text.clone(),
+        .None => "",
+    }
+    (name, parent)
+}
+
+priv fn part_text(content: std.json.Value) -> str {
+    if content.as_str() is .Some(s) { return s.clone() }
+    let out = Vec.new<str>()
+    for part in pi.items(content) {
+        if pi.text(part, "type") == "text" {
+            let text = pi.text(part, "text")
+            if !text.is_empty() { out.push(text.clone()) }
+        }
+    }
+    std.text.join(out, "\n\n")
+}
+
+priv fn mention_blocks(entry: std.json.Value) -> u64 {
+    let n = 0u64
+    for m in pi.items(pi.field(pi.field(entry, "data"), "mentions")) { n += pi.count(m, "blocks") }
+    n
+}
+
+priv fn input_said(content: std.json.Value, entry: std.json.Value) -> str {
+    if content.as_str() is .Some(s) { return s.clone() }
+    let parts = pi.items(content)
+    let from = if pi.has(pi.field(entry, "data"), "chat") { 2u64 } else { 1u64 }
+    let to = parts.len - pi.min(parts.len, mention_blocks(entry))
+    let out = Vec.new<str>()
+    if to > from {
+        for i in from..to {
+            if pi.text(parts[i], "type") == "text" { out.push(pi.text(parts[i], "text")) }
+        }
+    }
+    std.text.join(out, "\n\n")
+}
+
+priv fn assistant_said(content: std.json.Value) -> str {
+    if content.as_str() is .Some(s) { return s.clone() }
+    let out = Vec.new<str>()
+    for part in pi.items(content) {
+        match pi.text(part, "type") {
+            "text" => {
+                let text = pi.text(part, "text")
+                if !text.trim().is_empty() { out.push(text.clone()) }
+            }
+            "toolCall" => { out.push("[tool] ${pi.text(part, "name")}") }
+            _ => {}
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+/// Turns a `pi.sessions.agent-conversation` `view` document into ordered transcript rows.
+pub fn lines_from_view(view: std.json.Value) -> Vec<Line> {
+    let out = Vec.new<Line>()
+    for entry in pi.items(pi.field(view, "entries")) {
+        let key = "e${pi.count(entry, "id")}"
+        let kind = pi.text(entry, "kind")
+        let data = pi.field(entry, "data")
+        let messages = pi.items(pi.field(entry, "model"))
+        if kind == "pi.sessions.chat" {
+            out.push(Line {
+                key, role: "chat", author: pi.text(pi.field(data, "author"), "name", "Someone"),
+                text: pi.text(data, "said"),
+            })
+            continue
+        }
+        if kind == "pi.harness.input" {
+            let who = pi.field(data, "author")
+            let who_kind = pi.text(who, "kind")
+            let local = who_kind == "person" && pi.text(who, "person") == "local"
+            let author = pi.text(who, "name", if local { "You" } else { "Pi" })
+            let text = if messages.len > 0u64 { input_said(pi.field(messages[0], "content"), entry) } else { "" }
+            if text.is_empty() { text = pi.text(data, "said") }
+            if text.is_empty() { continue }
+            out.push(Line { key, role: if local { "you" } else { "input" }, author, text })
+            continue
+        }
+        if kind == "pi.compaction" {
+            out.push(Line { key, role: "notice", author: "", text: "Context compacted" })
+            continue
+        }
+        if kind == "pi.reset" {
+            out.push(Line { key, role: "notice", author: "", text: "New context" })
+            continue
+        }
+        if messages.len > 0u64 && pi.text(messages[0], "role") == "assistant" {
+            let text = assistant_said(pi.field(messages[0], "content"))
+            if !text.is_empty() { out.push(Line { key, role: "assistant", author: "Pi", text }) }
+        }
+    }
+    move out
+}
+
+/// The session's live activity from the conversation `docs`: `(status, detail)`.
+pub fn live_status(view: std.json.Value) -> (str, str) {
+    let live = pi.field(pi.field(view, "docs"), "pi.live")
+    if pi.has(live, "run") {
+        for item in pi.items(pi.field(live, "compactions")) {
+            if pi.flag(item, "blocking") { return ("working", "Compacting the context") }
+        }
+        let tools = Vec.new<str>()
+        for item in pi.items(pi.field(live, "tools")) {
+            if pi.text(item, "status") == "running" { tools.push(pi.text(item, "name")) }
+        }
+        if !tools.is_empty() { return ("working", "Running ${std.text.join(tools, ", ")}") }
+        if pi.has(live, "generation") { return ("working", "Thinking") }
+        return ("working", "Working")
+    }
+    let failure = pi.field(live, "runFailure")
+    if !failure.is_null() {
+        let reason = pi.text(failure, "reason")
+        let detail = pi.text(failure, "detail")
+        if reason == "aborted" { return ("stopped", "Stopped") }
+        if reason == "no_model" { return ("failed", if detail.is_empty() { "No model is configured for this session" } else { detail }) }
+        return ("failed", if detail.is_empty() { reason.clone() } else { "$reason: $detail" })
+    }
+    ("idle", "")
+}
+
+/// Builds the returned-message rows from the followed `returned` state.
+pub fn returned_from(returned: std.json.Value) -> Vec<Returned> {
+    let rows = Vec.new<Returned>()
+    for row in pi.items(returned) {
+        let item = pi.count(row, "item")
+        if item > 0u64 { rows.push(Returned { item, text: pi.text(row, "said") }) }
+    }
+    move rows
+}

@@ -1,0 +1,95 @@
+// Native unit tests for the browser app's pure model and embedded contract declarations.
+namespace roam.web
+
+test "workspace children parse session and project rows with presence" {
+    let state = std.json.Value.parse(r#"{
+        "info": {"workspace": "root", "name": "Root", "kind": "pi.things.pi", "parent": null},
+        "children": {"rows": [
+            {"workspace": "s1", "name": "Chat", "kind": "pi.sessions.session", "leaf": true,
+             "presence": {"kind": "present", "attention": "working", "summary": null}},
+            {"workspace": "p1", "name": "Code", "kind": "pi.coding.project", "leaf": false,
+             "presence": {"kind": "inert"}}
+        ], "moreAfter": false}
+    }"#)?
+    let rows = parse_children(state)
+    assert rows.len() == 2u64
+    assert rows[0].id == "s1" && rows[0].name == "Chat" && rows[0].attention == "working" && rows[0].present
+    assert rows[1].id == "p1" && rows[1].kind == "pi.coding.project" && !rows[1].present
+    let (name, parent) = parse_workspace_info(state)
+    assert name == "Root" && parent.is_empty()
+}
+
+test "transcript rows project user, assistant, chat, notices and live status" {
+    let view = std.json.Value.parse(r#"{
+        "entries": [
+            {"id": 1, "kind": "pi.harness.input", "data": {"author": {"kind": "person", "person": "local", "name": "Owner"}, "mentions": []},
+             "model": [{"role": "user", "content": [{"type": "text", "text": ""}, {"type": "text", "text": "hello"}, {"type": "text", "text": "there"}]}]},
+            {"id": 2, "kind": "pi.harness.turn", "data": {},
+             "model": [{"role": "assistant", "content": [{"type": "text", "text": "The answer is 42."}]}]},
+            {"id": 3, "kind": "pi.sessions.chat", "data": {"author": {"name": "Ada"}, "said": "hi all"}, "model": []},
+            {"id": 4, "kind": "pi.compaction", "data": {}, "model": []}
+        ],
+        "docs": {"pi.live": {"run": {"id": 1}, "tools": [{"name": "read", "status": "running"}], "compactions": []}}
+    }"#)?
+    let lines = lines_from_view(view)
+    assert lines.len() == 4u64
+    assert lines[0].role == "you" && lines[0].author == "Owner" && lines[0].text == "hello\n\nthere"
+    assert lines[1].role == "assistant" && lines[1].text == "The answer is 42."
+    assert lines[2].role == "chat" && lines[2].author == "Ada" && lines[2].text == "hi all"
+    assert lines[3].role == "notice" && lines[3].text == "Context compacted"
+    let (status, detail) = live_status(view)
+    assert status == "working" && detail == "Running read"
+}
+
+test "idle, stopped and failed sessions report their status" {
+    let idle = std.json.Value.parse(r#"{"entries": [], "docs": {"pi.live": {}}}"#)?
+    let (status, detail) = live_status(idle)
+    assert status == "idle" && detail.is_empty()
+    let stopped = std.json.Value.parse(r#"{"entries": [], "docs": {"pi.live": {"runFailure": {"reason": "aborted", "detail": ""}}}}"#)?
+    let (status, detail) = live_status(stopped)
+    assert status == "stopped" && detail == "Stopped"
+    let failed = std.json.Value.parse(r#"{"entries": [], "docs": {"pi.live": {"runFailure": {"reason": "no_model", "detail": ""}}}}"#)?
+    let (status, detail) = live_status(failed)
+    assert status == "failed" && detail.contains("No model")
+}
+
+test "returned rows keep every queued item" {
+    let returned = std.json.Value.parse(r#"[{"item": 3, "said": "first", "mentions": []}, {"item": 4, "said": "second", "mentions": []}]"#)?
+    let rows = returned_from(returned)
+    assert rows.len() == 2u64
+    assert rows[0].item == 3u64 && rows[0].text == "first"
+    assert rows[1].item == 4u64 && rows[1].text == "second"
+}
+
+priv fn member_followed(c: pi.contract.Contract, name: str) -> bool {
+    for m in c.members { if m.name == name { return m.followed } }
+    false
+}
+
+priv fn member_kind(c: pi.contract.Contract, name: str) -> pi.contract.Kind {
+    for m in c.members { if m.name == name { return m.kind } }
+    .State
+}
+
+test "embedded contracts declare the server members and follow flags" {
+    let me = contract("pi.things.me")?
+    assert me.name == "pi.things.me" && me.version == 1u64
+    let workspace = contract("pi.things.workspace")?
+    assert workspace.name == "pi.things.workspace" && workspace.version == 1u64
+    assert member_followed(workspace, "children")
+    assert member_kind(workspace, "makeWorkspace") == .Method
+    let conversation = contract("pi.sessions.agent-conversation")?
+    assert conversation.name == "pi.sessions.agent-conversation" && conversation.version == 1u64
+    assert member_followed(conversation, "returned")
+    assert member_kind(conversation, "submit") == .Method
+    assert member_kind(conversation, "abort") == .Method
+    assert member_kind(conversation, "take") == .Method
+}
+
+test "follow sets index state members and default to none" {
+    let workspace = contract("pi.things.workspace")?
+    let set = follow_set(workspace, ["children"])
+    assert set.n == 1u64 && set.members.len() == 1u64
+    let empty = follow_set(workspace, [])
+    assert empty.n == 0u64 && empty.members.is_empty()
+}

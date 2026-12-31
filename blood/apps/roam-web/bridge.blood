@@ -1,0 +1,1034 @@
+// The browser app's Chord client and Pi calls. The JS transport bridge feeds socket events in
+// and drains outbound frames and commands; all protocol state stays here in Blood.
+namespace roam.web
+
+pub const KIND_WS_OPEN: u32 = 1u32
+pub const KIND_WS_MESSAGE: u32 = 2u32
+pub const KIND_WS_CLOSE: u32 = 3u32
+pub const KIND_TICK: u32 = 4u32
+
+pub const CMD_WS_SEND: u8 = 1u8
+pub const CMD_SIGN_OUT: u8 = 2u8
+
+/// One replicated state member of a held object.
+struct Replica {
+    value: Option<std.json.Value> = .None,
+    failure: str = "",
+    decoder: pi.delta.Decoder = pi.delta.Decoder.new(),
+    fresh: bool = true,
+}
+
+/// One remote object reference held over the link.
+struct Holder {
+    wire: u64 = 0u64,
+    name: str = "",
+    version: u64 = 0u64,
+    fingerprint: str = "",
+    params: std.json.Value = .Null,
+    follow_names: Vec<str> = [],
+    follows: pi.link.FollowSet = pi.link.FollowSet {},
+    binding: pi.contract.Binding = pi.contract.Binding {},
+    replicas: Map<str, Replica> = Map.new<str, Replica>(),
+    status: str = "loading",
+    failure: str = "",
+}
+
+/// One outstanding remote method call.
+struct PendingCall {
+    id: u64 = 0u64,
+    wire: u64 = 0u64,
+    done: bool = false,
+    ok: bool = false,
+    json: std.json.Value = .Null,
+    error: str = "",
+}
+
+/// The Chord link: one channel, the held objects and the calls waiting for answers.
+struct Link {
+    channel: Option<pi.link.Channel> = .None,
+    online: bool = false,
+    ever_online: bool = false,
+    next_id: u64 = 1u64,
+    holders: Vec<Holder> = [],
+    calls: Vec<PendingCall> = [],
+}
+
+pub struct Bridge {
+    link: Link = Link {},
+    incarnation: str = "",
+    has_token: bool = false,
+    now: u64 = 0u64,
+    requests: u64 = 0u64,
+    me_ref: u64 = 0u64,
+    workspace_ref: u64 = 0u64,
+    conversation_ref: u64 = 0u64,
+    workspace_id: str = "",
+    session_id: str = "",
+    making: u64 = 0u64,
+    submitting: u64 = 0u64,
+    aborting: u64 = 0u64,
+    taking: u64 = 0u64,
+    pending_text: str = "",
+    taking_text: str = "",
+    creating_name: str = "",
+    me: str = "",
+    owner: bool = false,
+    workspace_name: str = ROOT_NAME,
+    workspace_parent: str = "",
+    workspace_loading: bool = true,
+    children: Vec<Child> = [],
+    session_name: str = "",
+    lines: Vec<Line> = [],
+    status: str = "",
+    detail: str = "",
+    can_send: bool = false,
+    can_stop: bool = false,
+    returned: Vec<Returned> = [],
+    notice: str = "",
+    notice_seq: u64 = 0u64,
+    restore_text: str = "",
+    restore_seq: u64 = 0u64,
+    outbox: Vec<u8> = [],
+}
+
+priv fn describe(e: pi.core.Error) -> str {
+    if e.message.is_empty() { e.code.clone() } else { e.message.clone() }
+}
+
+priv fn server_address() -> pi.contract.Address {
+    pi.contract.Address { kind: "server", params: pi.obj([]), key: "" }
+}
+
+priv fn say(mut b: Bridge, text: str) {
+    if text.is_empty() { return }
+    b.notice = text.clone()
+    b.notice_seq += 1u64
+}
+
+priv fn restore(mut b: Bridge, text: str) {
+    if text.is_empty() { return }
+    b.restore_text = text.clone()
+    b.restore_seq += 1u64
+}
+
+priv fn queue_command(mut b: Bridge, kind: u8, payload: [u8]) {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(kind)
+    buf.push_u32_be(payload.len.to_u32())
+    buf.push_bytes(payload)
+    for byte in buf.view_of() { b.outbox.push(byte) }
+}
+
+priv fn queue_send(mut b: Bridge, frame: [u8]) {
+    queue_command(mut b, CMD_WS_SEND, frame)
+}
+
+priv fn state_names(c: pi.contract.Contract) -> Vec<str> {
+    let names = Vec.new<str>()
+    for field in c.members {
+        if field.kind == .State { names.push(field.name.clone()) }
+    }
+    move names
+}
+
+priv fn follow_set(c: pi.contract.Contract, names: Vec<str>) -> pi.link.FollowSet {
+    let states = state_names(c)
+    let members = Vec.new<u64>()
+    for i in 0..states.len() {
+        if names.contains(states[i]) { members.push(i) }
+    }
+    pi.link.FollowSet { members, n: if members.is_empty() { 0u64 } else { 1u64 } }
+}
+
+priv fn send_body(mut b: Bridge, move body: pi.link.Body) -> bool {
+    let taken = std.mem.replace(mut b.link.channel, .None)
+    let .Some(ch) = taken else { return false }
+    let sent = match try { ch.send(pi.link.message(move body))? } {
+        .Ok(_) => true,
+        .Err(e) => { say(mut b, describe(e)); false },
+    }
+    if sent { b.link.channel = .Some(move ch) }
+    sent
+}
+
+priv fn holder_index(b: Bridge, wire: u64) -> Option<u64> {
+    for i in 0..b.link.holders.len() {
+        if b.link.holders[i].wire == wire { return .Some(i) }
+    }
+    .None
+}
+
+priv fn call_index(b: Bridge, id: u64) -> Option<u64> {
+    for i in 0..b.link.calls.len() {
+        if b.link.calls[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn fail_calls_for(mut b: Bridge, wire: u64, text: str) {
+    for i in 0..b.link.calls.len() {
+        if b.link.calls[i].wire == wire && !b.link.calls[i].done {
+            b.link.calls[i].done = true
+            b.link.calls[i].ok = false
+            b.link.calls[i].error = text.clone()
+        }
+    }
+}
+
+priv fn fail_all_calls(mut b: Bridge, text: str) {
+    for i in 0..b.link.calls.len() {
+        if !b.link.calls[i].done {
+            b.link.calls[i].done = true
+            b.link.calls[i].ok = false
+            b.link.calls[i].error = text.clone()
+        }
+    }
+}
+
+priv fn send_hold(mut b: Bridge, h: Holder) -> bool {
+    let follows: Option<pi.link.FollowSet> = if h.follow_names.is_empty() { .None } else { .Some(h.follows.clone()) }
+    let request = pi.link.Hold {
+        hold: h.wire,
+        name: h.name.clone(),
+        version: h.version,
+        fingerprint: h.fingerprint.clone(),
+        params: pi.link.part(h.params.clone(), false),
+        address: pi.link.Address { kind: "server", params: pi.obj([]) },
+        follows,
+    }
+    send_body(mut b, .Hold(request))
+}
+
+priv fn flush(mut b: Bridge) {
+    let taken = std.mem.replace(mut b.link.channel, .None)
+    let .Some(ch) = taken else { return }
+    let healthy = true
+    if (try { ch.tick(b.now)? }) is .Err(e) {
+        say(mut b, describe(e))
+        healthy = false
+    }
+    if healthy {
+        for frame in ch.take() { queue_send(mut b, frame.view_of()) }
+    }
+    let closed = ch.status is .Closed(_)
+    if !healthy || closed {
+        b.link.online = false
+        fail_all_calls(mut b, "Connection lost")
+        return
+    }
+    b.link.channel = .Some(move ch)
+}
+
+priv fn disconnect(mut b: Bridge) {
+    b.link.channel = .None
+    b.link.online = false
+    fail_all_calls(mut b, "Connection lost")
+}
+
+/// Creates the bridge state and queues the root holds; the socket opens later.
+pub fn create(incarnation: str, has_token: bool) -> Bridge {
+    let b = Bridge { incarnation: incarnation.clone(), has_token }
+    if has_token { open_root(mut b) }
+    b
+}
+
+priv fn open_root(mut b: Bridge) {
+    match hold_contract(mut b, "pi.things.me", pi.obj([]), []) {
+        .Ok(wire) => b.me_ref = wire,
+        .Err(e) => say(mut b, e),
+    }
+    open_workspace(mut b, "")
+}
+
+priv fn clear_conversation(mut b: Bridge) {
+    if b.conversation_ref != 0u64 {
+        release_holder(mut b, b.conversation_ref)
+        b.conversation_ref = 0u64
+    }
+    b.session_id = ""
+    b.session_name = ""
+    b.lines = []
+    b.returned = []
+    b.status = ""
+    b.detail = ""
+    b.can_send = false
+    b.can_stop = false
+}
+
+priv fn open_workspace(mut b: Bridge, id: str) {
+    clear_conversation(mut b)
+    if b.workspace_ref != 0u64 {
+        release_holder(mut b, b.workspace_ref)
+        b.workspace_ref = 0u64
+    }
+    b.workspace_id = id.clone()
+    b.workspace_name = if id.is_empty() { ROOT_NAME.clone() } else { "Workspace".clone() }
+    b.workspace_parent = ""
+    b.workspace_loading = true
+    b.children = []
+    let params = pi.obj([("workspace", .Str(id.clone()))])
+    match hold_contract(mut b, "pi.things.workspace", move params, ["children"]) {
+        .Ok(wire) => b.workspace_ref = wire,
+        .Err(e) => say(mut b, e),
+    }
+}
+
+priv fn open_conversation(mut b: Bridge, session: str, fallback_name: str) {
+    clear_conversation(mut b)
+    b.session_id = session.clone()
+    let name = fallback_name.clone()
+    if name.is_empty() {
+        for row in b.children {
+            if row.id == session { name = row.name.clone(); break }
+        }
+    }
+    b.session_name = if name.is_empty() { "Session".clone() } else { name }
+    let params = pi.obj([("session", .Str(session.clone())), ("conversation", .Str(CONVERSATION.clone()))])
+    match hold_contract(mut b, "pi.sessions.agent-conversation", move params, ["returned"]) {
+        .Ok(wire) => b.conversation_ref = wire,
+        .Err(e) => say(mut b, e),
+    }
+}
+
+priv fn hold_contract(mut b: Bridge, name: str, move params: std.json.Value, follow_names: Vec<str>) -> Result<u64, str> {
+    let c = match try { contract(name)? } {
+        .Ok(c) => c,
+        .Err(e) => return .Err(describe(e)),
+    }
+    let wire = b.link.next_id
+    b.link.next_id += 1u64
+    let holder = Holder {
+        wire,
+        name: name.clone(),
+        version: c.version,
+        fingerprint: c.fingerprint.clone(),
+        params,
+        follow_names: follow_names.clone(),
+        follows: follow_set(c, follow_names),
+    }
+    b.link.holders.push(move holder)
+    if b.link.channel.is_some() {
+        let idx = b.link.holders.len() - 1u64
+        let copy = b.link.holders[idx].clone()
+        let _ = send_hold(mut b, copy)
+        flush(mut b)
+    }
+    .Ok(wire)
+}
+
+priv fn release_holder(mut b: Bridge, wire: u64) {
+    let .Some(idx) = holder_index(b, wire) else { return }
+    let removed = b.link.holders.try_remove(idx)
+    if removed is .Some(_) {
+        fail_calls_for(mut b, wire, "Reference released")
+        if b.link.online {
+            let _ = send_body(mut b, .Release(wire))
+            flush(mut b)
+        }
+    }
+}
+
+pub fn on_open(mut b: Bridge) {
+    disconnect(mut b)
+    match try { pi.link.start(b.incarnation.clone(), b.now, pi.link.Options {})? } {
+        .Ok(ch) => {
+            b.link.channel = .Some(move ch)
+            for i in 0..b.link.holders.len() {
+                b.link.holders[i].status = "loading"
+                b.link.holders[i].failure = ""
+                let copy = b.link.holders[i].clone()
+                let _ = send_hold(mut b, copy)
+            }
+            flush(mut b)
+        },
+        .Err(e) => say(mut b, describe(e)),
+    }
+}
+
+pub fn on_message(mut b: Bridge, frame: [u8]) {
+    let taken = std.mem.replace(mut b.link.channel, .None)
+    let .Some(ch) = taken else { return }
+    let failed = false
+    let incoming: Option<pi.link.Message> = .None
+    match try { ch.receive(std.slice.to_vec<u8>(frame), b.now)? } {
+        .Ok(value) => { incoming = move value },
+        .Err(e) => { say(mut b, describe(e)); failed = true },
+    }
+    let closed = ch.status is .Closed(_)
+    if !failed && !closed {
+        if ch.status is .Open(_) {
+            b.link.online = true
+            b.link.ever_online = true
+        }
+        b.link.channel = .Some(move ch)
+        if incoming is .Some(message) {
+            if (try { handle_message(mut b, message)? }) is .Err(e) {
+                say(mut b, describe(e))
+            }
+        }
+        flush(mut b)
+        reconcile(mut b)
+    } else {
+        b.link.online = false
+        fail_all_calls(mut b, "Connection lost")
+    }
+}
+
+pub fn on_close(mut b: Bridge) {
+    disconnect(mut b)
+}
+
+pub fn on_tick(mut b: Bridge) {
+    flush(mut b)
+    reconcile(mut b)
+}
+
+priv fn handle_message(mut b: Bridge, message: pi.link.Message) -> Result<(), pi.core.Error> {
+    match message.body {
+        .Bound(rows) => {
+            for row in rows { adopt_bound(mut b, row) }
+        },
+        .State(rows) => {
+            for row in rows { adopt_state(mut b, row) }
+        },
+        .Result { call, value } => {
+            if call_index(b, call) is .Some(idx) {
+                match try { value.open(pi.link.Limits {})? } {
+                    .Ok(json) => {
+                        b.link.calls[idx].done = true
+                        b.link.calls[idx].ok = true
+                        b.link.calls[idx].json = move json
+                    },
+                    .Err(e) => {
+                        b.link.calls[idx].done = true
+                        b.link.calls[idx].ok = false
+                        b.link.calls[idx].error = describe(e)
+                    },
+                }
+            }
+        },
+        .Error { call, error } => {
+            if call_index(b, call) is .Some(idx) {
+                let text = match try { pi.remote.read_error(error)? } {
+                    .Ok(e) => describe(e),
+                    .Err(_) => "Remote error".clone(),
+                }
+                b.link.calls[idx].done = true
+                b.link.calls[idx].ok = false
+                b.link.calls[idx].error = text
+            }
+        },
+        .Gone { hold, error } => {
+            let text = match try { pi.remote.read_error(error)? } {
+                .Ok(e) => describe(e),
+                .Err(_) => "Object ended".clone(),
+            }
+            mark_holder(mut b, hold, "ended", text)
+        },
+        .Loading(id) => mark_holder(mut b, id, "loading", ""),
+        .Failed(f) => {
+            let text = match try { pi.remote.read_error(f.error)? } {
+                .Ok(e) => describe(e),
+                .Err(_) => "Object failed".clone(),
+            }
+            let cause = match f.cause {
+                .Broken => "failed",
+                .Denied => "failed",
+                .Waiting => "loading",
+                .Transient => "loading",
+            }
+            mark_holder(mut b, f.hold, cause, text)
+        },
+        .Event(_) => { let _ = send_body(mut b, .Ack(1)); },
+        .Ack(_) | .Pong | .Ping | .Revoke { .. } | .Principal { .. } => {},
+        .Closed => { disconnect(mut b) },
+        _ => {},
+    }
+    .Ok(())
+}
+
+priv fn mark_holder(mut b: Bridge, wire: u64, status: str, text: str) {
+    let .Some(idx) = holder_index(b, wire) else { return }
+    b.link.holders[idx].status = status.clone()
+    b.link.holders[idx].failure = text.clone()
+    if status != "loading" && !text.is_empty() {
+        fail_calls_for(mut b, wire, text)
+    }
+}
+
+priv fn followed(h: Holder, name: str) -> bool {
+    h.follow_names.contains(name)
+}
+
+priv fn adopt_bound(mut b: Bridge, row: pi.link.Bound) {
+    let .Some(idx) = holder_index(b, row.hold) else { return }
+    let h = std.mem.replace(mut b.link.holders[idx], Holder {})
+    if h.status == "ended" {
+        b.link.holders[idx] = move h
+        return
+    }
+    let c = match try { contract(h.name.clone())? } {
+        .Ok(c) => c,
+        .Err(e) => {
+            let text = describe(e)
+            h.status = "failed"
+            h.failure = text.clone()
+            b.link.holders[idx] = move h
+            fail_calls_for(mut b, row.hold, text)
+            return
+        },
+    }
+    let binding = match try { c.binding(row.granted.clone())? } {
+        .Ok(binding) => binding,
+        .Err(e) => {
+            let text = describe(e)
+            h.status = "failed"
+            h.failure = text.clone()
+            b.link.holders[idx] = move h
+            fail_calls_for(mut b, row.hold, text)
+            return
+        },
+    }
+    let replicas = Map.new<str, Replica>()
+    let limits = pi.link.Limits {}
+    for entry in row.members {
+        if entry.member >= binding.state.len() {
+            h.status = "failed"
+            h.failure = "Invalid binding member".clone()
+            b.link.holders[idx] = move h
+            return
+        }
+        let name = binding.state[entry.member].clone()
+        match try { entry.value.open(limits)? } {
+            .Ok(value) => { replicas.insert(name, Replica { value: .Some(value), fresh: false }) },
+            .Err(e) => { replicas.insert(name, Replica { failure: describe(e), fresh: false }) },
+        }
+    }
+    for entry in row.failed {
+        if entry.member < binding.state.len() {
+            let name = binding.state[entry.member].clone()
+            let text = match try { pi.remote.read_error(entry.error)? } {
+                .Ok(e) => describe(e),
+                .Err(_) => "State unavailable".clone(),
+            }
+            replicas.insert(name, Replica { failure: text, fresh: false })
+        }
+    }
+    for name in binding.state {
+        if replicas.get_view(name) is .Some(_) { continue }
+        if followed(h, name) {
+            replicas.insert(name.clone(), Replica {})
+        } else {
+            h.status = "failed"
+            h.failure = "Missing state $name".clone()
+            let why = h.failure.clone()
+            b.link.holders[idx] = move h
+            fail_calls_for(mut b, row.hold, why)
+            return
+        }
+    }
+    h.binding = move binding
+    h.replicas = move replicas
+    h.status = "live"
+    h.failure = ""
+    b.link.holders[idx] = move h
+}
+
+priv fn adopt_state(mut b: Bridge, row: pi.link.State) {
+    let .Some(idx) = holder_index(b, row.hold) else { return }
+    let h = std.mem.replace(mut b.link.holders[idx], Holder {})
+    if h.status != "live" {
+        b.link.holders[idx] = move h
+        return
+    }
+    let fresh = Map.new<u64, u64>()
+    for mark in row.fresh { fresh.insert(mark.member, mark.n) }
+    let limits = pi.link.Limits {}
+    let bad = ""
+    for entry in row.members {
+        if entry.member >= h.binding.state.len() { bad = "Invalid state member"; break }
+        let name = h.binding.state[entry.member].clone()
+        let is_fresh = fresh.contains(entry.member)
+        let exists = h.replicas.contains(name)
+        if followed(h, name) && !is_fresh {
+            if !exists { continue }
+            let current = h.replicas.remove(name) ?? Replica {}
+            if current.fresh {
+                h.replicas.insert(name.clone(), current)
+                continue
+            }
+            h.replicas.insert(name.clone(), current)
+        }
+        let rep = h.replicas.remove(name.clone()) ?? Replica {}
+        match try { entry.value.open(limits)? } {
+            .Ok(encoded) => {
+                match try { rep.decoder.decode(encoded)? } {
+                    .Ok(ops) => {
+                        let needs_base = is_fresh || !rep.failure.is_empty() || rep.value.is_none()
+                        let starts_replace = !ops.is_empty() && ops[0].edit is .Replace(_)
+                        if needs_base && !starts_replace {
+                            bad = "New or recovered replica needs a base"
+                            h.replicas.insert(name.clone(), rep)
+                            break
+                        }
+                        let base = std.mem.replace(mut rep.value, Option.None) ?? std.json.Value.Null
+                        match try { pi.delta.apply_owned(move base, ops)? } {
+                            .Ok(next) => {
+                                rep.value = .Some(next)
+                                rep.failure = ""
+                                rep.fresh = false
+                            },
+                            .Err(e) => { bad = describe(e); h.replicas.insert(name.clone(), rep); break },
+                        }
+                    },
+                    .Err(e) => { bad = describe(e); h.replicas.insert(name.clone(), rep); break },
+                }
+            },
+            .Err(e) => {
+                rep.failure = describe(e)
+                rep.fresh = false
+            },
+        }
+        h.replicas.insert(name.clone(), rep)
+    }
+    if bad.is_empty() {
+        for entry in row.failed {
+            if entry.member >= h.binding.state.len() { bad = "Invalid state member"; break }
+            let name = h.binding.state[entry.member].clone()
+            let is_fresh = fresh.contains(entry.member)
+            if followed(h, name) && !is_fresh && !h.replicas.contains(name) { continue }
+            let rep = h.replicas.remove(name.clone()) ?? Replica {}
+            rep.failure = match try { pi.remote.read_error(entry.error)? } {
+                .Ok(e) => describe(e),
+                .Err(_) => "State unavailable".clone(),
+            }
+            rep.fresh = false
+            h.replicas.insert(name.clone(), rep)
+        }
+    }
+    if !bad.is_empty() {
+        h.status = "failed"
+        h.failure = bad.clone()
+        fail_calls_for(mut b, row.hold, bad)
+    }
+    b.link.holders[idx] = move h
+}
+
+priv fn call_remote(mut b: Bridge, wire: u64, method: str, args: std.json.Value) -> Result<u64, str> {
+    let .Some(idx) = holder_index(b, wire) else { return .Err("The object is not open".clone()) }
+    if b.link.holders[idx].status != "live" { return .Err("The object is still loading".clone()) }
+    if !b.link.online { return .Err("Not connected to Pi".clone()) }
+    let hname = b.link.holders[idx].name.clone()
+    let c = match try { contract(hname)? } {
+        .Ok(c) => c,
+        .Err(e) => return .Err(describe(e)),
+    }
+    if !b.link.holders[idx].binding.methods.contains(method) {
+        return .Err("This action is not allowed".clone())
+    }
+    let index = 0u64
+    let found = false
+    for i in 0..b.link.holders[idx].binding.methods.len() {
+        if b.link.holders[idx].binding.methods[i] == method { index = i; found = true; break }
+    }
+    if !found { return .Err("This action is not allowed".clone()) }
+    let _ = c;
+    let id = b.link.next_id
+    b.link.next_id += 1u64
+    b.link.calls.push(PendingCall { id, wire })
+    let payload = pi.link.Payload { part: .Some(pi.link.part(args, false)) }
+    if !send_body(mut b, .Call(pi.link.Call { call: id, hold: wire, method: index, args: payload })) {
+        return .Err("Not connected to Pi".clone())
+    }
+    flush(mut b)
+    .Ok(id)
+}
+
+priv fn take_result(mut b: Bridge, id: u64) -> Option<Result<std.json.Value, str>> {
+    let .Some(idx) = call_index(b, id) else { return .None }
+    if !b.link.calls[idx].done { return .None }
+    let call = std.mem.replace(mut b.link.calls[idx], PendingCall {})
+    let _ = b.link.calls.try_remove(idx)
+    if call.ok { .Some(.Ok(call.json)) } else { .Some(.Err(call.error)) }
+}
+
+priv fn collect(mut b: Bridge) {
+    if b.making != 0u64 {
+        if take_result(mut b, b.making) is .Some(result) {
+            b.making = 0u64
+            let name = b.creating_name.clone()
+            b.creating_name = ""
+            match result {
+                .Ok(value) => {
+                    let made = pi.text(value, "workspace")
+                    if made.is_empty() {
+                        say(mut b, "The server did not name the new session")
+                    } else {
+                        open_conversation(mut b, made, name)
+                    }
+                },
+                .Err(e) => say(mut b, e),
+            }
+        }
+    }
+    if b.submitting != 0u64 {
+        if take_result(mut b, b.submitting) is .Some(result) {
+            b.submitting = 0u64
+            let text = b.pending_text.clone()
+            b.pending_text = ""
+            match result {
+                .Ok(_) => {},
+                .Err(e) => {
+                    say(mut b, e)
+                    restore(mut b, text)
+                },
+            }
+        }
+    }
+    if b.aborting != 0u64 {
+        if take_result(mut b, b.aborting) is .Some(result) {
+            b.aborting = 0u64
+            match result {
+                .Ok(_) => {},
+                .Err(e) => say(mut b, e),
+            }
+        }
+    }
+    if b.taking != 0u64 {
+        if take_result(mut b, b.taking) is .Some(result) {
+            b.taking = 0u64
+            let text = b.taking_text.clone()
+            b.taking_text = ""
+            match result {
+                .Ok(value) => {
+                    let won = match value {
+                        .Bool(flag) => flag,
+                        _ => false,
+                    }
+                    if won { restore(mut b, text) } else { say(mut b, "The message was already taken") }
+                },
+                .Err(e) => say(mut b, e),
+            }
+        }
+    }
+}
+
+priv fn holder_state(b: Bridge, wire: u64) -> str {
+    let .Some(idx) = holder_index(b, wire) else { return "missing".clone() }
+    b.link.holders[idx].status.clone()
+}
+
+priv fn holder_failure(b: Bridge, wire: u64) -> str {
+    let .Some(idx) = holder_index(b, wire) else { return "".clone() }
+    b.link.holders[idx].failure.clone()
+}
+
+priv fn read_state(b: Bridge, wire: u64, name: str) -> Option<std.json.Value> {
+    let .Some(idx) = holder_index(b, wire) else { return .None }
+    let h = b.link.holders[idx]
+    if h.status != "live" { return .None }
+    if !h.binding.state.contains(name) { return .None }
+    match h.replicas.get_view(name) {
+        .Some(rep) => {
+            if !rep.failure.is_empty() { return .None }
+            if followed(h, name) && rep.fresh { return .None }
+            rep.value.clone()
+        },
+        .None => .None,
+    }
+}
+
+priv fn method_allowed(b: Bridge, wire: u64, method: str) -> bool {
+    let .Some(idx) = holder_index(b, wire) else { return false }
+    let h = b.link.holders[idx]
+    h.status == "live" && h.binding.methods.contains(method)
+}
+
+priv fn refresh_ui(mut b: Bridge) {
+    if b.me_ref != 0u64 {
+        if read_state(b, b.me_ref, "me") is .Some(value) {
+            let info = pi.field(value, "me")
+            b.me = pi.text(info, "name", "Owner")
+            b.owner = pi.flag(info, "owner")
+        }
+    }
+    if b.workspace_ref != 0u64 {
+        if holder_state(b, b.workspace_ref) == "live" {
+            b.workspace_loading = false
+            if read_state(b, b.workspace_ref, "info") is .Some(value) {
+                let (name, parent) = parse_workspace_info(value)
+                b.workspace_name = name
+                b.workspace_parent = parent
+            }
+            if read_state(b, b.workspace_ref, "children") is .Some(value) {
+                b.children = parse_children(value)
+            }
+        } else if holder_state(b, b.workspace_ref) == "loading" {
+            b.workspace_loading = true
+        }
+    }
+    if b.conversation_ref != 0u64 && holder_state(b, b.conversation_ref) == "live" {
+        if read_state(b, b.conversation_ref, "view") is .Some(value) {
+            b.lines = lines_from_view(value)
+            let (status, detail) = live_status(value)
+            b.status = status
+            b.detail = detail
+        }
+        if read_state(b, b.conversation_ref, "returned") is .Some(value) {
+            b.returned = returned_from(value)
+        }
+        b.can_send = method_allowed(b, b.conversation_ref, "submit")
+        b.can_stop = method_allowed(b, b.conversation_ref, "abort") && b.status == "working"
+    }
+}
+
+priv fn handle_holder_failure(mut b: Bridge, wire: u64) -> bool {
+    if wire == 0u64 { return false }
+    let status = holder_state(b, wire)
+    if status != "failed" && status != "ended" { return false }
+    let text = holder_failure(b, wire)
+    say(mut b, text)
+    release_holder(mut b, wire)
+    true
+}
+
+priv fn reconcile(mut b: Bridge) {
+    collect(mut b)
+    if handle_holder_failure(mut b, b.conversation_ref) {
+        clear_conversation(mut b)
+    }
+    if b.workspace_ref != 0u64 && handle_holder_failure(mut b, b.workspace_ref) {
+        let was_root = b.workspace_id.is_empty()
+        b.workspace_ref = 0u64
+        b.workspace_loading = false
+        if !was_root && b.has_token { open_workspace(mut b, "") }
+    }
+    if b.me_ref != 0u64 && handle_holder_failure(mut b, b.me_ref) {
+        b.me_ref = 0u64
+    }
+    refresh_ui(mut b)
+}
+
+/// The bridge's current view, without consuming any socket events.
+pub fn read_snapshot(h: u64) -> Snapshot {
+    let .Some(b) = std.hot.try_box_take<Bridge>(h) else { return Snapshot.blank() }
+    reconcile(mut b)
+    let phase = if !b.has_token { "signed_out" } else if b.link.online { "online" } else if b.link.ever_online { "offline" } else { "connecting" }
+    let snap = Snapshot {
+        phase,
+        notice: b.notice.clone(),
+        notice_seq: b.notice_seq,
+        me: b.me.clone(),
+        owner: b.owner,
+        workspace_id: b.workspace_id.clone(),
+        workspace_name: b.workspace_name.clone(),
+        workspace_parent: b.workspace_parent.clone(),
+        workspace_loading: b.workspace_loading,
+        children: b.children.clone(),
+        session_id: b.session_id.clone(),
+        session_name: b.session_name.clone(),
+        lines: b.lines.clone(),
+        status: b.status.clone(),
+        detail: b.detail.clone(),
+        can_send: b.can_send,
+        can_stop: b.can_stop,
+        returned: b.returned.clone(),
+        creating: b.making != 0u64,
+        sending: b.submitting != 0u64,
+        stopping: b.aborting != 0u64,
+        restore_text: b.restore_text.clone(),
+        restore_seq: b.restore_seq,
+    }
+    let _ = std.hot.try_box_put<Bridge>(h, move b)
+    snap
+}
+
+priv fn take_bridge(h: u64) -> Option<Bridge> {
+    std.hot.try_box_take<Bridge>(h)
+}
+
+priv fn put_bridge(h: u64, move b: Bridge) {
+    reconcile(mut b)
+    let _ = std.hot.try_box_put<Bridge>(h, move b)
+}
+
+/// Opens workspace `id` (`""` is the root) and follows its children.
+pub fn select_workspace(h: u64, id: str) {
+    let .Some(b) = take_bridge(h) else { return }
+    open_workspace(mut b, id)
+    put_bridge(h, move b)
+}
+
+/// Opens session `session`'s main conversation (`1`) and follows `returned`.
+pub fn select_session(h: u64, session: str) {
+    let .Some(b) = take_bridge(h) else { return }
+    open_conversation(mut b, session, "")
+    put_bridge(h, move b)
+}
+
+/// Calls `makeWorkspace` for a new session under the held workspace and opens it.
+pub fn create_session(h: u64, name: str) {
+    let .Some(b) = take_bridge(h) else { return }
+    if b.workspace_ref == 0u64 || holder_state(b, b.workspace_ref) != "live" {
+        say(mut b, "The workspace is still loading")
+    } else if b.making != 0u64 {
+        say(mut b, "A session is already being created")
+    } else {
+        let chosen = if name.trim().is_empty() { "New session".clone() } else { name.trim().clone() }
+        let args = pi.obj([
+            ("kind", .Str(SESSION_KIND.clone())),
+            ("name", .Str(chosen.clone())),
+            ("input", pi.obj([])),
+        ])
+        match call_remote(mut b, b.workspace_ref, "makeWorkspace", args) {
+            .Ok(id) => {
+                b.making = id
+                b.creating_name = chosen
+            },
+            .Err(e) => say(mut b, e),
+        }
+    }
+    put_bridge(h, move b)
+}
+
+/// Calls `submit` on the held conversation with one text part.
+pub fn submit(h: u64, text: str, when_busy: str) {
+    let .Some(b) = take_bridge(h) else { return }
+    if text.trim().is_empty() {
+        say(mut b, "Write a message first")
+    } else if b.conversation_ref == 0u64 || holder_state(b, b.conversation_ref) != "live" {
+        say(mut b, "The session is still loading")
+    } else if b.submitting != 0u64 {
+        say(mut b, "A message is already being sent")
+    } else {
+        b.requests += 1u64
+        let request_id = "${b.incarnation}-${b.requests}"
+        let args = pi.obj([
+            ("parts", pi.strings([text.clone()])),
+            ("requestId", .Str(request_id)),
+            ("whenBusy", .Str(when_busy.clone())),
+        ])
+        match call_remote(mut b, b.conversation_ref, "submit", args) {
+            .Ok(id) => {
+                b.submitting = id
+                b.pending_text = text.clone()
+            },
+            .Err(e) => say(mut b, e),
+        }
+    }
+    put_bridge(h, move b)
+}
+
+/// Calls `abort` on the held conversation.
+pub fn stop(h: u64) {
+    let .Some(b) = take_bridge(h) else { return }
+    if b.conversation_ref == 0u64 || holder_state(b, b.conversation_ref) != "live" {
+        say(mut b, "The session is still loading")
+    } else if b.aborting == 0u64 {
+        match call_remote(mut b, b.conversation_ref, "abort", pi.obj([])) {
+            .Ok(id) => b.aborting = id,
+            .Err(e) => say(mut b, e),
+        }
+    }
+    put_bridge(h, move b)
+}
+
+/// Calls `take` for one returned draft item; its text returns to the composer on success.
+pub fn take_back(h: u64, item: u64) {
+    let .Some(b) = take_bridge(h) else { return }
+    if b.conversation_ref == 0u64 || holder_state(b, b.conversation_ref) != "live" {
+        say(mut b, "The session is still loading")
+    } else if b.taking != 0u64 {
+        say(mut b, "Another message is already being taken back")
+    } else {
+        let text = ""
+        for row in b.returned {
+            if row.item == item { text = row.text.clone(); break }
+        }
+        let args = pi.obj([("item", pi.number(item))])
+        match call_remote(mut b, b.conversation_ref, "take", args) {
+            .Ok(id) => {
+                b.taking = id
+                b.taking_text = text
+            },
+            .Err(e) => say(mut b, e),
+        }
+    }
+    put_bridge(h, move b)
+}
+
+/// Clears the current notice.
+pub fn dismiss(h: u64) {
+    let .Some(b) = take_bridge(h) else { return }
+    b.notice = ""
+    b.notice_seq += 1u64
+    let _ = std.hot.try_box_put<Bridge>(h, move b)
+}
+
+/// Asks the JS bridge to POST sign-out with the page's token and reload.
+pub fn sign_out(h: u64) {
+    let .Some(b) = take_bridge(h) else { return }
+    queue_command(mut b, CMD_SIGN_OUT, [])
+    let _ = std.hot.try_box_put<Bridge>(h, move b)
+}
+
+/// Feeds one transport event into the bridge. Returns 1 when the view may have changed.
+pub fn push(h: u64, kind: u32, now: u64, input: [u8]) -> u64 {
+    let .Some(b) = take_bridge(h) else { return 0u64 }
+    b.now = now
+    match kind {
+        KIND_WS_OPEN => on_open(mut b),
+        KIND_WS_MESSAGE => on_message(mut b, input),
+        KIND_WS_CLOSE => on_close(mut b),
+        KIND_TICK => on_tick(mut b),
+        _ => {},
+    }
+    reconcile(mut b)
+    let _ = std.hot.try_box_put<Bridge>(h, move b)
+    1u64
+}
+
+/// Encodes the current view as JSON for diagnostics and transport-level tests.
+pub fn snapshot_json(h: u64) -> str {
+    let snap = read_snapshot(h)
+    let kids = Vec.new<std.json.Value>()
+    for c in snap.children {
+        kids.push(pi.obj([
+            ("id", .Str(c.id.clone())), ("name", .Str(c.name.clone())),
+            ("kind", .Str(c.kind.clone())), ("attention", .Str(c.attention.clone())),
+        ]))
+    }
+    let lines = Vec.new<std.json.Value>()
+    for l in snap.lines {
+        lines.push(pi.obj([
+            ("key", .Str(l.key.clone())), ("role", .Str(l.role.clone())),
+            ("author", .Str(l.author.clone())), ("text", .Str(l.text.clone())),
+        ]))
+    }
+    let returned = Vec.new<std.json.Value>()
+    for r in snap.returned {
+        returned.push(pi.obj([("item", pi.number(r.item)), ("text", .Str(r.text.clone()))]))
+    }
+    pi.obj([
+        ("phase", .Str(snap.phase.clone())),
+        ("notice", .Str(snap.notice.clone())),
+        ("me", .Str(snap.me.clone())),
+        ("owner", .Bool(snap.owner)),
+        ("workspace_id", .Str(snap.workspace_id.clone())),
+        ("workspace_name", .Str(snap.workspace_name.clone())),
+        ("workspace_parent", .Str(snap.workspace_parent.clone())),
+        ("workspace_loading", .Bool(snap.workspace_loading)),
+        ("children", pi.array(move kids)),
+        ("session_id", .Str(snap.session_id.clone())),
+        ("session_name", .Str(snap.session_name.clone())),
+        ("lines", pi.array(move lines)),
+        ("status", .Str(snap.status.clone())),
+        ("detail", .Str(snap.detail.clone())),
+        ("can_send", .Bool(snap.can_send)),
+        ("can_stop", .Bool(snap.can_stop)),
+        ("returned", pi.array(move returned)),
+        ("creating", .Bool(snap.creating)),
+        ("sending", .Bool(snap.sending)),
+        ("stopping", .Bool(snap.stopping)),
+    ]).encode()
+}

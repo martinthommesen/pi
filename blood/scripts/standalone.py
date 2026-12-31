@@ -1,4 +1,5 @@
 """Prove that the shipped runtime works in a fresh directory without a source checkout or JS runtime."""
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -13,20 +14,35 @@ import page_assets
 
 ROOT = Path(__file__).resolve().parents[1]
 EXT = install.EXT
+WEB_REV = "7455e0ebf55a8fe4691380ed100dc1eef2054687"
+# Only the browser host bridge and pinned Blood Web runtime may contain JavaScript.
+BROWSER_SOURCES = {
+    ROOT / "apps/roam-web/web/app.js": "0600966f960f8052eeee5dd26fc93b2d2256718986b1d5d9f756eaf503e5a799",
+    ROOT / "apps/roam-web/web/blood-core.js": "2964ce8feaf1e0918691257090e187887b61615537004525b0a8c48c2e377790",
+}
 
 
 def check_sources():
     # Check dependency provenance, not model catalog strings (Pi supports many providers).
     for lock in (ROOT / "package.lock", ROOT / "psychoscript" / "package.lock"):
         text = lock.read_text(encoding="utf-8")
-        sources = re.findall(r'^\s*url:\s*"([^"]+)"', text, re.MULTILINE)
+        sources = re.findall(r'LockedDep \{([^{}]*)\}', text)
         if not sources or len(sources) != text.count("LockedDep {"):
             raise ValueError(f"Cannot check {lock}")
-        for url in sources:
+        for source in sources:
+            url, = re.findall(r'^\s*url:\s*"([^"]+)"', source, re.MULTILINE)
+            if lock == ROOT / "package.lock" and url == "https://github.com/anomalyco/blood-web.git":
+                if 'name: "web"' in source and f'commit: "{WEB_REV}"' in source and 'path: "pkg/web"' in source:
+                    continue
             if url != "https://github.com/anomalyco/blood.git":
                 raise ValueError(f"Unexpected package source in {lock}: {url}")
+    for source, digest in BROWSER_SOURCES.items():
+        if source.is_symlink() or hashlib.sha256(source.read_bytes()).hexdigest() != digest:
+            raise ValueError(f"Unexpected browser bridge contents: {source}")
     for folder in ("apps", "packages", "psychoscript/worker"):
         for source in (ROOT / folder).rglob("*"):
+            if source in BROWSER_SOURCES:
+                continue
             if source.is_file() and source.suffix in {".js", ".ts", ".tsx", ".mjs", ".cjs", ".node", ".wasm"}:
                 raise ValueError(f"Non-Blood implementation inside {folder}: {source}")
 
