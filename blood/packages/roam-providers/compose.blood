@@ -64,23 +64,33 @@ priv fn with_connection(model: std.json.Value, entry: std.json.Value) -> std.jso
     mut_model
 }
 
-priv fn find_default(models: [std.json.Value], id: str, api: str) -> Option<std.json.Value> {
-    for model in models { if pi.text(model, "id") == id { return .Some(model.clone()) } }
-    if !api.is_empty() {
-        for model in models { if pi.text(model, "api") == api { return .Some(model.clone()) } }
+priv fn model_kind(model: std.json.Value) -> str { pi.text(model, "type", "chat") }
+
+priv fn find_default(models: [std.json.Value], kind: str, id: str, api: str) -> Option<std.json.Value> {
+    if kind != "chat" {
+        for model in models {
+            if model_kind(model) == kind && pi.text(model, "id") == id { return .Some(model.clone()) }
+        }
+        return .None
     }
-    for model in models { if pi.text(model, "api") == "openai-completions" { return .Some(model.clone()) } }
-    if models.len() > 0 { return .Some(models[0].clone()) }
+    for model in models { if model_kind(model) == "chat" && pi.text(model, "id") == id { return .Some(model.clone()) } }
+    if !api.is_empty() {
+        for model in models { if model_kind(model) == "chat" && pi.text(model, "api") == api { return .Some(model.clone()) } }
+    }
+    for model in models { if model_kind(model) == "chat" && pi.text(model, "api") == "openai-completions" { return .Some(model.clone()) } }
+    for model in models { if model_kind(model) == "chat" { return .Some(model.clone()) } }
     .None
 }
 
 priv fn custom_model(
-    provider_type: str, definition: std.json.Value, entry: std.json.Value, defaults: Option<std.json.Value>,
+    provider: str, definition: std.json.Value, entry: std.json.Value, defaults: Option<std.json.Value>,
 ) -> ComposeOutcome {
+    let kind = model_kind(definition)
     let id = pi.text(definition, "id")
     let default_api = match defaults { .Some(model) => pi.text(model, "api"), .None => "" }
     let default_base = match defaults { .Some(model) => pi.text(model, "baseUrl"), .None => "" }
     let api = if !nonempty(definition, "api").is_empty() { nonempty(definition, "api") }
+        else if kind != "chat" { default_api }
         else if !nonempty(entry, "api").is_empty() { nonempty(entry, "api") }
         else { default_api }
     if api.is_empty() { return .Failed { reason: "Model $id has no API." } }
@@ -98,14 +108,28 @@ priv fn custom_model(
     fields.push(("id", .Str(id.clone())))
     fields.push(("name", .Str(name.clone())))
     fields.push(("api", .Str(api.clone())))
-    fields.push(("provider", .Str(provider_type.clone())))
+    fields.push(("provider", .Str(provider.clone())))
     fields.push(("baseUrl", .Str(base_url.clone())))
-    fields.push(("reasoning", .Bool(pi.flag(definition, "reasoning", false))))
     fields.push(("input", input))
     fields.push(("cost", cost))
+    let compat = merge_compat(pi.field(entry, "compat"), pi.field(definition, "compat"))
+    if kind == "image" {
+        fields.push(("type", .Str("image")))
+        let output = if pi.has(definition, "output") { pi.field(definition, "output").clone() } else { pi.strings(["image"]) }
+        fields.push(("output", output))
+        if compat.is_object() { fields.push(("compat", compat)) }
+        return .Models { models: [pi.obj(move fields)] }
+    }
+    if kind == "classifier" {
+        fields.push(("type", .Str("classifier")))
+        let default_context = match defaults { .Some(model) => pi.count(model, "contextWindow", 128000), .None => 128000 }
+        fields.push(("contextWindow", pi.number(pi.count(definition, "contextWindow", default_context))))
+        if compat.is_object() { fields.push(("compat", compat)) }
+        return .Models { models: [pi.obj(move fields)] }
+    }
+    fields.push(("reasoning", .Bool(pi.flag(definition, "reasoning", false))))
     fields.push(("contextWindow", pi.number(pi.count(definition, "contextWindow", 128000))))
     fields.push(("maxTokens", pi.number(pi.count(definition, "maxTokens", 16384))))
-    let compat = merge_compat(pi.field(entry, "compat"), pi.field(definition, "compat"))
     if compat.is_object() { fields.push(("compat", compat)) }
     for key in ["thinkingLevelMap", "inputLimits", "promptCache", "samplingParams", "samplingParamsByThinkingLevel"] {
         if pi.has(definition, key) && !pi.field(definition, key).is_null() {
@@ -165,6 +189,9 @@ pub fn apply_override(model: std.json.Value, override: std.json.Value) -> std.js
     if pi.has(override, "input") && (pi.field(override, "input") is .List { .. }) {
         mut_model = pi.extend(mut_model, [("input", pi.field(override, "input"))])
     }
+    if pi.has(override, "output") && (pi.field(override, "output") is .List { .. }) {
+        mut_model = pi.extend(mut_model, [("output", pi.field(override, "output"))])
+    }
     if pi.has(override, "inputLimits") && pi.field(override, "inputLimits").is_object() {
         let limits = merge_input_limits(pi.field(model, "inputLimits"), pi.field(override, "inputLimits"))
         mut_model = pi.extend(mut_model, [("inputLimits", limits)])
@@ -202,21 +229,22 @@ pub fn apply_override(model: std.json.Value, override: std.json.Value) -> std.js
 }
 
 /// Composes base models with a provider entry (connection, custom models, overrides).
-pub fn compose_entry(provider_type: str, base: [std.json.Value], entry: std.json.Value) -> ComposeOutcome {
+pub fn compose_entry(provider: str, base: [std.json.Value], entry: std.json.Value) -> ComposeOutcome {
     let config = if entry.is_object() { entry.clone() } else { pi.obj([]) }
     let models = Vec.new<std.json.Value>()
     for model in base { models.push(with_connection(model, config)) }
     for definition in pi.items(pi.field(config, "models")) {
         let id = pi.text(definition, "id")
         if id.is_empty() { return .Failed { reason: "A custom model has no id." } }
+        let kind = model_kind(definition)
         let own_api = nonempty(definition, "api")
-        let api = if !own_api.is_empty() { own_api } else { pi.text(config, "api") }
-        let defaults = find_default(models.view_of(), id, api)
-        match custom_model(provider_type, definition, config, defaults) {
+        let api = if !own_api.is_empty() { own_api } else if kind == "chat" { pi.text(config, "api") } else { "" }
+        let defaults = find_default(models.view_of(), kind, id, api)
+        match custom_model(provider, definition, config, defaults) {
             .Failed { reason } => return .Failed { reason }
             .Models { models: made } => {
                 let replaced = for i in 0..models.len() {
-                    if pi.text(models[i], "id") == id {
+                    if pi.text(models[i], "id") == id && model_kind(models[i]) == kind {
                         models[i] = made[0].clone()
                         break true
                     }
@@ -225,9 +253,11 @@ pub fn compose_entry(provider_type: str, base: [std.json.Value], entry: std.json
             }
         }
     }
-    let overrides = pi.field(config, "modelOverrides")
-    if overrides.is_object() {
+    for (key, kind) in [("modelOverrides", "chat"), ("imageModelOverrides", "image"), ("classifierModelOverrides", "classifier")] {
+        let overrides = pi.field(config, key)
+        if !overrides.is_object() { continue }
         for i in 0..models.len() {
+            if model_kind(models[i]) != kind { continue }
             let id = pi.text(models[i], "id")
             let override = pi.field(overrides, id)
             if override.is_object() { models[i] = apply_override(models[i].clone(), override) }
@@ -237,8 +267,8 @@ pub fn compose_entry(provider_type: str, base: [std.json.Value], entry: std.json
 }
 
 /// Composes base models with a stored configuration.
-pub fn compose_models(provider_type: str, base: Vec<std.json.Value>, config: ProviderKeyConfig) -> ComposeOutcome {
-    compose_entry(provider_type, base.view_of(), entry_of(config))
+pub fn compose_models(provider: str, base: Vec<std.json.Value>, config: ProviderKeyConfig) -> ComposeOutcome {
+    compose_entry(provider, base.view_of(), entry_of(config))
 }
 
 /// A model's thinking levels in Pi's order.

@@ -70,7 +70,7 @@ pub fn Pool.poll(mut pool: Pool, mut w: pi.things.World, mut db: pi.store.Store,
         match pool.base.clone() {
             .Some(base) => {
                 pool.workers[i].h.host.catalog =
-                    pi.providers.apply_runtime_catalog(provider.clone(), base.catalog.clone())?
+                    pi.providers.apply_runtime_catalog(provider, base.catalog)?
             }
             .None => ()
         }

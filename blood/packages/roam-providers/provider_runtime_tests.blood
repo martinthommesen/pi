@@ -108,6 +108,59 @@ test "runtime follows shell variables for keys and headers, edits update names, 
     }
 }
 
+priv fn runtime_json(text: str) -> std.json.Value {
+    match try std.json.Value.parse(text) {
+        .Ok(value) => value
+        .Err(_) => { assert false; std.json.Value.Null }
+    }
+}
+
+test "runtime catalog keeps configured typed models, base providers and configuration precedence" {
+    provide { std.sys.Host } {
+        let catalog = pi.ai.Catalog {}
+        catalog.models.push(pi.ai.model_from("fixture", runtime_json(r#"{"id":"echo","name":"Base Echo","api":"openai-completions","baseUrl":"http://old.example/v1"}"#))?)
+        catalog.models.push(pi.ai.model_from("other", runtime_json(r#"{"id":"keep","name":"Keep","api":"openai-completions","baseUrl":"http://other.example/v1"}"#))?)
+        let fixture = r#"{"providers":{"fixture":{"api":"openai-completions","apiKey":"fixture-only","baseUrl":"http://127.0.0.1:1234/v1","models":[{"id":"echo","name":"Echo Model"},{"id":"judge","type":"classifier","api":"pi-decision"},{"id":"draw","type":"image","api":"pi-image","output":["image"]}]}}}"#
+        let parsed = match parse_models_file(fixture, "pi") {
+            .Ok(value) => value
+            .Err(_) => { assert false; return }
+        }
+        let runtime = ProviderRuntime.new()
+        runtime.apply_file(parsed)
+        let applied = apply_runtime_catalog(runtime, catalog)?
+        let .Some(echo) = applied.find("fixture", "echo") else { assert false; return }
+        assert echo.name == "Echo Model" && echo.provider == "fixture" && echo.base_url == "http://127.0.0.1:1234/v1"
+        assert applied.find("fixture", "echo", "classifier").is_none()
+        let .Some(judge) = applied.find("fixture", "judge", "classifier") else { assert false; return }
+        assert judge.api == "pi-decision" && judge.provider == "fixture"
+        let .Some(draw) = applied.find("fixture", "draw", "image") else { assert false; return }
+        assert draw.api == "pi-image" && draw.provider == "fixture" && pi.string_list(pi.field(draw.metadata, "output")) == ["image"]
+        assert applied.find("other", "keep").is_some()
+
+        let hidden_runtime = ProviderRuntime.new()
+        let invalid = match parse_models_file(r#"{"providers":{"fixture":{"baseUrl":5}}}"#, "pi") {
+            .Ok(value) => value
+            .Err(_) => { assert false; return }
+        }
+        let _ = hidden_runtime.apply_event(.Changed { entries: invalid.entries, problems: invalid.problems, generation: 2 })
+        let hidden = apply_runtime_catalog(hidden_runtime, catalog)?
+        assert hidden.find("fixture", "echo").is_none() && hidden.find("other", "keep").is_some()
+
+        let app_runtime = ProviderRuntime.new()
+        let app = ProviderKeyConfig.new()
+        app.connection = runtime_json(r#"{"api":"openai-completions","baseUrl":"https://app.example/v1"}"#)
+        app.models.push(runtime_json(r#"{"id":"echo","name":"App Echo","api":"openai-completions"}"#))
+        app_runtime.put_config("fixture", app)
+        let app_catalog = apply_runtime_catalog(app_runtime, catalog)?
+        let .Some(app_echo) = app_catalog.find("fixture", "echo") else { assert false; return }
+        assert app_echo.name == "App Echo" && app_echo.base_url == "https://app.example/v1" && app_echo.provider == "fixture"
+        app_runtime.apply_file(parsed)
+        let file_catalog = apply_runtime_catalog(app_runtime, catalog)?
+        let .Some(file_echo) = file_catalog.find("fixture", "echo") else { assert false; return }
+        assert file_echo.name == "Echo Model"
+    }
+}
+
 test "invalid or unreadable models files hide kept models until a valid change returns" {
     provide { std.sys.Host } {
         let runtime = ProviderRuntime.new()

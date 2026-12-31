@@ -63,6 +63,23 @@ test "models.json parsing keeps built-in and compatible entries, refuses bad one
     assert parse_models_file(r#"not json"#, "pi").is_err()
 }
 
+test "models.json keeps typed compatible models with their APIs and kinds" {
+    let text = r#"{"providers":{"fixture":{"api":"openai-completions","apiKey":"fixture-only","baseUrl":"http://127.0.0.1:1234/v1","models":[{"id":"echo","name":"Echo Model"},{"id":"judge","type":"classifier","api":"pi-decision"},{"id":"draw","type":"image","api":"pi-image","output":["image"]}]}}}"#
+    let parsed = parse_ok(text, "pi")
+    assert parsed.entries.len() == 1 && parsed.problems.is_empty()
+    let entry = parsed.entries[0]
+    assert entry.key == "fixture" && entry.provider_type == "compatible"
+    let models = pi.items(pi.field(entry.entry, "models"))
+    assert models.len() == 3
+    assert pi.text(models[0], "id") == "echo" && pi.text(models[0], "type", "chat") == "chat"
+    assert pi.text(models[1], "type") == "classifier" && pi.text(models[1], "api") == "pi-decision"
+    assert pi.text(models[2], "type") == "image" && pi.text(models[2], "api") == "pi-image"
+    let bad = parse_ok(r#"{"providers":{"fixture":{"baseUrl":"http://x.example","api":"openai-completions","models":[{"id":"m","type":"image","api":"openai-completions"}]}}}"#, "pi")
+    assert bad.entries.is_empty() && bad.problems.len() == 1
+    let unknown = parse_ok(r#"{"providers":{"fixture":{"baseUrl":"http://x.example","api":"openai-completions","models":[{"id":"m","type":"audio"}]}}}"#, "pi")
+    assert unknown.entries.is_empty() && unknown.problems.len() == 1
+}
+
 test "entry revisions stay stable across comment edits and change with entry or layer" {
     let entry = r#"{"providers":{"anthropic":{"baseUrl":"https://p.example","apiKey":"sk-y"}}}"#
     let first = parse_ok(entry, "pi").entries[0]

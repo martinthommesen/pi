@@ -78,6 +78,24 @@ pub fn Pool.configure(mut pool: Pool, mut w: pi.things.World, root: str, agent_d
     pool.base = .Some(host)
 }
 
+/// Replaces the world's offered chat model ids with those of the runtime catalog.
+pub fn Pool.sync_models(pool: Pool, mut w: pi.things.World, provider: pi.providers.ProviderRuntime)
+    needs { std.sys.Env } fails { pi.core.Error }
+{
+    let .Some(base) = pool.base else { return }
+    let catalog = pi.providers.apply_runtime_catalog(provider, base.catalog)?
+    let offered = pi.providers.offered_providers(provider, catalog, base.credentials)
+    let models = Map.new<str, Vec<str>>()
+    for model in catalog.models {
+        if model.kind != "chat" || !offered.contains(model.provider) { continue }
+        let i = models.ensure(model.provider.clone(), [])
+        models.with_value_mut(i) { mut ids =>
+            if !ids.contains(model.id.clone()) { ids.push(model.id.clone()) }
+        }
+    }
+    w.models = models
+}
+
 priv fn backend(root: str, id: str) -> str fails { pi.core.Error } {
     if id.len != 36 { fail invalid("Invalid session id") }
     for i in 0..id.len {
@@ -113,7 +131,7 @@ priv fn start(mut pool: Pool, w: pi.things.World, db: pi.store.Store, id: str)
     let servers = mcp_config(w, db, id, agent)?
     let path = if pool.root.is_empty() { "" } else { backend(pool.root, id)? }
     let session = pi.durable.open(if path.is_empty() { "memory" } else { "sqlite" }, path)?
-    let h = pi.harness.open(move session, move host, config, servers.clone())?
+    let h = pi.harness.open(move session, move host, config, servers)?
     let i = pool.workers.len_linear()
     pool.workers.push_linear(Worker {
         session: id.clone(), agent, source, h: move h, last_used: w.now,

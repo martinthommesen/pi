@@ -4,6 +4,10 @@ namespace pi.providers
 pub const COMPATIBLE_APIS: [str; 5] = [
     "openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai", "mistral-conversations",
 ]
+pub const IMAGE_APIS: [str; 3] = ["openrouter-chat-images", "openrouter-images", "pi-image"]
+pub const CLASSIFIER_APIS: [str; 4] = [
+    "cloudflare-workers-ai-system-one", "openai-decisions", "pi-decision", "typesafe-system-one",
+]
 
 @derive(Show, Eq)
 pub enum ProviderKind {
@@ -22,6 +26,16 @@ pub enum Checked {
 
 pub fn is_compatible_api(api: str) -> bool {
     for known in COMPATIBLE_APIS { if api == known { return true } }
+    false
+}
+
+pub fn is_image_api(api: str) -> bool {
+    for known in IMAGE_APIS { if api == known { return true } }
+    false
+}
+
+pub fn is_classifier_api(api: str) -> bool {
+    for known in CLASSIFIER_APIS { if api == known { return true } }
     false
 }
 
@@ -240,7 +254,9 @@ priv fn model_schema() -> std.json.Value {
     let modality = pi.schema.one_of([.Str("text"), .Str("image")])
     pi.schema.obj([
         pi.schema.field("id", min_string()),
+        pi.schema.opt("type", pi.schema.one_of([.Str("chat"), .Str("image"), .Str("classifier")])),
         pi.schema.opt("name", min_string()),
+        pi.schema.opt("output", pi.schema.arr(modality.clone())),
         pi.schema.opt("api", min_string()),
         pi.schema.opt("baseUrl", min_string()),
         pi.schema.opt("reasoning", pi.schema.boolean()),
@@ -403,11 +419,13 @@ pub fn check_config(kind: ProviderKind, config: std.json.Value, from: CheckFrom)
             }
             let apis = builtin_apis(provider_type)
             for model in models {
+                let model_kind = pi.text(model, "type", "chat")
                 let own_api = pi.text(model, "api")
-                let api = if !own_api.is_empty() { own_api } else { pi.text(config, "api") }
-                if !api.is_empty() && !apis.contains(api) && !is_compatible_api(api) {
-                    return .Refused { reason: "A model uses an API this provider does not speak." }
-                }
+                let api = if !own_api.is_empty() { own_api } else if model_kind == "chat" { pi.text(config, "api") } else { "" }
+                let ok = if model_kind == "image" { !api.is_empty() && is_image_api(api) }
+                    else if model_kind == "classifier" { !api.is_empty() && is_classifier_api(api) }
+                    else { api.is_empty() || apis.contains(api) || is_compatible_api(api) }
+                if !ok { return .Refused { reason: "A model uses an API this provider does not speak." } }
             }
         }
         .Compatible => {
@@ -428,14 +446,15 @@ pub fn check_config(kind: ProviderKind, config: std.json.Value, from: CheckFrom)
                 return .Refused { reason: "The API is not one a compatible endpoint speaks." }
             }
             for model in models {
+                let model_kind = pi.text(model, "type", "chat")
                 let own_api = pi.text(model, "api")
-                let api = if !own_api.is_empty() { own_api } else { top_api.clone() }
-                if api.is_empty() || !is_compatible_api(api) {
-                    return .Refused { reason: "The API is not one a compatible endpoint speaks." }
-                }
+                let api_ok = if model_kind == "image" { !own_api.is_empty() && is_image_api(own_api) }
+                    else if model_kind == "classifier" { !own_api.is_empty() && is_classifier_api(own_api) }
+                    else if own_api.is_empty() { !top_api.is_empty() && is_compatible_api(top_api) }
+                    else { is_compatible_api(own_api) }
+                if !api_ok { return .Refused { reason: "The API is not one a compatible endpoint speaks." } }
                 let own_base = pi.text(model, "baseUrl")
-                let base = if !own_base.is_empty() { own_base } else { top_base.clone() }
-                if base.is_empty() {
+                if own_base.is_empty() && top_base.is_empty() {
                     return .Refused { reason: "A model needs an address." }
                 }
             }

@@ -161,6 +161,7 @@ pub fn Server.start(mut s: Server, root: str, agent_dir: str)
         }
     }
     let _ = s.providers.sync_shell(mut s.shell, 1)
+    s.pool.sync_models(mut s.world, s.providers)?
     s.provider_rev += 1
 }
 
@@ -471,13 +472,14 @@ priv fn respond(mut s: Server, request: pi.host.Invocation) -> Option<pi.host.Va
         return .Some(pi.host.Value { json: results })
     }
     if ctx.name == pi.worker.MODELS {
-        let models = s.pool.models(s.world, s.db, call, request.name, request.args.json)?
+        let models = s.pool.models(s.providers, s.world, s.db, call, request.name, request.args.json)?
         return .Some(pi.host.Value { json: models })
     }
     if provider_object(ctx.name) {
         let json = invoke_provider(mut s.providers, s.world, mut s.db, call, request.name, request.args.json)?
         s.provider_rev += 1
         let _ = s.providers.sync_shell(mut s.shell, 1)
+        s.pool.sync_models(mut s.world, s.providers)?
         return .Some(pi.host.Value { json })
     }
     if pi.sessions.worker(ctx.name) { return s.pool.invoke(s.world, mut s.db, call, request)? }
@@ -535,6 +537,7 @@ pub fn Server.drive(mut s: Server, now: u64)
                     let _ = s.providers.apply_event(changed)
                     s.provider_rev += 1
                     let _ = s.providers.sync_shell(mut s.shell, 1)
+                    s.pool.sync_models(mut s.world, s.providers)?
                 }
                 .None => ()
             }

@@ -51,27 +51,37 @@ priv fn describe(m: pi.ai.Model) -> std.json.Value {
     ])
 }
 
-pub fn Pool.models(pool: Pool, w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context, method: str, args: std.json.Value)
-    -> std.json.Value needs { std.sys.Env } fails { pi.core.Error }
+pub fn host_offered(host: pi.harness.Host) -> Set<str> needs { std.sys.Env } {
+    match host.provider {
+        .Some(runtime) => pi.providers.offered_providers(runtime, host.catalog, host.credentials),
+        .None => host.catalog.available(host.credentials),
+    }
+}
+
+pub fn Pool.models(
+    pool: Pool, provider: pi.providers.ProviderRuntime, w: pi.things.World, db: pi.store.Store, ctx: pi.host.Context,
+    method: str, args: std.json.Value,
+) -> std.json.Value needs { std.sys.Env } fails { pi.core.Error }
 {
     let .Allow { ticks, .. } = admit_models(w, db, ctx)? else { fail denied() }
     if !ticks.contains("worker") { fail denied() }
-    let .Some(host) = pool.base else { fail unavailable("No providers configured") }
-    let offered = host.catalog.available(host.credentials)
+    let .Some(base) = pool.base else { fail unavailable("No providers configured") }
+    let catalog = pi.providers.apply_runtime_catalog(provider, base.catalog)?
+    let offered = pi.providers.offered_providers(provider, catalog, base.credentials)
     if method == "definition" {
         let id = pi.text(args, "provider")
         if !offered.contains(id) { fail denied() }
-        let .Some(model) = host.catalog.find(id, pi.text(args, "model")) else { fail invalid("Unknown model") }
+        let .Some(model) = catalog.find(id, pi.text(args, "model")) else { fail invalid("Unknown model") }
         return model.describe()
     }
     let kind = if method == "typed" { pi.text(args, "type") } else { "chat" }
-    model_rows(host, offered, kind, args)
+    model_rows(catalog, offered, kind, args)
 }
 
-priv fn model_rows(host: pi.harness.Host, offered: Set<str>, kind: str, args: std.json.Value) -> std.json.Value {
+priv fn model_rows(catalog: pi.ai.Catalog, offered: Set<str>, kind: str, args: std.json.Value) -> std.json.Value {
     let by_provider = Map.new<str, Vec<std.json.Value>>()
-    for i in host.catalog.search(pi.text(args, "query"), offered, kind) {
-        let m = host.catalog.models[i]
+    for i in catalog.search(pi.text(args, "query"), offered, kind) {
+        let m = catalog.models[i]
         let index = by_provider.ensure(m.provider.clone(), [])
         by_provider.with_value_mut(index) { mut rows => rows.push(describe(m)) }
     }

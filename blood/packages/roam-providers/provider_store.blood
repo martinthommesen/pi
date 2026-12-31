@@ -334,7 +334,7 @@ pub fn replace_config_for(mut db: pi.store.Store, provider: str, owner: bool, en
     let config = load_config(mut db, provider)? ?? ProviderKeyConfig.new()
     let _ = require_expected(config, .Some(revision.clone()))?
     let _ = require_owner(record, config, owner)?
-    let kind = provider_kind(record.provider_type.clone())
+    let kind = provider_kind(record.provider_type)
     let _ = config.replace_config(kind, entry, revision)?
     save_config(mut db, provider, config)?
     config
@@ -346,7 +346,7 @@ pub fn set_key_value_for(mut db: pi.store.Store, provider: str, key_value: str, 
 {
     let record = require_provider(mut db, provider)?
     let config = load_config(mut db, provider)? ?? ProviderKeyConfig.new()
-    let _ = config.set_key_value(key_value.clone(), revision)?
+    let _ = config.set_key_value(key_value, revision)?
     let updated = ProviderRecord {
         provider: record.provider.clone(), provider_type: record.provider_type.clone(), method: "api_key",
         token: "", failed_at: 0, models: .None, long_cache: record.long_cache, warm_cache: record.warm_cache,

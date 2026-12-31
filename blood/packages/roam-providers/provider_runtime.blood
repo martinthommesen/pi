@@ -236,11 +236,12 @@ pub fn ProviderRuntime.key_source(r: ProviderRuntime, provider: str, token: str,
 pub fn ProviderRuntime.compose(
     r: ProviderRuntime, provider: str, provider_type: str, base: Vec<std.json.Value>,
 ) -> ComposeOutcome {
+    let _ = provider_type
     if r.pending.contains(provider.clone()) {
         return .Failed { reason: "The provider's configuration is pending." }
     }
     match r.effective(provider) {
-        .Some(config) => compose_models(provider_type, base, config)
+        .Some(config) => compose_models(provider, base, config)
         .None => .Models { models: base.clone() }
     }
 }
@@ -267,7 +268,7 @@ pub fn ProviderRuntime.setup_json(r: ProviderRuntime, provider: str) -> std.json
     }
     if r.configs.lookup(provider.clone()) is .Some(config) {
         return pi.obj([("setup", pi.obj([
-            ("kind", .Str("app")), ("config", stored_config_json(provider, config.clone())),
+            ("kind", .Str("app")), ("config", stored_config_json(provider, config)),
             ("revision", .Str(config.revision.clone())), ("route", route_json(config.route())),
         ]))])
     }
@@ -280,14 +281,16 @@ pub fn ProviderRuntime.model_provider_state(
 ) -> std.json.Value {
     let base = Vec.new<std.json.Value>()
     for m in r.catalog.models {
-        if m.kind != "chat" { continue }
         if m.provider == provider_type || m.provider == provider { base.push(m.describe()) }
     }
     let rows = Vec.new<std.json.Value>()
     let defined = ""
-    match r.compose(provider.clone(), provider.clone(), base) {
+    match r.compose(provider, provider_type, base) {
         .Models { models } => {
-            for model in models { rows.push(model_info(model)) }
+            for model in models {
+                if pi.text(model, "type", "chat") != "chat" { continue }
+                rows.push(model_info(model))
+            }
             rows = sorted_model_infos(rows)
             defined = defined_revision(rows)
         }
@@ -316,43 +319,56 @@ pub fn apply_runtime_catalog(r: ProviderRuntime, catalog: pi.ai.Catalog) -> pi.a
     let configured = Set.new<str>()
     let names = r.providers()
     for name in names {
-        if !pending.contains(name.clone()) && r.effective(name.clone()).is_some() { let _ = configured.insert(name.clone()) }
+        if !pending.contains(name) && r.effective(name).is_some() { let _ = configured.insert(name.clone()) }
     }
-    let out = catalog.clone()
     let models = Vec.new<pi.ai.Model>()
-    for m in out.models {
-        if pending.contains(m.provider.clone()) || configured.contains(m.provider.clone()) { continue }
+    for m in catalog.models {
+        if pending.contains(m.provider) || configured.contains(m.provider) { continue }
         models.push(m.clone())
     }
     for name in r.providers() {
-        if pending.contains(name.clone()) { continue }
-        let .Some(config) = r.effective(name.clone()) else { continue }
+        if pending.contains(name) { continue }
+        let .Some(config) = r.effective(name) else { continue }
         let base = Vec.new<std.json.Value>()
         for m in catalog.models {
-            if m.kind == "chat" && m.provider == name { base.push(m.describe()) }
+            if m.provider == name { base.push(m.describe()) }
         }
-        match compose_models(name.clone(), base, config) {
+        match compose_models(name, base, config) {
             .Failed { .. } => ()
             .Models { models: made } => {
                 for model in made {
-                    let converted = pi.ai.model_from(name.clone(), model)?
+                    let converted = pi.ai.model_from(name, model)?
                     models.push(converted)
                 }
             }
         }
     }
-    let mut_out = out
+    let mut_out = catalog.clone()
     mut_out.models = models
     mut_out
+}
+
+/// The providers offered by `catalog`: runtime-configured ones by their configuration, the rest by credentials.
+pub fn offered_providers(r: ProviderRuntime, catalog: pi.ai.Catalog, auth: pi.ai.Credentials) -> Set<str>
+    needs { std.sys.Env }
+{
+    let base = catalog.available(auth)
+    let result = Set.new<str>()
+    for m in catalog.models {
+        if result.contains(m.provider) { continue }
+        let offered = if r.handles(m.provider) { r.available(m.provider) } else { base.contains(m.provider) }
+        if offered { result.insert(m.provider.clone()) }
+    }
+    result
 }
 
 /// Resolves `model`'s access through the provider runtime when it handles `model.provider`, else none.
 pub fn resolve_model_access(mut r: ProviderRuntime, model: pi.ai.Model) -> Result<Option<pi.ai.Access>, pi.core.Error>
     needs { std.sys.Process, std.sys.Clock, std.sys.Env }
 {
-    if !r.handles(model.provider.clone()) { return .Ok(.None) }
-    match r.resolve(model.provider.clone(), .None, .None, "") {
-        .Access { access, .. } => .Ok(.Some(with_model_headers(access, model.headers.clone()))),
+    if !r.handles(model.provider) { return .Ok(.None) }
+    match r.resolve(model.provider, .None, .None, "") {
+        .Access { access, .. } => .Ok(.Some(with_model_headers(access, model.headers))),
         .Problem { problem } => .Err(problem_refusal(problem)),
         .Waiting { names: _ } => .Err(pi.core.Error {
             code: "pi.providers.key-waiting", message: "providers: the login shell's variables are not read yet",

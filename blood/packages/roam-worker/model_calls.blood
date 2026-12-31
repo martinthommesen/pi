@@ -67,13 +67,13 @@ priv fn presented(w: pi.things.World, session: str, call: pi.harness.Call, reply
 priv fn start_model_call(mut worker: Worker, call: pi.harness.Call)
     -> Option<pi.harness.ToolResult> needs { std.sys.Env } fails { pi.core.Error }
 {
-    let enabled = worker.h.host.catalog.available(worker.h.host.credentials)
+    let enabled = host_offered(worker.h.host)
     if call.name == TYPED_LIST {
         let kind = pi.text(call.args, "type")
         let agent = worker.h.agent(call.conversation)?
         let target = if kind == "image" { GENERATE } else { CLASSIFY }
         let permitted = for tool in agent.nested { if pi.text(tool, "name") == target { break true } } else { false }
-        let rows = if permitted { model_rows(worker.h.host, enabled, kind, call.args) } else { pi.array([]) }
+        let rows = if permitted { model_rows(worker.h.host.catalog, enabled, kind, call.args) } else { pi.array([]) }
         return .Some(output(rows.encode(), rows))
     }
     if !enabled.contains(pi.text(call.args, "provider")) { fail denied() }

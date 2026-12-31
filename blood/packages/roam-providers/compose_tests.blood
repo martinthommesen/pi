@@ -61,6 +61,32 @@ test "custom models upsert by id with defaults, drop headers, and refused models
     assert no_address is .Failed { .. }
 }
 
+test "typed custom models keep their type, output and provider identity" {
+    let base = r#"[
+        {"id":"echo","name":"Echo","api":"openai-completions","provider":"fixture","baseUrl":"http://old.example/v1","reasoning":false,"input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":128000,"maxTokens":16384},
+        {"id":"judge","name":"Judge","api":"pi-decision","type":"classifier","provider":"fixture","baseUrl":"http://old.example/v1","input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":64000,"maxTokens":16384}
+    ]"#
+    let entry = r#"{
+        "api":"openai-completions",
+        "baseUrl":"http://new.example/v1",
+        "models":[
+            {"id":"echo","name":"Echo Model"},
+            {"id":"judge","type":"classifier","api":"pi-decision"},
+            {"id":"draw","type":"image","api":"pi-image","output":["image"]}
+        ]
+    }"#
+    let models = composed_models(compose_json("fixture", base, entry))
+    assert models.len() == 3
+    assert pi.text(models[0], "provider") == "fixture" && pi.text(models[0], "type", "chat") == "chat"
+    assert pi.text(models[0], "baseUrl") == "http://new.example/v1"
+    assert pi.text(models[1], "provider") == "fixture" && pi.text(models[1], "type") == "classifier"
+    assert pi.text(models[1], "api") == "pi-decision" && pi.count(models[1], "contextWindow") == 64000
+    assert pi.text(models[2], "provider") == "fixture" && pi.text(models[2], "type") == "image"
+    assert pi.string_list(pi.field(models[2], "output")) == ["image"]
+    let no_api = compose_json("fixture", r#"[]"#, r#"{"api":"openai-completions","baseUrl":"https://x.example","models":[{"id":"m","type":"image"}]}"#)
+    assert no_api is .Failed { .. }
+}
+
 test "a replaced model's API changes the next custom model's defaults" {
     let base = r#"[
         {"id":"a","name":"A","api":"openai-completions","provider":"x","baseUrl":"https://a.example","reasoning":false,"input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":1000,"maxTokens":100},
