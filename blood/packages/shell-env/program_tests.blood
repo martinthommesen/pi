@@ -26,9 +26,21 @@ priv fn workspace() -> str needs { std.sys.Fs, std.sys.Random, std.sys.Env } fai
     dir
 }
 
-priv fn expect_much(dir: str, command: str) -> bool needs { std.sys.Process, std.sys.Clock } {
-    let opts = options(dir, 5_000, 1024)
-    let result = try run_program("/bin/sh", ["-c", command.clone()], move opts)
+priv fn run_fixture(unix: str, windows: str, move opts: ProgramOptions) -> ProgramOutput
+    needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { ProgramFailed }
+{
+    if std.os.target() is .Windows {
+        let shell = std.sys.Env.var("ComSpec") ?? "C:\\Windows\\System32\\cmd.exe"
+        return run_program(shell, ["/d", "/q", "/s", "/c", windows.clone()], move opts)?
+    }
+    run_program("/bin/sh", ["-c", unix.clone()], move opts)?
+}
+
+priv fn expect_much(dir: str, redirect: str) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let result = try run_fixture(
+        "head -c 4096 /dev/zero$redirect; sleep 30",
+        "for /l %i in (1,1,1024) do echo overflow$redirect", options(dir, 5_000, 1024),
+    )
     let .Err(failed) = result else { return false }
     failed.reason == .Much && failed.message == texts().much
 }
@@ -37,12 +49,16 @@ test "program run captures outputs and exit code, in its folder with input close
     provide { std.sys.Host } {
         let dir = workspace()?
         defer cleanup(dir)
-        let args = ["-c", "pwd; read line || echo \"no input\" >&2; printf out; printf err >&2; exit 3"]
-        let opts = options(dir, 5_000, 1024)
-        let output = run_program("/bin/sh", args, move opts)?
+        let resolved = std.sys.Fs.resolve(dir)?
+        std.sys.write_text(std.path.join_in(std.path.host_flavor(), dir, "marker"), "$resolved\nout")?
+        let output = run_fixture(
+            "pwd; read line || echo \"no input\" >&2; printf out; printf err >&2; exit 3",
+            "type marker&set /p line=||echo no input>&2&echo err>&2&exit 3", options(dir, 5_000, 1024),
+        )?
         assert exit_code(output.exit) == .Some(3u64)
-        assert std.text.from_utf8_lossy(output.stdout.view_of()) == "${std.sys.Fs.resolve(dir)?}\nout"
-        assert std.text.from_utf8_lossy(output.stderr.view_of()) == "no input\nerr"
+        assert std.text.from_utf8_lossy(output.stdout.view_of()) == "$resolved\nout"
+        let expected = if std.os.target() is .Windows { "no input\r\nerr\r\n" } else { "no input\nerr" }
+        assert std.text.from_utf8_lossy(output.stderr.view_of()) == expected
     }
 }
 
@@ -50,8 +66,8 @@ test "program run refuses too much output on either stream with the caller's fix
     provide { std.sys.Host } {
         let dir = workspace()?
         defer cleanup(dir)
-        assert expect_much(dir, "head -c 4096 /dev/zero; sleep 30")
-        assert expect_much(dir, "head -c 4096 /dev/zero >&2; sleep 30")
+        assert expect_much(dir, "")
+        assert expect_much(dir, " >&2")
     }
 }
 
@@ -61,8 +77,9 @@ test "program run kills a program at the deadline and returns only the caller's 
         defer cleanup(dir)
         let started = std.sys.Clock.now()
         let opts = options(dir, 200, 1024)
-        let result = try run_program(
-            "/bin/sh", ["-c", "trap '' TERM; echo sk-secret-output; sleep 30"], move opts,
+        let result = try run_fixture(
+            "trap '' TERM; echo sk-secret-output; sleep 30",
+            "echo sk-secret-output&for /l %i in (1,1,2147483647) do set n=%i", move opts,
         )
         let .Err(failed) = result else { assert false; return }
         assert failed.reason == .Long && failed.message == texts().long
@@ -82,7 +99,7 @@ test "program run refuses a cancelled run, a missing program and a NUL argument 
             env: [("PATH", "/usr/bin:/bin")], cwd: dir.clone(), timeout_ms: 5_000, max_bytes: 1024,
             cancel: .Some(handle), texts: texts(),
         }
-        let result = try run_program("/bin/sh", ["-c", "true"], move stopped)
+        let result = try run_fixture("true", "exit 0", move stopped)
         let .Err(failed) = result else { assert false; return }
         assert failed.reason == .Stopped && failed.message == texts().stopped
         source.close()
@@ -92,7 +109,7 @@ test "program run refuses a cancelled run, a missing program and a NUL argument 
         let .Err(start) = missing else { assert false; return }
         assert start.reason == .Start && start.message == texts().start
         let nul_opts = options(dir, 5_000, 1024)
-        let nul = try run_program("/bin/sh", ["-c", "true\x00"], move nul_opts)
+        let nul = try run_fixture("true\x00", "exit 0\x00", move nul_opts)
         let .Err(bad) = nul else { assert false; return }
         assert bad.reason == .Start && bad.message == texts().start
     }
@@ -105,8 +122,9 @@ test "program run uses exactly the supplied environment" {
         let opts = ProgramOptions {
             env: [("FOO", "one")], cwd: dir.clone(), timeout_ms: 5_000, max_bytes: 1024, cancel: .None, texts: texts(),
         }
-        let output = run_program("/bin/sh", ["-c", r#"printf '%s:%s' "$FOO" "${BAR-unset}""#], move opts)?
-        assert std.text.from_utf8_lossy(output.stdout.view_of()) == "one:unset"
+        let output = run_fixture(r#"printf '%s:%s' "$FOO" "${BAR-unset}""#, "if not defined BAR echo %FOO%:unset", move opts)?
+        let expected = if std.os.target() is .Windows { "one:unset\r\n" } else { "one:unset" }
+        assert std.text.from_utf8_lossy(output.stdout.view_of()) == expected
         assert output.stderr.is_empty()
     }
 }

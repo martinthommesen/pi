@@ -203,7 +203,8 @@ priv fn env_with(env: Vec<(str, str)>, name: str, value: str) -> Vec<(str, str)>
 }
 
 priv fn join_path(base: str, child: str) -> str {
-    std.path.join_in(std.path.host_flavor(), base, child)
+    // Only Unix shells use startup files. Windows reads the registry.
+    std.path.join_in(.Posix, base, child)
 }
 
 priv fn base_name(path: str) -> str {

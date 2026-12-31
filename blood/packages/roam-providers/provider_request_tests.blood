@@ -54,16 +54,17 @@ test "templates resolve present variables and report missing, stopped and pendin
 test "commands resolve once, fail as value-free problems, and stop when cancelled" {
     provide { std.sys.Host } {
     let vars = req_vars(Vec.new<(str, str)>(), Vec.new<str>(), Vec.new<str>())
-    let ok = resolve_value("!printf '  sk-command\\n'", vars, .None)
+    let windows = std.os.target() is .Windows
+    let ok = resolve_value(if windows { "!echo   sk-command" } else { "!printf '  sk-command\\n'" }, vars, .None)
     assert ok is .Value { value: "sk-command" }
-    let failed = resolve_value("!echo sk-secret; exit 3", vars, .None)
+    let failed = resolve_value(if windows { "!echo sk-secret&exit 3" } else { "!echo sk-secret; exit 3" }, vars, .None)
     let .Problem { problem } = failed else { assert false; return }
     assert problem.place is .Key && problem.kind is .Failed && problem.variables.is_empty()
     assert problem_code(problem) == "pi.providers.key-failed"
     assert !problem_message(problem).contains("sk-secret")
     let source = std.tasks.CancelSource.new()
     source.cancel()
-    let stopped = resolve_value("!printf sk-never", vars, .Some(source.share()))
+    let stopped = resolve_value("!echo sk-never", vars, .Some(source.share()))
     source.close()
     assert stopped is .Cancelled
     }
