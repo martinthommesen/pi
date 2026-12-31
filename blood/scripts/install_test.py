@@ -366,6 +366,31 @@ def test_stage(source, root):
     install.verify(target)
 
 
+def test_browser_toolchain(root):
+    """Apple Clang and the installed linker can each be usable independently."""
+    sdk = root / "fallback"
+    with (mock.patch.object(browser.sys, "platform", "darwin"),
+          mock.patch.object(browser.platform, "machine", return_value="arm64"),
+          mock.patch.object(Path, "home", return_value=root),
+          mock.patch.dict(os.environ, {}, clear=True),
+          mock.patch.object(browser.shutil, "which", side_effect=lambda name: name),
+          mock.patch.object(browser.os, "access", side_effect=lambda path, mode: path == "clang"),
+          mock.patch.object(browser.subprocess, "run") as targets,
+          mock.patch.object(browser, "mac_toolchain", return_value=sdk) as fallback):
+        targets.return_value = subprocess.CompletedProcess([], 0, b"  arm64 - ARM64\n")
+        env = browser.wasm_env(root)
+        assert env["BLOOD_CC"] == str(sdk / "clang") and env["BLOOD_WASM_LD"] == "wasm-ld"
+        fallback.assert_called_once_with(root)
+        fallback.reset_mock()
+        targets.return_value = subprocess.CompletedProcess([], 0, b"  wasm32 - WebAssembly 32-bit\n")
+        assert browser.wasm_env(root)["BLOOD_CC"] == "clang"
+        with mock.patch.dict(os.environ, {"BLOOD_CC": "my-clang", "BLOOD_WASM_LD": "my-ld"}):
+            env = browser.wasm_env(root)
+            assert env["BLOOD_CC"] == "my-clang" and env["BLOOD_WASM_LD"] == "my-ld"
+        fallback.assert_not_called()
+        assert "BLOOD_CC" not in os.environ and "BLOOD_WASM_LD" not in os.environ
+
+
 def test_browser_publication(root):
     destination = root / "browser build"
     destination.mkdir()
@@ -844,6 +869,7 @@ def verify_release(source):
     with tempfile.TemporaryDirectory(prefix="pi-blood-install-test-") as temp:
         root = Path(temp)
         test_defaults()
+        test_browser_toolchain(root)
         test_browser_publication(root)
         test_stage(source, root)
         test_package(source, root)

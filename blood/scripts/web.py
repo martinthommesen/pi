@@ -24,8 +24,8 @@ PLACEHOLDER = b"__PI_ROAM_BUNDLE_REVISION__"
 WASM_HEADER = b"\0asm\x01\0\0\0"
 
 
-def mac_linker(folder):
-    """Apple's command line tools omit wasm-ld. Use the pinned WASI SDK when no linker is installed."""
+def mac_toolchain(folder):
+    """Install the WebAssembly compiler and linker from a verified SDK into this build's scratch directory."""
     name = "wasi-sdk-35.0-arm64-macos"
     digest = "257b6c4cf1fa06006418c59e7c53a5ccf7d7020a8f18698ddef5550c17db3109"
     archive = OUT.parent / f"{name}.tar.gz"
@@ -37,32 +37,56 @@ def mac_linker(folder):
         if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
             raise ValueError("WASI SDK archive does not match the pinned digest")
         path.replace(archive)
-    # lld selects the WebAssembly driver by argv[0] and loads its libraries relative to bin/.
-    with tarfile.open(archive) as sdk:
-        for file in ("bin/lld", "lib/libLLVM.23.1-wasi-sdk.dylib", "lib/libedit.0.dylib"):
-            target = folder / ("bin/wasm-ld" if file == "bin/lld" else file)
-            target.parent.mkdir(exist_ok=True)
-            with sdk.extractfile(f"{name}/{file}") as source, target.open("wb") as output:
+    # lld selects its driver by argv[0]. Preserve the paths relative to bin/ for dylibs and Clang's headers.
+    tools = {"bin/lld": "bin/wasm-ld", "bin/clang-23": "bin/clang"}
+    libraries = {"lib/libLLVM.23.1-wasi-sdk.dylib", "lib/libedit.0.dylib", "lib/libclang-cpp.23.1-wasi-sdk.dylib"}
+    with tarfile.open(archive, "r|gz") as sdk:
+        for member in sdk:
+            if not member.isfile() or not member.name.startswith(name + "/"):
+                continue
+            file = member.name[len(name) + 1:]
+            if file not in tools and file not in libraries and not file.startswith("lib/clang/23/include/"):
+                continue
+            if ".." in Path(file).parts:
+                raise ValueError("Invalid WASI SDK path")
+            target = folder / tools.get(file, file)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with sdk.extractfile(member) as source, target.open("xb") as output:
                 shutil.copyfileobj(source, output)
-            target.chmod(0o755)
-    return str(folder / "bin/wasm-ld")
+            if file in tools:
+                target.chmod(0o755)
+    return folder / "bin"
 
 
-def wasm_ld(folder):
-    found = os.environ.get("BLOOD_WASM_LD")
-    if found:
-        return found
-    found = shutil.which("wasm-ld")
-    if found:
-        return found
-    for candidate in (Path.home() / ".local/toolchains/wasi-sdk-35.0-arm64-macos/bin/wasm-ld",
-                      Path("/opt/homebrew/opt/lld/bin/wasm-ld"), Path("/opt/homebrew/opt/llvm/bin/wasm-ld"),
-                      Path("/usr/lib/llvm-19/bin/wasm-ld")):
-        if candidate.is_file():
-            return str(candidate)
+def wasm_compiler(path):
+    if not path or not os.access(path, os.X_OK):
+        return False
+    targets = subprocess.run([path, "--print-targets"], capture_output=True, timeout=15)
+    return targets.returncode == 0 and re.search(rb"(?m)^\s*wasm32\s", targets.stdout) is not None
+
+
+def wasm_env(folder):
+    """Select tools for the browser build only. Some versions of Apple Clang lack the wasm32 backend."""
+    env = os.environ.copy()
+    linker = env.get("BLOOD_WASM_LD") or shutil.which("wasm-ld")
     if sys.platform == "darwin" and platform.machine() == "arm64":
-        return mac_linker(folder)
-    raise SystemExit("wasm-ld not found; install LLVM lld or set BLOOD_WASM_LD")
+        local = Path.home() / ".local/toolchains/wasi-sdk-35.0-arm64-macos/bin"
+        llvm = Path("/opt/homebrew/opt/llvm/bin")
+        compiler = env.get("BLOOD_CC") or next((path for path in (
+            shutil.which("clang"), local / "clang", llvm / "clang") if wasm_compiler(path)), None)
+        linker = linker or next((path for path in (
+            local / "wasm-ld", Path("/opt/homebrew/opt/lld/bin/wasm-ld"), llvm / "wasm-ld") if path.is_file()), None)
+        if not compiler or not linker:
+            sdk = mac_toolchain(folder)
+            compiler = compiler or sdk / "clang"
+            linker = linker or sdk / "wasm-ld"
+        env["BLOOD_CC"] = str(compiler)
+    elif not linker and Path("/usr/lib/llvm-19/bin/wasm-ld").is_file():
+        linker = "/usr/lib/llvm-19/bin/wasm-ld"
+    if not linker:
+        raise SystemExit("wasm-ld not found; install LLVM lld or set BLOOD_WASM_LD")
+    env["BLOOD_WASM_LD"] = str(linker)
+    return env
 
 
 def bundle_revision(files):
@@ -165,7 +189,7 @@ def main():
         subprocess.run(
             ["blood", "--frozen", "build", "roam.web.bw_call", "-o", str(wasm), "--emit", "cdylib",
              "--target", "wasm32-unknown-unknown", "--opt", "z", "--lto", "full"],
-            cwd=ROOT, env=dict(os.environ, BLOOD_WASM_LD=wasm_ld(folder)), check=True, timeout=900,
+            cwd=ROOT, env=wasm_env(folder), check=True, timeout=900,
         )
         publish(bundle(wasm.read_bytes()), OUT)
     print(f"Built Pi Roam browser client in {OUT}")
