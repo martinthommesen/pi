@@ -103,24 +103,7 @@ priv fn model_calls(mut worker: Worker, w: pi.things.World)
     }
     for id in jobs { if !live.contains(id) { worker.models.cancel(id) } }
     if !worker.models.busy() { return }
-    for (id, model) in worker.models.waiting_models() {
-        if worker.prepared.contains(id) { continue }
-        match worker.h.host.provider_access(model) {
-            .Ok(.Some(access)) => worker.prepared.insert(id, access)
-            .Ok(.None) => ()
-            .Err(why) => worker.models.fail(id, why.message)
-        }
-    }
-    let alive = worker.models.ids()
-    for id in worker.prepared.keys_view().to_vec() {
-        if !alive.contains(id) { let _ = worker.prepared.remove(id) }
-    }
-    let accesses = Map.new<u64, pi.ai.Access>()
-    for id in worker.prepared.keys_view().to_vec() {
-        if worker.prepared.lookup(id) is .Some(access) { accesses.insert(id, access.clone()) }
-    }
-    for reply in worker.models.poll_with(worker.h.host.credentials, accesses) {
-        let _ = worker.prepared.remove(reply.id)
+    for reply in worker.h.host.poll_queue(mut worker.models) {
         let .Some(call) = live.remove(reply.id) else { continue }
         if !worker.h.permits(call.id)? { continue }
         let result = match try presented(w, worker.session, call, reply) {

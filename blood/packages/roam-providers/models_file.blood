@@ -13,6 +13,7 @@ pub struct FileProvider {
     pub entry: std.json.Value,
     pub layer: str,
     pub revision: str,
+    pub since: u64 = 0,
     pub note: str = "",
 }
 
@@ -79,11 +80,20 @@ pub fn file_entry_revision(layer: str, key: str, entry: std.json.Value) -> str {
 
 /// Checks and parses models.json `text` at `layer` (`pi` or `admin`), keeping a refusal per entry.
 pub fn parse_models_file(text: str, layer: str) -> Result<ParsedModels, str> {
-    let .Ok(root) = try std.json.Value.parse(strip_jsonc(text)) else {
-        return .Err("models.json is not valid JSON")
+    parse_models_bytes(std.bytes.of_str(text).view_of(), layer)
+}
+
+priv fn parse_models_bytes(bytes: [u8], layer: str) -> Result<ParsedModels, str> {
+    let root = match pi.config.parse_config_text(.Jsonc, bytes) {
+        .Value { value, .. } => value
+        .Failure { kind, has_pos, line, column } =>
+            return .Err("models.json is ${pi.config.parse_problem_text(kind, has_pos, line, column)}")
     }
     if !root.is_object() || !pi.field(root, "providers").is_object() {
         return .Err("models.json must contain a providers object")
+    }
+    for name in pi.keys(root) {
+        if name != "providers" && name != r#"$schema"# { return .Err("models.json contains an unknown root key") }
     }
     let entries = Vec.new<FileProvider>()
     let problems = Vec.new<FileProblem>()
@@ -116,18 +126,25 @@ pub fn parse_models_file(text: str, layer: str) -> Result<ParsedModels, str> {
 
 /// Reads models.json at `path` once for `layer` as generation 1; a missing file is an empty entry list.
 pub fn read_models_file(path: str, layer: str) -> ModelsFileEvent needs { std.sys.Fs } {
-    match try std.sys.Fs.read(path) {
+    let (_, event) = read_generation(path, layer, 1)
+    event
+}
+
+// The fingerprint and the parsed entries must describe the very same bounded read, including at startup.
+priv fn read_generation(path: str, layer: str, generation: u64) -> (str, ModelsFileEvent) needs { std.sys.Fs } {
+    match try std.sys.Fs.read_regular_bounded(path, 33554432) {
         .Ok(bytes) => {
-            let text = std.text.from_utf8_lossy(bytes.view_of())
-            match parse_models_file(text, layer) {
-                .Ok(parsed) => .Changed { entries: parsed.entries, problems: parsed.problems, generation: 1 }
-                .Err(message) => .Failed { message, generation: 1 }
+            let digest = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+            let event = match parse_models_bytes(bytes.view_of(), layer) {
+                .Ok(parsed) => ModelsFileEvent.Changed { entries: parsed.entries, problems: parsed.problems, generation }
+                .Err(message) => ModelsFileEvent.Failed { message, generation }
             }
+            (digest, event)
         }
         .Err(e) => if e.kind == .NotFound {
-            .Changed { entries: Vec.new<FileProvider>(), problems: Vec.new<FileProblem>(), generation: 1 }
+            ("missing", ModelsFileEvent.Changed { entries: [], problems: [], generation })
         } else {
-            .Failed { message: "models.json could not be read", generation: 1 }
+            ("unreadable", ModelsFileEvent.Failed { message: "models.json could not be read", generation })
         }
     }
 }
@@ -180,143 +197,111 @@ pub fn FileProvider.config(provider: FileProvider) -> ProviderKeyConfig {
     }
 }
 
-priv fn folder_root(folder: str) -> Option<str> needs { std.sys.Fs } {
-    let path = folder.clone()
-    for _ in 0..256 {
-        match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
-            .Ok(info) => if info.kind == .Dir { return .Some(path) } else { return .None }
-            .Err(e) => if e.kind == .NotFound || e.kind == .NotDir {
-                let next = std.path.parent_in(std.path.host_flavor(), path) ?? "."
-                if next == path { return .None }
-                path = next
-            } else { return .None }
-        }
+@derive(Copy, Eq)
+priv enum ModelsStamp {
+    Missing,
+    Unreadable,
+    File { dev: u64, inode: u64, size: u64, modified: i64, changed: i64 },
+}
+
+priv fn models_stamp(path: str) -> ModelsStamp needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(info) => if info.kind == .File {
+            .File { dev: info.dev, inode: info.inode, size: info.len, modified: info.modified.ns, changed: info.changed.ns }
+        } else { .Unreadable }
+        .Err(e) => if e.kind == .NotFound { .Missing } else { .Unreadable }
     }
-    .None
 }
 
 pub linear struct ModelsFileWatch {
     path: str,
+    priv parent: str,
     priv watcher: Option<watch.Watch> = .None,
-    priv root: str = "",
-    priv stamp: Option<pi.shell_env.Stamp> = .None,
-    priv pending: bool = false,
-    priv force: bool = false,
+    priv identity: Option<(u64, u64)> = .None,
+    priv stamp: ModelsStamp = .Missing,
+    priv digest: str = "",
     priv settle_until: Option<u64> = .None,
-    priv generation: u64 = 0,
-    priv closed: bool = false,
+    priv next_check: u64 = 0,
+    priv generation: u64 = 1,
 }
 
-/// Opens a watch over models.json `path`'s folder, remembering its current stamp before arming the watch.
-pub fn ModelsFileWatch.start(path: str) -> Result<ModelsFileWatch, str>
-    needs { std.sys.Fs }
-{
-    let stamp = pi.shell_env.stamp_of(path)
+/// Arms the folder watch before the first read. A missing folder or unavailable OS watch falls back to metadata checks.
+pub fn ModelsFileWatch.start(path: str) -> (ModelsFileWatch, ModelsFileEvent) needs { std.sys.Fs } {
     let parent = std.path.parent_in(std.path.host_flavor(), path) ?? "."
-    let root = match folder_root(parent) { .Some(found) => found, .None => return .Err("models.json's folder is unavailable") }
-    let config = watch.Config.new()
-    let watcher = match try watch.Watch.open(move config) {
-        .Ok(value) => value
-        .Err(_) => return .Err("models.json cannot be watched")
-    }
-    let mut_watcher = watcher
-    match mut_watcher.attach(root.clone()) {
-        .Some(_) => ()
-        .None => {
-            watch.Watch.close(move mut_watcher)
-            return .Err("models.json cannot be watched")
-        }
-    }
-    .Ok(ModelsFileWatch {
-        path: path.clone(), watcher: .Some(move mut_watcher), root, stamp: .Some(stamp), pending: true,
-        settle_until: .Some(0), generation: 0,
-    })
+    let w = ModelsFileWatch { path: path.clone(), parent }
+    attach_folder(mut w)
+    w.stamp = models_stamp(path)
+    let (digest, initial) = read_generation(path, "pi", w.generation)
+    w.digest = digest
+    (move w, initial)
 }
 
-/// Drains events, waits for a quiet settle, and reports a changed, valid or failed file.
+priv fn attach_folder(mut w: ModelsFileWatch) needs { std.sys.Fs } {
+    let identity: Option<(u64, u64)> = match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(w.parent)) {
+        .Ok(info) => if info.kind == .Dir { Option.Some((info.dev, info.inode)) } else { Option.None }
+        .Err(_) => Option.None
+    }
+    if identity == w.identity && w.watcher is .Some(_) { return }
+    let old = std.mem.replace<Option<watch.Watch>>(mut w.watcher, .None)
+    if move old is .Some(previous) { previous.close() }
+    w.identity = identity
+    if identity.is_none() { return }
+    let .Ok(watcher) = move try watch.Watch.open(watch.Config.new()) else { return }
+    if watcher.attach(w.parent) is .None { watcher.close(); return }
+    let removed = std.mem.replace<Option<watch.Watch>>(mut w.watcher, .Some(move watcher))
+    if move removed is .Some(previous) { previous.close() }
+}
+
+priv fn drain_models(mut w: ModelsFileWatch) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc }
+{
+    let saved = std.mem.replace<Option<watch.Watch>>(mut w.watcher, .None)
+    let .Some(watcher) = move saved else { return false }
+    let batch = Vec.new<watch.Event>()
+    let overflow = Vec.new<watch.Overflow>()
+    if (try watcher.next_batch(mut batch, 0)).is_err() {
+        watcher.close()
+        w.next_check = 0
+        return true
+    }
+    let changed = watcher.take_overflow(mut overflow) > 0
+    let old = std.mem.replace<Option<watch.Watch>>(mut w.watcher, .Some(move watcher))
+    if move old is .Some(previous) { previous.close() }
+    for event in batch {
+        if event.path == w.path || event.path == w.parent { return true }
+    }
+    changed
+}
+
+/// Settle writes to models.json independently of unrelated activity in its folder.
 pub fn ModelsFileWatch.pump(mut w: ModelsFileWatch, now: u64) -> Option<ModelsFileEvent>
     needs { std.sys.Fs, std.sys.Clock, std.os.Libc }
 {
-    if w.closed { return .None }
-    let saved = std.mem.replace<Option<watch.Watch>>(mut w.watcher, .None)
-    match move saved {
-        .Some(watcher_value) => {
-            let mut_watcher = watcher_value
-            let batch = Vec.new<watch.Event>()
-            let overflow = Vec.new<watch.Overflow>()
-            let mut_failed = false
-            match try mut_watcher.next_batch(mut batch, 0) {
-                .Ok(_) => {
-                    if !batch.is_empty() {
-                        w.pending = true
-                        w.settle_until = .Some(now + MODELS_SETTLE_MS * 1_000_000)
-                    }
-                    if mut_watcher.take_overflow(mut overflow) > 0 {
-                        w.pending = true
-                        w.settle_until = .Some(now + MODELS_SETTLE_MS * 1_000_000)
-                    }
-                }
-                .Err(_) => { mut_failed = true }
-            }
-            if mut_failed {
-                watch.Watch.close(move mut_watcher)
-                w.pending = false
-                w.settle_until = .None
-                w.generation += 1
-                let generation = w.generation
-                return .Some(.Failed { message: "models.json cannot be watched", generation })
-            }
-            let old = std.mem.replace<Option<watch.Watch>>(mut w.watcher, .Some(move mut_watcher))
-            match move old {
-                .Some(previous) => watch.Watch.close(move previous)
-                .None => ()
-            }
-        }
-        .None => ()
-    }
-    if w.force {
-        w.force = false
-        w.pending = true
-        w.settle_until = .Some(now)
-    }
-    if !w.pending { return .None }
-    let due = match w.settle_until { .Some(at) => now >= at, .None => true }
-    if !due { return .None }
-    w.pending = false
-    w.settle_until = .None
-    let fresh = pi.shell_env.stamp_of(w.path)
-    let same = match w.stamp {
-        .Some(previous) => pi.shell_env.same_stamp(previous, fresh)
-        .None => false
-    }
-    if same { return .None }
-    w.stamp = .Some(fresh)
-    w.generation += 1
-    let generation = w.generation
-    match try std.sys.Fs.read(w.path) {
-        .Ok(bytes) => {
-            let text = std.text.from_utf8_lossy(bytes.view_of())
-            match parse_models_file(text, "pi") {
-                .Ok(parsed) => .Some(.Changed { entries: parsed.entries, problems: parsed.problems, generation })
-                .Err(message) => .Some(.Failed { message, generation })
-            }
-        }
-        .Err(e) => if e.kind == .NotFound {
-            .Some(.Changed { entries: Vec.new<FileProvider>(), problems: Vec.new<FileProblem>(), generation })
-        } else {
-            .Some(.Failed { message: "models.json could not be read", generation })
+    let dirty = drain_models(mut w)
+    if now >= w.next_check {
+        // Directory renames can strand a watch on its old inode without producing an event.
+        attach_folder(mut w)
+        w.next_check = now + 1_000_000_000
+        if w.settle_until.is_none() && (models_stamp(w.path) != w.stamp || w.digest == "unreadable") {
+            dirty = true
         }
     }
+    if dirty { w.settle_until = .Some(now + MODELS_SETTLE_MS * 1_000_000) }
+    if w.settle_until is .Some(at) && now >= at { return w.refresh(now) }
+    .None
 }
 
-/// Forces a comparison now, useful before the first watch event arrives.
-pub fn ModelsFileWatch.refresh(mut w: ModelsFileWatch, now: u64) -> Option<ModelsFileEvent>
-    needs { std.sys.Fs, std.sys.Clock, std.os.Libc }
-{
-    w.force = true
-    w.pending = true
-    w.settle_until = .Some(now)
-    w.pump(now)
+/// Compares a bounded read immediately and reports a new generation only when the observed contents changed.
+pub fn ModelsFileWatch.refresh(mut w: ModelsFileWatch, now: u64) -> Option<ModelsFileEvent> needs { std.sys.Fs } {
+    attach_folder(mut w)
+    w.next_check = now + 1_000_000_000
+    w.settle_until = .None
+    w.stamp = models_stamp(w.path)
+    let (digest, event) = read_generation(w.path, "pi", w.generation + 1)
+    if digest == w.digest { return .None }
+    w.digest = digest
+    w.generation += 1
+    .Some(event)
 }
 
 /// Ends the watch and closes its OS handles.

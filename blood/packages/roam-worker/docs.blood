@@ -33,6 +33,6 @@ pub fn Pool.docs(pool: Pool, w: pi.things.World, db: pi.store.Store, ctx: pi.hos
     -> std.json.Value needs { std.sys.Fs } fails { pi.core.Error }
 {
     let .Allow { data, .. } = admit_docs(w, db, ctx)? else { fail denied() }
-    let .Some(host) = pool.base else { fail unavailable("No documentation host") }
-    manual(host, w, db, pi.text(data, "session"), method, args)?
+    if pool.root.is_empty() { fail unavailable("No documentation host") }
+    manual(pool.base, w, db, pi.text(data, "session"), method, args)?
 }

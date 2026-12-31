@@ -140,26 +140,19 @@ pub fn Server.start(mut s: Server, root: str, agent_dir: str)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.os.Libc } fails { pi.core.Error }
 {
     s.pool.configure(mut s.world, root, agent_dir)?
-    let catalog = match try pi.ai.catalog() {
-        .Ok(found) => found
-        .Err(_) => pi.ai.Catalog {}
-    }
-    s.providers.set_catalog(catalog)
+    s.providers.set_catalog(pi.ai.catalog()?)
     for pair in pi.providers.list_configs(mut s.db)? { s.providers.put_config(pair.provider, pair.config) }
     if !agent_dir.is_empty() {
         let path = pi.env.join(agent_dir, pi.providers.MODELS_FILE_NAME)
-        let _ = s.providers.apply_event(pi.providers.read_models_file(path.clone(), "pi"))
-        match pi.providers.ModelsFileWatch.start(path) {
-            .Ok(watch) => {
-                let old = std.mem.replace<Option<pi.providers.ModelsFileWatch>>(mut s.models_watch, .Some(move watch))
-                match move old {
-                    .Some(previous) => previous.close()
-                    .None => ()
-                }
-            }
-            .Err(_) => ()
-        }
+        let (watch, initial) = pi.providers.ModelsFileWatch.start(path)
+        let old = std.mem.replace<Option<pi.providers.ModelsFileWatch>>(mut s.models_watch, .Some(move watch))
+        if move old is .Some(previous) { previous.close() }
+        let _ = s.providers.apply_event(initial)
     }
+    sync_providers(mut s)?
+}
+
+priv fn sync_providers(mut s: Server) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { pi.core.Error } {
     let _ = s.providers.sync_shell(mut s.shell, 1)
     s.pool.sync_models(mut s.world, s.providers)?
     s.provider_rev += 1
@@ -472,14 +465,13 @@ priv fn respond(mut s: Server, request: pi.host.Invocation) -> Option<pi.host.Va
         return .Some(pi.host.Value { json: results })
     }
     if ctx.name == pi.worker.MODELS {
-        let models = s.pool.models(s.providers, s.world, s.db, call, request.name, request.args.json)?
+        let models = s.pool.models(s.world, s.db, call, request.name, request.args.json)?
         return .Some(pi.host.Value { json: models })
     }
     if provider_object(ctx.name) {
+        let before = s.db.meta.seq
         let json = invoke_provider(mut s.providers, s.world, mut s.db, call, request.name, request.args.json)?
-        s.provider_rev += 1
-        let _ = s.providers.sync_shell(mut s.shell, 1)
-        s.pool.sync_models(mut s.world, s.providers)?
+        if s.db.meta.seq != before { sync_providers(mut s)? }
         return .Some(pi.host.Value { json })
     }
     if pi.sessions.worker(ctx.name) { return s.pool.invoke(s.world, mut s.db, call, request)? }
@@ -522,7 +514,10 @@ pub fn Server.drive(mut s: Server, now: u64)
     let shell_tick = s.shell.pump(std.sys.Clock.now())
     let shell_changed = !shell_tick.calls.is_empty()
     s.providers.apply_tick(shell_tick)
-    if shell_changed { s.provider_rev += 1 }
+    if shell_changed {
+        s.pool.sync_access(s.providers)
+        s.provider_rev += 1
+    }
     let saved_watch = std.mem.replace<Option<pi.providers.ModelsFileWatch>>(mut s.models_watch, .None)
     match move saved_watch {
         .Some(watch) => {
@@ -534,10 +529,8 @@ pub fn Server.drive(mut s: Server, now: u64)
             }
             match move event {
                 .Some(changed) => {
-                    let _ = s.providers.apply_event(changed)
-                    s.provider_rev += 1
-                    let _ = s.providers.sync_shell(mut s.shell, 1)
-                    s.pool.sync_models(mut s.world, s.providers)?
+                    if s.providers.apply_event(changed) { sync_providers(mut s)? }
+                    else { s.provider_rev += 1 }
                 }
                 .None => ()
             }
@@ -616,7 +609,7 @@ pub fn Server.drive(mut s: Server, now: u64)
         let .Some(ctx) = s.objects.get_view(id) else { continue }
         if pi.sessions.worker(ctx.name) { held.insert(pi.text(ctx.params, "session")) }
     }
-    s.pool.poll(mut s.world, mut s.db, s.providers.clone(), mut s.host, mut s.terminals, held, mut s.messages)?
+    s.pool.poll(mut s.world, mut s.db, mut s.host, mut s.terminals, held, mut s.messages)?
     if s.db.meta.seq != s.published || s.pool.changed() || s.provider_rev != s.provider_published {
         refresh(mut s)?
     }

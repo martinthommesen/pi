@@ -190,3 +190,76 @@ test "invalid or unreadable models files hide kept models until a valid change r
         assert !runtime.pending("ollama") && runtime.compose("ollama", "compatible", base) is .Models { .. }
     }
 }
+
+priv fn apply_models_text(mut r: ProviderRuntime, text: str, generation: u64, layer: str = "pi") -> bool {
+    let parsed = parse_ok(text, layer)
+    r.apply_event(.Changed { entries: parsed.entries, problems: parsed.problems, generation })
+}
+
+test "runtime separates file generations from effective changes and preserves unchanged provider revisions" {
+    let r = ProviderRuntime.new()
+    let original = r#"{"providers":{"anthropic":{"apiKey":"$TOKEN","baseUrl":"https://first.example"}}}"#
+    assert apply_models_text(mut r, original, 1)
+    let .Some(first) = r.effective("anthropic") else { assert false; return }
+    let defined = pi.text(r.model_provider_state("anthropic", "anthropic", "Anthropic"), "defined")
+    assert !defined.is_empty() && !defined.contains(first.revision)
+    let reordered = r#"// same entry
+        {"providers":{"anthropic":{"baseUrl":"https://first.example","apiKey":"$TOKEN"}}}"#
+    assert !apply_models_text(mut r, reordered, 2)
+    let setup = pi.field(r.setup_json("anthropic"), "setup")
+    assert pi.text(setup, "revision") == first.revision && pi.count(setup, "generation") == 2
+    assert apply_models_text(mut r, r#"{"providers":{
+        "openai":{"apiKey":"fixture"}, "anthropic":{"baseUrl":"https://first.example","apiKey":"$TOKEN"}
+    }}"#, 3)
+    assert r.effective("anthropic") is .Some(unchanged) && unchanged.revision == first.revision
+    assert pi.text(r.model_provider_state("anthropic", "anthropic", "Anthropic"), "defined") == defined
+    assert apply_models_text(mut r, original, 4, "admin")
+    assert r.effective("anthropic") is .Some(admin) && admin.revision != first.revision
+    assert pi.text(r.model_provider_state("anthropic", "anthropic", "Anthropic"), "defined") != defined
+    assert apply_models_text(mut r, r#"{"providers":{"anthropic":{"apiKey":"$OTHER"}}}"#, 5)
+    assert r.variable_names() == runtime_list(["OTHER"])
+}
+
+test "removed and refused providers cannot regain shadowed app access on unrelated file edits" {
+    provide { std.sys.Host } {
+        let r = ProviderRuntime.new()
+        let config = ProviderKeyConfig.new()
+        let _ = config.set_key_value("$$APP_VALUE", config.revision.clone())?
+        r.put_config("anthropic", config)
+        let valid = r#"{"providers":{"anthropic":{"apiKey":"fixture"}}}"#
+        assert apply_models_text(mut r, valid, 1)
+        assert r.available("anthropic")
+        assert apply_models_text(mut r, r#"{"providers":{}}"#, 2)
+        assert r.pending("anthropic") && r.config("anthropic").is_some() && !r.available("anthropic")
+        let refused = r#"{"providers":{"openai":{"baseUrl":42}}}"#
+        assert apply_models_text(mut r, refused, 3)
+        assert !apply_models_text(mut r, refused, 4)
+        assert !r.apply_event(.Failed { message: "unreadable", generation: 5 })
+        assert r.pending_providers() == runtime_list(["anthropic", "openai"])
+        let worker = r.for_worker()
+        assert worker.resolve("anthropic", .None) is .Refused { error } && error.code == "pi.providers.kept-pending"
+        assert apply_models_text(mut r, valid, 6)
+        assert r.pending("openai") && !r.pending("anthropic")
+        assert r.resolve("anthropic", .None) is .Access { access, .. } && access.key == "fixture"
+    }
+}
+
+test "worker access follows variable changes and stops without recomposing file entries" {
+    provide { std.sys.Host } {
+        let r = ProviderRuntime.new()
+        assert apply_models_text(mut r, r#"{"providers":{"anthropic":{"apiKey":"$TOKEN"}}}"#, 1)
+        for token in ["one", "two"] {
+            r.apply_tick(pi.shell_env.ShellEnvTick {
+                calls: [.Changed { follower: VARIABLES_FOLLOWER, name: "TOKEN", value: .Some(token.clone()) }], logs: [],
+            })
+            let worker = r.for_worker()
+            assert worker.resolve("anthropic", .None) is .Access { access, .. } && access.key == token
+        }
+        r.apply_tick(pi.shell_env.ShellEnvTick {
+            calls: [.NotFollowed { follower: VARIABLES_FOLLOWER, names: ["TOKEN"] }], logs: [],
+        })
+        let stopped = r.for_worker()
+        assert stopped.generation() == 1
+        assert stopped.resolve("anthropic", .None) is .Problem { problem } && problem.kind is .Stopped
+    }
+}

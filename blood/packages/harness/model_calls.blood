@@ -1,5 +1,28 @@
 namespace pi.harness
 
+/// Update definitions together with queued calls, leaving the streams already on the wire alone.
+pub fn Harness.sync_models(mut h: Harness, catalog: pi.ai.Catalog, offered: Set<str>) {
+    h.models.rebind(catalog, offered)
+    h.host.catalog = catalog.clone()
+}
+
+/// Resolve access just before dispatch so a waiting call never retains a previous key or destination.
+pub fn Host.poll_queue(mut host: Host, mut queue: pi.ai.ModelQueue) -> Vec<pi.ai.ModelReply>
+    needs { std.sys.Process, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Clock }
+{
+    let accesses = Map.new<u64, pi.ai.Access>()
+    let authorized = 0u64
+    for (id, model) in queue.waiting_models() {
+        match host.provider_access(model) {
+            .Ok(.Some(access)) => accesses.insert(id, move access)
+            .Ok(.None) => ()
+            .Err(why) => { queue.fail(id, why.message); continue }
+        }
+        authorized += 1
+    }
+    queue.poll_with(host.credentials, accesses, authorized)
+}
+
 // The child task owns the invocation receipt and its usage. Replay returns the committed result
 // to the script. An unanswered, potentially billed request is never resubmitted automatically.
 priv fn poll_models(mut h: Harness, now: u64)
@@ -15,24 +38,7 @@ priv fn poll_models(mut h: Harness, now: u64)
         h.models.cancel(id)
         fail_tool(mut h, task, call, "Model call no longer enabled", now)?
     }
-    for (id, model) in h.models.waiting_models() {
-        if h.prepared.contains(id) { continue }
-        match h.host.provider_access(model) {
-            .Ok(.Some(access)) => h.prepared.insert(id, access)
-            .Ok(.None) => ()
-            .Err(why) => h.models.fail(id, why.message)
-        }
-    }
-    let live = h.models.ids()
-    for id in h.prepared.keys_view().to_vec() {
-        if !live.contains(id) { let _ = h.prepared.remove(id) }
-    }
-    let accesses = Map.new<u64, pi.ai.Access>()
-    for id in h.prepared.keys_view().to_vec() {
-        if h.prepared.lookup(id) is .Some(access) { accesses.insert(id, access.clone()) }
-    }
-    for reply in h.models.poll_with(h.host.credentials, accesses) {
-        let _ = h.prepared.remove(reply.id)
+    for reply in h.host.poll_queue(mut h.models) {
         let task = h.session.db.store.lookup("task", reply.id)?
         let call = call_for(h.session, task)?
         if !reply.error.is_empty() { fail_tool(mut h, task, call, reply.error, now)?; continue }

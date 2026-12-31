@@ -11,13 +11,28 @@ pub struct ProviderRuntime {
     priv revision: u64 = 1,
     priv generation: u64 = 0,
     priv catalog: pi.ai.Catalog = pi.ai.Catalog {},
+    priv catalog_version: u64 = 0,
 }
 
 pub fn ProviderRuntime.new() -> ProviderRuntime { ProviderRuntime {} }
 
 /// Sets the base model catalog the runtime composes configured providers from.
-pub fn ProviderRuntime.set_catalog(mut r: ProviderRuntime, catalog: pi.ai.Catalog) {
-    r.catalog = catalog.clone()
+pub fn ProviderRuntime.set_catalog(mut r: ProviderRuntime, move catalog: pi.ai.Catalog) {
+    r.catalog = move catalog
+    r.catalog_version += 1
+}
+
+/// Each composition starts with the verified catalog, never a worker's previously edited models.
+pub fn ProviderRuntime.worker_catalog(r: ProviderRuntime) -> pi.ai.Catalog fails { pi.core.Error } {
+    apply_runtime_catalog(r, r.catalog)?
+}
+
+/// Workers need request configuration and the latest shell values, without a second copy of the base catalog.
+pub fn ProviderRuntime.for_worker(r: ProviderRuntime) -> ProviderRuntime {
+    ProviderRuntime {
+        configs: r.configs.clone(), kept: r.kept.clone(), pending: r.pending.clone(),
+        variables: r.variables.clone(), generation: r.generation, revision: r.revision,
+    }
 }
 
 /// The models.json generation the runtime last applied.
@@ -49,14 +64,15 @@ pub fn ProviderRuntime.kept_provider_type(r: ProviderRuntime, provider: str) -> 
 
 /// Whether the runtime has a configuration, pending entry or kept entry for `provider`.
 pub fn ProviderRuntime.handles(r: ProviderRuntime, provider: str) -> bool {
-    r.pending.contains(provider.clone()) || r.effective(provider).is_some()
+    r.pending.contains(provider) || r.kept.contains(provider) || r.configs.contains(provider)
 }
 
 /// Whether `provider` has a usable configuration: configured and not needing a sign-in.
 pub fn ProviderRuntime.available(r: ProviderRuntime, provider: str) -> bool {
-    if r.pending.contains(provider.clone()) { return false }
-    match r.effective(provider) {
-        .Some(config) => config.status() is .SignedIn,
+    if r.pending.contains(provider) { return false }
+    if r.kept.get_view(provider) is .Some(entry) { return !pi.text(entry.entry, "apiKey").is_empty() }
+    match r.configs.get_view(provider) {
+        .Some(config) => config.status() is .SignedIn
         .None => false
     }
 }
@@ -98,54 +114,51 @@ pub fn ProviderRuntime.effective(r: ProviderRuntime, provider: str) -> Option<Pr
 /// Applies a parsed models.json: kept providers are replaced, and their file keys/headers join the followed variables.
 pub fn ProviderRuntime.apply_file(mut r: ProviderRuntime, parsed: ParsedModels) {
     r.generation += 1
-    let old = r.kept.keys_view().to_vec()
-    r.kept.clear()
-    r.pending.clear()
-    for provider in parsed.entries {
-        r.kept.insert(provider.key.clone(), provider.clone())
-    }
-    for problem in parsed.problems {
-        r.pending.insert(problem.key.clone())
-    }
-    for key in old {
-        if !r.kept.contains(key.clone()) && !r.pending.contains(key.clone()) { r.pending.insert(key.clone()) }
-    }
-    r.file_texts = file_values(parsed.entries)
-    r.refresh_sources()
+    let _ = replace_file(mut r, parsed.entries, parsed.problems)
 }
 
-/// Applies a models file watch event; invalid or unreadable entries become pending, never serving old data.
+/// Applies a watch event and reports whether the effective configuration changed.
 pub fn ProviderRuntime.apply_event(mut r: ProviderRuntime, event: ModelsFileEvent) -> bool {
     match event {
         .Changed { entries, problems, generation } => {
-            r.generation = if generation == 0 { 1 } else { generation }
-            let old = r.kept.keys_view().to_vec()
-            r.kept.clear()
-            r.pending.clear()
-            for problem in problems {
-                r.pending.insert(problem.key.clone())
-            }
-            for provider in entries {
-                let _ = r.pending.remove(provider.key.clone())
-                r.kept.insert(provider.key.clone(), provider.clone())
-            }
-            for key in old {
-                if !r.kept.contains(key.clone()) && !r.pending.contains(key.clone()) { r.pending.insert(key.clone()) }
-            }
-            r.file_texts = file_values(entries)
-            r.refresh_sources()
-            true
+            r.generation = pi.max(generation, r.generation + 1)
+            replace_file(mut r, entries, problems)
         }
-        .Failed { message: _, generation } => {
-            r.generation = if generation == 0 { 1 } else { generation }
-            let old = r.kept.keys_view().to_vec()
-            for key in old { r.pending.insert(key.clone()) }
-            r.kept.clear()
-            r.file_texts = Vec.new<str>()
-            r.refresh_sources()
-            false
+        .Failed { generation, .. } => {
+            r.generation = pi.max(generation, r.generation + 1)
+            replace_file(mut r, [], [])
         }
     }
+}
+
+// Once a provider belongs to the file, only a valid entry for that same provider can make it usable again.
+// A later unrelated edit must never restore a shadowed app credential or environment key.
+priv fn replace_file(mut r: ProviderRuntime, entries: [FileProvider], problems: [FileProblem]) -> bool {
+    let changed = entries.len != r.kept.len()
+    for problem in problems {
+        if r.pending.insert(problem.key.clone()) { changed = true }
+    }
+    let kept = Map.new<str, FileProvider>()
+    for provider in entries {
+        let _ = r.pending.remove(provider.key)
+        let entry = provider.clone()
+        if r.kept.get_view(provider.key) is .Some(old) && old.layer == provider.layer && pi.schema.equal(old.entry, provider.entry) {
+            entry.revision = old.revision.clone()
+            entry.since = old.since
+        } else {
+            entry.since = r.generation
+            changed = true
+        }
+        kept.insert(provider.key.clone(), move entry)
+    }
+    if !changed { return false }
+    for key in r.kept.keys_view() {
+        if !kept.contains(key) { r.pending.insert(key.clone()) }
+    }
+    r.kept = move kept
+    r.file_texts = file_values(entries)
+    r.refresh_sources()
+    true
 }
 
 /// Recomputes the followed names from app key values, app header values and models.json entries.
@@ -292,7 +305,13 @@ pub fn ProviderRuntime.model_provider_state(
                 rows.push(model_info(model))
             }
             rows = sorted_model_infos(rows)
-            defined = defined_revision(rows)
+            // Hidden definition changes (route, typed models, etc.) also invalidate a worker's binding.
+            // File revisions contain a digest of private fields, so only expose the entry's first generation.
+            defined = if r.kept.get_view(provider) is .Some(entry) {
+                "${r.catalog_version}:file:${entry.since}"
+            } else if r.configs.get_view(provider) is .Some(config) {
+                "${r.catalog_version}:app:${config.revision}"
+            } else { "${r.catalog_version}:catalog" }
         }
         .Failed { .. } => ()
     }
@@ -314,20 +333,12 @@ pub fn ProviderRuntime.read_variables(r: ProviderRuntime, names: Vec<str>) -> Op
 pub fn apply_runtime_catalog(r: ProviderRuntime, catalog: pi.ai.Catalog) -> pi.ai.Catalog
     fails { pi.core.Error }
 {
-    let pending = Set.new<str>()
-    for name in r.pending_providers() { let _ = pending.insert(name.clone()) }
-    let configured = Set.new<str>()
-    let names = r.providers()
-    for name in names {
-        if !pending.contains(name) && r.effective(name).is_some() { let _ = configured.insert(name.clone()) }
-    }
     let models = Vec.new<pi.ai.Model>()
     for m in catalog.models {
-        if pending.contains(m.provider) || configured.contains(m.provider) { continue }
+        if r.handles(m.provider) { continue }
         models.push(m.clone())
     }
     for name in r.providers() {
-        if pending.contains(name) { continue }
         let .Some(config) = r.effective(name) else { continue }
         let base = Vec.new<std.json.Value>()
         for m in catalog.models {
@@ -343,20 +354,18 @@ pub fn apply_runtime_catalog(r: ProviderRuntime, catalog: pi.ai.Catalog) -> pi.a
             }
         }
     }
-    let mut_out = catalog.clone()
-    mut_out.models = models
-    mut_out
+    pi.ai.Catalog { models, pinned: catalog.pinned }
 }
 
 /// The providers offered by `catalog`: runtime-configured ones by their configuration, the rest by credentials.
 pub fn offered_providers(r: ProviderRuntime, catalog: pi.ai.Catalog, auth: pi.ai.Credentials) -> Set<str>
     needs { std.sys.Env }
 {
-    let base = catalog.available(auth)
+    let seen = Set.new<str>()
     let result = Set.new<str>()
     for m in catalog.models {
-        if result.contains(m.provider) { continue }
-        let offered = if r.handles(m.provider) { r.available(m.provider) } else { base.contains(m.provider) }
+        if !seen.insert(m.provider.clone()) { continue }
+        let offered = if r.handles(m.provider) { r.available(m.provider) } else { auth.available(m.provider) }
         if offered { result.insert(m.provider.clone()) }
     }
     result

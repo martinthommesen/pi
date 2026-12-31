@@ -4,7 +4,7 @@ namespace pi.harness
 pub struct Host {
     catalog: pi.ai.Catalog,
     credentials: pi.ai.Credentials,
-    registry: Registry,
+    registry: Registry = Registry {},
     settings: std.json.Value = .Null,
     tools: pi.tools.Settings,
     provider: Option<pi.providers.ProviderRuntime> = .None,
@@ -51,7 +51,6 @@ pub linear struct Harness {
     priv requests: Vec<Request> = [],
     priv runners: Vec<Runner> = [],
     priv models: pi.ai.ModelQueue = pi.ai.ModelQueue.new(),
-    priv prepared: Map<u64, pi.ai.Access> = Map.new<u64, pi.ai.Access>(),
     priv scripts: Vec<Script> = [],
     priv remote: Vec<Ticket> = [],
     priv hosted: Vec<Call> = [],
@@ -64,6 +63,13 @@ pub fn local(dir: str, cwd: str, settings: std.json.Value = .Null) -> Host
     let credentials = pi.ai.credentials(dir)?
     let catalog = pi.ai.catalog()?
     catalog.apply(credentials.providers)?
+    with_catalog(cwd, settings, move catalog, move credentials)?
+}
+
+/// Build a local host when the caller owns model configuration and its reload lifecycle.
+pub fn with_catalog(cwd: str, settings: std.json.Value, move catalog: pi.ai.Catalog, move credentials: pi.ai.Credentials)
+    -> Host needs { std.os.Libc } fails { pi.core.Error }
+{
     let bin_dir = if (try std.os.self_path()) is .Ok(path) { pi.env.parent(path) } else { "" }
     let tools = pi.tools.Settings { cwd: cwd.clone(), bin_dir, shell_path: pi.text(settings, "shellPath") }
     Host { catalog, credentials, tools, settings: settings.clone(), registry: defaults()? }

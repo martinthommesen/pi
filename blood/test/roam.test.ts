@@ -52,6 +52,7 @@ import {
 	SessionModels,
 } from "../../apps/roam/plugins/providers/contract.ts";
 import { ModelMention, ThinkingMention } from "../../apps/roam/plugins/providers/model-mention.ts";
+import { ModelProviderModels } from "../../apps/roam/plugins/providers/own.ts";
 import { PublicAddressKind } from "../../apps/roam/plugins/public-address/contract.ts";
 import { SessionSearch } from "../../apps/roam/plugins/search/contract.ts";
 import {
@@ -993,8 +994,8 @@ type ModelTurn = {
 type FixtureAnswer = string | { tool: string; args: object };
 
 async function scriptedSession(
-	respond: (request: ModelTurn, index: number) => FixtureAnswer,
-	exercise: (client: Host, workspace: WorkspaceId, turns: ModelTurn[], dir: string) => Promise<void>,
+	respond: (request: ModelTurn, index: number, path: string, authorization: string) => FixtureAnswer,
+	exercise: (client: Host, workspace: WorkspaceId, turns: ModelTurn[], dir: string, baseUrl: string) => Promise<void>,
 	reopen?: (client: Host, workspace: WorkspaceId, turns: ModelTurn[]) => Promise<void>,
 ) {
 	const dir = mkdtempSync(join(tmpdir(), "roam-agent-"));
@@ -1017,7 +1018,7 @@ async function scriptedSession(
 			return;
 		}
 		const request = JSON.parse(body) as ModelTurn;
-		const reply = respond(request, turns.length);
+		const reply = respond(request, turns.length, req.url ?? "", req.headers.authorization ?? "");
 		turns.push(request);
 		res.writeHead(200, { "Content-Type": "text/event-stream" });
 		function emit(delta: object, finish_reason: string | null = null) {
@@ -1064,7 +1065,7 @@ async function scriptedSession(
 				{ id: "draw", type: "image", api: "pi-image", output: ["image"] },
 			],
 		};
-		writeFileSync(join(dir, "agent", "models.json"), JSON.stringify({ providers: { fixture } }));
+		writeFileSync(join(dir, "agent", "models.json"), `// Local test provider\n{"providers":{"fixture":${JSON.stringify(fixture)},},}`);
 		let workspace!: WorkspaceId;
 		await run(dir, async (client) => {
 			const root = withTicks(await client.get(Workspace, { workspace: PI_WORKSPACE }, context), "make");
@@ -1085,7 +1086,7 @@ async function scriptedSession(
 					context,
 				)
 			).workspace;
-			await exercise(client, workspace, turns, dir);
+			await exercise(client, workspace, turns, dir, fixture.baseUrl);
 			home.release();
 			root.release();
 		});
@@ -1123,6 +1124,78 @@ async function mainChat(client: Host, workspace: WorkspaceId) {
 	assert.ok(chat);
 	return chat;
 }
+
+it("updates held model lists and an existing worker after models.json edits, refusals and recovery", {
+	timeout: 60000,
+}, async () => {
+	const received: [string, string][] = [];
+	await scriptedSession(
+		(_request, index, path, authorization) => {
+			received.push([path, authorization]);
+			return `Fixture answer ${index + 1}`;
+		},
+		async (client, workspace, _turns, dir, baseUrl) => {
+			const file = join(dir, "agent", "models.json");
+			const save = (providers: object) => writeFileSync(file, JSON.stringify({ providers }));
+			const offers = await client.get(SessionModels, { workspace, agents: "own" }, context, { follow: "all" });
+			assert.equal(offers.complete.value, true);
+			assert.equal(offers.granted.has("worker"), false);
+			const provider = offers.listed.value.rows.find((row) => row.name === "fixture")?.provider;
+			assert.ok(provider);
+			const held = await client.get(ModelProviderModels, { provider }, context, { follow: "all" });
+			const state = () => ({ listed: offers.listed.value, models: held.models.value, defined: held.defined.value });
+			const present = () => offers.providers.value.includes(provider);
+			assert.equal(present(), true);
+			assert.deepEqual(held.models.value.rows.map((row) => row.model), ["echo"]);
+			const chat = await mainChat(client, workspace);
+			const ask = async (n: number) => {
+				await chat.submit({ requestId: `live-${n}`, parts: [`question ${n}`], whenBusy: "followUp" }, context);
+				await eventually(() => JSON.stringify(chat.view.value).includes(`Fixture answer ${n}`), () => chat.view.value);
+			};
+			await ask(1);
+			const updated = {
+				api: "openai-completions",
+				apiKey: "fixture-replaced",
+				baseUrl: `${baseUrl}/new`,
+				models: [{ id: "echo", name: "Echo Model" }, { id: "other", name: "Other" }],
+			};
+			save({ fixture: updated, another: updated });
+			await eventually(
+				() => held.models.value.rows.length === 2 && offers.listed.value.rows.some((row) => row.name === "another"),
+				state,
+			);
+			assert.deepEqual(held.models.value.rows.map((row) => row.model), ["echo", "other"]);
+			await ask(2);
+
+			// A destination change leaves every displayed row the same. The definition must still be renewed.
+			const revision = held.defined.value;
+			const moved = { ...updated, baseUrl: `${baseUrl}/moved` };
+			save({ fixture: moved, another: updated });
+			await eventually(() => held.defined.value !== revision, state);
+			await ask(3);
+			save({ fixture: { ...moved, baseUrl: 42 }, another: updated });
+			await eventually(() => !present() && held.models.value.rows.length === 0, state);
+			assert.ok(offers.listed.value.rows.some((row) => row.name === "another"));
+			assert.equal(held.defined.value, "");
+			save({ fixture: moved });
+			await eventually(() => present() && offers.listed.value.rows.length === 1 && held.models.value.rows.length === 2, state);
+			rmSync(file);
+			await eventually(() => !present() && held.models.value.rows.length === 0, state);
+			save({ fixture: updated });
+			await eventually(() => present() && held.models.value.rows.length === 2, state);
+			await ask(4);
+			assert.deepEqual(received, [
+				["/v1/chat/completions", "Bearer fixture-only"],
+				["/v1/new/chat/completions", "Bearer fixture-replaced"],
+				["/v1/moved/chat/completions", "Bearer fixture-replaced"],
+				["/v1/new/chat/completions", "Bearer fixture-replaced"],
+			]);
+			chat.release();
+			held.release();
+			offers.release();
+		},
+	);
+});
 
 it(
 	"passes a structured one-shot reply back to PsychoScript and keeps the archived conversation on reopen",

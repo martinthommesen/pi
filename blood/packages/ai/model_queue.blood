@@ -113,17 +113,38 @@ pub fn ModelQueue.close(move q: ModelQueue) needs { std.sys.Net, std.sys.Process
     Vec.drain_with<ActiveModel>(move active) { move job => cancel_call(move job) }
 }
 
-/// The waiting works' ids and models, for resolving request auth before they start.
+/// Refresh queued definitions before authorizing them. Already dispatched requests keep their original transport.
+pub fn ModelQueue.rebind(mut q: ModelQueue, catalog: Catalog, offered: Set<str>) {
+    let i = 0u64
+    while i < q.waiting.len() {
+        let m = q.waiting[i].model
+        if offered.contains(m.provider) && catalog.find(m.provider, m.id, m.kind) is .Some(current) {
+            q.waiting[i].model = move current
+            i += 1
+        } else {
+            let id = q.waiting[i].id
+            let _ = q.waiting.try_remove(i)
+            q.ready.push(ModelReply { id, error: "Model no longer offered" })
+        }
+    }
+}
+
+priv const MODEL_CONCURRENCY: u64 = 4
+
+/// Only requests with a free slot can resolve a key or run a command on this poll.
 pub fn ModelQueue.waiting_models(q: ModelQueue) -> Vec<(u64, Model)> {
     let result = Vec.new<(u64, Model)>()
-    for job in q.waiting { result.push((job.id, job.model.clone())) }
+    let slots = MODEL_CONCURRENCY - q.active.len_linear()
+    for i in 0..pi.min(slots, q.waiting.len()) {
+        result.push((q.waiting[i].id, q.waiting[i].model.clone()))
+    }
     result
 }
 
 pub fn ModelQueue.poll(mut q: ModelQueue, auth: Credentials) -> Vec<ModelReply>
     needs { std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs }
 {
-    q.poll_with(auth, Map.new<u64, Access>())
+    q.poll_with(auth, Map.new<u64, Access>(), MODEL_CONCURRENCY)
 }
 
 /// Fails waiting work `id` at once with value-free `message`.
@@ -132,11 +153,11 @@ pub fn ModelQueue.fail(mut q: ModelQueue, id: u64, message: str) {
     q.ready.push(ModelReply { id, error: message.clone() })
 }
 
-/// Polls like `poll`, using each waiting work's prepared access when it has one.
-pub fn ModelQueue.poll_with(mut q: ModelQueue, auth: Credentials, accesses: Map<u64, Access>) -> Vec<ModelReply>
+/// Never start a job beyond the authorized prefix, even when a preceding request fails synchronously.
+pub fn ModelQueue.poll_with(mut q: ModelQueue, auth: Credentials, accesses: Map<u64, Access>, authorized: u64) -> Vec<ModelReply>
     needs { std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs }
 {
-    while q.active.len_linear() < 4 {
+    for _ in 0..pi.min(authorized, MODEL_CONCURRENCY - q.active.len_linear()) {
         let .Some(w) = q.waiting.try_remove(0) else { break }
         let id = w.id
         let access = if accesses.lookup(id) is .Some(prepared) { prepared.clone() } else {
@@ -163,4 +184,35 @@ pub fn ModelQueue.poll_with(mut q: ModelQueue, auth: Credentials, accesses: Map<
         if move q.active.try_remove(i) is .Some(job) { cancel_call(move job) }
     }
     std.mem.take(mut q.ready)
+}
+
+test "waiting model requests follow the new definition, stop on removal and never start outside the authorized prefix" {
+    provide { std.sys.Host } {
+        let q = ModelQueue.new()
+        defer q.close()
+        let model = Model { id: "judge", kind: "classifier", provider: "fixture", api: "pi-decision", base_url: "http://127.0.0.1:1/old" }
+        let catalog = Catalog { models: [model.clone()] }
+        let args = pi.obj([("provider", .Str("fixture")), ("model", .Str("judge"))])
+        for id in 1..7 { q.enqueue(id, "models.classify", args, "session", catalog, Credentials {})? }
+        let enabled = Set.new<str>()
+        enabled.insert("fixture")
+        model.base_url = "http://127.0.0.1:1/new"
+        q.rebind(Catalog { models: [model.clone()] }, enabled)
+        let ready = q.waiting_models()
+        assert ready.len() == 4
+        for (id, current) in ready {
+            assert current.base_url == model.base_url
+            q.fail(id, "provider unavailable")
+        }
+        let refused = q.poll_with(Credentials {}, Map.new<u64, Access>(), 0)
+        assert refused.len() == 4 && q.waiting_models().len() == 2
+        q.rebind(catalog, Set.new<str>())
+        let removed = q.poll(Credentials {})
+        assert removed.len() == 2 && removed[0].id == 5 && removed[1].id == 6
+        assert removed[0].error == "Model no longer offered" && !q.busy()
+        q.enqueue(7, "models.classify", args, "session", catalog, Credentials {})?
+        model.kind = "image"
+        q.rebind(Catalog { models: [model] }, enabled)
+        assert q.poll(Credentials {})[0].error == "Model no longer offered"
+    }
 }

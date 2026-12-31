@@ -44,7 +44,7 @@ priv fn refresh(mut s: Server) needs { std.sys.Fs } fails { pi.core.Error } {
         if !changed && !(held && ctx.name == pi.things.BOARD) && ctx.name != pi.sessions.PRESENCE && ctx.name != pi.sessions.HERE &&
             !(progress && (pi.sessions.worker(ctx.name) || ctx.name == pi.things.WIDGET || ctx.name == pi.things.FRAME)) &&
             !(scan && (pi.worker.prompt_object(ctx.name) || ctx.name == pi.terminals.NAME)) &&
-            !(provider_changed && provider_object(ctx.name)) { continue }
+            !(provider_changed && (provider_object(ctx.name) || ctx.name == pi.worker.MODELS)) { continue }
         match try initial(mut s, ctx) {
             .Err(why) => s.host.fail_object(id, move why, false)?
             .Ok(state) => {

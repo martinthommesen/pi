@@ -3,7 +3,8 @@ namespace pi.worker
 
 pub linear struct Pool {
     priv root: str = "",
-    priv base: Option<pi.harness.Host> = .None,
+    priv base: pi.harness.Host,
+    priv offered: Set<str> = Set.new<str>(),
     priv workers: Vec<Worker> = Vec.new<Worker>(),
     priv scanned: u64 = pi.storage.CURRENT,
     priv known: Set<str> = Set.new<str>(),
@@ -20,7 +21,6 @@ priv linear struct Worker {
     source: str,
     h: pi.harness.Harness,
     models: pi.ai.ModelQueue = pi.ai.ModelQueue.new(),
-    prepared: Map<u64, pi.ai.Access> = Map.new<u64, pi.ai.Access>(),
     seq: u64 = 0,
     seen: u64 = pi.storage.CURRENT,
     configured: u64 = pi.storage.CURRENT,
@@ -41,7 +41,11 @@ priv fn denied() -> pi.core.Error { pi.host.error("forbidden", "denied") }
 priv fn unavailable(message: str) -> pi.core.Error { pi.host.error("unavailable", message) }
 priv fn one(k: str, v: str) -> std.json.Value { pi.obj([(k.clone(), .Str(v.clone()))]) }
 
-pub fn empty() -> Pool { Pool {} }
+pub fn empty() -> Pool {
+    Pool { base: pi.harness.Host {
+        catalog: pi.ai.Catalog {}, credentials: pi.ai.Credentials {}, tools: pi.tools.Settings { cwd: "" },
+    } }
+}
 
 priv fn close_worker(move worker: Worker) needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
     let Worker { h, models, .. } = move worker
@@ -62,38 +66,53 @@ priv fn folder(path: str) needs { std.sys.Fs } fails { pi.core.Error } {
 pub fn Pool.configure(mut pool: Pool, mut w: pi.things.World, root: str, agent_dir: str)
     needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { pi.core.Error }
 {
-    if !pool.workers.is_empty_linear() || pool.base.is_some() { fail invalid("Workers already configured") }
+    if !pool.workers.is_empty_linear() || !pool.root.is_empty() { fail invalid("Workers already configured") }
     if root.is_empty() { fail invalid("Missing worker directory") }
     folder(root)?
     let settings = pi.env.read_json(pi.env.join(agent_dir, "settings.json"))?
-    let host = pi.harness.local(agent_dir, root, settings)?
-    let available = host.catalog.available(host.credentials)
-    for model in host.catalog.models {
-        if !available.contains(model.provider) || model.kind != "chat" { continue }
-        let i = w.models.ensure(model.provider.clone(), [])
-        w.models.with_value_mut(i) { mut ids => ids.push(model.id.clone()) }
-    }
+    // Roam's file keeper owns models.json, including JSONC, entry refusals and later edits.
+    let stored = pi.ai.auth_read_map(pi.ai.auth_path(agent_dir))?
+    let credentials = pi.ai.Credentials { stored, dir: agent_dir.clone() }
+    let host = pi.harness.with_catalog(root, settings, pi.ai.Catalog {}, move credentials)?
     w.user_home = pi.env.home()
     pool.root = root.clone()
-    pool.base = .Some(host)
+    pool.base = move host
 }
 
-/// Replaces the world's offered chat model ids with those of the runtime catalog.
-pub fn Pool.sync_models(pool: Pool, mut w: pi.things.World, provider: pi.providers.ProviderRuntime)
+/// Publish one composition to new and running workers, including sessions whose database did not change.
+pub fn Pool.sync_models(mut pool: Pool, mut w: pi.things.World, provider: pi.providers.ProviderRuntime)
     needs { std.sys.Env } fails { pi.core.Error }
 {
-    let .Some(base) = pool.base else { return }
-    let catalog = pi.providers.apply_runtime_catalog(provider, base.catalog)?
-    let offered = pi.providers.offered_providers(provider, catalog, base.credentials)
+    if pool.root.is_empty() { return }
+    let catalog = provider.worker_catalog()?
+    pool.offered = pi.providers.offered_providers(provider, catalog, pool.base.credentials)
+    pool.base.catalog = move catalog
+    w.models = chat_models(pool.base.catalog, pool.offered)
+    for i in 0..pool.workers.len_linear() {
+        pool.workers[i].models.rebind(pool.base.catalog, pool.offered)
+        pool.workers[i].h.sync_models(pool.base.catalog, pool.offered)
+        pool.workers[i].configured = pi.storage.CURRENT
+    }
+    pool.sync_access(provider)
+}
+
+priv fn chat_models(catalog: pi.ai.Catalog, offered: Set<str>) -> Map<str, Vec<str>> {
     let models = Map.new<str, Vec<str>>()
     for model in catalog.models {
         if model.kind != "chat" || !offered.contains(model.provider) { continue }
         let i = models.ensure(model.provider.clone(), [])
-        models.with_value_mut(i) { mut ids =>
-            if !ids.contains(model.id.clone()) { ids.push(model.id.clone()) }
-        }
+        models.with_value_mut(i) { mut ids => ids.push(model.id.clone()) }
     }
-    w.models = models
+    models
+}
+
+/// A shell variable update changes request access without changing any model definitions.
+pub fn Pool.sync_access(mut pool: Pool, provider: pi.providers.ProviderRuntime) {
+    let access = provider.for_worker()
+    for i in 0..pool.workers.len_linear() {
+        pool.workers[i].h.host.provider = .Some(access.clone())
+    }
+    pool.base.provider = .Some(move access)
 }
 
 priv fn backend(root: str, id: str) -> str fails { pi.core.Error } {
@@ -110,13 +129,6 @@ priv fn find(pool: Pool, session: str) -> Option<u64> {
     .None
 }
 
-priv fn memory() -> pi.harness.Host fails { pi.core.Error } {
-    pi.harness.Host {
-        catalog: pi.ai.Catalog {}, credentials: pi.ai.Credentials {}, tools: pi.tools.Settings { cwd: "" },
-        registry: pi.harness.defaults()?,
-    }
-}
-
 priv fn start(mut pool: Pool, w: pi.things.World, db: pi.store.Store, id: str)
     -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process } fails { pi.core.Error }
 {
@@ -125,7 +137,8 @@ priv fn start(mut pool: Pool, w: pi.things.World, db: pi.store.Store, id: str)
     let agent = pi.text(row, "agentThing")
     if agent.is_empty() || !live(w, db, id)? { fail denied() }
     let source = pi.uuid()?
-    let host = if pool.base is .Some(base) { base.clone() } else { memory()? }
+    let host = pool.base.clone()
+    if pool.root.is_empty() { host.registry = pi.harness.defaults()? }
     host.registry.install(extension()?)?
     let config = configuration(w, db, id, agent, "1")?
     let servers = mcp_config(w, db, id, agent)?
