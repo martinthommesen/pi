@@ -62,7 +62,7 @@ pub fn policy_outcome(state: FileState, admin: AdminPlaces) -> PolicyOutcome nee
                 })
                 .None => deny_names.push(list[i].clone())
             }
-            check_deny(list[i].clone(), i, required_names.clone(), origin.clone(), mut problems)
+            check_deny(list[i], i, required_names, origin, mut problems)
         }
     }
     let source_rows = Vec.new<SourceRow>()
@@ -71,7 +71,7 @@ pub fn policy_outcome(state: FileState, admin: AdminPlaces) -> PolicyOutcome nee
         let base: Option<str> = if pi.text(origin, "kind") == "file" { Option.Some(pi.env.parent(pi.text(origin, "path"))) } else { Option.None }
         for i in 0..list.len() {
             let at = "/plugins/sources/$i"
-            let parsed = parse_source(list[i].clone(), base.clone())
+            let parsed = parse_source(list[i], base)
             match parsed {
                 .Refused => problems.push(PolicyProblem { at, source: origin.clone(), has_source: true, text: NOT_A_SOURCE }),
                 .Dir { path } => {
@@ -82,16 +82,16 @@ pub fn policy_outcome(state: FileState, admin: AdminPlaces) -> PolicyOutcome nee
                         })
                         continue
                     }
-                    match admin_folder(path, rules.clone()) {
+                    match admin_folder(path, rules) {
                         .Refused { why } => problems.push(PolicyProblem { at, source: origin.clone(), has_source: true, text: why }),
                         .Placed { real_path, folder } => {
-                            let label = home_shortened(real_path.clone(), home.clone())
+                            let label = home_shortened(real_path, home)
                             let request = "dir:$real_path"
                             let key = request.clone()
                             if duplicate_source(source_rows.clone(), key.clone(), request.clone()) {
                                 problems.push(PolicyProblem {
                                     at, source: origin.clone(), has_source: true,
-                                    text: "${source_label_for("dir", real_path.clone(), home.clone())} is listed twice with different requests",
+                                    text: "${source_label_for("dir", real_path, home)} is listed twice with different requests",
                                 })
                                 continue
                             }
@@ -232,17 +232,28 @@ fn field_origin(state: FileState, field: str) -> Option<std.json.Value> {
 fn config_origin(state: FileState, pointer: str, order: Vec<str>) -> Option<std.json.Value> {
     let segments = segments_of(pointer)
     for layer in order {
-        let layer_state = if layer == "admin" { state.admin.clone() } else if layer == "pi" { state.pi.clone() } else { continue }
-        if layer_state.kind != "read" { continue }
-        if at_pointer(layer_state.value.clone(), segments.clone()) is .None { continue }
-        let i = layer_state.sources.len()
-        while i > 0 {
-            i -= 1
-            let src = layer_state.sources[i].clone()
-            if decides(src.value.clone(), segments.clone()) { return .Some(src.source) }
+        if layer == "admin" {
+            if origin_in_layer(state.admin, segments) is .Some(found) { return .Some(found) }
+        } else if layer == "pi" {
+            if origin_in_layer(state.pi, segments) is .Some(found) { return .Some(found) }
         }
     }
     .None
+}
+
+fn origin_in_layer(layer_state: LayerState, segments: Vec<str>) -> Option<std.json.Value> {
+    if layer_state.kind != "read" { return .None }
+    if at_pointer(layer_state.value, segments) is .None { return .None }
+    let found: Option<u64> = .None
+    let i = layer_state.sources.len()
+    while i > 0 {
+        i -= 1
+        if decides(layer_state.sources[i].value, segments) { found = .Some(i); break }
+    }
+    match found {
+        .Some(index) => .Some(layer_state.sources[index].source.clone()),
+        .None => .None
+    }
 }
 
 fn at_pointer(value: std.json.Value, segments: Vec<str>) -> Option<std.json.Value> {
@@ -515,7 +526,7 @@ fn git_spec(scheme: str, host_text: str, port_text: str, account: Option<str>, r
         if part.is_empty() || part == ".." || !path_segment_valid(part) { return .Refused }
         segments.push(part.clone())
     }
-    let ref_text = if at is .Some(i) { rest[i + 1..rest.len].clone() } else { "".clone() }
+    let ref_text = if at is .Some(i) { rest[i + 1..rest.len].clone() } else { "" }
     let want = if ref_text.is_empty() || ref_text == "HEAD" { "" } else {
         if !git_ref_valid(ref_text) { return .Refused }
         "@${std.text.ascii_lower_str(ref_text)}"
@@ -635,7 +646,7 @@ fn git_pattern_valid(text: str) -> Option<str> {
     let rest = text[slash_at + 1..text.len].clone()
     let colon = find_byte_from(host_port, 58u8, 0)
     let host = if colon is .Some(i) { host_port[0..i].clone() } else { host_port.clone() }
-    let port_text = if colon is .Some(i) { host_port[i + 1..host_port.len].clone() } else { "".clone() }
+    let port_text = if colon is .Some(i) { host_port[i + 1..host_port.len].clone() } else { "" }
     let host_lower = std.text.ascii_lower_str(host)
     if host_lower.is_empty() { return .Some("names no host: write host/path, as github.com/acme/*") }
     for i in 0..host_lower.len {
@@ -732,7 +743,7 @@ fn untrusted_on_path(path: str, rules: Owners) -> Option<str> needs { std.sys.Fs
         let role: Role = if idx == chain.len() - 1 { .Listing } else { .Traversed }
         let has_next = idx + 1 < facts.len()
         let next = if has_next { facts[idx + 1] } else { facts[idx] }
-        if distrust(role, facts[idx], rules.clone(), has_next, next) is .Some(why) {
+        if distrust(role, facts[idx], rules, has_next, next) is .Some(why) {
             return .Some("${chain[idx]} is $why")
         }
     }
@@ -763,12 +774,12 @@ fn walk_root(path: str) -> str {
 enum FolderKind { Repository, Repositories, None, Error { code: str } }
 
 fn folder_kind(path: str) -> FolderKind needs { std.sys.Fs } {
-    if is_repository(path.clone()) { return .Repository }
+    if is_repository(path) { return .Repository }
     match try std.sys.Fs.list(path) {
         .Ok(entries) => {
             for entry in entries {
                 if entry.kind == .Dir && !entry.name.starts_with(".") {
-                    if is_repository(pi.env.join(path.clone(), entry.name)) { return .Repositories }
+                    if is_repository(pi.env.join(path, entry.name)) { return .Repositories }
                 }
             }
             .None
@@ -780,7 +791,7 @@ fn folder_kind(path: str) -> FolderKind needs { std.sys.Fs } {
 fn is_repository(folder: str) -> bool needs { std.sys.Fs } {
     for dir in [folder.clone(), pi.env.join(folder, "src")] {
         for name in ["package.json", "index.server.ts", "index.worker.ts", "index.web.ts", "server.ts", "worker.ts", "web.ts"] {
-            let path = pi.env.join(dir.clone(), name)
+            let path = pi.env.join(dir, name)
             match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
                 .Ok(st) => if st.kind == .File { return true },
                 .Err(_) => ()

@@ -241,7 +241,7 @@ priv fn vec_slice(values: Vec<str>, start: u64, end: u64) -> Vec<str> {
 
 pub fn display_of(display: Vec<(str, str)>, segments: Vec<str>) -> Option<str> {
     for pair in display {
-        if matches(segments_of(pair.0), segments.clone()) { return .Some(pair.1.clone()) }
+        if matches(segments_of(pair.0), segments) { return .Some(pair.1.clone()) }
     }
     .None
 }
@@ -258,7 +258,7 @@ pub fn shown_pointer(pointer: str, display: Vec<(str, str)>) -> str {
         for pair in patterns {
             let pattern = pair.0
             if pattern.len() >= length {
-                if matches(vec_slice(pattern, 0, length), prefix.clone()) { covered = true }
+                if matches(vec_slice(pattern, 0, length), prefix) { covered = true }
             } else if pair.1 == "value" {
                 if matches(pattern, vec_slice(prefix, 0, pattern.len())) { covered = true }
             }
@@ -276,7 +276,7 @@ pub fn shown_leaves(value: std.json.Value, display: Vec<(str, str)>) -> Vec<std.
 }
 
 priv fn visit_leaves(value: std.json.Value, segments: Vec<str>, display: Vec<(str, str)>, mut out: Vec<std.json.Value>) {
-    if display_of(display.clone(), segments.clone()) is .Some(rule) {
+    if display_of(display, segments) is .Some(rule) {
         let at = pointer_of(segments)
         if rule == "present" {
             out.push(pi.obj([("at", .Str(at)), ("present", .Bool(true))]))
@@ -289,14 +289,14 @@ priv fn visit_leaves(value: std.json.Value, segments: Vec<str>, display: Vec<(st
         for key in pi.keys(value) {
             let next = segments.clone()
             next.push(key.clone())
-            visit_leaves(pi.field(value, key), next, display.clone(), mut out)
+            visit_leaves(pi.field(value, key), next, display, mut out)
         }
     } else if value.is_array() {
         let items = pi.items(value)
         for i in 0..items.len() {
             let next = segments.clone()
             next.push("$i")
-            visit_leaves(items[i].clone(), next, display.clone(), mut out)
+            visit_leaves(items[i].clone(), next, display, mut out)
         }
     }
 }
@@ -317,7 +317,7 @@ pub fn pi_keys(value: std.json.Value) -> Refined {
     let dropped = Vec.new<Dropped>()
     let top = Vec.new<(str, std.json.Value)>()
     for key in pi.keys(value) {
-        if in_list(top_keys.clone(), key) {
+        if in_list(top_keys, key) {
             top.push((key.clone(), pi.field(value, key)))
         } else {
             dropped.push(Dropped { at: "/${escaped_key(key)}", text: "unknown key, ignored" })
@@ -330,10 +330,10 @@ pub fn pi_keys(value: std.json.Value) -> Refined {
         if pair.0 == "plugins" && pair.1.is_object() {
             let kept = Vec.new<(str, std.json.Value)>()
             for key in pi.keys(pair.1) {
-                if in_list(plugin_keys.clone(), key) {
+                if in_list(plugin_keys, key) {
                     kept.push((key.clone(), pi.field(pair.1, key)))
                 } else {
-                    let text = if in_list(restricting_plugins.clone(), key) { "only device policy may restrict" } else { "unknown key, ignored" }
+                    let text = if in_list(restricting_plugins, key) { "only device policy may restrict" } else { "unknown key, ignored" }
                     dropped.push(Dropped { at: "/plugins/${escaped_key(key)}", text })
                 }
             }
@@ -345,10 +345,10 @@ pub fn pi_keys(value: std.json.Value) -> Refined {
                 let kept = Vec.new<(str, std.json.Value)>()
                 if entry.is_object() {
                     for key in pi.keys(entry) {
-                        if in_list(kind_keys.clone(), key) {
+                        if in_list(kind_keys, key) {
                             kept.push((key.clone(), pi.field(entry, key)))
                         } else {
-                            let text = if in_list(restricting_kinds.clone(), key) { "only device policy may restrict" } else { "unknown key, ignored" }
+                            let text = if in_list(restricting_kinds, key) { "only device policy may restrict" } else { "unknown key, ignored" }
                             dropped.push(Dropped { at: "/kinds/${escaped_key(kind)}/${escaped_key(key)}", text })
                         }
                     }

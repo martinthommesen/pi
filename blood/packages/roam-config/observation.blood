@@ -56,7 +56,6 @@ pub fn observe(file: ConfigFile, places: ConfigPlaces) -> Observation
     let state = State { unstable: false, visits: Vec.new<Visit>(), listings: Vec.new<Listing>() }
     let admin = Vec.new<RawSource>()
     let admin_looked = Vec.new<str>()
-    let folders = looked_folders(file.name, places)
     match places.admin {
         .None => ()
         .System { has_folder, folder, store, rules } => {
@@ -95,7 +94,7 @@ pub fn observe(file: ConfigFile, places: ConfigPlaces) -> Observation
                         let domain = domain.clone()
                         admin_looked.push(plist.clone())
                         let source = pi.obj([
-                            ("kind", .Str("managed-preferences")), ("domain", .Str(domain.clone())), ("plist", .Str(plist.clone())),
+                            ("kind", .Str("managed-preferences")), ("domain", .Str(domain)), ("plist", .Str(plist.clone())),
                             ("key", .Str("Policy")),
                         ])
                         if store_managed(plist, rules, source, mut state) is .Some(seen) { admin.push(seen) }
@@ -246,7 +245,7 @@ fn checked(file: ConfigFile, layer: str, sources: Vec<RawSource>) -> Vec<SourceS
     for raw in sources {
         let raw = raw.clone()
         let outcome: SourceOutcome = match raw.data.clone() {
-            .Bytes { bytes, json } => checked_bytes(file.clone(), layer, raw.source.clone(), bytes.clone(), json)?
+            .Bytes { bytes, json } => checked_bytes(file, layer, raw.source, bytes, json)?
             .Unreadable { cause, text } => SourceOutcome.Unreadable { cause: cause.clone(), text: text.clone() }
         }
         out.push(SourceSeen {
@@ -594,7 +593,7 @@ fn store_managed(plist: str, rules: Owners, source: std.json.Value, mut state: S
 fn store_registry(key: str, source: std.json.Value, mut state: State) -> Option<RawSource>
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
 {
-    let root = if std.sys.Env.var("SystemRoot") is .Some(value) { value } else { "C:\\Windows".clone() }
+    let root = if std.sys.Env.var("SystemRoot") is .Some(value) { value } else { "C:\\Windows" }
     match registry_policy(root) {
         .Absent => .None
         .Unreadable { text } => .Some(raw_with_source(source, key, .Unreadable { cause: "unreadable", text }, Vec.new<Ownership>()))

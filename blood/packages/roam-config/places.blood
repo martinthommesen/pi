@@ -261,8 +261,8 @@ pub fn check_config_dir(path: str) needs { std.sys.Fs, std.os.Libc, std.sys.Env 
     if std.os.target() is .Windows { return }
     let dir = existing_path(path)?
     let .Some(real) = dir else { return }
-    let stats = match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(real)) {
-        .Ok(s) => s,
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(real)) {
+        .Ok(_) => (),
         .Err(e) => fail pi.core.Error { message: "pi-roam: cannot inspect ${pi.visible(real)}: ${e.kind.message()}" }
     }
     let rules = pi_owners(current_uid(), user_private_group())
