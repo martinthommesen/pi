@@ -36,10 +36,11 @@ test "Windows nonce is 32 lower-case hex digits" {
 }
 
 test "Windows proof matches the reference HMAC under the hex key and channel label" {
-    assert proof_of(FIXTURE_KEY, FIXTURE_NONCE, PI_ROAM_LABEL) == FIXTURE_PROOF
+    assert proof_of(FIXTURE_KEY, FIXTURE_NONCE, .PiRoam) == FIXTURE_PROOF
     assert is_proof(FIXTURE_PROOF, FIXTURE_KEY, FIXTURE_NONCE)
-    let p4 = proof_of(FIXTURE_KEY, FIXTURE_NONCE, "p4-channel-v1")
+    let p4 = proof_of(FIXTURE_KEY, FIXTURE_NONCE, .PreRename)
     assert p4 != FIXTURE_PROOF && !is_proof(p4, FIXTURE_KEY, FIXTURE_NONCE)
+    assert is_proof(p4, FIXTURE_KEY, FIXTURE_NONCE, .PreRename)
     assert !is_proof(FIXTURE_PROOF, FIXTURE_KEY, "1123456789abcdef0123456789abcdef")
     assert !is_proof(FIXTURE_PROOF, "b3f109bc09bc09bc09bc09bc09bc09bc09bc09bc09bc09bc09bc09bc09bc09bc", FIXTURE_NONCE)
     assert !is_proof("4B4118E19DFE1D1117BEDEF5F6C70375F97AC3C6810B3BB294CB375339315B3C", FIXTURE_KEY, FIXTURE_NONCE)

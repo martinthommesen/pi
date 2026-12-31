@@ -1,10 +1,11 @@
 // Exercise both sides of the local command channel with the reference client and server.
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { chmodSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { it } from "node:test";
 import { promisify } from "node:util";
@@ -122,7 +123,8 @@ it("asks a reference holder for a link and reports its refusal", { timeout: 1500
 		});
 		assert.equal(held.kind, "taken");
 		try {
-			await assert.rejects(run(exe, ["login", "--link", "--dir", dir], { signal: t.signal }), {
+			const env = { ...process.env, USERPROFILE: dirname(dir) };
+			await assert.rejects(run(exe, ["login", "--link", "--dir", dir], { env, signal: t.signal }), {
 				code: 1,
 				stderr: "pi-roam: owner links are disabled\n",
 			});
@@ -132,5 +134,118 @@ it("asks a reference holder for a link and reports its refusal", { timeout: 1500
 		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("creates a new private directory, keeps home empty, and never creates a directory for status or stop", {
+	timeout: 30000,
+}, async (t) => {
+	const base = realpathSync(mkdtempSync(join(tmpdir(), "roam-new-dir-")));
+	const home = join(base, "home");
+	const dir = join(base, "nested", "roam");
+	const env = {
+		...process.env,
+		HOME: home,
+		USERPROFILE: base,
+		LOCALAPPDATA: join(home, "AppData", "Local"),
+		XDG_CONFIG_HOME: join(home, ".config"),
+		XDG_DATA_HOME: join(home, ".local", "share"),
+		XDG_STATE_HOME: join(home, ".local", "state"),
+		XDG_CACHE_HOME: join(home, ".cache"),
+	};
+	try {
+		await assert.rejects(run(exe, ["status", "--dir", dir], { env, signal: t.signal }), {
+			code: 1,
+			stdout: `not running\n  data directory  ${dir}\n`,
+			stderr: "",
+		});
+		assert.equal(existsSync(dir), false);
+		assert.equal(existsSync(home), false);
+		const stopped = await run(exe, ["stop", "--dir", dir], { env, signal: t.signal });
+		assert.equal(stopped.stdout, "not running\n");
+		assert.equal(stopped.stderr, "");
+		assert.equal(existsSync(dir), false);
+		assert.equal(existsSync(home), false);
+		const child = spawn(exe, ["server", "--stdio", "--http", "--dir", dir], { env, signal: t.signal });
+		const closed = once(child, "close");
+		const lines = createInterface({ input: child.stderr });
+		try {
+			let origin = "";
+			const log: string[] = [];
+			for await (const line of lines) {
+				log.push(line);
+				const found = /^pi-roam: listening (http:\/\/127\.0\.0\.1:\d+)$/.exec(line);
+				if (found) {
+					origin = found[1]!;
+					break;
+				}
+			}
+			assert.ok(origin, log.join("\n"));
+			assert.equal(existsSync(home), false);
+			if (process.platform !== "win32") {
+				assert.equal(statSync(dir).mode & 0o777, 0o700);
+				assert.equal(statSync(join(dir, "cache")).mode & 0o777, 0o700);
+				assert.equal(statSync(join(dir, "port.json")).mode & 0o777, 0o600);
+				assert.equal(statSync(join(base, "nested")).mode & 0o777, 0o700);
+			}
+			const state = await askServer(dir, { kind: "status" }, 5000);
+			assert.ok(state.kind === "answered" && state.answer.kind === "running");
+			const status = await run(exe, ["status", "--dir", dir], { env, signal: t.signal });
+			assert.ok(status.stdout.startsWith(`running\n  data directory  ${dir}\n`), status.stdout);
+			const stoppedRun = await run(exe, ["stop", "--dir", dir], { env, signal: t.signal });
+			assert.equal(stoppedRun.stdout, "stopped\n");
+			assert.deepEqual(await closed, [0, null]);
+		} finally {
+			lines.close();
+			child.stdin.end();
+			await closed;
+		}
+		assert.equal(existsSync(home), false);
+	} finally {
+		rmSync(base, { recursive: true, force: true });
+	}
+});
+
+it("starts and stops a new data directory whose socket path is too long", { timeout: 30000 }, async (t) => {
+	const base = realpathSync(mkdtempSync(join(tmpdir(), "roam-long-dir-")));
+	const runtime = join(base, "runtime");
+	mkdirSync(runtime, { mode: 0o700 });
+	const dir = join(base, "d".repeat(50), "e".repeat(50), "roam");
+	const env = { ...process.env, XDG_RUNTIME_DIR: runtime };
+	try {
+		const child = spawn(exe, ["server", "--stdio", "--http", "--dir", dir], { env, signal: t.signal });
+		const closed = once(child, "close");
+		const lines = createInterface({ input: child.stderr });
+		try {
+			let origin = "";
+			const log: string[] = [];
+			for await (const line of lines) {
+				log.push(line);
+				const found = /^pi-roam: listening (http:\/\/127\.0\.0\.1:\d+)$/.exec(line);
+				if (found) {
+					origin = found[1]!;
+					break;
+				}
+			}
+			assert.ok(origin, log.join("\n"));
+			// The Linux server's private runtime directory is scoped to the child. Verify its link with the original client.
+			const socketDir = process.platform === "linux"
+				? join(runtime, "pi", createHash("sha256").update(dir).digest("hex").slice(0, 16))
+				: dir;
+			if (socketDir !== dir) assert.equal(readlinkSync(socketDir), dir);
+			const state = await askServer(socketDir, { kind: "status" }, 5000);
+			assert.ok(state.kind === "answered" && state.answer.kind === "running");
+			const status = await run(exe, ["status", "--dir", dir], { env, signal: t.signal });
+			assert.ok(status.stdout.startsWith(`running\n  data directory  ${dir}\n`), status.stdout);
+			const stopped = await run(exe, ["stop", "--dir", dir], { env, signal: t.signal });
+			assert.equal(stopped.stdout, "stopped\n");
+			assert.deepEqual(await closed, [0, null]);
+		} finally {
+			lines.close();
+			child.stdin.end();
+			await closed;
+		}
+	} finally {
+		rmSync(base, { recursive: true, force: true });
 	}
 });

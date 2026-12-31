@@ -60,10 +60,10 @@ priv fn server(mut folders: pi.env.Folders, opts: Options)
     needs { std.sys.Stdio, std.sys.Signals, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process, std.sys.Unix, std.os.Libc, pi.env.Pipe, pi.env.KeptSys, pty.PtySys, pi.roam.HttpWinNet }
     fails { pi.core.Error, std.sys.IoError }
 {
-    let agent_dir = if opts.agent_dir.is_empty() { pi.env.join(folders.config, "agent") } else { std.sys.Fs.resolve(opts.agent_dir)? }
     let http = !opts.stdio || opts.http
-    let config = if http { config_listen(folders.config)? } else { std.json.Value.Null }
-    if http { open_folders(mut folders)? }
+    let config = config_listen(folders.config)?
+    open_folders(mut folders)?
+    let agent_dir = if opts.agent_dir.is_empty() { pi.env.join(folders.config, "agent") } else { std.sys.Fs.resolve(opts.agent_dir)? }
     let watched: Vec<std.sys.Signal> = if std.os.target() is .Windows { [.Int] } else { [.Int, .Term] }
     let signals = std.sys.Signals.open(watched)?
     defer {

@@ -1,13 +1,13 @@
 // Pi Roam's config command and the Pi layer the server starts with.
 namespace pi.roamd
 
-pub fn config_listen(config_dir: str) -> std.json.Value
+priv fn config_listen(config_dir: str) -> std.json.Value
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } fails { pi.core.Error }
 {
     pi.config.config_listen(config_dir)?
 }
 
-pub fn config_command(paths: pi.env.Paths, check: bool, json: bool) -> u8
+priv fn config_command(paths: pi.env.Paths, check: bool, json: bool) -> u8
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc }
     fails { pi.core.Error, std.sys.IoError }
 {

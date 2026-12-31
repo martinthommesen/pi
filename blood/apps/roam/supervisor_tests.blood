@@ -183,8 +183,8 @@ test "start failure is kept as start.json v1 and removed when forgotten" {
             assert (log_stat.mode & 0o777) == 0o600
         }
         let failures = Vec.new<str>()
-        failures.push("bad config".clone())
-        failures.push("port busy".clone())
+        failures.push("bad config")
+        failures.push("port busy")
         diagnostics_keep(state, log, failures)
         let path = pi.env.join(state, "start.json")
         let document = std.json.Value.parse(std.sys.Fs.read_text(path)?)?

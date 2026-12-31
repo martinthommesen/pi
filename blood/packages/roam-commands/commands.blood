@@ -58,11 +58,28 @@ priv struct Conn {
 
 priv fn unavailable(message: str) -> pi.core.Error { pi.core.Error { code: "unavailable", message: message.clone() } }
 
-/// Check the data directory before the server opens any databases in it.
+/// Create and check the data directory, private and with socket paths that fit.
 pub fn open_dir(path: str) -> str
     needs { std.sys.Fs, std.sys.Env, std.os.Libc, pi.env.KeptSys } fails { pi.core.Error }
 {
-    pi.env.ensure_parent(path) catch { e => fail unavailable("Cannot create $path: ${e.kind.message()}") }
+    let dir = prepare_dir(path)?
+    if !(std.os.target() is .Windows) {
+        check_socket_paths(dir)?
+    }
+    dir
+}
+
+/// Create and check a private directory for the Pi's state or cache, without the data directory's socket check.
+pub fn open_private_dir(path: str) -> str
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { pi.core.Error }
+{
+    prepare_dir(path)?
+}
+
+priv fn prepare_dir(path: str) -> str
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { pi.core.Error }
+{
+    create_parents(path)?
     if (try std.sys.Fs.create_dir_mode(path, 0o700)) is .Err(e) && e.kind != .Exists {
         fail unavailable("Cannot create $path: ${e.kind.message()}")
     }
@@ -70,9 +87,34 @@ pub fn open_dir(path: str) -> str
     check_dir(dir)?
     if !(std.os.target() is .Windows) {
         make_private(dir)?
-        check_socket_paths(dir)?
     }
     dir
+}
+
+priv fn create_parents(path: str) needs { std.sys.Fs, std.os.Libc } fails { pi.core.Error } {
+    if std.os.target() is .Windows {
+        pi.env.ensure_parent(path) catch { e => fail unavailable("Cannot create $path: ${e.kind.message()}") }
+        return
+    }
+    make_private_parents(path)?
+}
+
+priv fn make_private_parents(path: str) needs { std.sys.Fs } fails { pi.core.Error } {
+    let parent = pi.env.parent(path)
+    if parent.is_empty() || parent == "." || parent == path { return }
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(parent)) {
+        .Ok(st) => if st.kind != .Dir { fail unavailable("Cannot create $path: Not a directory") }
+        .Err(e) => {
+            if e.kind != .NotFound && e.kind != .NotDir {
+                fail unavailable("Cannot create $path: ${e.kind.message()}")
+            }
+            make_private_parents(parent)?
+            match try std.sys.Fs.create_dir_mode(parent, 0o700) {
+                .Ok(_) => ()
+                .Err(err) => if err.kind != .Exists { fail unavailable("Cannot create $path: ${err.kind.message()}") }
+            }
+        }
+    }
 }
 
 priv fn check_dir(dir: str) needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { pi.core.Error } {
@@ -186,7 +228,7 @@ priv fn short_link(dir: str) -> str
 }
 
 priv fn check_socket_paths(data_dir: str) -> ()
-    needs { std.sys.Fs, std.sys.Env, std.os.Libc, pi.env.KeptSys } fails { pi.core.Error }
+    needs { std.sys.Env, std.os.Libc, pi.env.KeptSys } fails { pi.core.Error }
 {
     if std.os.target() is .Windows { return }
     let path = pi.env.join(data_dir, SUPERVISOR_SOCKET)
@@ -267,7 +309,7 @@ pub fn Host.open(data_dir: str, port: u16, move public_hosts: Vec<str>, started_
 
 /// Take the supervisor's command channel.
 pub fn Host.supervisor(data_dir: str) -> Host
-    needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock, std.os.Libc, pi.env.KeptSys }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Clock, std.os.Libc, pi.env.KeptSys }
     fails { pi.core.Error }
 {
     let dir = open_dir(data_dir)?
@@ -275,7 +317,7 @@ pub fn Host.supervisor(data_dir: str) -> Host
 }
 
 priv fn open_channel(dir: str, socket_name: str, move status: std.json.Value) -> Host
-    needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock, std.os.Libc, pi.env.KeptSys }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Clock, std.os.Libc, pi.env.KeptSys }
     fails { pi.core.Error }
 {
     let path = pi.env.join(dir, socket_name)
@@ -378,7 +420,7 @@ pub fn Host.poll(mut h: Host, mut app: pi.roam.Server, now_ms: u64) -> bool
 
 /// Serve ready supervisor command clients with the supervisor's current status, without a server object.
 pub fn Host.poll_supervisor(mut h: Host, status: std.json.Value, now_ms: u64) -> bool
-    needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
+    needs { std.sys.Net, std.sys.Unix, std.os.Libc, pi.env.KeptSys }
 {
     let progress = host_accept(mut h, now_ms)
     let idx = h.connections.len()
@@ -416,7 +458,7 @@ priv fn host_accept(mut h: Host, now_ms: u64) -> bool
 }
 
 priv fn host_step(mut h: Host, idx: u64, now_ms: u64) -> bool
-    needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
+    needs { std.sys.Net, std.os.Libc, pi.env.KeptSys }
 {
     if std.os.target() is .Windows { return win_step_conn(mut h, idx, now_ms) }
     posix_step_conn(mut h, idx, now_ms)
@@ -459,7 +501,7 @@ priv fn conn_deadline(now_ms: u64) -> u64 {
 }
 
 priv fn posix_step_conn(mut h: Host, idx: u64, now_ms: u64) -> bool
-    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc }
+    needs { std.sys.Net, std.os.Libc }
 {
     if h.connections[idx].closed { return false }
     if h.connections[idx].deadline <= now_ms {
@@ -631,27 +673,27 @@ priv fn can_connect(addr: str) -> bool needs { std.os.Libc } fails { pi.core.Err
 
 /// Ask the running server on `data_dir`; `None` when no holder answers, `Silent` when it misses `timeout_ms`.
 pub fn exchange(data_dir: str, request: std.json.Value, timeout_ms: u64 = ASK_MS) -> Reply
-    needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
 {
     exchange_channel(data_dir, request, timeout_ms, false, false)
 }
 
 /// Ask the running supervisor on `data_dir`.
 pub fn exchange_supervisor(data_dir: str, request: std.json.Value, timeout_ms: u64 = ASK_MS) -> Reply
-    needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
 {
     exchange_channel(data_dir, request, timeout_ms, true, false)
 }
 
 /// Ask a pre-rename Windows build's server or supervisor channel on `data_dir`; on POSIX the names did not change.
 pub fn exchange_old(data_dir: str, request: std.json.Value, timeout_ms: u64 = ASK_MS, supervisor: bool = false) -> Reply
-    needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
 {
     exchange_channel(data_dir, request, timeout_ms, supervisor, true)
 }
 
 priv fn exchange_channel(data_dir: str, request: std.json.Value, timeout_ms: u64, supervisor: bool, old: bool) -> Reply
-    needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
 {
     let dir = match try std.sys.Fs.resolve(data_dir) {
         .Ok(value) => value
@@ -659,6 +701,14 @@ priv fn exchange_channel(data_dir: str, request: std.json.Value, timeout_ms: u64
             return .None
         } else {
             return .Failed { error: "pi-roam: Cannot resolve $data_dir: ${e.kind.message()}" }
+        }
+    }
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir)) {
+        .Ok(_) => ()
+        .Err(e) => if e.kind == .NotFound {
+            return .None
+        } else {
+            return .Failed { error: "pi-roam: Cannot inspect $data_dir: ${e.kind.message()}" }
         }
     }
     if (try check_dir(dir)) is .Err(e) { return .Failed { error: "pi-roam: ${e.message}" } }

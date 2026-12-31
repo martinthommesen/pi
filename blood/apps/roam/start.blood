@@ -30,9 +30,10 @@ priv fn binding(dir: str, config: std.json.Value, listen: Listen) -> Binding
 priv fn open_folders(mut folders: pi.env.Folders)
     needs { std.sys.Env, std.sys.Fs, std.os.Libc, pi.env.KeptSys } fails { pi.core.Error }
 {
+    let shared = folders.state == folders.data
     folders.data = pi.roamcommands.open_dir(folders.data)?
-    folders.state = pi.roamcommands.open_dir(folders.state)?
-    folders.cache = pi.roamcommands.open_dir(folders.cache)?
+    folders.state = if shared { folders.data.clone() } else { pi.roamcommands.open_private_dir(folders.state)? }
+    folders.cache = pi.roamcommands.open_private_dir(folders.cache)?
 }
 
 priv fn listen_args(options: Options, dir: str) -> Vec<str> {
@@ -105,7 +106,7 @@ priv fn why_not_started(state_dir: str) -> pi.core.Error needs { std.sys.Fs } fa
 }
 
 priv fn until_running(folders: pi.env.Folders, pid: u32) -> std.json.Value
-    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
     fails { pi.core.Error }
 {
     let dir = folders.data
@@ -139,7 +140,7 @@ priv fn until_running(folders: pi.env.Folders, pid: u32) -> std.json.Value
 }
 
 priv fn started_on(folders: pi.env.Folders, opts: Options) -> std.json.Value
-    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
     fails { pi.core.Error, std.sys.IoError }
 {
     let dir = folders.data
@@ -160,7 +161,7 @@ priv fn started_on(folders: pi.env.Folders, opts: Options) -> std.json.Value
 }
 
 priv fn restart(folders: pi.env.Folders, mut opts: Options) -> std.json.Value
-    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
     fails { pi.core.Error, std.sys.IoError }
 {
     let dir = folders.data
@@ -203,7 +204,7 @@ priv fn restart(folders: pi.env.Folders, mut opts: Options) -> std.json.Value
 }
 
 priv fn start_command(mut folders: pi.env.Folders, mut opts: Options)
-    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
     fails { pi.core.Error, std.sys.IoError }
 {
     let _ = config_listen(folders.config)?

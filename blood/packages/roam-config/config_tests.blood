@@ -216,7 +216,11 @@ test "config_listen returns the refined Pi layer, ignores bad pi.json, and confi
         let root = temp_root("listen")?
         defer cleanup(root)
         let config = pi.env.join(root, "config")
+        assert existing_path(config)?.is_none()
+        assert pi.keys(config_listen(config)?).is_empty()
+        assert !std.sys.Fs.exists(config)?
         std.sys.Fs.create_dir(config.clone())?
+        assert existing_path(config)?.is_some()
         pi.env.write_file(pi.env.join(config.clone(), "pi.json"), "{ \"port\": 9000, \"host\": \"0.0.0.0\", \"colour\": \"red\" }")?
         if !(std.os.target() is .Windows) {
             let layer = config_listen(config.clone())?

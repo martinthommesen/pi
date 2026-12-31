@@ -157,3 +157,30 @@ test "stale socket is replaced and a non-socket file is left untouched" {
         assert std.sys.Fs.read_text(path)? == "not a socket"
     }
 }
+
+test "opening a missing directory creates it private and asking a missing one creates nothing" {
+    provide { std.sys.Host, std.os.Libc, pi.env.KeptSys, pty.PtySys } {
+        let id = pi.uuid()?
+        let base = pi.env.join(std.sys.temp_dir(), "rd-${id[0..12]}")
+        std.sys.Fs.create_dir(base)?
+        defer cleanup(base)
+        let data = pi.env.join(base, "nested/data")
+        let opened = pi.roamcommands.open_dir(data)?
+        assert opened == std.sys.Fs.resolve(data)?
+        let st = std.sys.Fs.stat(opened)?
+        assert st.kind == .Dir
+        if !(std.os.target() is .Windows) {
+            assert (st.mode & 0o777) == 0o700
+            let parent = std.sys.Fs.stat(pi.env.parent(opened))?
+            assert (parent.mode & 0o777) == 0o700
+        }
+        let missing = pi.env.join(base, "missing/data")
+        let reply = pi.roamcommands.exchange(missing, pi.obj([("kind", .Str("status"))]), 100)
+        assert reply is .None
+        assert !(std.sys.Fs.exists(missing)?)
+        let state = pi.roamcommands.open_private_dir(pi.env.join(base, "state"))?
+        if !(std.os.target() is .Windows) {
+            assert (std.sys.Fs.stat(state)?.mode & 0o777) == 0o700
+        }
+    }
+}

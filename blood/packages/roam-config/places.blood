@@ -28,6 +28,7 @@ pub struct ConfigPlaces {
     admin: AdminPlaces,
 }
 
+@derive(Copy)
 pub struct Ownership { uid: u32, gid: u32, mode: u32 }
 
 @derive(Copy, Eq)
@@ -248,11 +249,19 @@ pub fn config_source_text(source: std.json.Value) -> str {
 
 // The real path of an existing path, or none when it is missing; other errors fail.
 pub fn existing_path(path: str) -> Option<str> needs { std.sys.Fs } fails { pi.core.Error } {
-    match try std.sys.Fs.resolve(path) {
-        .Ok(real) => .Some(real),
+    let real = match try std.sys.Fs.resolve(path) {
+        .Ok(found) => found,
         .Err(e) => {
-            if e.kind == .NotFound || e.kind == .NotDir { return .None }
-            fail pi.core.Error { message: "pi-roam: cannot resolve ${pi.visible(path)}: ${e.kind.message()}" }
+            if e.kind == .NotFound { return .None }
+            fail pi.core.Error { message: "cannot resolve ${pi.visible(path)}: ${e.kind.message()}" }
+        }
+    }
+    // Blood can resolve a missing suffix. Keep the admin policy checks even when the Pi has no config yet.
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(real)) {
+        .Ok(_) => .Some(real)
+        .Err(e) => {
+            if e.kind == .NotFound { return .None }
+            fail pi.core.Error { message: "cannot inspect ${pi.visible(real)}: ${e.kind.message()}" }
         }
     }
 }
@@ -261,10 +270,6 @@ pub fn check_config_dir(path: str) needs { std.sys.Fs, std.os.Libc, std.sys.Env 
     if std.os.target() is .Windows { return }
     let dir = existing_path(path)?
     let .Some(real) = dir else { return }
-    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(real)) {
-        .Ok(_) => (),
-        .Err(e) => fail pi.core.Error { message: "pi-roam: cannot inspect ${pi.visible(real)}: ${e.kind.message()}" }
-    }
     let rules = pi_owners(current_uid(), user_private_group())
     let own = ownership_of_path(real)?
     if distrust(.Listing, own, rules, false, own) is .Some(reason) {
@@ -279,6 +284,6 @@ pub fn ownership_of_path(path: str) -> Ownership needs { std.sys.Fs, std.os.Libc
             let mode = std.sys.stat_mode(st)
             Ownership { uid: std.sys.stat_uid(st), gid: std.sys.stat_gid(st), mode: mode.to_u32() }
         }
-        .Err(e) => fail pi.core.Error { message: "pi-roam: cannot inspect ${pi.visible(path)}: ${errno_code(e.code)}" }
+        .Err(e) => fail pi.core.Error { message: "cannot inspect ${pi.visible(path)}: ${errno_code(e.code)}" }
     }
 }

@@ -65,7 +65,10 @@ pub fn supervise(data_dir: str, state_dir: str, args: Vec<str>) -> u8
         .Ok(value) => value
         .Err(e) => {
             say(log_path, "could not locate pi-roam: ${e.kind.message()}")
-            let _ = try std.sys.Signals.close(move signals)
+            match try std.sys.Signals.close(move signals) {
+                .Ok(_) => ()
+                .Err(close_err) => say(log_path, "could not close the signal watcher: ${close_err.kind.message()}")
+            }
             return 1u8
         }
     }
@@ -73,7 +76,7 @@ pub fn supervise(data_dir: str, state_dir: str, args: Vec<str>) -> u8
     let starts = starts_new(FIRST_DELAY_MS)
     let stopping = false
     let code: u8 = 0
-    let status = status_json(args.clone(), .None)
+    let status = status_json(args, .None)
     while !stopping {
         if stop_requested(mut host, status, signals) {
             stopping = true
@@ -105,7 +108,7 @@ pub fn supervise(data_dir: str, state_dir: str, args: Vec<str>) -> u8
             }
         }
         let pid = child.pid()
-        status = status_json(args.clone(), .Some(pid))
+        status = status_json(args, .Some(pid))
         say(log_path, "the server starts (pid $pid)")
         let exit: Option<std.sys.Exit> = .None
         let listened_before = scan.listened
@@ -135,7 +138,7 @@ pub fn supervise(data_dir: str, state_dir: str, args: Vec<str>) -> u8
             .Ok(value) => value
             .Err(_) => done,
         }
-        status = status_json(args.clone(), .None)
+        status = status_json(args, .None)
         let (exit_code, signal_number) = exit_status(waited)
         let listened = scan.listened
         if !listened {
@@ -157,7 +160,10 @@ pub fn supervise(data_dir: str, state_dir: str, args: Vec<str>) -> u8
             }
         }
     }
-    let _ = try std.sys.Signals.close(move signals)
+    match try std.sys.Signals.close(move signals) {
+        .Ok(_) => ()
+        .Err(e) => say(log_path, "could not close the signal watcher: ${e.kind.message()}")
+    }
     code
 }
 
@@ -281,7 +287,7 @@ priv fn status_json(args: Vec<str>, server: Option<u32>) -> std.json.Value needs
         ("kind", .Str("supervising")),
         ("pid", pi.number(std.sys.Process.pid().to_u64())),
         ("server", server_value),
-        ("command", pi.strings(args.clone())),
+        ("command", pi.strings(args)),
     ])
 }
 
@@ -289,7 +295,7 @@ priv fn stop_requested(
     mut host: pi.roamcommands.Host, status: std.json.Value, signals: std.sys.SignalWatcher,
 ) -> bool
     needs {
-        std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Process,
+        std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Unix,
         std.os.Libc, pi.env.KeptSys,
     }
 {
@@ -321,8 +327,8 @@ priv fn wait_for_next(
     log_path: str, state_dir: str,
 ) -> bool
     needs {
-        std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Random,
-        std.sys.Process, std.os.Libc, pi.env.KeptSys,
+        std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Unix,
+        std.os.Libc, pi.env.KeptSys,
     }
 {
     let _ = log_path
@@ -339,7 +345,7 @@ priv fn wait_for_next(
 }
 
 priv fn spawn_server(exe: str, args: Vec<str>, log_path: str, env: Vec<str>) -> std.sys.IoChild
-    needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError }
+    needs { std.sys.Process } fails { std.sys.IoError }
 {
     let argv = Vec.with_capacity<str>(args.len() + 1)
     argv.push(exe.clone())

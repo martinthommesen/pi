@@ -9,6 +9,9 @@ priv const PI_ROAM_LABEL: str = "pi-roam-channel-v1"
 priv const PRE_RENAME_PREFIX: str = "p4"
 priv const PRE_RENAME_LABEL: str = "p4-channel-v1"
 
+@derive(Copy)
+priv enum ProofKind { PiRoam, PreRename }
+
 priv fn win_unavailable(message: str) -> pi.core.Error {
     pi.core.Error { code: "unavailable", message: message.clone() }
 }
@@ -176,17 +179,20 @@ priv fn is_nonce(line: str) -> bool {
     true
 }
 
-priv fn proof_of(key: str, nonce: str, label: str) -> str {
+priv fn proof_of(key: str, nonce: str, kind: ProofKind) -> str {
     let mac = std.crypto.HmacSha256.new(key)
-    mac.update(label)
+    mac.update(match kind {
+        .PiRoam => PI_ROAM_LABEL
+        .PreRename => PRE_RENAME_LABEL
+    })
     mac.update("\x00")
     mac.update(nonce)
     std.enc.hex_32(mac.finish())
 }
 
-priv fn is_proof(line: str, key: str, nonce: str, label: str = PI_ROAM_LABEL) -> bool {
+priv fn is_proof(line: str, key: str, nonce: str, kind: ProofKind = .PiRoam) -> bool {
     if line.len != 64 { return false }
-    let expected = proof_of(key, nonce, label)
+    let expected = proof_of(key, nonce, kind)
     std.crypto.ct_eq(line, expected)
 }
 
@@ -389,6 +395,7 @@ priv fn win_closed_error(code: u32) -> bool {
     code == 109u32 || code == 232u32 || code == 233u32
 }
 
+@derive(Copy)
 priv enum WinIo {
     Pending,
     Progress { n: u64 },
@@ -598,7 +605,7 @@ priv fn win_step_conn(mut h: Host, idx: u64, now_ms: u64) -> bool
                     }
                     h.connections[idx].nonce = text.clone()
                     h.connections[idx].stage = 1
-                    let proof = proof_of(h.key, h.connections[idx].nonce, PI_ROAM_LABEL)
+                    let proof = proof_of(h.key, h.connections[idx].nonce, .PiRoam)
                     h.connections[idx].output.clear()
                     h.connections[idx].output.push_str(proof)
                     h.connections[idx].output.push_byte(10)
@@ -705,7 +712,7 @@ priv fn win_proven_exchange(path: str, request: std.json.Value, timeout_ms: u64,
         .Err(e) => return .Failed { error: e.message },
     }
     let prefix = if old { PRE_RENAME_PREFIX } else { PI_ROAM_PREFIX }
-    let label = if old { PRE_RENAME_LABEL } else { PI_ROAM_LABEL }
+    let kind: ProofKind = if old { .PreRename } else { .PiRoam }
     let name = pipe_name(path, prefix)
     let deadline = win_deadline(timeout_ms)
     let handle = match win_connect(name, deadline) {
@@ -765,7 +772,7 @@ priv fn win_proven_exchange(path: str, request: std.json.Value, timeout_ms: u64,
                 }
                 if !proven {
                     let valid = match key {
-                        .Some(k) => is_proof(text, k, nonce, label)
+                        .Some(k) => is_proof(text, k, nonce, kind)
                         .None => false
                     }
                     if !valid {

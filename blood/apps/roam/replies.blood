@@ -90,7 +90,7 @@ priv fn described(value: std.json.Value) -> str {
 }
 
 priv fn ask(dir: str, channel: Channel, request: std.json.Value, ms: u64) -> State
-    needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
     fails { pi.core.Error }
 {
     let reply = match channel {
@@ -114,7 +114,7 @@ priv fn ask(dir: str, channel: Channel, request: std.json.Value, ms: u64) -> Sta
 }
 
 priv fn probe(dir: str, channel: Channel, ms: u64 = pi.roamcommands.ASK_MS) -> State
-    needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, pi.env.KeptSys }
     fails { pi.core.Error }
 {
     let state = ask(dir, channel, pi.obj([("kind", .Str("status"))]), ms)?
