@@ -172,10 +172,9 @@ test "PeopleSignIns counts each person's sign-ins for owners and refuses ending 
             ])
         }
         assert pi.text(refused, "code") == "invalid/args" && pi.text(refused, "message") == "sign-in: local is an owner"
-        let details = pi.field(refused, "details")
-        assert pi.text(pi.field(details, "message"), "namespace") == "pi.sign-in" &&
-            pi.text(pi.field(details, "message"), "key") == "ownerNotSignedOut" &&
-            pi.items(pi.field(pi.field(details, "message"), "params")).is_empty()
+        let message = pi.field(pi.field(refused, "details"), "message")
+        assert pi.text(message, "namespace") == "pi.sign-in" && pi.text(message, "key") == "ownerNotSignedOut"
+        assert pi.schema.equal(pi.field(message, "params"), pi.array([]))
         assert revoke(mut db, "ada", pi.text(ada2, "signIn"))?
         let one = pi.items(pi.field(pi.field(initial(mut host, w, mut db, owner)?, "people"), "rows"))
         assert pi.count(one[0], "count") == 1
@@ -445,7 +444,7 @@ test "flow identities complete, identify, groups, revoke and removal match the r
         prepare(mut db)?
         let w = pi.things.open(mut db, 1000)?
         let host = start(mut w, mut db, 1000)?
-        let first = flow_complete(mut db, w, "idp", "ada@idp", "Ada", "person", .Some(["Staff".clone(), "Admins".clone()].to_vec()),
+        let first = flow_complete(mut db, w, "idp", "ada@idp", "Ada", "person", .Some(["Staff", "Admins"].to_vec()),
             "a browser", "browser", 1000)?
         assert pi.text(first, "kind") == "signed-in"
         let person = pi.text(first, "person")
@@ -466,7 +465,7 @@ test "flow identities complete, identify, groups, revoke and removal match the r
         let q = pi.store.Query { table: gm, filter: pi.obj([("eq", pi.strings(["person", person.clone()]))]), order: ["group", "sourceKey"], desc: false }
         let groups = pi.items(pi.field(db.page(q.clone(), 10)?, "items"))
         assert groups.len() == 2 && pi.text(groups[0], "sourceKey") == "plugin/pi.sign-in/idp"
-        let _ = flow_complete(mut db, w, "idp", "ada@idp", "Ignored", "none", .Some(["Staff".clone()].to_vec()), "", "browser", 1004)?
+        let _ = flow_complete(mut db, w, "idp", "ada@idp", "Ignored", "none", .Some(["Staff"].to_vec()), "", "browser", 1004)?
         let groups_after = pi.items(pi.field(db.page(q, 10)?, "items"))
         assert groups_after.len() == 1
         let ended = flow_revoke_identity(mut db, "idp", "ada@idp")?

@@ -178,7 +178,7 @@ test "anonymous invite asks, creates a named person, signs them in, spends the l
         assert person_count(mut db)? == persons && signin_count(mut db)? == 0
         let row = invite_rows(mut db)?[0]
         assert pi.count(row, "used") == 0 && pi.text(row, "redeemedBy").is_empty()
-        let answer = invite_post(mut db, w, link, .Some(.Str("  Leonardo ".clone())), UA_CHROME, Option.None, 1000)?
+        let answer = invite_post(mut db, w, link, .Some(.Str("  Leonardo ")), UA_CHROME, Option.None, 1000)?
         assert invite_status(answer) == 200
         assert !std.text.ascii_lower_str(std.text.from_utf8_lossy(answer.view_of())).contains("set-cookie")
         let body = invite_json(answer)?
@@ -192,7 +192,7 @@ test "anonymous invite asks, creates a named person, signs them in, spends the l
         assert signin_count(mut db)? == 1
         let after = invite_rows(mut db)?[0]
         assert pi.count(after, "used") == 1 && pi.text(after, "redeemedBy").is_empty()
-        let reused = invite_post(mut db, w, link, .Some(.Str("Leo".clone())), UA_CHROME, Option.None, 1000)?
+        let reused = invite_post(mut db, w, link, .Some(.Str("Leo")), UA_CHROME, Option.None, 1000)?
         assert invite_status(reused) == 403 && invite_json(reused)?.encode() == "{\"refused\":\"invalid\"}"
         assert w.role(db, pi.things.person(leo), place)? == pi.things.EDITOR
     }
@@ -206,36 +206,36 @@ test "a signed-in person joins as themself, keeps their sign-in, and refusals na
         let w = pi.things.open(mut db, 1000)?
         w.enroll(mut db, "leo", "Leo", false)?
         let kept = issue(mut db, NewSignIn {
-            person: "leo".clone(), name: "Leo".clone(), provider: "test".clone(), subject: "leo".clone(),
-            label: "kept".clone(), kind: "browser".clone(),
+            person: "leo", name: "Leo", provider: "test", subject: "leo",
+            label: "kept", kind: "browser",
         }, 1000)?
         let place = make_place(mut db, w, "Family")?
         let first = invite_token(issue_invite(mut db, w, place, pi.things.person(w.owner),
             pi.obj([("role", .Str("editor"))]))?)
         let stale = pi.obj([
-            ("kind", .Str("person")), ("person", .Str("leo".clone())), ("name", .Str("Stale".clone())),
+            ("kind", .Str("person")), ("person", .Str("leo")), ("name", .Str("Stale")),
         ])
-        let answer = invite_post(mut db, w, first, .Some(.Str("Someone".clone())), UA_CHROME, .Some(stale.clone()), 1000)?
+        let answer = invite_post(mut db, w, first, .Some(.Str("Someone")), UA_CHROME, .Some(stale.clone()), 1000)?
         assert invite_status(answer) == 200
         let body = invite_json(answer)?
         assert pi.text(body, "open") == "/w/${w.root}/${place}" && !pi.has(body, "token")
         assert w.person(db, "Someone")?.is_null()
-        assert w.role(db, pi.things.person("leo".clone()), place)? == pi.things.EDITOR
+        assert w.role(db, pi.things.person("leo"), place)? == pi.things.EDITOR
         assert signin_count(mut db)? == 1
         assert verify(mut db, pi.text(kept, "token"), 1000)?.is_some()
         let spent = invite_token(issue_invite(mut db, w, place, pi.things.person(w.owner),
             pi.obj([("role", .Str("viewer"))]))?)
-        let used = invite_post(mut db, w, spent, .Some(.Str("Mia".clone())), UA_CHROME, Option.None, 1000)?
+        let used = invite_post(mut db, w, spent, .Some(.Str("Mia")), UA_CHROME, Option.None, 1000)?
         assert invite_status(used) == 200
         let refused = invite_post(mut db, w, spent, Option.None, UA_CHROME, .Some(stale.clone()), 1000)?
         assert invite_status(refused) == 403
         let refusal = invite_json(refused)?
         assert pi.text(refusal, "refused") == "invalid" && pi.text(refusal, "signedIn") == "Leo"
         let ghost = pi.obj([
-            ("kind", .Str("person")), ("person", .Str("ghost".clone())), ("name", .Str("Ghost".clone())),
+            ("kind", .Str("person")), ("person", .Str("ghost")), ("name", .Str("Ghost")),
         ])
         for other in [
-            ghost, pi.obj([("kind", .Str("worker")), ("session", .Str("s1".clone()))]),
+            ghost, pi.obj([("kind", .Str("worker")), ("session", .Str("s1"))]),
             pi.obj([("kind", .Str("server"))]),
         ] {
             let answer = invite_post(mut db, w, spent, Option.None, UA_CHROME, .Some(other.clone()), 1000)?
@@ -251,33 +251,33 @@ test "refused links report invalid, expired, inviter and gone, and a gone link i
         prepare(mut db)?
         let w = pi.things.open(mut db, 1000)?
         let place = make_place(mut db, w, "Family")?
-        let invalid = invite_post(mut db, w, "nope.nope".clone(), .Some(.Str("Leo".clone())), UA_CHROME, Option.None, 1000)?
+        let invalid = invite_post(mut db, w, "nope.nope", .Some(.Str("Leo")), UA_CHROME, Option.None, 1000)?
         assert invite_status(invalid) == 403 && invite_json(invalid)?.encode() == "{\"refused\":\"invalid\"}"
         let short = invite_token(issue_invite(mut db, w, place, pi.things.person(w.owner),
             pi.obj([("role", .Str("editor")), ("expires", pi.number(60000))]))?)
         w.now += 60000
-        let expired = invite_post(mut db, w, short.clone(), .Some(.Str("Leo".clone())), UA_CHROME, Option.None, w.now)?
+        let expired = invite_post(mut db, w, short.clone(), .Some(.Str("Leo")), UA_CHROME, Option.None, w.now)?
         assert invite_status(expired) == 403 && invite_json(expired)?.encode() == "{\"refused\":\"expired\"}"
-        let still = invite_post(mut db, w, short, .Some(.Str("Leo".clone())), UA_CHROME, Option.None, w.now)?
+        let still = invite_post(mut db, w, short, .Some(.Str("Leo")), UA_CHROME, Option.None, w.now)?
         assert invite_status(still) == 403 && invite_json(still)?.encode() == "{\"refused\":\"expired\"}"
         w.enroll(mut db, "anna", "Anna", false)?
-        let anna = pi.things.person("anna".clone())
+        let anna = pi.things.person("anna")
         let _ = w.invoke(mut db, workspace_ctx(pi.things.person(w.owner), place), "setRole",
-            pi.obj([("party", anna.clone()), ("role", .Str("admin".clone()))]))?
+            pi.obj([("party", anna.clone()), ("role", .Str("admin"))]))?
         let member = invite_token(issue_invite(mut db, w, place, anna.clone(),
             pi.obj([("role", .Str("editor"))]))?)
         let _ = w.invoke(mut db, workspace_ctx(pi.things.person(w.owner), place), "setRole",
-            pi.obj([("party", anna), ("role", .Str("editor".clone()))]))?
-        let inviter = invite_post(mut db, w, member, .Some(.Str("Leo".clone())), UA_CHROME, Option.None, w.now)?
+            pi.obj([("party", anna), ("role", .Str("editor"))]))?
+        let inviter = invite_post(mut db, w, member, .Some(.Str("Leo")), UA_CHROME, Option.None, w.now)?
         assert invite_status(inviter) == 403 && invite_json(inviter)?.encode() == "{\"refused\":\"inviter\"}"
         let club = make_place(mut db, w, "Club")?
         let gone = invite_token(issue_invite(mut db, w, club, pi.things.person(w.owner),
             pi.obj([("role", .Str("editor"))]))?)
         let _ = w.invoke(mut db, workspace_ctx(pi.things.person(w.owner), ""), "archiveWorkspace",
             pi.obj([("workspace", .Str(club)), ("archived", .Bool(true))]))?
-        let first = invite_post(mut db, w, gone.clone(), .Some(.Str("Leo".clone())), UA_CHROME, Option.None, w.now)?
+        let first = invite_post(mut db, w, gone.clone(), .Some(.Str("Leo")), UA_CHROME, Option.None, w.now)?
         assert invite_status(first) == 403 && invite_json(first)?.encode() == "{\"refused\":\"gone\"}"
-        let second = invite_post(mut db, w, gone, .Some(.Str("Leo".clone())), UA_CHROME, Option.None, w.now)?
+        let second = invite_post(mut db, w, gone, .Some(.Str("Leo")), UA_CHROME, Option.None, w.now)?
         assert invite_status(second) == 403 && invite_json(second)?.encode() == "{\"refused\":\"invalid\"}"
     }
 }
@@ -291,7 +291,7 @@ test "a one-use retry signs the same person in and a several-use retry makes a n
         let place = make_place(mut db, w, "Family")?
         let one = invite_token(issue_invite(mut db, w, place, pi.things.person(w.owner),
             pi.obj([("role", .Str("editor")), ("note", .Str("for Leo"))]))?)
-        let made = w.redeem(mut db, one.clone(), "", .Some("Leo".clone()))?
+        let made = w.redeem(mut db, one.clone(), "", .Some("Leo"))?
         assert pi.text(made, "kind") == "made" && !pi.flag(made, "several")
         let leo = pi.text(made, "person")
         let row = invite_rows(mut db)?[0]
@@ -309,10 +309,10 @@ test "a one-use retry signs the same person in and a several-use retry makes a n
         assert invite_status(again) == 403
         let several = invite_token(issue_invite(mut db, w, place, pi.things.person(w.owner),
             pi.obj([("role", .Str("editor")), ("uses", .Str("unlimited"))]))?)
-        let first = w.redeem(mut db, several.clone(), "", .Some("Fan".clone()))?
+        let first = w.redeem(mut db, several.clone(), "", .Some("Fan"))?
         assert pi.flag(first, "several")
         let fan1 = pi.text(first, "person")
-        let answer = invite_post(mut db, w, several, .Some(.Str("Fan".clone())), UA_CHROME, Option.None, 1000)?
+        let answer = invite_post(mut db, w, several, .Some(.Str("Fan")), UA_CHROME, Option.None, 1000)?
         assert invite_status(answer) == 200
         let second = verify(mut db, pi.text(invite_json(answer)?, "token"), 1000)? ?? pi.obj([])
         let fan2 = pi.text(second, "person")
@@ -335,17 +335,17 @@ test "invite names validate at the boundary and bad bodies write nothing" {
             pi.obj([("role", .Str("editor"))]))?)
         let persons = person_count(mut db)?
         for name in [std.json.Value.Null, std.json.Value.Bool(true)] {
-            let answer = invite_post(mut db, w, link.clone(), .Some(name.clone()), UA_CHROME, Option.None, 1000)?
+            let answer = invite_post(mut db, w, link, .Some(name.clone()), UA_CHROME, Option.None, 1000)?
             assert invite_status(answer) == 400
         }
         let number = invite_raw(mut db, w, "POST", INVITE_PATH,
             pi.obj([("token", .Str(link.clone())), ("name", pi.number(42))]).encode(), UA_CHROME, Option.None, 1000)?
         assert invite_status(number) == 400
-        let blank = invite_post(mut db, w, link.clone(), .Some(.Str("   ".clone())), UA_CHROME, Option.None, 1000)?
+        let blank = invite_post(mut db, w, link.clone(), .Some(.Str("   ")), UA_CHROME, Option.None, 1000)?
         assert invite_status(blank) == 400
         let long = invite_post(mut db, w, link.clone(), .Some(.Str("x".repeat(201))), UA_CHROME, Option.None, 1000)?
         assert invite_status(long) == 400
-        let nul = invite_post(mut db, w, link.clone(), .Some(.Str("a\x00b".clone())), UA_CHROME, Option.None, 1000)?
+        let nul = invite_post(mut db, w, link.clone(), .Some(.Str("a\x00b")), UA_CHROME, Option.None, 1000)?
         assert invite_status(nul) == 400
         assert person_count(mut db)? == persons && signin_count(mut db)? == 0
         let row = invite_rows(mut db)?[0]
@@ -370,14 +370,14 @@ test "a link to one thing opens its home, stays while hidden, and revoking it re
         let place = make_place(mut db, w, "Family")?
         let owner = pi.things.person(w.owner)
         let make = pi.obj([
-            ("kind", .Str(pi.things.MARKDOWN.clone())), ("name", .Str("Plan".clone())),
-            ("input", pi.obj([("markdown", .Str("Body".clone()))])),
+            ("kind", .Str(pi.things.MARKDOWN.clone())), ("name", .Str("Plan")),
+            ("input", pi.obj([("markdown", .Str("Body"))])),
         ])
         let plan = pi.text(w.invoke(mut db, workspace_ctx(owner.clone(), place), "makeThing", make)?, "thing")
         let issued = issue_invite(mut db, w, place, owner.clone(),
             pi.obj([("role", .Str("viewer")), ("target", pi.obj([("thing", .Str(plan.clone()))]))]))?
         let invite_id = pi.text(issued, "invite")
-        let opened = invite_post(mut db, w, invite_token(issued), .Some(.Str("Leo".clone())), UA_CHROME, Option.None, 1000)?
+        let opened = invite_post(mut db, w, invite_token(issued), .Some(.Str("Leo")), UA_CHROME, Option.None, 1000)?
         assert invite_status(opened) == 200
         assert pi.text(invite_json(opened)?, "open") == "/w/${w.root}/${place}/t/${plan}"
         let leo = pi.things.person(pi.text(verify(mut db, pi.text(invite_json(opened)?, "token"), 1000)? ?? pi.obj([]), "person"))
@@ -390,11 +390,11 @@ test "a link to one thing opens its home, stays while hidden, and revoking it re
         let hidden = w.invoke(mut db, workspace_ctx(owner.clone(), kids), "hideThing",
             pi.obj([("thing", .Str(plan.clone())), ("shown", .Bool(false))]))?
         let _ = hidden
-        let gone = invite_post(mut db, w, invite_token(below), .Some(.Str("Mia".clone())), UA_CHROME, Option.None, 1000)?
+        let gone = invite_post(mut db, w, invite_token(below), .Some(.Str("Mia")), UA_CHROME, Option.None, 1000)?
         assert invite_status(gone) == 403 && invite_json(gone)?.encode() == "{\"refused\":\"gone\"}"
         let _ = w.invoke(mut db, workspace_ctx(owner.clone(), kids), "hideThing",
             pi.obj([("thing", .Str(plan.clone())), ("shown", .Bool(true))]))?
-        let shown = invite_post(mut db, w, invite_token(below), .Some(.Str("Mia".clone())), UA_CHROME, Option.None, 1000)?
+        let shown = invite_post(mut db, w, invite_token(below), .Some(.Str("Mia")), UA_CHROME, Option.None, 1000)?
         assert invite_status(shown) == 200
         assert pi.text(invite_json(shown)?, "open") == "/w/${w.root}/${place}/t/${plan}"
         let _ = w.invoke(mut db, workspace_ctx(owner, place), "revokeInvite",

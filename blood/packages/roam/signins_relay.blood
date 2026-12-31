@@ -60,7 +60,7 @@ pub fn Host.add_relay(mut host: Host, source: RelaySource) {
 /// Whether a relay verifies this forwarded request.
 pub fn relay_verify(host: Host, req: RelayRequest) -> bool {
     for source in host.relays {
-        if (source.verify)(req.clone()) { return true }
+        if (source.verify)(req) { return true }
     }
     false
 }
@@ -70,13 +70,13 @@ pub fn relay_of(host: Host, req: RelayRequest) -> Relayed {
     let i = 0u64
     while i < host.relays.len() {
         let source = host.relays[i]
-        if (source.verify)(req.clone()) {
+        if (source.verify)(req) {
             let relay = source.relay.clone()
             let route = source.route.clone()
             let leave = source.leave.clone()
-            let identity = (source.identity_of)(req.clone())
+            let identity = (source.identity_of)(req)
             return Relayed {
-                relayed: true, relay: relay.clone(), route: route.clone(), leave: leave.clone(),
+                relayed: true, relay: relay, route: route, leave: leave,
                 identity: identity.clone(), source: .Some(i),
             }
         }
@@ -211,8 +211,8 @@ priv fn relay_page(at: str, now: u64) -> Vec<u8> needs { std.sys.Fs, std.sys.Ran
     let style_bytes = std.bytes.of_str(STYLE)
     let style_hash = std.enc.base64_str(std.crypto.sha256(style_bytes.view_of()), .Standard)
     let at_json = std.json.Value.Str(at.clone()).encode()
-    let no_access = std.json.Value.Str("You don't have access to this Pi. Ask \x00 to share it with you.".clone()).encode()
-    let failed = std.json.Value.Str("Couldn't sign you in to this Pi. Reload to try again.".clone()).encode()
+    let no_access = std.json.Value.Str("You don't have access to this Pi. Ask \x00 to share it with you.").encode()
+    let failed = std.json.Value.Str("Couldn't sign you in to this Pi. Reload to try again.").encode()
     let script = [
         "const status = document.getElementById('status');",
         "fetch(${at_json}, { method: 'POST' })",
