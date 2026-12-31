@@ -2,16 +2,17 @@
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import tempfile
 import threading
 
 import conversations
+import install
+from install_test import check_commands, verify_release
+import page_assets
 
 ROOT = Path(__file__).resolve().parents[1]
-BIN = ROOT / "bin"
-EXT = ".exe" if os.name == "nt" else ""
+EXT = install.EXT
 
 
 def check_sources():
@@ -30,16 +31,6 @@ def check_sources():
                 raise ValueError(f"Non-Blood implementation inside {folder}: {source}")
 
 
-def stage(folder):
-    folder.mkdir()
-    for name in ("pi", "pi-env", "pi-fetch", "pi-psychoscript", "bgrep", "bfd", "pi-roam", "pi-roam-desktop"):
-        shutil.copy2(BIN / (name + EXT), folder)
-    shutil.copy2(BIN / "pi-models.json", folder)
-    if os.name == "nt":
-        for name in ("conpty.dll", "OpenConsole.exe"):
-            shutil.copy2(BIN / name, folder)
-
-
 def check_writer(args, cwd, env):
     # The listener starts after migrations. A second process must be refused until the first closes.
     with subprocess.Popen([*args, "--http"], cwd=cwd, env=env, stdin=subprocess.PIPE,
@@ -49,6 +40,7 @@ def check_writer(args, cwd, env):
         try:
             ready = first.stderr.readline()
             assert b"listening http://127.0.0.1:" in ready, ready
+            page_assets.check_served(args[0].parent, int(ready.rsplit(b":", 1)[1]))
             busy = subprocess.run(args, cwd=cwd, env=env, input=b"", capture_output=True, timeout=20)
             assert busy.returncode == 1 and b"already open" in busy.stderr, busy
             _, error = first.communicate(timeout=20)
@@ -62,14 +54,16 @@ def check_writer(args, cwd, env):
 
 def main():
     check_sources()
+    verify_release(install.BIN)
     with tempfile.TemporaryDirectory() as tmp, conversations.project() as p:
-        folder = Path(tmp) / "native binaries"
-        stage(folder)
+        folder = install.stage(Path(tmp) / "native binaries")
+        install.verify(folder)
         # Use a new profile and only staged programs, preserving the Windows loader's system paths.
         env = {k: v for k, v in os.environ.items() if k.upper() in {
             "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL",
         }}
         env.update(PATH=str(folder), HOME=str(p.root), USERPROFILE=str(p.root), LOCALAPPDATA=str(p.root))
+        check_commands(folder, env, p.work)
         (p.work / "isolation.txt").write_text("native-sentinel\n", encoding="utf-8")
         code = """
             text(await tools.find({pattern:"*.txt"}))
@@ -90,9 +84,8 @@ def main():
         args = [folder / ("pi-roam" + EXT), "server", "--stdio", "--dir", p.root / "roam"]
         check_writer(args, p.work, env)
         desktop = folder / ("pi-roam-desktop" + EXT)
-        usage = subprocess.check_output([desktop, "--help"], cwd=p.work, env=env, timeout=10)
-        assert b"Usage: pi-roam-desktop" in usage, usage
-        refused = subprocess.run([desktop, "--pi", "../outside"], cwd=p.work, env=env, capture_output=True, timeout=10)
+        refused = subprocess.run([desktop, "--pi", "../outside"], cwd=p.work, env=env, stdin=subprocess.DEVNULL,
+                                 capture_output=True, timeout=10)
         assert refused.returncode == 1 and b"Invalid Pi name" in refused.stderr, refused
     print("Verified standalone Pi, PsychoScript, bfd, bgrep, Roam and desktop startup options")
 
