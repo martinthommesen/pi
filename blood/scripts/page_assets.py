@@ -145,6 +145,52 @@ def check_served(folder, port):
     assert request("GET", "/_pi-roam/invite/../tokens.css")[0] != 200
     assert request("GET", "/fonts/elanor/files/DepartureMono-Regular.woff2")[0] != 200
 
+    status, headers, page = request("GET", "/")
+    assert status == 200 and page == (web / "index.html").read_bytes()
+    assert headers["Content-Type"] == "text/html; charset=utf-8"
+    assert headers["Cache-Control"] == "no-store"
+    policy = headers.get_all("Content-Security-Policy")
+    assert len(policy) == 1 and "'wasm-unsafe-eval'" in policy[0]
+    assert "'unsafe-eval'" not in policy[0] and "sandbox" not in policy[0]
+    for path in ("/?app=pi.coding", "/-/home", "/w/pi/session?view=pi.test", "/at/w/pi"):
+        assert request("GET", path)[2] == page
+    for path in ("/w/", "/at/w/", "/other", "/app.js", "/roam.wasm"):
+        assert request("GET", path)[0] != 200, path
+    # One segment after invite/ is the reference client's token route, even for a filename.
+    for prefix in ("/_p4/invite/", "/_pi-roam/invite/"):
+        status, headers, body = request("GET", prefix + "app.js")
+        assert status == 200 and headers["Content-Type"] == "text/html; charset=utf-8"
+        assert b"location.hash" in body and b"/_chord/web/" not in body
+    assert request("POST", "/")[0] != 200
+    assert request("GET", "/", {"Host": "other.invalid"})[0] == 403
+
+    revision = (web / "base.txt").read_text(encoding="ascii")
+    assert len(revision) == 64 and int(revision, 16)
+    assert request("GET", "/_chord/web/base")[2] == revision.encode("ascii")
+    for name, stem, mime in (("app.js", "base", "text/javascript; charset=utf-8"),
+                             ("blood-core.js", "blood-core", "text/javascript; charset=utf-8"),
+                             ("styles.css", "styles", types[".css"]),
+                             ("roam.wasm", "roam", "application/wasm")):
+        path = f"/_chord/web/{stem}.{revision}{Path(name).suffix}"
+        assert f'"{path}"'.encode() in page
+        status, headers, body = request("GET", path)
+        assert status == 200 and body == (web / name).read_bytes(), path
+        assert headers["Content-Type"] == mime and headers["X-Content-Type-Options"] == "nosniff"
+        assert "immutable" in headers["Cache-Control"]
+        status, head, empty = request("HEAD", path)
+        assert status == 200 and not empty and int(head["Content-Length"]) == len(body)
+        assert request("GET", path.replace(revision, "a" * 64))[0] != 200
+        assert request("GET", "/_pi-roam/invite" + path)[0] != 200
+    assert (web / "roam.wasm").read_bytes().startswith(b"\0asm\x01\0\0\0")
+    assert f'"./blood-core.{revision}.js"' in (web / "app.js").read_text(encoding="utf-8")
+    for path in ("/apple-touch-icon.png", "/apple-touch-icon-precomposed.png", "/icons/apple-touch-icon.png"):
+        assert request("GET", path)[2] == (web / "icons/apple-touch-icon.png").read_bytes()
+    assert request("GET", "/manifest.webmanifest?v=3")[1]["Content-Type"] == "application/manifest+json"
+    status, headers, body = request("GET", "/sw.js")
+    assert status == 200 and body == (web / "sw.js").read_bytes()
+    assert headers["Content-Disposition"] == "attachment" and headers["Cache-Control"] == "no-cache"
+    assert "sandbox" not in headers["Content-Security-Policy"]
+
 
 if __name__ == "__main__":
     print(install())

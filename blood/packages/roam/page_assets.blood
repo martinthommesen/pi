@@ -1,12 +1,16 @@
-// Stable public page files. Only the installation supplies filenames, never an HTTP request or the working directory.
+// Public browser files. Only the installation supplies filenames, never an HTTP request or the working directory.
 namespace pi.roam
+
+@derive(Copy)
+priv enum AssetKind { Shared, Stable, Shell, Bundle, Worker, Revision }
 
 priv struct PageAsset {
     mime: str,
     bytes: Vec<u8>,
+    kind: AssetKind,
 }
 
-/// Load the page's shared stylesheets, font files and licenses once when HTTP starts.
+/// Load the installed client, stylesheets, fonts and icons once when the server starts.
 pub fn Server.load_page_assets(mut s: Server) needs { std.sys.Fs, std.sys.Process } {
     let .Ok(exe) = try std.sys.Process.self_path() else { return }
     s.assets = page_assets(pi.env.join(pi.env.parent(exe), "pi-web"))
@@ -16,6 +20,7 @@ priv fn page_assets(root: str) -> Map<str, PageAsset> needs { std.sys.Fs } {
     let assets = Map.new<str, PageAsset>()
     let .Ok(st) = try std.sys.Fs.lstat(root) else { return assets }
     if st.kind != .Dir { return assets }
+    load_client(mut assets, root)
     load_asset(mut assets, root, "tokens.css", "text/css; charset=utf-8")
     let folder = pi.env.join(root, "fonts")
     let .Ok(fonts) = try std.sys.Fs.lstat(folder) else { return assets }
@@ -39,28 +44,96 @@ priv fn page_assets(root: str) -> Map<str, PageAsset> needs { std.sys.Fs } {
     assets
 }
 
-priv fn load_asset(mut assets: Map<str, PageAsset>, root: str, file: str, mime: str) needs { std.sys.Fs } {
+priv fn load_asset(mut assets: Map<str, PageAsset>, root: str, file: str, mime: str, kind: AssetKind = .Shared, route: str = "")
+    needs { std.sys.Fs }
+{
     let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(pi.env.join(root, file), 4194304) else { return }
-    assets.insert("/$file", PageAsset { mime: mime.clone(), bytes: bytes.into_vec() })
+    if bytes.is_empty() { return }
+    let key = if route.is_empty() { "/$file" } else { route.clone() }
+    assets.insert(key, PageAsset { mime: mime.clone(), bytes: bytes.into_vec(), kind })
+}
+
+priv fn load_client(mut assets: Map<str, PageAsset>, root: str) needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(pi.env.join(root, "base.txt"), 64) else { return }
+    if bytes.len() != 64 { return }
+    for byte in bytes.view_of() {
+        if !std.text.is_ascii_digit(byte) && (byte < 97 || byte > 102) { return }
+    }
+    let revision = std.text.from_utf8_lossy(bytes.view_of())
+    for (file, url, mime) in [
+        ("app.js", "base.${revision}.js", "text/javascript; charset=utf-8"),
+        ("blood-core.js", "blood-core.${revision}.js", "text/javascript; charset=utf-8"),
+        ("styles.css", "styles.${revision}.css", "text/css; charset=utf-8"),
+        ("roam.wasm", "roam.${revision}.wasm", "application/wasm"),
+    ] {
+        let route = "/_chord/web/$url"
+        load_asset(mut assets, root, file, mime, .Bundle, route)
+        if assets.get_view(route).is_none() { return }
+    }
+    // A partial installation must not replace a working offline shell with a broken one.
+    load_asset(mut assets, root, "index.html", "text/html; charset=utf-8", .Shell, "/")
+    if assets.get_view("/").is_none() { return }
+    assets.insert("/_chord/web/base", PageAsset { mime: "text/plain; charset=utf-8", bytes: bytes.into_vec(), kind: .Revision })
+    load_asset(mut assets, root, "sw.js", "text/javascript; charset=utf-8", .Worker)
+    load_asset(mut assets, root, "manifest.webmanifest", "application/manifest+json", .Stable)
+    let .Ok(icons) = try std.sys.Fs.lstat(pi.env.join(root, "icons")) else { return }
+    if icons.kind != .Dir { return }
+    load_asset(mut assets, root, "icons/favicon.svg", "image/svg+xml", .Stable)
+    for icon in ["apple-touch-icon", "icon-192", "icon-512"] {
+        load_asset(mut assets, root, "icons/$icon.png", "image/png", .Stable)
+    }
+}
+
+// Keep these paths in step with Pi Roam's service worker. A signed link or a plugin route is never a shell.
+priv fn app_page(path: str) -> bool {
+    if path == "/" || path == "/-" || path.starts_with("/-/") { return true }
+    let start = 0u64
+    if path.starts_with("/at/") {
+        start = 3
+        while start + 1 < path.len && path.byte(start + 1) == 47 { start += 1 }
+    }
+    if !path[start..path.len].starts_with("/w/") { return false }
+    start += 3
+    while start < path.len && path.byte(start) == 47 { start += 1 }
+    start < path.len
 }
 
 priv fn page_asset_in(assets: Map<str, PageAsset>, method: str, path: str) -> Option<Vec<u8>> {
     if method != "GET" && method != "HEAD" { return .None }
+    if app_page(path) { return asset_reply(assets, method, "/") }
+    if path == "/apple-touch-icon.png" || path == "/apple-touch-icon-precomposed.png" {
+        return asset_reply(assets, method, "/icons/apple-touch-icon.png")
+    }
     for prefix in ["/_pi-roam/invite", "/_p4/invite"] {
         if path.starts_with(prefix) && path.len > prefix.len && path.byte(prefix.len) == 47 {
-            return asset_reply(assets, method, path[prefix.len..path.len].clone())
+            let relative = path[prefix.len..path.len]
+            if relative != "/tokens.css" && !relative.starts_with("/fonts/elanor/") { return .None }
+            return asset_reply(assets, method, relative)
         }
     }
     asset_reply(assets, method, path)
 }
 
+priv const PAGE_CSP: str = "default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:; manifest-src 'self'; worker-src 'self'"
+
 priv fn asset_reply(assets: Map<str, PageAsset>, method: str, path: str) -> Option<Vec<u8>> {
     let .Some(asset) = assets.get_view(path) else { return .None }
+    let cache = match asset.kind {
+        .Shell | .Revision => "no-store"
+        .Bundle => "public, max-age=31536000, immutable"
+        .Worker => "no-cache"
+        .Stable | .Shared => "public, max-age=86400"
+    }
+    let policy = match asset.kind {
+        .Shell => PAGE_CSP
+        .Worker => "default-src 'none'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'"
+        _ => "default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; sandbox"
+    }
     let headers: Vec<(str, str)> = [
         ("Content-Type", asset.mime.clone()),
-        ("Content-Disposition", "inline"),
-        ("Cache-Control", "public, max-age=86400"),
-        ("Content-Security-Policy", "default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; sandbox"),
+        ("Content-Disposition", if asset.kind is .Worker { "attachment" } else { "inline" }),
+        ("Cache-Control", cache),
+        ("Content-Security-Policy", policy),
     ]
     let out = std.bytes.Bytes.new()
     out.push_str(response_head(200, "OK", headers, asset.bytes.len()))

@@ -83,3 +83,51 @@ test "GET and HEAD serve only allowlisted page assets under direct and invite ad
         assert page_asset_in(base, "HEAD", "/fonts/elanor/files/DepartureMono-Regular.woff2").is_none()
     }
 }
+
+test "only the Roam shell runs scripts and it references a complete revision of the browser client" {
+    provide { std.sys.Host } {
+        let root = pi.env.join(std.sys.temp_dir(), "pi-roam-app-${pi.uuid()?}")
+        pi.env.mkdirs(root)?
+        defer page_asset_cleanup(root)
+        let revision = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        pi.env.write_file(pi.env.join(root, "base.txt"), revision)?
+        pi.env.write_file(pi.env.join(root, "index.html"), "<html>Roam</html>")?
+        for name in ["app.js", "blood-core.js", "styles.css", "sw.js", "manifest.webmanifest", "icons/apple-touch-icon.png", "other.js"] {
+            pi.env.write_file(pi.env.join(root, name), name)?
+        }
+        assert page_asset_in(page_assets(root), "GET", "/").is_none()
+        pi.env.write_file(pi.env.join(root, "roam.wasm"), "example module")?
+        let assets = page_assets(root)
+        for route in ["/", "/-", "/-/home", "/w/pi", "/w//pi/place/t/id", "/at/w/pi", "/at///w//one"] {
+            let reply = page_asset_in(assets, "GET", route) ?? fail pi.host.error("invalid", route)
+            let (head, body) = page_asset_response_text(reply)
+            assert head.contains("Content-Type: text/html; charset=utf-8\r\n") && body == "<html>Roam</html>"
+            assert head.contains("Cache-Control: no-store\r\n")
+            assert head.contains("script-src 'self' 'wasm-unsafe-eval'") && !head.contains("sandbox")
+            assert head.contains("frame-ancestors 'none'") && head.contains("worker-src 'self'")
+        }
+        let module = "/_chord/web/roam.$revision.wasm"
+        let get = page_asset_in(assets, "GET", module) ?? fail pi.host.error("invalid", "wasm")
+        let (headers, body) = page_asset_response_text(get)
+        assert headers.contains("Content-Type: application/wasm\r\n") && body == "example module"
+        assert headers.contains("immutable") && headers.contains("sandbox")
+        let head = page_asset_in(assets, "HEAD", module) ?? fail pi.host.error("invalid", "head")
+        let (only, none) = page_asset_response_text(head)
+        assert only == headers && none.is_empty()
+        for path in ["/_chord/web/base.$revision.js", "/_chord/web/blood-core.$revision.js", "/_chord/web/styles.$revision.css",
+                     "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png", "/icons/apple-touch-icon.png", "/manifest.webmanifest"] {
+            assert page_asset_in(assets, "GET", path).is_some()
+        }
+        let worker = page_asset_in(assets, "GET", "/sw.js") ?? fail pi.host.error("invalid", "worker")
+        let (policy, script) = page_asset_response_text(worker)
+        assert policy.contains("Content-Disposition: attachment") && policy.contains("Cache-Control: no-cache")
+        assert !policy.contains("sandbox") && script == "sw.js"
+        for path in ["/w/", "/at/", "/at/w///", "/at///w/", "/at//other", "/x/unknown", "/other.js", "/index.html", "/roam.wasm", "/_chord/web/roam.old.wasm",
+                     "/_pi-roam/invite/", "/_pi-roam/invite$module", "/_p4/invite/sw.js", "/_p4/invite/icons/apple-touch-icon.png"] {
+            assert page_asset_in(assets, "GET", path).is_none()
+        }
+        assert page_asset_in(assets, "POST", "/").is_none()
+        pi.env.write_file(pi.env.join(root, "base.txt"), "malformed")?
+        assert page_asset_in(page_assets(root), "GET", "/").is_none()
+    }
+}

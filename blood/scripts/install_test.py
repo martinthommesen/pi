@@ -16,6 +16,7 @@ from unittest import mock
 import zipfile
 
 import install
+import web as browser
 
 ROOT = Path(__file__).resolve().parents[1]
 EXT = install.EXT
@@ -98,8 +99,14 @@ def synthetic_source(folder, models, docs="Synthetic Blood documentation\n", web
         (web_folder / "fonts" / "elanor" / "niphra-mono.css").write_text("@font-face {}\n", encoding="utf-8")
         (web_folder / "fonts" / "elanor" / "files" / "NiphraSans-latin.woff2").write_bytes(b"font bytes\n")
         (web_folder / "fonts" / "elanor" / "licenses" / "niphra-sans.txt").write_text("License\n", encoding="utf-8")
+        for name, data in browser.bundle(browser.WASM_HEADER).items():
+            (web_folder / name).parent.mkdir(exist_ok=True)
+            (web_folder / name).write_bytes(data)
         (web_folder / "unrelated.json").write_text("Omitted web data\n", encoding="utf-8")
         (web_folder / "unrelated.bin").write_bytes(b"Omitted web bytes\n")
+        (web_folder / "unrelated.js").write_bytes(b"Unrelated script\n")
+        (web_folder / "unrelated.wasm").write_bytes(b"Unrelated module\n")
+        (web_folder / "unrelated.html").write_bytes(b"Unrelated page\n")
     (folder / "pi-roam-next").write_bytes(b"Extra executable\n")
     (folder / "bgrep-0.1.9-macos-arm64.tar.gz").write_bytes(b"Archive\n")
     (folder / "LICENSE-psychoscript").write_text("License\n", encoding="utf-8")
@@ -203,7 +210,7 @@ def test_stage(source, root):
     for required in install.WEB_REQUIRED:
         assert required in names, required
         assert by_path[required]["mode"] == "0644", required
-    assert not any(name.endswith(("unrelated.json", "unrelated.bin")) for name in names)
+    assert not any(name.startswith("pi-web/unrelated.") for name in names)
     assert not any(name in names for name in ("pi-roam-next", "LICENSE-psychoscript"))
     assert not any(name.endswith(".tar.gz") for name in names)
     assert not any(install.is_reparse(path) for path in first.rglob("*"))
@@ -256,7 +263,10 @@ def test_stage(source, root):
         raise AssertionError("Expected simulated copy failure")
     assert not (root / "new copy parent").exists()
     install.stage(copy_retry / "target", copy_source)
-    install.verify(copy_retry / "target")
+    copied = install.verify(copy_retry / "target")
+    assert not any(entry["path"].startswith("pi-web/unrelated.") for entry in copied["files"])
+    for name in ("unrelated.js", "unrelated.wasm", "other/app.js", "other/index.html"):
+        expect_error(lambda: install.validate_path("pi-web/" + name), "outside the Blood release")
 
     rollback = root / "stage rollback"
     rollback.mkdir()
@@ -320,6 +330,26 @@ def test_stage(source, root):
     )
     no_web = synthetic_source(root / "no web source", source / "pi-models.json", web=False)
     expect_error(lambda: install.stage(root / "no web stage", no_web), "Missing pi-web/tokens.css")
+    no_wasm = synthetic_source(root / "no wasm source", source / "pi-models.json")
+    (no_wasm / "pi-web/roam.wasm").unlink()
+    expect_error(lambda: install.stage(root / "no wasm stage", no_wasm), "Missing pi-web/roam.wasm")
+    invalid = synthetic_source(root / "broken client", source / "pi-models.json")
+    for name, data, reason in (
+        ("base.txt", b"0" * 63, "Invalid pi-web/base.txt"),
+        ("base.txt", b"A" * 64, "Invalid pi-web/base.txt"),
+        ("base.txt", b"0" * 64, "do not match"),
+        ("roam.wasm", b"wrong", "Invalid pi-web/roam.wasm"),
+        ("roam.wasm", b"0" * (browser.MAX_ASSET + 1), "page asset limit"),
+        ("index.html", b"", "page asset limit"),
+        ("tokens.css", b"", "page asset limit"),
+        ("app.js", b"stale", "do not match"),
+    ):
+        path = invalid / "pi-web" / name
+        previous = path.read_bytes()
+        path.write_bytes(data)
+        expect_error(lambda: install.stage(root / "broken stage", invalid), reason)
+        assert not (root / "broken stage").exists()
+        path.write_bytes(previous)
     linked_web = synthetic_source(root / "linked web source", source / "pi-models.json")
     web_outside = root / "web outside"
     web_outside.mkdir()
@@ -334,6 +364,45 @@ def test_stage(source, root):
     install.verify(empty)
     install.stage(target, missing)
     install.verify(target)
+
+
+def test_browser_publication(root):
+    destination = root / "browser build"
+    destination.mkdir()
+    (destination / "tokens.css").write_bytes(b":root{}")
+    first = browser.bundle(browser.WASM_HEADER)
+    second = browser.bundle(browser.WASM_HEADER + b"\0\x01\0")
+    assert first["base.txt"] != second["base.txt"]
+    browser.publish(first, destination)
+    before = snapshot(destination)
+    oversized = {**second, "roam.wasm": b"x" * (browser.MAX_ASSET + 1)}
+    try:
+        browser.publish(oversized, destination)
+    except ValueError as error:
+        assert "page asset limit" in str(error)
+    else:
+        raise AssertionError("Expected oversized browser build to fail")
+    assert snapshot(destination) == before
+    real_rename = os.rename
+
+    def refuse_new(origin, target):
+        if Path(origin).name == "new" and target == destination:
+            raise OSError("simulated publication failure")
+        return real_rename(origin, target)
+
+    try:
+        with mock.patch.object(browser.os, "rename", side_effect=refuse_new):
+            browser.publish(second, destination)
+    except OSError as error:
+        assert "simulated publication failure" in str(error)
+    else:
+        raise AssertionError("Expected browser publication to fail")
+    assert snapshot(destination) == before
+    assert all((destination / name).read_bytes() == data for name, data in first.items())
+    browser.publish(second, destination)
+    assert all((destination / name).read_bytes() == data for name, data in second.items())
+    assert (destination / "tokens.css").read_bytes() == b":root{}"
+    assert not list(root.glob(".pi-web-*"))
 
 
 def test_layout(source, root):
@@ -517,6 +586,28 @@ def test_update_and_refusals(source, destination, root):
     assert not (destination / "pi-docs" / "unrelated.txt").exists()
     assert not (destination / "pi-roam-next").exists()
     assert [path.name for path in destination.parent.iterdir()] == ["blood"]
+
+    # A previous build could stage client stylesheets and licenses via its suffix allowlist.
+    for kind in ("shared", "styles"):
+        legacy = root / f"format one {kind}"
+        install.install(legacy, updated)
+        manifest = install.read_manifest(legacy)
+        manifest["format"] = 1
+        expect_error(lambda: install.validate_manifest(manifest), "Unexpected browser client")
+        removed = {name for name in install.WEB_CLIENT if kind == "shared" or Path(name).suffix not in {".css", ".txt"}}
+        manifest["files"] = [f for f in manifest["files"] if f["path"] not in removed]
+        for name in removed:
+            (legacy / name).unlink()
+        (legacy / "pi-web/icons").rmdir()
+        (legacy / install.MANIFEST).write_text(json.dumps(manifest), encoding="utf-8")
+        assert install.verify(legacy)["format"] == 1
+        manifest["format"] = install.FORMAT
+        expect_error(lambda: install.validate_manifest(manifest), "missing required files")
+        old = root / f"remove {kind}"
+        shutil.copytree(legacy, old)
+        assert install.uninstall(old) and not old.exists()
+        assert install.install(legacy, updated)
+        assert install.verify(legacy)["format"] == install.FORMAT
 
     sentinel = root / "user data"
     sentinel.mkdir()
@@ -753,6 +844,7 @@ def verify_release(source):
     with tempfile.TemporaryDirectory(prefix="pi-blood-install-test-") as temp:
         root = Path(temp)
         test_defaults()
+        test_browser_publication(root)
         test_stage(source, root)
         test_package(source, root)
         test_cli(source, root)

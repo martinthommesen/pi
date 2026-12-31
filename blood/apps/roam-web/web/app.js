@@ -16,6 +16,8 @@ const K_TICK = 4;
 
 const C_WS_SEND = 1;
 const C_SIGN_OUT = 2;
+const BW_EVENT = 2; // Blood Web ABI.EVENT
+const OUTBOX_CHUNK = 65536;
 
 const EMPTY = new Uint8Array(0);
 const encoder = new TextEncoder();
@@ -23,6 +25,40 @@ const encoder = new TextEncoder();
 /** Forgets `token` only while this origin still keeps it; another tab may have saved a newer one. */
 function forgetSignIn(token) {
 	if (localStorage.getItem(SIGN_IN_STORAGE) === token) localStorage.removeItem(SIGN_IN_STORAGE);
+}
+
+/** A same-origin path from a sign-out answer, or undefined for anything else (a trust boundary). */
+function leavePath(answer) {
+	const leave = answer?.leave;
+	return typeof leave === "string" && /^\/(?![/\\])/.test(leave) ? leave : undefined;
+}
+
+function joinBytes(a, b) {
+	if (a.length === 0) return b;
+	const out = new Uint8Array(a.length + b.length);
+	out.set(a);
+	out.set(b, a.length);
+	return out;
+}
+
+/** The workspace id an invite or deep link names in the page address, or "" for the root. */
+function workspaceFromPath(pathname) {
+	const segments = pathname.split("/").filter((part) => part.length > 0);
+	const arrival = segments[0] === "at" && segments[1] === "w";
+	let ids = [];
+	if (segments[0] === "w") ids = segments.slice(1);
+	else if (arrival) ids = segments.slice(2);
+	else return "";
+	const stop = ids.findIndex((part) => part === "-" || part === "settings" || part === "t" || part === "p" || part === "g");
+	if (stop !== -1) ids = ids.slice(0, stop);
+	if (ids.length === 0) return "";
+	const last = ids[ids.length - 1];
+	try {
+		// A full `/w/` path starts at Pi's root, so one id names the root, which the bridge opens with "".
+		return !arrival && ids.length === 1 ? "" : decodeURIComponent(last);
+	} catch {
+		return "";
+	}
 }
 
 function fallbackUuid() {
@@ -47,13 +83,25 @@ class Transport {
 		this.attempt = 0;
 		this.stopped = false;
 		this.root = null;
+		this.pending = EMPTY;
+		this.buffer = this.ex.blood_alloc(OUTBOX_CHUNK, 16) >>> 0;
+		this.scheduled = false;
 	}
 
-	setRoot(root) {
+	mount(root) {
 		this.root = root;
+		const call = (op, ...args) => {
+			const patch = this.rt.call(op, ...args);
+			// A button or form can enqueue a Chord call even if no socket event arrives.
+			// Blood Web still holds a view of WASM memory until it finishes applying this patch.
+			if (op === BW_EVENT) this.scheduleDrain();
+			return patch;
+		};
+		mountIsland(root, { ...this.rt, call }, 1, "roam", EMPTY);
+		this.wake();
 	}
 
-	/** Calls rw_push with one transport event, drains outbound commands and wakes the view. */
+	/** Calls rw_push with one transport event and wakes the view. */
 	push(kind, bytes = EMPTY) {
 		let ptr = 0;
 		if (bytes.length > 0) {
@@ -65,39 +113,47 @@ class Transport {
 		} finally {
 			if (ptr !== 0) this.ex.blood_free(ptr, bytes.length);
 		}
-		this.drain();
+		this.scheduleDrain();
 		this.wake();
 	}
 
-	/** Drains length-prefixed commands from rw_take and runs them. */
+	scheduleDrain() {
+		if (this.scheduled) return;
+		this.scheduled = true;
+		queueMicrotask(() => {
+			this.scheduled = false;
+			this.drain();
+		});
+	}
+
+	/** Drains length-prefixed commands from rw_take and runs them. Commands can span reads. */
 	drain() {
-		const cap = 65536;
-		const ptr = this.ex.blood_alloc(cap, 16) >>> 0;
-		try {
-			for (let round = 0; round < 128; round++) {
-				const n = Number(this.ex.rw_take(this.h, ptr, cap));
-				if (n === 0) break;
-				const chunk = new Uint8Array(this.ex.memory.buffer, ptr, n).slice();
-				this.run(chunk);
-			}
-		} finally {
-			this.ex.blood_free(ptr, cap);
+		for (;;) {
+			const n = Number(this.ex.rw_take(this.h, this.buffer, OUTBOX_CHUNK));
+			if (n === 0) break;
+			const chunk = new Uint8Array(this.ex.memory.buffer, this.buffer, n).slice();
+			this.pending = joinBytes(this.pending, chunk);
+			this.run();
+			if (n < OUTBOX_CHUNK) break;
 		}
 	}
 
-	run(bytes) {
+	run() {
+		const bytes = this.pending;
+		if (bytes.length < 5) return;
 		const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 		let at = 0;
-		while (at + 5 <= bytes.byteLength) {
+		while (at + 5 <= bytes.length) {
 			const kind = bytes[at];
 			const len = view.getUint32(at + 1, false);
 			const end = at + 5 + len;
-			if (end > bytes.byteLength) break;
+			if (end > bytes.length) break;
 			const payload = bytes.subarray(at + 5, end);
 			if (kind === C_WS_SEND) this.sendFrame(payload);
 			else if (kind === C_SIGN_OUT) void this.signOut();
 			at = end;
 		}
+		this.pending = at === 0 ? bytes : at >= bytes.length ? EMPTY : bytes.slice(at);
 	}
 
 	sendFrame(payload) {
@@ -115,7 +171,7 @@ class Transport {
 	wake() {
 		const input = this.root?.querySelector('input[name="rw-bridge"]');
 		if (!input) return false;
-		input.value = this.h.toString();
+		input.value = BigInt.asUintN(64, this.h).toString();
 		input.dispatchEvent(new Event("input", { bubbles: true }));
 		return true;
 	}
@@ -209,7 +265,28 @@ class Transport {
 		return base + Math.floor(Math.random() * 250);
 	}
 
+	/** Ends this tab's sign-in on the server, then forgets its token and loads again (or the named path). */
 	async signOut() {
+		const token = sessionStorage.getItem(PAGE_SIGN_IN_STORAGE);
+		let leave;
+		if (token !== null) {
+			let response;
+			try {
+				response = await fetch(SIGN_OUT_PATH, {
+					method: "POST",
+					headers: { Authorization: `Bearer ${token}` },
+					cache: "no-store",
+				});
+			} catch {
+				return;
+			}
+			if (response.status === 403) return;
+			if (!response.ok && response.status !== 401) return;
+			if (response.status === 200) {
+				leave = leavePath(await response.json().catch(() => undefined));
+			}
+			forgetSignIn(token);
+		}
 		this.stopped = true;
 		clearTimeout(this.timer);
 		clearInterval(this.ticker);
@@ -222,21 +299,13 @@ class Transport {
 				// Already closed.
 			}
 		}
-		try {
-			await fetch(SIGN_OUT_PATH, {
-				method: "POST",
-				headers: { Authorization: `Bearer ${this.token}` },
-				cache: "no-store",
-			});
-		} catch {
-			// Sign out locally even when the server is unreachable.
-		}
-		forgetSignIn(this.token);
-		location.reload();
+		if (leave !== undefined) location.assign(leave);
+		else location.reload();
 	}
 }
 
 async function boot() {
+	if ("serviceWorker" in navigator) void navigator.serviceWorker.register("/sw.js").catch(() => {});
 	const root = document.getElementById("pi-roam-app");
 	if (!root) return;
 	const token = localStorage.getItem(SIGN_IN_STORAGE);
@@ -247,7 +316,8 @@ async function boot() {
 	const rt = await loadWasmInstance(src);
 	const ex = rt.ex;
 	const uuid = globalThis.crypto?.randomUUID ? globalThis.crypto.randomUUID() : fallbackUuid();
-	const config = encoder.encode(`${uuid}\n${token !== null ? "1" : "0"}`);
+	const workspace = workspaceFromPath(location.pathname);
+	const config = encoder.encode(`${uuid}\n${token !== null ? "1" : "0"}\n${workspace}`);
 	const ptr = ex.blood_alloc(config.length, 16) >>> 0;
 	new Uint8Array(ex.memory.buffer, ptr, config.length).set(config);
 	let handle;
@@ -257,11 +327,8 @@ async function boot() {
 		ex.blood_free(ptr, config.length);
 	}
 	const transport = new Transport(rt, handle, token);
-	transport.setRoot(root);
-	mountIsland(root, rt, 1, "roam", EMPTY);
-	transport.wake();
+	transport.mount(root);
 	if (token !== null) transport.start();
-	window.__piRoam = { transport, handle };
 }
 
 if (document.readyState === "loading") {

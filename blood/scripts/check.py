@@ -20,6 +20,7 @@ import resources_test
 import rpc_test
 import search_tools
 import transport_test
+import web
 
 ROOT = Path(__file__).resolve().parent.parent
 BIN = ROOT / "bin"
@@ -38,6 +39,7 @@ def main():
     catalog = json.loads(install().read_bytes())
     documents.install()
     page_assets.install()
+    web.main()
     search_tools.install()
     psychoscript.build()
     codemode_test.main()

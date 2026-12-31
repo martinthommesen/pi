@@ -22,12 +22,13 @@ python3 scripts/check.py
 - `scripts/search_tools.py` installs `bgrep` 0.1.9 and `bfd` 0.1.5 from pinned archives.
 - `scripts/psychoscript.py` installs and builds PsychoScript from its pinned commit.
 - `scripts/documents.py` writes `pi-docs/`, the native guides and reference pages.
-- `scripts/page_assets.py` writes `pi-web/`, the pinned Elanor Niphra font stylesheets and font files, their licenses, and the Pi design tokens.
+- `scripts/page_assets.py` installs the pinned Elanor Niphra fonts, licenses and Pi design tokens in `pi-web/`.
+- `scripts/web.py` compiles the Roam client to WebAssembly and stages the page, its modules, the original offline worker and install icons. The build needs Clang with a `wasm32` target and LLVM's `wasm-ld`. Set `BLOOD_WASM_LD` for a linker outside `PATH`. On Apple Silicon the build can also fetch the linker from the [WASI SDK 35 release](https://github.com/WebAssembly/wasi-sdk/releases/tag/wasi-sdk-35) and checks the archive's SHA-256 before extraction.
 - On Windows, `scripts/conpty.py` installs the pinned Microsoft ConPTY host and import library. Build from an x64 Visual Studio Developer Shell with LLVM installed; the workflow has the exact environment setup.
 
 The release programs are `pi`, `pi-env`, `pi-fetch`, `pi-psychoscript`, `bgrep`, `bfd`, `pi-roam`, `pi-roam-desktop`, `pi-chord`, `pi-durable`, `pi-store` and `pi-evals` (`*.exe` on Windows). On Windows the ConPTY files are `conpty.dll` and `OpenConsole.exe`. The installer does not build or download anything; it copies and checks these files.
 
-`pi-web/` is required and contains the Roam page fonts, licenses and design tokens: `pi-web/tokens.css` and the shared Elanor font stylesheets `pi-web/fonts/elanor/niphra-sans.css`, `pi-web/fonts/elanor/niphra-serif.css` and `pi-web/fonts/elanor/niphra-mono.css`, together with their `.woff2` font files and license texts. It must be a real directory; only regular `.css`, `.woff2` and `.txt` files are copied from it. Links, junctions and other reparse points are refused there too.
+Keep the complete `pi-web/` directory beside `pi-roam`. Its `base.txt` identifies one revision of the page assets. Rebuild the client whenever you change a module, the page or its stylesheet. `scripts/web.py` stages the full build in a sibling directory, then replaces the previous version. The server loads these files once on startup.
 
 Run the installation test after building:
 
@@ -71,6 +72,20 @@ The staged directory is:
     roam/
     examples/
   pi-web/
+    index.html
+    base.txt
+    app.js
+    blood-core.js
+    LICENSE.blood-web.txt
+    roam.wasm
+    styles.css
+    sw.js
+    manifest.webmanifest
+    icons/
+      favicon.svg
+      apple-touch-icon.png
+      icon-192.png
+      icon-512.png
     tokens.css
     fonts/elanor/
       niphra-sans.css
@@ -87,7 +102,7 @@ Only these files are copied:
 - The twelve programs named above.
 - `pi-models.json`, which must match the repository catalog pin in `nix/model-catalog.json`.
 - `pi-docs/`: regular `.md`, `.blood` and `.json` files, including `pi-docs/README.md`.
-- `pi-web/`: regular `.css`, `.woff2` and `.txt` files, including the required `pi-web/tokens.css` and shared font stylesheets `pi-web/fonts/elanor/niphra-sans.css`, `niphra-serif.css` and `niphra-mono.css`.
+- `pi-web/`: the client files and icons listed above, plus regular `.css`, `.woff2` and `.txt` files. The installer accepts scripts, WebAssembly and HTML only at their listed paths.
 - On Windows, `conpty.dll` and `OpenConsole.exe`.
 
 Everything else in `blood/bin/` is omitted: development binaries such as `pi-roam-next`, downloaded archives and licenses, ConPTY packages, source files, symlinks and unrelated data. A required source file that is a symbolic link, Windows junction or other reparse point, missing, or not a regular file is refused. A link, junction or other reparse point anywhere in `pi-docs/` or `pi-web/` is refused; unrelated files there with other suffixes are omitted.
@@ -96,7 +111,7 @@ Staging normalizes modes: directories are `0755`, programs are `0755`, and data 
 
 ```json
 {
-  "format": 1,
+  "format": 2,
   "product": "pi-blood",
   "files": [
     {
@@ -109,7 +124,9 @@ Staging normalizes modes: directories are `0755`, programs are `0755`, and data 
 }
 ```
 
-Each path has a fixed expected mode: programs (and `OpenConsole.exe`) are `0755`, everything else is `0644`; a manifest that assigns another mode to a path is rejected, including a non-string mode. The manifest must list the twelve programs, `pi-models.json`, `pi-docs/README.md`, `pi-web/tokens.css`, the three shared Elanor font stylesheets, and on Windows `conpty.dll` and `OpenConsole.exe`. The same inputs produce the same manifest and file bytes. `manifest.json` is not listed as one of its own files.
+Each path has a fixed expected mode: programs (and `OpenConsole.exe`) are `0755`, everything else is `0644`. A manifest that assigns another mode to a path is rejected, including a non-string mode. Format 2 requires all twelve programs, `pi-models.json`, `pi-docs/README.md`, the Roam client and icons, `pi-web/tokens.css`, the three shared Elanor font stylesheets, and on Windows `conpty.dll` and `OpenConsole.exe`. The same inputs produce the same manifest and file bytes. `manifest.json` is not listed as one of its own files.
+
+An older format 1 installation contains the fonts and tokens. Its `.css`, `.woff2` and `.txt` files may include the browser stylesheet and license. `install` verifies that layout and its hashes before upgrading it to format 2. In format 2, staging and verification also check the WebAssembly header, the 4 MiB per-file limit for required assets and the complete bundle against the revision in `base.txt`.
 
 ## Package
 
@@ -244,6 +261,6 @@ If you added files inside `<dest>`, move them out first. There is no destructive
 
 - The installer packages local build outputs; it does not fetch releases, verify a remote signature, sign binaries, or provide automatic updates. The manifest and archives are not signed. Trust comes from building in the checkout and checking hashes against that build.
 - There is no OS-specific installer package (MSI, pkg, deb or similar), uninstall registration, background service or PATH/profile editor. The `package` command writes portable archives only. Add and remove the PATH entry yourself.
-- Stage, package and install require the repository's `nix/model-catalog.json` pin to match `pi-models.json`, and `pi-docs/README.md`, `pi-web/tokens.css` and the three shared Elanor font stylesheets must exist. The binaries must match the current platform and have been built with the release scripts.
+- Stage, package and install require the repository's `nix/model-catalog.json` pin to match `pi-models.json` and all [required files](#stage) to exist. The binaries must match the current platform and have been built with the release scripts.
 - If an update is interrupted after an old installation is renamed aside, a hidden `.<dest-name>.old-*` directory may remain beside `<dest>`. The installer does not automatically delete unknown sibling directories; inspect and remove leftovers manually after confirming they are not in use.
 - The installer test covers the installation mechanics and offline command startup. It does not replace the native Blood checks, `scripts/check.py`, or `scripts/standalone.py`, and does not verify interactive desktop rendering or live provider access.

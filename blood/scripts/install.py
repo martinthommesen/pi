@@ -14,6 +14,8 @@ import tarfile
 import tempfile
 import zipfile
 
+import web
+
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "bin"
 EXT = ".exe" if os.name == "nt" else ""
@@ -32,9 +34,11 @@ WEB_FONTS = (
     WEB + "/fonts/elanor/niphra-serif.css",
     WEB + "/fonts/elanor/niphra-mono.css",
 )
-WEB_REQUIRED = (WEB + "/tokens.css", *WEB_FONTS)
+WEB_SHARED = (WEB + "/tokens.css", *WEB_FONTS)
+WEB_CLIENT = tuple(f"{WEB}/{name}" for name in web.FILES)
+WEB_REQUIRED = (*WEB_SHARED, *WEB_CLIENT)
 MANIFEST = "manifest.json"
-FORMAT = 1
+FORMAT = 2
 PRODUCT = "pi-blood"
 SHA256 = re.compile(r"[0-9a-f]{64}")
 MODES = {"0755", "0644"}
@@ -138,6 +142,8 @@ def allowed_path(path):
         return True
     if os.name == "nt" and path in {name for name, _ in WINDOWS_RUNTIME}:
         return True
+    if path in WEB_CLIENT:
+        return True
     for root, suffixes in ((DOCS, DOC_SUFFIXES), (WEB, WEB_SUFFIXES)):
         if path.startswith(root + "/"):
             relative = path[len(root) + 1:]
@@ -167,7 +173,7 @@ def expected_mode(path):
 def validate_manifest(manifest):
     if not isinstance(manifest, dict) or set(manifest) != {"format", "product", "files"}:
         raise InstallError("Invalid manifest fields")
-    if type(manifest["format"]) is not int or manifest["format"] != FORMAT or manifest["product"] != PRODUCT:
+    if type(manifest["format"]) is not int or manifest["format"] not in (1, FORMAT) or manifest["product"] != PRODUCT:
         raise InstallError("Unsupported manifest format or product")
     files = manifest["files"]
     if not isinstance(files, list) or not files:
@@ -187,7 +193,12 @@ def validate_manifest(manifest):
             raise InstallError(f"Invalid SHA-256 for {path}")
         if not isinstance(entry["mode"], str) or entry["mode"] not in MODES or entry["mode"] != expected_mode(path):
             raise InstallError(f"Invalid mode for {path}")
-    required = {name + EXT for name in PROGRAMS} | set(DATA) | {DOCS + "/README.md"} | set(WEB_REQUIRED)
+    # Check the previous layout before replacing a pre-browser installation during an upgrade.
+    required = {name + EXT for name in PROGRAMS} | set(DATA) | {DOCS + "/README.md"} | set(WEB_SHARED)
+    if manifest["format"] == FORMAT:
+        required.update(WEB_CLIENT)
+    elif any(Path(path).suffix not in WEB_SUFFIXES for path in seen.intersection(WEB_CLIENT)):
+        raise InstallError("Unexpected browser client in a format 1 installation")
     if os.name == "nt":
         required |= {name for name, _ in WINDOWS_RUNTIME}
     missing = sorted(required - seen)
@@ -266,13 +277,24 @@ def collect_tree(source, prefix, suffixes, label):
             if stat.S_ISDIR(found.st_mode):
                 walk(Path(entry.path), path)
             elif stat.S_ISREG(found.st_mode):
-                if Path(entry.name).suffix in suffixes:
+                if Path(entry.name).suffix in suffixes or (prefix == WEB and path in web.FILES):
                     files[prefix + "/" + path] = Path(entry.path)
             else:
                 raise InstallError(f"Unsupported {label} entry: {entry.path}")
 
     walk(Path(source))
     return files
+
+
+def check_browser(folder):
+    # Check each size before reading any module, including when verifying an unpacked archive.
+    for name in WEB_REQUIRED:
+        if not 0 < require_regular(folder / name).st_size <= web.MAX_ASSET:
+            raise InstallError(f"{name} is empty or exceeds the Roam page asset limit")
+    try:
+        web.validate({name: (folder / WEB / name).read_bytes() for name in web.FILES})
+    except ValueError as error:
+        raise InstallError(str(error)) from error
 
 
 def validate_source(source):
@@ -311,6 +333,7 @@ def validate_source(source):
     for required in WEB_REQUIRED:
         if required not in web_files:
             raise InstallError(f"Missing {required} in {source}")
+    check_browser(source)
     for path, origin in web_files.items():
         validate_path(path)
         files[path] = origin
@@ -520,6 +543,8 @@ def verify(folder):
             raise InstallError(f"SHA-256 mismatch for {path}")
         if os.name != "nt" and stat.S_IMODE(found.st_mode) != int(entry["mode"], 8):
             raise InstallError(f"Mode mismatch for {path}")
+    if manifest["format"] == FORMAT:
+        check_browser(folder)
     return manifest
 
 

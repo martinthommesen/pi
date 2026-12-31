@@ -11,14 +11,16 @@ import conversations
 import install
 from install_test import check_commands, verify_release
 import page_assets
+import web
 
 ROOT = Path(__file__).resolve().parents[1]
 EXT = install.EXT
 WEB_REV = "7455e0ebf55a8fe4691380ed100dc1eef2054687"
-# Only the browser host bridge and pinned Blood Web runtime may contain JavaScript.
+# The only scripts in the browser are the platform bridge, Blood Web and Pi's offline service worker.
 BROWSER_SOURCES = {
-    ROOT / "apps/roam-web/web/app.js": "0600966f960f8052eeee5dd26fc93b2d2256718986b1d5d9f756eaf503e5a799",
+    ROOT / "apps/roam-web/web/app.js": "fcd98c6a51f1c69a58ba7653be8834bf1a3f17830ad0690f5d83146fc8010685",
     ROOT / "apps/roam-web/web/blood-core.js": "2964ce8feaf1e0918691257090e187887b61615537004525b0a8c48c2e377790",
+    web.PUBLIC / "sw.js": "5587a85ebd8560a92773ddb1b18d3347de434bea0dbbbed5a891d182aa06c496",
 }
 
 
@@ -70,6 +72,9 @@ def check_writer(args, cwd, env):
 
 def main():
     check_sources()
+    for name, data in web.bundle((web.OUT / "roam.wasm").read_bytes()).items():
+        if (web.OUT / name).read_bytes() != data:
+            raise ValueError(f"Stale or modified Roam browser asset: {name}")
     verify_release(install.BIN)
     with tempfile.TemporaryDirectory() as tmp, conversations.project() as p:
         folder = install.stage(Path(tmp) / "native binaries")
